@@ -99,6 +99,11 @@ public:
     // Captures the plugin's own state (parameters, programs) as base64 text.
     // Empty when no plugin is loaded or the plugin exposes no state.
     juce::String getStateAsBase64() const;
+    // Pushes a saved state into the live instance. Used by value-only scene
+    // recall: the instance and its editor stay alive, only its settings change.
+    // Message thread. Returns false with `error` when the state cannot be
+    // decoded or the child does not answer.
+    bool applyState(const juce::String& stateBase64, int timeoutMs, juce::String& error);
     void prepareToPlay(double sampleRate, int samplesPerBlock);
     void releaseResources();
     // Renders the instance that owns the editor and the parameters the rack

@@ -955,6 +955,12 @@ public:
     // strips, routes, buses and device settings, without asking every plugin
     // for its state blob. The autosave polls this cheap form to notice edits.
     pluginrack::Scene makeScene(bool includePluginState = true) const;
+    // Applies a value-only scene to the live strips without rebuilding plugins:
+    // faders, pan, mute, solo, layout, EQ, built-in effects and plugin state go
+    // into the existing instances, so editors and tails survive. Routing and
+    // the strip/bus graph are not touched; SceneDiff decides when this is safe.
+    // Message thread. Returns plugin-state errors, empty on success.
+    juce::String applySceneValues(const pluginrack::Scene& scene);
     // Sum of the live inserts' parameter-edit counters. Compared by the
     // autosave so a knob turned inside a plugin editor counts as a change
     // without capturing any plugin state.
@@ -976,10 +982,15 @@ public:
     // still opening; on success onFinished runs once, on the message thread,
     // with the same plugin errors restoreScene returns.
     juce::String beginSceneRestore(const pluginrack::Scene& scene, bool openDevicesNow,
-                                   std::function<void(juce::String)> onFinished);
+                                   std::function<void(juce::String)> onFinished,
+                                   bool keepClockRunning = false);
     bool isSceneRestoreActive() const noexcept {
         return restoreActive_.load(std::memory_order_acquire);
     }
+    // Stops a staged restore before it swaps the rig. The completion registered
+    // by beginSceneRestore runs with the cancellation message, so UI callers
+    // clear their progress state exactly as they do on success.
+    bool cancelSceneRestore(const juce::String& reason);
     int getSceneRestoreDone() const noexcept {
         return restoreDone_.load(std::memory_order_relaxed);
     }
@@ -1023,10 +1034,14 @@ private:
         std::uint32_t maxChannelId = 0;
         std::uint32_t maxOutputId = 0;
         bool openDevicesNow = false;
+        // A scene recall keeps the device streams and their render hook alive;
+        // only a full load that may reopen devices parks the clock.
+        bool keepClockRunning = false;
         std::function<void(juce::String)> onFinished;
     };
 
-    juce::String prepareSceneRestore(const pluginrack::Scene& scene, bool openDevicesNow);
+    juce::String prepareSceneRestore(const pluginrack::Scene& scene, bool openDevicesNow,
+                                     bool reuseUnchangedStrips = false);
     bool loadNextPendingInsert();
     juce::String commitSceneRestore();
     void abortSceneRestore();
@@ -1036,6 +1051,11 @@ private:
     std::atomic<bool> restoreActive_{false};
     std::atomic<int> restoreDone_{0};
     std::atomic<int> restoreTotal_{0};
+    // Short fade-in after a structural scene recall. The swap itself happens
+    // under stateLock; starting the new mix at zero removes the step at the
+    // seam without parking the device clock.
+    std::atomic<int> sceneSwapFadeTotal_{1};
+    std::atomic<int> sceneSwapFadeRemaining_{0};
 
     Channel* findChannel(std::uint32_t channelId);
     InsertSlot* findInsert(std::uint32_t channelId, std::uint32_t insertId);

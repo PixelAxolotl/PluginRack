@@ -8,6 +8,10 @@ namespace pluginrack {
 // Largest scene file the loader accepts. One constant so the GUI, the
 // headless renderer and the tests cannot drift apart.
 inline constexpr std::int64_t kMaxSceneFileBytes = 8 * 1024 * 1024;
+// A document holds one base plus up to 32 scenes, so its cap is larger. The
+// writer checks this before touching disk; otherwise a save could succeed and
+// the next load refuse it.
+inline constexpr std::int64_t kMaxSceneDocumentBytes = 64 * 1024 * 1024;
 
 // Bus caps shared by the validator and both engines, so the engine refuses to
 // create what the validator would reject on the next load.

@@ -3,7 +3,10 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
+#include <cstdio>
+#include <functional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -14,9 +17,11 @@ namespace pluginrack {
 
 namespace {
 
-// Everything a scene is allowed to change. Identity fields (id, name, layout,
-// colour) and device fields stay with the session that owns the save.
+// Everything a scene is allowed to change. Identity fields (id, name, colour)
+// and device fields stay with the session that owns the save. Layout is mix
+// data: a saved scene can widen a mono channel to stereo.
 void copyStripMix(Strip& destination, const Strip& source) {
+    destination.layout = source.layout;
     destination.gainDb = source.gainDb;
     destination.muted = source.muted;
     destination.inserts = source.inserts;
@@ -41,11 +46,89 @@ void copyStripMix(Strip& destination, const Strip& source) {
     destination.eqRtaWeighting = source.eqRtaWeighting;
 }
 
+// A stable label for one plugin state blob. The label only has to be unique
+// inside one document; a collision gets a numeric suffix before it is used.
+std::string pluginStateKey(std::string_view state) {
+    std::uint64_t hash = 1469598103934665603ull;
+    for (const unsigned char byte : state) {
+        hash ^= byte;
+        hash *= 1099511628211ull;
+    }
+    char text[24];
+    std::snprintf(text, sizeof(text), "%016llx", static_cast<unsigned long long>(hash));
+    return text;
+}
+
+void forEachStripJson(nlohmann::json& sceneJson,
+                      const std::function<void(nlohmann::json&)>& visit) {
+    for (const char* key : {"channels", "outputs", "buses"}) {
+        if (!sceneJson.contains(key) || !sceneJson[key].is_array()) continue;
+        for (auto& strip : sceneJson[key]) {
+            if (strip.is_object()) visit(strip);
+        }
+    }
+}
+
+// Move every insert's pluginState out of the scene into `table`, leaving a
+// pluginStateRef behind. Identical blobs across the base and every scene are
+// therefore stored once, which is what keeps a document under the load cap.
+void extractPluginStates(nlohmann::json& sceneJson, nlohmann::json& table) {
+    forEachStripJson(sceneJson, [&](nlohmann::json& strip) {
+        if (!strip.contains("inserts") || !strip["inserts"].is_array()) return;
+        for (auto& insert : strip["inserts"]) {
+            if (!insert.is_object() || !insert.contains("pluginState")) continue;
+            if (!insert["pluginState"].is_string()) continue;
+            const std::string state = insert["pluginState"].get<std::string>();
+            insert.erase("pluginState");
+            if (state.empty()) continue;
+            std::string key = pluginStateKey(state);
+            int suffix = 1;
+            while (table.contains(key) && table[key].get<std::string>() != state) {
+                key = pluginStateKey(state) + "-" + std::to_string(++suffix);
+            }
+            table[key] = state;
+            insert["pluginStateRef"] = key;
+        }
+    });
+}
+
+bool inlinePluginStates(nlohmann::json& sceneJson, const nlohmann::json& table,
+                        std::string& error) {
+    bool ok = true;
+    forEachStripJson(sceneJson, [&](nlohmann::json& strip) {
+        if (!ok) return;
+        if (!strip.contains("inserts") || !strip["inserts"].is_array()) return;
+        for (auto& insert : strip["inserts"]) {
+            if (!insert.is_object() || !insert.contains("pluginStateRef")) continue;
+            if (!insert["pluginStateRef"].is_string()) {
+                error = "insert pluginStateRef must be a string";
+                ok = false;
+                return;
+            }
+            const std::string key = insert["pluginStateRef"].get<std::string>();
+            if (!table.contains(key) || !table[key].is_string()) {
+                error = "insert references unknown plugin state \"" + key + "\"";
+                ok = false;
+                return;
+            }
+            if (insert.contains("pluginState")) {
+                error = "insert carries both pluginState and pluginStateRef";
+                ok = false;
+                return;
+            }
+            insert["pluginState"] = table[key];
+            insert.erase("pluginStateRef");
+        }
+    });
+    return ok;
+}
+
 // The mix as JSON: the full scene with every key the save owns removed. The
 // reader rejects a scene that carries one of these keys anyway, so a file that
 // was written by hand cannot smuggle a device change through a scene.
-nlohmann::json sceneMixJson(const Scene& scene) {
+nlohmann::json sceneMixJson(const Scene& scene, nlohmann::json& table) {
     nlohmann::json json = nlohmann::json::parse(toJson(scene));
+    extractPluginStates(json, table);
     json.erase("sampleRate");
     json.erase("bufferFrames");
     json.erase("audio");
@@ -86,6 +169,32 @@ std::string findSceneDeviceKey(const nlohmann::json& sceneJson) {
     for (const char* key : {"sampleRate", "bufferFrames", "audio"})
         if (sceneJson.contains(key)) return key;
     return {};
+}
+
+void clearIdentity(Scene& scene) {
+    scene.name.clear();
+    scene.schemaVersion = 0;
+    scene.sampleRate = 0.0;
+    scene.bufferFrames = 0;
+    scene.audio.reset();
+    for (Channel& channel : scene.channels) {
+        channel.name.clear();
+        channel.colourHue = 0.0f;
+        channel.sourceKind = SourceKind::Hardware;
+        channel.sourceDeviceId.clear();
+        channel.inputChannels.clear();
+    }
+    for (Output& output : scene.outputs) {
+        output.name.clear();
+        output.colourHue = 0.0f;
+        output.kind = OutputKind::Physical;
+        output.deviceId.clear();
+        output.firstChannel = 0;
+    }
+    for (Bus& bus : scene.buses) {
+        bus.name.clear();
+        bus.colourHue = 0.0f;
+    }
 }
 
 } // namespace
@@ -192,24 +301,93 @@ Scene applySceneMix(const Scene& session, const Scene& mix) {
         output.flipped = source.flipped;
     }
 
-    // A scene owns its bus set and the whole routing graph.
+    // A scene owns its bus set and the routing between the strips it contains.
+    // A strip the scene never saw keeps the live routing instead of going
+    // silent: this is the common case after adding a channel to an older save.
     result.buses = pruned.buses;
     result.routes = pruned.routes;
     result.busSends = pruned.busSends;
     result.busRoutes = pruned.busRoutes;
+
+    std::unordered_set<std::uint32_t> sceneChannels;
+    for (const Channel& channel : pruned.channels) sceneChannels.insert(channel.id);
+    std::unordered_set<std::uint32_t> sceneOutputs;
+    for (const Output& output : pruned.outputs) sceneOutputs.insert(output.id);
+    std::unordered_set<std::uint32_t> sceneBuses;
+    for (const Bus& bus : pruned.buses) sceneBuses.insert(bus.id);
+
+    const auto hasRoute = [&](std::uint32_t channelId, std::uint32_t outputId) {
+        return std::any_of(result.routes.begin(), result.routes.end(),
+                           [&](const Route& route) {
+                               return route.channelId == channelId &&
+                                      route.outputId == outputId;
+                           });
+    };
+    for (const Route& live : session.routes) {
+        if (sceneChannels.contains(live.channelId) && sceneOutputs.contains(live.outputId))
+            continue;
+        if (hasRoute(live.channelId, live.outputId)) continue;
+        result.routes.push_back(live);
+    }
+
+    const auto hasBusSend = [&](std::uint32_t channelId, std::uint32_t busId) {
+        return std::any_of(result.busSends.begin(), result.busSends.end(),
+                           [&](const BusSend& send) {
+                               return send.channelId == channelId && send.busId == busId;
+                           });
+    };
+    for (const BusSend& live : session.busSends) {
+        // The scene owns which buses exist. A send to a bus it removed stays
+        // removed; a send from a channel it never saw keeps working.
+        if (!sceneBuses.contains(live.busId) || sceneChannels.contains(live.channelId))
+            continue;
+        if (hasBusSend(live.channelId, live.busId)) continue;
+        result.busSends.push_back(live);
+    }
     return result;
 }
 
+bool sameMix(const Scene& left, const Scene& right) {
+    Scene a = left;
+    Scene b = right;
+    clearIdentity(a);
+    clearIdentity(b);
+    return a == b;
+}
+
+std::string sceneNameKey(std::string_view name) {
+    const auto isSpace = [](unsigned char c) { return std::isspace(c) != 0; };
+    std::size_t first = 0;
+    std::size_t last = name.size();
+    while (first < last && isSpace(static_cast<unsigned char>(name[first]))) ++first;
+    while (last > first && isSpace(static_cast<unsigned char>(name[last - 1]))) --last;
+    std::string key;
+    key.reserve(last - first);
+    for (std::size_t i = first; i < last; ++i) {
+        key.push_back(static_cast<char>(
+            std::tolower(static_cast<unsigned char>(name[i]))));
+    }
+    return key;
+}
+
 std::string toJson(const SceneDocument& document) {
+    nlohmann::json table = nlohmann::json::object();
     nlohmann::json scenes = nlohmann::json::array();
-    for (const Scene& scene : document.scenes) scenes.push_back(sceneMixJson(scene));
-    const nlohmann::json json = {
+    for (const Scene& scene : document.scenes) scenes.push_back(sceneMixJson(scene, table));
+
+    nlohmann::json base = nlohmann::json::parse(toJson(document.base));
+    extractPluginStates(base, table);
+
+    nlohmann::json json = {
         {"schemaVersion", kSceneDocumentSchemaVersion},
         {"name", document.name},
+        {"defaultScene", document.defaultScene},
         {"activeScene", document.activeScene},
-        {"base", nlohmann::json::parse(toJson(document.base))},
+        {"base", std::move(base)},
         {"scenes", std::move(scenes)},
     };
+    if (!document.sourceSave.empty()) json["sourceSave"] = document.sourceSave;
+    if (!table.empty()) json["pluginStates"] = std::move(table);
     return json.dump();
 }
 
@@ -217,9 +395,18 @@ SceneDocumentLoadResult fromJsonDocument(std::string_view text) {
     SceneDocumentLoadResult result;
     try {
         const nlohmann::json json = nlohmann::json::parse(text);
+        const int version = json.value("schemaVersion", 0);
         // Files written before the document existed are a plain scene. They
         // open as a save with no scenes, exactly like the old behaviour.
         if (!json.contains("base") || !json["base"].is_object()) {
+            // A bare scene has channels but no document fields. Anything else
+            // at document versions is a malformed document, not a legacy file.
+            const bool looksLikeScene = json.contains("channels") && !json.contains("scenes");
+            if (!looksLikeScene && version >= 16) {
+                result.errors.push_back("document schemaVersion " + std::to_string(version) +
+                                        " has no base scene");
+                return result;
+            }
             const SceneLoadResult legacy = fromJson(text);
             if (!legacy.errors.empty()) {
                 result.errors = legacy.errors;
@@ -232,20 +419,37 @@ SceneDocumentLoadResult fromJsonDocument(std::string_view text) {
             SceneDocument document;
             document.name = legacy.scene->name;
             document.base = *legacy.scene;
+            document.defaultScene = -1;
             document.activeScene = -1;
             result.document = std::move(document);
             return result;
         }
 
-        const int version = json.value("schemaVersion", 0);
-        if (version != kSceneDocumentSchemaVersion) {
-            result.errors.push_back(
-                "unsupported document schemaVersion " + std::to_string(version) +
-                ", expected " + std::to_string(kSceneDocumentSchemaVersion));
+        if (version != 16 && version != kSceneDocumentSchemaVersion) {
+            if (version > kSceneDocumentSchemaVersion) {
+                result.errors.push_back("document was saved by a newer version of PluginRack (schemaVersion " +
+                                        std::to_string(version) + ", this build reads " +
+                                        std::to_string(kSceneDocumentSchemaVersion) + ")");
+            } else {
+                result.errors.push_back(
+                    "unsupported document schemaVersion " + std::to_string(version) +
+                    ", expected 16 or " + std::to_string(kSceneDocumentSchemaVersion));
+            }
             return result;
         }
 
-        const SceneLoadResult base = fromJson(json["base"].dump());
+        const nlohmann::json table =
+            version >= 17 && json.contains("pluginStates") && json["pluginStates"].is_object()
+                ? json["pluginStates"]
+                : nlohmann::json::object();
+
+        nlohmann::json baseJson = json["base"];
+        std::string inlineError;
+        if (!inlinePluginStates(baseJson, table, inlineError)) {
+            result.errors.push_back("base scene: " + inlineError);
+            return result;
+        }
+        const SceneLoadResult base = fromJson(baseJson.dump());
         if (!base.errors.empty() || !base.scene.has_value()) {
             result.errors = base.errors;
             if (result.errors.empty()) result.errors.push_back("document has no base scene");
@@ -253,24 +457,32 @@ SceneDocumentLoadResult fromJsonDocument(std::string_view text) {
         }
 
         SceneDocument document;
+        document.schemaVersion = kSceneDocumentSchemaVersion;
         document.name = json.value("name", base.scene->name);
+        document.sourceSave = json.value("sourceSave", std::string{});
         document.base = *base.scene;
         document.activeScene = json.value("activeScene", -1);
+        document.defaultScene = json.value("defaultScene", -1);
         if (json.contains("scenes")) {
             if (!json["scenes"].is_array()) {
                 result.errors.push_back("document scenes must be an array");
                 return result;
             }
-            for (const auto& sceneJson : json["scenes"]) {
-                if (!sceneJson.is_object()) {
+            for (const auto& rawScene : json["scenes"]) {
+                if (!rawScene.is_object()) {
                     result.errors.push_back("document scene must be an object");
                     return result;
                 }
-                const std::string deviceKey = findSceneDeviceKey(sceneJson);
+                const std::string deviceKey = findSceneDeviceKey(rawScene);
                 if (!deviceKey.empty()) {
                     result.errors.push_back(
                         "scene carries device setting \"" + deviceKey +
                         "\"; only the save owns devices, input mapping and audio settings");
+                    return result;
+                }
+                nlohmann::json sceneJson = rawScene;
+                if (!inlinePluginStates(sceneJson, table, inlineError)) {
+                    result.errors.push_back("scene: " + inlineError);
                     return result;
                 }
                 const SceneLoadResult scene = fromJson(sceneJson.dump());
@@ -292,6 +504,7 @@ SceneDocumentLoadResult fromJsonDocument(std::string_view text) {
 }
 
 void normalizeDocumentScenes(SceneDocument& document, bool autosave) {
+    document.schemaVersion = kSceneDocumentSchemaVersion;
     if (autosave) {
         Scene active = document.base;
         if (document.activeScene >= 0 &&
@@ -301,20 +514,34 @@ void normalizeDocumentScenes(SceneDocument& document, bool autosave) {
         }
         document.scenes.clear();
         document.scenes.push_back(captureSceneMix(std::move(active), "Default"));
+        document.defaultScene = 0;
         document.activeScene = 0;
         return;
     }
 
     if (document.scenes.empty()) {
         document.scenes.push_back(captureSceneMix(document.base, "Default"));
+        document.defaultScene = 0;
         document.activeScene = 0;
         return;
     }
 
-    const bool hasDefault =
-        std::any_of(document.scenes.begin(), document.scenes.end(),
-                    [](const Scene& scene) { return scene.name == "Default"; });
-    if (!hasDefault) document.scenes.front().name = "Default";
+    const auto defaultIt = std::find_if(
+        document.scenes.begin(), document.scenes.end(), [](const Scene& scene) {
+            return sceneNameKey(scene.name) == "default";
+        });
+    if (defaultIt == document.scenes.end()) document.scenes.front().name = "Default";
+
+    if (document.defaultScene < 0 ||
+        document.defaultScene >= static_cast<int>(document.scenes.size())) {
+        document.defaultScene = 0;
+        for (int i = 0; i < static_cast<int>(document.scenes.size()); ++i) {
+            if (sceneNameKey(document.scenes[static_cast<std::size_t>(i)].name) == "default") {
+                document.defaultScene = i;
+                break;
+            }
+        }
+    }
 
     if (document.activeScene < -1 ||
         document.activeScene >= static_cast<int>(document.scenes.size())) {
@@ -349,6 +576,15 @@ std::vector<SceneError> validateDocument(const SceneDocument& document) {
                           "activeScene " + std::to_string(document.activeScene) +
                               " is not -1 or a valid scene index"});
     }
+    if (document.defaultScene < -1 ||
+        document.defaultScene >= static_cast<int>(document.scenes.size())) {
+        errors.push_back({SceneErrorCode::ValueOutOfRange, 0,
+                          "defaultScene " + std::to_string(document.defaultScene) +
+                              " is not -1 or a valid scene index"});
+    } else if (!document.scenes.empty() && document.defaultScene < 0) {
+        errors.push_back({SceneErrorCode::ValueOutOfRange, 0,
+                          "defaultScene must be set when the document has scenes"});
+    }
 
     std::unordered_set<std::uint32_t> baseChannels;
     for (const Channel& channel : document.base.channels) baseChannels.insert(channel.id);
@@ -367,7 +603,7 @@ std::vector<SceneError> validateDocument(const SceneDocument& document) {
                               label + " name is longer than " +
                                   std::to_string(kMaxSceneDocumentNameLength) + " characters"});
         }
-        if (!names.insert(scene.name).second) {
+        if (!names.insert(sceneNameKey(scene.name)).second) {
             errors.push_back({SceneErrorCode::ValueOutOfRange, 0,
                               "document has duplicate scene name \"" + scene.name + "\""});
         }

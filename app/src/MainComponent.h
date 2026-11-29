@@ -40,12 +40,16 @@ public:
     // Snapshots belong to a named save. Until one is loaded the button is
     // disabled and says why on hover.
     void setSnapshotEnabled(bool enabled);
+    // Shows Cancel while a staged recall is loading and locks the recall
+    // controls so a second selection cannot queue behind it.
+    void setRestoreActive(bool active);
 
     std::function<void(AppView)> onViewSelected;
     std::function<void()> onSave;
     std::function<void()> onMenu;
     std::function<void()> onSnapshot;
     std::function<void(int)> onSceneSelected;
+    std::function<void()> onCancelRestore;
     std::function<void()> onErrorClicked;
 
     juce::Component* getMenuTarget() { return &menuButton; }
@@ -61,6 +65,7 @@ private:
     juce::TextButton settingsButton{"Settings"};
     juce::TextButton snapshotButton{"Snapshot"};
     juce::ComboBox sceneSelector;
+    juce::TextButton cancelRestoreButton{"Cancel"};
     juce::Label latencyLabel;
     juce::TextButton errorButton{"!"};
     juce::TextButton saveButton{"Save"};
@@ -119,6 +124,12 @@ public:
         onRecallSceneRequested;
     // Deletes one snapshot from the loaded save. Returns an immediate error.
     std::function<juce::String(const juce::String&, int)> onDeleteSceneRequested;
+    // Marks one snapshot as the scene the save opens next time.
+    std::function<juce::String(const juce::String&, int)> onSetDefaultSceneRequested;
+    std::function<juce::String(const juce::String&, int, const juce::String&)>
+        onRenameSceneRequested;
+    std::function<juce::String(const juce::String&, int)> onDuplicateSceneRequested;
+    std::function<juce::String(const juce::String&, int, int)> onMoveSceneRequested;
 
     // MainComponent calls this before engine strip mutation: every rack editor
     // is backed by a strip's plugin instance, and an editor whose processor
@@ -181,6 +192,15 @@ private:
     // Deletes one snapshot from the loaded save's stored document. The live
     // mix is untouched; only the file and the listed scenes change.
     juce::String deleteSceneFromSave(const juce::String& saveName, int sceneIndex);
+    // Marks one snapshot as the save's default (the scene opened on load).
+    // Only the loaded save can change it; the file is rewritten immediately.
+    juce::String setDefaultSceneFromSave(const juce::String& saveName, int sceneIndex);
+    // Rename, copy, or move a snapshot inside the loaded save. These edit only
+    // the stored document; the live mix and base are untouched.
+    juce::String renameSceneInSave(const juce::String& saveName, int sceneIndex,
+                                   const juce::String& newName);
+    juce::String duplicateSceneInSave(const juce::String& saveName, int sceneIndex);
+    juce::String moveSceneInSave(const juce::String& saveName, int sceneIndex, int delta);
     // Writes the current session (base) plus the scene list to the active save,
     // or to the last-session autosave when the save is untitled.
     juce::String writeActiveDocument(bool updateActiveScene);
@@ -224,7 +244,8 @@ private:
     // Returns an immediate error when a load is already running or audio is
     // still starting up.
     juce::String applySceneAsync(const pluginrack::Scene& scene, bool openDevicesNow,
-                                 std::function<void(const juce::String&)> onFinished);
+                                 std::function<void(const juce::String&)> onFinished,
+                                 bool keepClockRunning = false);
     void showMenu();
     void showAudioErrors();
     void refreshViews();
@@ -245,8 +266,12 @@ private:
     // are never applied to another one.
     std::vector<pluginrack::Scene> scenes_;
     int activeScene_ = -1;
+    int defaultScene_ = 0;
     double smoothedLatencyMs = -1.0;
     std::atomic<bool> sceneLoading_{false};
+    // True only for a scene recall, not a full save load: Cancel in the
+    // toolbar must not abort startup or a crash restore.
+    std::atomic<bool> recallInProgress_{false};
     // Counts UI ticks between device-availability checks (see timerCallback).
     int availabilityTicks_ = 0;
     // Autosave is a debounce: the cheap poll notices an edit (a structural
@@ -257,6 +282,10 @@ private:
     // undone back to what is already on disk.
     double nextScenePollMs_ = 0.0;
     double nextFullSceneCheckMs_ = 0.0;
+    // Deep safety-net checks (which ask every plugin for its state blob) run
+    // less often than the cheap structural pass; a hung plugin must not block
+    // the message thread every 30 seconds.
+    int fullSceneChecks_ = 0;
     double lastSceneChangeMs_ = 0.0;
     bool sceneChangedSinceSave_ = false;
     // Edits not yet in the active *named* save. Autosave writes the session

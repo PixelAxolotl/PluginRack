@@ -340,6 +340,31 @@ int PluginHost::getLatencySamples() const {
     return cachedLatencySamples_.load(std::memory_order_relaxed);
 }
 
+bool PluginHost::applyState(const juce::String& stateBase64, int timeoutMs,
+                            juce::String& error) {
+    error.clear();
+    if (stateBase64.isEmpty()) return true;
+    if (auto host = childHost_.load(std::memory_order_acquire)) {
+        if (!host->setState(stateBase64, timeoutMs, error)) return false;
+        refreshLatencyCache();
+        return true;
+    }
+
+    juce::MemoryBlock state;
+    if (!state.fromBase64Encoding(stateBase64)) {
+        error = "plugin state is not valid base64";
+        return false;
+    }
+    const juce::ScopedLock lock(pluginLock);
+    if (plugin == nullptr) {
+        error = "plugin is not loaded";
+        return false;
+    }
+    plugin->setStateInformation(state.getData(), static_cast<int>(state.getSize()));
+    // The lock is released before the latency probe takes its own.
+    return true;
+}
+
 void PluginHost::refreshLatencyCache() {
     // Child-backed slots ask the child (bounded, message thread); the answer is
     // written into the same lock-free cache the audio path never reads

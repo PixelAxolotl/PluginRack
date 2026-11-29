@@ -27,6 +27,8 @@ public:
     // contract as onRestore.
     // onDeleteScene removes one snapshot from the loaded save; it returns an
     // immediate error or {} when the file was rewritten.
+    // onSetDefaultScene marks one snapshot as the scene the save opens next
+    // time. Only the loaded save can change it.
     explicit SavesView(std::function<juce::String(const pluginrack::Scene&, std::function<void(const juce::String&)>)>
                            onRestore,
                        std::function<void(const juce::String&)> onLoaded = {},
@@ -35,7 +37,12 @@ public:
                        std::function<juce::String(const juce::String&, int,
                                                   std::function<void(const juce::String&)>)>
                            onRecallScene = {},
-                       std::function<juce::String(const juce::String&, int)> onDeleteScene = {});
+                       std::function<juce::String(const juce::String&, int)> onDeleteScene = {},
+                       std::function<juce::String(const juce::String&, int)> onSetDefaultScene = {},
+                       std::function<juce::String(const juce::String&, int, const juce::String&)>
+                           onRenameScene = {},
+                       std::function<juce::String(const juce::String&, int)> onDuplicateScene = {},
+                       std::function<juce::String(const juce::String&, int, int)> onMoveScene = {});
     ~SavesView() override;
 
     void rebuild();
@@ -105,11 +112,12 @@ private:
     class SceneRowComponent final : public juce::Component {
     public:
         SceneRowComponent(const juce::String& sceneName, bool isActive, bool canRecall,
-                          bool canDelete);
+                          bool canDelete, bool isDefault, bool canSetDefault, bool canEdit);
 
         void setActive(bool isActive);
         void setRecallEnabled(bool enabled);
         void setDeleteEnabled(bool enabled);
+        void setMoveEnabled(bool canMoveUp, bool canMoveDown);
         void resized() override;
         void paint(juce::Graphics& g) override;
         void mouseUp(const juce::MouseEvent& event) override;
@@ -117,15 +125,28 @@ private:
 
         std::function<void()> onRecall;
         std::function<void()> onDelete;
+        std::function<void()> onSetDefault;
+        std::function<void()> onRename;
+        std::function<void()> onDuplicate;
+        std::function<void()> onMoveUp;
+        std::function<void()> onMoveDown;
 
     private:
         juce::String name;
         bool active = false;
         bool recallable = true;
         bool deletable = false;
+        bool isDefaultScene = false;
+        bool defaultSettable = false;
+        bool editable = false;
         juce::Label nameLabel;
         juce::Label stateLabel;
         juce::TextButton recallButton{"Recall"};
+        juce::TextButton defaultButton{"DEF"};
+        juce::TextButton renameButton{"Rename"};
+        juce::TextButton duplicateButton{"Dup"};
+        juce::TextButton upButton{"Up"};
+        juce::TextButton downButton{"Down"};
         juce::TextButton deleteButton{"Delete"};
 
         JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(SceneRowComponent)
@@ -138,6 +159,7 @@ private:
         bool readOnly = false;
         std::vector<juce::String> sceneNames;
         int activeScene = -1;
+        int defaultScene = 0;
     };
 
     struct SceneRowRef {
@@ -152,6 +174,10 @@ private:
     void loadSave(const Entry& entry);
     void recallSceneFromSave(int entryIndex, int sceneIndex);
     void confirmDeleteScene(int entryIndex, int sceneIndex);
+    void setDefaultSceneFromSave(int entryIndex, int sceneIndex);
+    void promptRenameScene(int entryIndex, int sceneIndex);
+    void duplicateSceneFromSave(int entryIndex, int sceneIndex);
+    void moveSceneFromSave(int entryIndex, int sceneIndex, int delta);
     void promptRename(const juce::String& oldName);
     void confirmDelete(const juce::String& name);
 
@@ -162,6 +188,10 @@ private:
     std::function<juce::String(const juce::String&, int, std::function<void(const juce::String&)>)>
         onRecallScene;
     std::function<juce::String(const juce::String&, int)> onDeleteScene;
+    std::function<juce::String(const juce::String&, int)> onSetDefaultScene;
+    std::function<juce::String(const juce::String&, int, const juce::String&)> onRenameScene;
+    std::function<juce::String(const juce::String&, int)> onDuplicateScene;
+    std::function<juce::String(const juce::String&, int, int)> onMoveScene;
 
     PageHeader header{"Saves"};
     juce::Viewport viewport;

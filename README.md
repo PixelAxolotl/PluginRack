@@ -11,12 +11,12 @@ built-in effects.
 > Status: early development, Windows x64 only. Interfaces and the scene format
 > can still change.
 
-> **Plugin trust warning:** plugins render in a separate host process
-> (so a crash or hang does not take the app down), but that process
-> currently runs with your normal user rights — full OS-level sandboxing
-> is not finished yet. Treating a plugin as untrusted is still right:
-> never open an untrusted VST3 from the internet or an email, and only
-> load plugins from publishers you trust.
+> **Plugin trust warning:** plugin *scanning* happens in a separate process,
+> and plugins are hosted in-process for rendering by default. A plugin crash
+> can take the app down. The `--child-dsp` mode is experimental and
+> not the default. Treat every plugin as untrusted: never open an untrusted
+> VST3 from the internet or an email, and only load plugins from publishers
+> you trust.
 
 ## What you can do with it
 
@@ -304,13 +304,39 @@ Scenes are stored as JSON under:
 %APPDATA%\PluginRack\scenes
 ```
 
-`Save` writes a new named save; **Saves** lists them with **Load**, **Edit**
+`Save` writes the current named save (or asks for a name when the session is
+untitled); **Saves** lists them with **Load**, **Edit**
 (rename), **Delete** and **DEF** (the save opened on startup). The selected row
 also answers Return (load), Delete (delete) and F2 (rename). The previous
 session's autosave is listed as a read-only row: it loads, but cannot be
 renamed, deleted or made the startup default because the next exit rewrites it.
 The page shows a short hint while there are no saves yet. The last session is
 written on exit.
+
+### Snapshots
+
+A named save holds the device and input setup once, plus up to 32 mix scenes.
+**Snapshot** captures the current mix under a name. The toolbar selector and the
+Saves page recall one scene. Recall never changes devices, input mapping, sample
+rate or buffer; it only applies the mix. The autosave keeps exactly one scene
+called `Default`, and a new named save starts with one. `Default` can be replaced
+but not renamed, moved or deleted. Every replace or delete asks first.
+
+On the Saves page the loaded save's scene rows also offer Rename, Dup, Up, Down
+and DEF (open this scene when the save loads). Other saves expand to read-only
+names. During a structural recall the toolbar shows Loading and a Cancel button;
+Cancel keeps the current mix.
+
+A scene stores plugin set and order, chain order, routing, the bus set, gains,
+trim, pan, mute, solo, channel layout, EQ, built-in effects and plugin state.
+Device fields are never written into a scene. If a save is opened without its
+default scene, the stored default scene is loaded first.
+
+Recall skips a full rebuild when only values changed, so plugin instances and
+their tails stay alive. A structural recall reuses strips that already match the
+target exactly and rebuilds the rest in one staged pass. That path keeps the
+clock running, fades each output in over 3 ms at commit, and reports a plugin
+that fails to load after the swap.
 
 Scenes are validated both ways: `save()` refuses to write a scene the engine
 could not restore, and `load()` refuses to apply one. A hand-edited file with

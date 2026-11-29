@@ -247,40 +247,60 @@ what keeps the shadow overhead at one chain rather than a copy of the whole rig.
 
 ## Implementation notes
 
-Shipped on 2026-11-28:
+Shipped on 2026-11-28, extended 2026-11-29:
 
-- `pluginrack::SceneDocument` (schema 16) stores the base session plus up to 32
-  mix-only scenes, and the codec rejects device keys inside a scene.
+- `pluginrack::SceneDocument` (schema 17 as of the review follow-up) stores the
+  base session plus up to 32 mix-only scenes, a `defaultScene` and a
+  `pluginStates` blob table. Identical plugin blobs are stored once; inserts
+  carry `pluginStateRef`. Documents up to 64 MiB load; a write is size-checked
+  once before disk. Schema 15 scenes and schema 16 documents still load.
 - `SceneBridge` reads a legacy scene file as a document with no scenes and
-  writes documents for every save path, including autosave and exit.
-- The toolbar has Save, Snapshot and a scene selector. Snapshot captures the
-  live mix, replaces a scene with the same name, and asks for a save name when
-  the session is untitled. Save writes the document and refreshes the active
-  scene.
+  writes documents for every save path, including autosave and exit. Autosave
+  writes only `last.json` and keeps the previous copy as `last.json.bak`.
+- The toolbar has Save, Snapshot and a scene selector. Snapshot touches only
+  the save's scene list, never the stored base, and leaves unrelated unsaved
+  edits alone. Replace asks first. Save writes the document and refreshes the
+  active scene.
 - Recall merges the scene onto the live session (devices, input mapping, sample
-  rate, buffer and audio tuning come from the live session) and runs the
-  existing staged restore. Missing plugins follow the existing skip-and-report
-  path.
+  rate, buffer and audio tuning come from the live session) and never reopens
+  devices. Value-only changes (gain, trim, pan, mute, solo, layout, EQ, insert
+  bypass, side-chain and plugin state) are applied to the live instances, so
+  plugin tails, editors and latency readings survive. Mixed or structural
+  changes run the staged restore with the clock left running.
+- A missing plugin is checked before a recall starts; the user can skip those
+  inserts or cancel. Routing for strips the scene never saw is kept, so a
+  channel added after a capture is not silenced.
 - Strips or routing that refer to a channel or output the live session no
-  longer has are pruned before writing and before recall, so deleting a channel
-  does not make stored scenes unsaveable.
+  longer has are pruned before writing and before recall.
 - Every save keeps at least one scene named `Default`. The autosave holds
-  exactly one `Default` taken from the live mix, and every autosave and exit
-  write replaces it even while a named save is loaded.
-- A new named save starts with one `Default` from the live mix and does not
-  copy scenes from the previous save. Snapshot is disabled until the session
-  has a save name.
-- The Saves page expands the active save into scene rows with Recall and
-  Delete; `Default` cannot be deleted and every replacement or deletion asks
-  first. Inactive saves expand to read-only scene names. One ACTIVE badge
-  follows the live save and scene only.
+  exactly one `Default`, and every autosave and exit write replaces it even
+  while a named save is loaded.
+- A new named save starts with one `Default` from the live mix. Save As from a
+  loaded save copies its scenes; the overwrite prompt reports how many are
+  being replaced. Snapshot is disabled until the session has a save name.
+- The Saves page expands the active save into scene rows with Recall, DEF
+  (open on load), Rename, Dup, Up, Down and Delete; `Default` cannot be
+  renamed, moved or deleted and every replacement or deletion asks first.
+  Inactive saves expand to read-only names. One ACTIVE badge follows the live
+  save and scene only.
+- A structural recall reuses strips that already match the target exactly, so
+  unchanged channels and outputs keep their plugin instances. Changed strips
+  are still built in the staged restore. The clock keeps running and each
+  output gets a 3 ms linear fade at commit. Cancel stops a staged recall
+  without changing the live mix.
+- A crash autosave records `sourceSave`; choosing Restore links the recovered
+  mix back to that named save and reports it.
 - Loading normalizes older files in memory: autosave collapses to its active
   mix, an empty named save gains `Default`, and a legacy named save renames its
-  first scene to `Default`.
+  first scene to `Default`. A named save opens its `defaultScene`.
+- `pluginrack-render` accepts a saved document and `--scene <name|index>`;
+  without it, the document's default scene is rendered.
 
 Deviations from this plan:
 
-- The diff and per-strip shadow swap are not implemented; recall rebuilds the
-  merged rig with `AudioEngine::beginSceneRestore`, one insert per message-loop
-  turn. Memory peaks at the whole rig, not one strip, and the seam click is
-  not ramped.
+- Structural recall reuses exact matches but still rebuilds every changed
+  strip in one staged pass; it does not build one changed strip at a time and
+  swap it independently. Value-only recall avoids a rebuild entirely.
+- Plugin state is still captured on the message thread during save and
+  autosave. The periodic safety net captures it only every tenth pass, but a
+  manual save still walks the live inserts.

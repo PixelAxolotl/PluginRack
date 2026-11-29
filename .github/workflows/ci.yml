@@ -39,3 +39,33 @@ jobs:
         with:
           name: sbom
           path: sbom.cyclonedx.json
+
+  app:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: seanmiddleditch/gha-setup-ninja@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Fetch pinned JUCE and VST3 SDK
+        shell: pwsh
+        run: |
+          $juce = Join-Path $env:RUNNER_TEMP 'JUCE'
+          $vst3 = Join-Path $env:RUNNER_TEMP 'vst3sdk'
+          git clone --filter=blob:none https://github.com/juce-framework/JUCE.git $juce
+          git -C $juce checkout 454fe891acc8204f99f4ef1e3a28c84b1a4da145
+          git clone --recurse-submodules https://github.com/steinbergmedia/vst3sdk.git $vst3
+          git -C $vst3 checkout 3cdf9ca5d1f5b1b21e0a86832aa4abe55607bd96
+          git -C $vst3 submodule update --init --recursive
+          "JUCE_DIR=$juce" >> $env:GITHUB_ENV
+          "VST3_SDK_DIR=$vst3" >> $env:GITHUB_ENV
+      - name: Configure app
+        run: >
+          cmake -B build/app -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DPLUGINRACK_BUILD_APP=ON
+          -DJUCE_DIR="$env:JUCE_DIR"
+          -DVST3_SDK_DIR="$env:VST3_SDK_DIR"
+      - name: Build app
+        run: cmake --build build/app --parallel 4

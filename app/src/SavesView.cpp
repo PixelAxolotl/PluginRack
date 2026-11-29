@@ -202,11 +202,16 @@ bool SavesView::SaveRowComponent::keyPressed(const juce::KeyPress& key) {
 }
 
 SavesView::SceneRowComponent::SceneRowComponent(const juce::String& sceneName, bool isActive,
-                                                bool canRecall, bool canDelete)
+                                                bool canRecall, bool canDelete,
+                                                bool isDefault, bool canSetDefault,
+                                                bool canEdit)
     : name(sceneName)
     , active(isActive)
     , recallable(canRecall)
-    , deletable(canDelete) {
+    , deletable(canDelete)
+    , isDefaultScene(isDefault)
+    , defaultSettable(canSetDefault)
+    , editable(canEdit) {
     nameLabel.setText(name, juce::dontSendNotification);
     nameLabel.setJustificationType(juce::Justification::centredLeft);
     nameLabel.setFont(theme::ui::itemFont());
@@ -228,6 +233,36 @@ SavesView::SceneRowComponent::SceneRowComponent(const juce::String& sceneName, b
     theme::ui::styleButton(recallButton);
     recallButton.setVisible(recallable);
     addAndMakeVisible(recallButton);
+
+    defaultButton.setTooltip("Open this snapshot when the save is loaded");
+    defaultButton.onClick = [this] { if (onSetDefault) onSetDefault(); };
+    theme::ui::styleButton(defaultButton);
+    defaultButton.setVisible(defaultSettable && !isDefaultScene);
+    addAndMakeVisible(defaultButton);
+
+    renameButton.setTooltip("Rename this snapshot");
+    renameButton.onClick = [this] { if (onRename) onRename(); };
+    theme::ui::styleButton(renameButton);
+    addAndMakeVisible(renameButton);
+    renameButton.setVisible(editable && !isDefaultScene);
+
+    duplicateButton.setTooltip("Copy this snapshot");
+    duplicateButton.onClick = [this] { if (onDuplicate) onDuplicate(); };
+    theme::ui::styleButton(duplicateButton);
+    duplicateButton.setVisible(editable);
+    addAndMakeVisible(duplicateButton);
+
+    upButton.setTooltip("Move this snapshot earlier");
+    upButton.onClick = [this] { if (onMoveUp) onMoveUp(); };
+    theme::ui::styleButton(upButton);
+    upButton.setVisible(editable);
+    addAndMakeVisible(upButton);
+
+    downButton.setTooltip("Move this snapshot later");
+    downButton.onClick = [this] { if (onMoveDown) onMoveDown(); };
+    theme::ui::styleButton(downButton);
+    downButton.setVisible(editable);
+    addAndMakeVisible(downButton);
 
     deleteButton.setTooltip("Delete this snapshot from the save");
     deleteButton.onClick = [this] { if (onDelete) onDelete(); };
@@ -253,10 +288,31 @@ void SavesView::SceneRowComponent::setDeleteEnabled(bool enabled) {
     deleteButton.setEnabled(enabled);
 }
 
+void SavesView::SceneRowComponent::setMoveEnabled(bool canMoveUp, bool canMoveDown) {
+    upButton.setEnabled(canMoveUp);
+    downButton.setEnabled(canMoveDown);
+}
+
 void SavesView::SceneRowComponent::resized() {
     auto area = getLocalBounds().reduced(theme::ui::kSpace2, 4);
     if (deletable) {
         deleteButton.setBounds(area.removeFromRight(64));
+        area.removeFromRight(theme::ui::kRowGap);
+    }
+    if (editable) {
+        downButton.setBounds(area.removeFromRight(44));
+        area.removeFromRight(theme::ui::kRowGap);
+        upButton.setBounds(area.removeFromRight(36));
+        area.removeFromRight(theme::ui::kRowGap);
+        duplicateButton.setBounds(area.removeFromRight(40));
+        area.removeFromRight(theme::ui::kRowGap);
+        if (!isDefaultScene) {
+            renameButton.setBounds(area.removeFromRight(62));
+            area.removeFromRight(theme::ui::kRowGap);
+        }
+    }
+    if (defaultSettable && !isDefaultScene) {
+        defaultButton.setBounds(area.removeFromRight(48));
         area.removeFromRight(theme::ui::kRowGap);
     }
     if (recallable) {
@@ -299,12 +355,21 @@ SavesView::SavesView(std::function<juce::String(const pluginrack::Scene&, std::f
                      std::function<juce::String(const juce::String&, int,
                                                 std::function<void(const juce::String&)>)>
                          onRecallSceneIn,
-                     std::function<juce::String(const juce::String&, int)> onDeleteSceneIn)
+                     std::function<juce::String(const juce::String&, int)> onDeleteSceneIn,
+                     std::function<juce::String(const juce::String&, int)> onSetDefaultSceneIn,
+                     std::function<juce::String(const juce::String&, int, const juce::String&)>
+                         onRenameSceneIn,
+                     std::function<juce::String(const juce::String&, int)> onDuplicateSceneIn,
+                     std::function<juce::String(const juce::String&, int, int)> onMoveSceneIn)
     : onRestore(std::move(onRestoreIn))
     , onLoaded(std::move(onLoadedIn))
     , onSaveIdentityChanged(std::move(onSaveIdentityChangedIn))
     , onRecallScene(std::move(onRecallSceneIn))
-    , onDeleteScene(std::move(onDeleteSceneIn)) {
+    , onDeleteScene(std::move(onDeleteSceneIn))
+    , onSetDefaultScene(std::move(onSetDefaultSceneIn))
+    , onRenameScene(std::move(onRenameSceneIn))
+    , onDuplicateScene(std::move(onDuplicateSceneIn))
+    , onMoveScene(std::move(onMoveSceneIn)) {
     addAndMakeVisible(header);
 
     viewport.setViewedComponent(&content, false);
@@ -351,6 +416,7 @@ void SavesView::rebuild() {
         for (const auto& scene : parsed.document->scenes)
             entry.sceneNames.push_back(juce::String::fromUTF8(scene.name.c_str()));
         entry.activeScene = parsed.document->activeScene;
+        entry.defaultScene = parsed.document->defaultScene;
     }
 
     if (expandedSave.isNotEmpty()) {
@@ -420,13 +486,25 @@ void SavesView::rebuild() {
         const bool liveRow = (entry.name == "Autosave" ? juce::String() : entry.name) == liveSaveName;
         for (int s = 0; s < (int)entry.sceneNames.size(); ++s) {
             const bool canDelete = liveRow && entry.sceneNames[(size_t)s] != "Default";
+            const bool canSetDefault = liveRow;
+            const bool isDefault = entry.defaultScene == s;
             auto sceneRow = std::make_unique<SceneRowComponent>(entry.sceneNames[(size_t)s],
                                                                liveRow && s == liveSceneIndex,
-                                                               liveRow, canDelete);
+                                                               liveRow, canDelete,
+                                                               isDefault, canSetDefault,
+                                                               liveRow);
             sceneRow->setRecallEnabled(!loading_.load());
             sceneRow->setDeleteEnabled(!loading_.load());
-            if (liveRow)
+            sceneRow->setMoveEnabled(s > 1, !isDefault && s + 1 < (int)entry.sceneNames.size());
+            if (liveRow) {
                 sceneRow->onRecall = [this, i, s] { recallSceneFromSave(i, s); };
+                sceneRow->onRename = [this, i, s] { promptRenameScene(i, s); };
+                sceneRow->onDuplicate = [this, i, s] { duplicateSceneFromSave(i, s); };
+                sceneRow->onMoveUp = [this, i, s] { moveSceneFromSave(i, s, -1); };
+                sceneRow->onMoveDown = [this, i, s] { moveSceneFromSave(i, s, 1); };
+            }
+            if (canSetDefault)
+                sceneRow->onSetDefault = [this, i, s] { setDefaultSceneFromSave(i, s); };
             if (canDelete)
                 sceneRow->onDelete = [this, i, s] { confirmDeleteScene(i, s); };
             content.addAndMakeVisible(sceneRow.get());
@@ -554,7 +632,8 @@ void SavesView::recallSceneFromSave(int entryIndex, int sceneIndex) {
         // whose click is still being dispatched.
         juce::MessageManager::callAsync([safe, name, pluginErrors] {
             if (safe == nullptr) return;
-            if (pluginErrors.isNotEmpty())
+            if (pluginErrors.isNotEmpty() &&
+                !pluginErrors.startsWith("Scene recall cancelled."))
                 juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon,
                     "PluginRack",
                     "The scene was recalled, but some plugins could not be restored:\n" + pluginErrors);
@@ -602,6 +681,101 @@ void SavesView::confirmDeleteScene(int entryIndex, int sceneIndex) {
                 safe->rebuild();
             });
         }));
+}
+
+void SavesView::setDefaultSceneFromSave(int entryIndex, int sceneIndex) {
+    if (loading_.load()) return;
+    if (entryIndex < 0 || entryIndex >= (int)entries.size()) return;
+    const auto entry = entries[(size_t)entryIndex];
+    if (entry.readOnly || sceneIndex < 0 || sceneIndex >= (int)entry.sceneNames.size()) return;
+    const auto error = onSetDefaultScene ? onSetDefaultScene(entry.name, sceneIndex)
+                                         : juce::String("Set default is unavailable.");
+    if (error.isNotEmpty()) {
+        juce::AlertWindow::showMessageBoxAsync(
+            juce::MessageBoxIconType::WarningIcon, "PluginRack", error);
+        return;
+    }
+    juce::Component::SafePointer<SavesView> safe(this);
+    juce::MessageManager::callAsync([safe, name = entry.name] {
+        if (safe == nullptr) return;
+        safe->selectedName = name;
+        safe->rebuild();
+    });
+}
+
+void SavesView::promptRenameScene(int entryIndex, int sceneIndex) {
+    if (loading_.load()) return;
+    if (entryIndex < 0 || entryIndex >= (int)entries.size()) return;
+    const auto entry = entries[(size_t)entryIndex];
+    if (entry.readOnly || sceneIndex < 0 || sceneIndex >= (int)entry.sceneNames.size()) return;
+    const auto oldName = entry.sceneNames[(size_t)sceneIndex];
+    auto* w = new juce::AlertWindow("Rename snapshot", "New name for \"" + oldName + "\".",
+                                    juce::MessageBoxIconType::QuestionIcon);
+    w->addTextEditor("name", oldName, "Snapshot name");
+    w->addButton("Rename", 1, juce::KeyPress(juce::KeyPress::returnKey));
+    w->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
+    juce::Component::SafePointer<SavesView> safe(this);
+    w->enterModalState(true, juce::ModalCallbackFunction::create(
+                                 [safe, w, entry, sceneIndex](int result) {
+        if (result == 1 && safe != nullptr) {
+            const auto newName = w->getTextEditorContents("name").trim();
+            const auto error = safe->onRenameScene
+                                   ? safe->onRenameScene(entry.name, sceneIndex, newName)
+                                   : juce::String("Snapshot rename is unavailable.");
+            if (error.isNotEmpty()) {
+                juce::AlertWindow::showMessageBoxAsync(
+                    juce::MessageBoxIconType::WarningIcon, "PluginRack", error);
+            } else {
+                juce::MessageManager::callAsync([safe, name = entry.name] {
+                    if (safe == nullptr) return;
+                    safe->selectedName = name;
+                    safe->rebuild();
+                });
+            }
+        }
+        delete w;
+    }), true);
+}
+
+void SavesView::duplicateSceneFromSave(int entryIndex, int sceneIndex) {
+    if (loading_.load()) return;
+    if (entryIndex < 0 || entryIndex >= (int)entries.size()) return;
+    const auto entry = entries[(size_t)entryIndex];
+    if (entry.readOnly || sceneIndex < 0 || sceneIndex >= (int)entry.sceneNames.size()) return;
+    const auto error = onDuplicateScene
+                           ? onDuplicateScene(entry.name, sceneIndex)
+                           : juce::String("Snapshot duplicate is unavailable.");
+    if (error.isNotEmpty()) {
+        juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon, "PluginRack",
+                                               error);
+        return;
+    }
+    juce::Component::SafePointer<SavesView> safe(this);
+    juce::MessageManager::callAsync([safe, name = entry.name] {
+        if (safe == nullptr) return;
+        safe->selectedName = name;
+        safe->rebuild();
+    });
+}
+
+void SavesView::moveSceneFromSave(int entryIndex, int sceneIndex, int delta) {
+    if (loading_.load()) return;
+    if (entryIndex < 0 || entryIndex >= (int)entries.size()) return;
+    const auto entry = entries[(size_t)entryIndex];
+    if (entry.readOnly || sceneIndex < 0 || sceneIndex >= (int)entry.sceneNames.size()) return;
+    const auto error = onMoveScene ? onMoveScene(entry.name, sceneIndex, delta)
+                                   : juce::String("Snapshot move is unavailable.");
+    if (error.isNotEmpty()) {
+        juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon, "PluginRack",
+                                               error);
+        return;
+    }
+    juce::Component::SafePointer<SavesView> safe(this);
+    juce::MessageManager::callAsync([safe, name = entry.name] {
+        if (safe == nullptr) return;
+        safe->selectedName = name;
+        safe->rebuild();
+    });
 }
 
 void SavesView::promptRename(const juce::String& oldName) {

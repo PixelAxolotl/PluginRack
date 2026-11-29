@@ -38,6 +38,24 @@ juce::String firstValidationError(const pluginrack::SceneDocument& document) {
     return "Could not save this session: " + juce::String(errors.front().message);
 }
 
+// Serialize once and refuse an oversized document before touching disk. A save
+// the loader would reject is worse than a failed save: it would strand every
+// scene in the file.
+juce::String serializeDocumentForWrite(const pluginrack::SceneDocument& document,
+                                       juce::String& json) {
+    const auto validationError = firstValidationError(document);
+    if (validationError.isNotEmpty()) return validationError;
+    std::string text = pluginrack::toJson(document);
+    if (text.size() > pluginrack::kMaxSceneDocumentBytes) {
+        return "This session is too large to save (" +
+               juce::String(static_cast<juce::int64>(text.size())) + " bytes, limit " +
+               juce::String(static_cast<juce::int64>(pluginrack::kMaxSceneDocumentBytes)) +
+               " bytes). Remove a snapshot or a plugin with a large state.";
+    }
+    json = juce::String(std::move(text));
+    return {};
+}
+
 // Parses and validates a save file. A file that is syntactically fine but
 // semantically broken must never reach restoreScene(), which trusts what it is
 // given.
@@ -45,8 +63,8 @@ std::optional<pluginrack::SceneDocument> loadValidatedDocument(
     const juce::File& file, juce::String& errorMessage, bool autosave) {
     errorMessage.clear();
     const auto fileSize = file.getSize();
-    if (fileSize < 0 || fileSize > pluginrack::kMaxSceneFileBytes) {
-        errorMessage = "The saved scene is too large.";
+    if (fileSize < 0 || fileSize > pluginrack::kMaxSceneDocumentBytes) {
+        errorMessage = "The saved session is too large.";
         return std::nullopt;
     }
     auto result = pluginrack::fromJsonDocument(file.loadFileAsString().toStdString());
@@ -61,6 +79,8 @@ std::optional<pluginrack::SceneDocument> loadValidatedDocument(
     // Normalize first: the autosave collapses to its active mix, so a stale
     // scene left behind by a deleted channel must not fail validation.
     pluginrack::normalizeDocumentScenes(*result.document, autosave);
+    // A save opens its default scene. The autosave only has one scene anyway.
+    if (!autosave) result.document->activeScene = result.document->defaultScene;
     const auto errors = pluginrack::validateDocument(*result.document);
     if (!errors.empty()) {
         errorMessage = "Could not load the saved scene: " + juce::String(errors.front().message);
@@ -176,6 +196,14 @@ juce::File SceneBridge::getSaveFile(const juce::String& name) {
     return getScenesDirectory().getChildFile(sanitizeSaveName(name) + ".json");
 }
 
+juce::String SceneBridge::cleanSaveName(const juce::String& name) {
+    return sanitizeSaveName(name);
+}
+
+juce::String SceneBridge::checkSaveName(const juce::String& name, juce::String& clean) {
+    return validateSaveName(name, clean);
+}
+
 juce::String SceneBridge::save(const pluginrack::Scene& scene) {
     return save(scene, getSceneFile());
 }
@@ -207,38 +235,38 @@ juce::String SceneBridge::saveDocumentNamed(const pluginrack::SceneDocument& doc
                                             const juce::String& name) {
     juce::String clean;
     if (const auto error = validateSaveName(name, clean); error.isNotEmpty()) return error;
-    const auto validationError = firstValidationError(document);
-    if (validationError.isNotEmpty()) return validationError;
+
+    juce::String json;
+    if (const auto error = serializeDocumentForWrite(document, json); error.isNotEmpty())
+        return error;
 
     const auto file = getSaveFile(clean);
     const auto directoryResult = file.getParentDirectory().createDirectory();
     if (directoryResult.failed()) return directoryResult.getErrorMessage();
-    if (!file.replaceWithText(pluginrack::toJson(document)))
+    if (!file.replaceWithText(json))
         return "Could not write the save to " + file.getFullPathName();
     return {};
 }
 
 juce::String SceneBridge::saveDocumentLast(const pluginrack::SceneDocument& document) {
-    const auto validationError = firstValidationError(document);
-    if (validationError.isNotEmpty()) return validationError;
+    juce::String json;
+    if (const auto error = serializeDocumentForWrite(document, json); error.isNotEmpty())
+        return error;
 
-    juce::String firstError;
-    bool anySuccess = false;
-    for (const auto& file : lastSceneCandidates()) {
-        const auto directoryResult = file.getParentDirectory().createDirectory();
-        if (directoryResult.failed()) {
-            if (firstError.isEmpty()) firstError = directoryResult.getErrorMessage();
-            continue;
-        }
-        if (!file.replaceWithText(pluginrack::toJson(document))) {
-            if (firstError.isEmpty()) firstError = "Could not write the scene to " + file.getFullPathName();
-            continue;
-        }
-        anySuccess = true;
+    // One canonical autosave plus one real previous generation. The other old
+    // names stay readable but are no longer written, so a bad write cannot
+    // poison five files at once.
+    const auto file = lastSceneCandidates().front();
+    const auto directoryResult = file.getParentDirectory().createDirectory();
+    if (directoryResult.failed()) return directoryResult.getErrorMessage();
+    if (file.existsAsFile()) {
+        const auto backup = file.getSiblingFile("last.json.bak");
+        if (backup.existsAsFile()) backup.deleteFile();
+        // A failed backup must not stop the autosave itself.
+        juce::ignoreUnused(file.copyFileTo(backup));
     }
-    if (!anySuccess) {
-        return firstError.isNotEmpty() ? firstError : "Could not save the scene.";
-    }
+    if (!file.replaceWithText(json))
+        return "Could not write the scene to " + file.getFullPathName();
     return {};
 }
 

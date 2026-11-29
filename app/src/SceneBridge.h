@@ -22,6 +22,12 @@ public:
 
     static juce::File getSaveFile(const juce::String& name);
 
+    // The file stem a typed name will be stored under, and the validation error
+    // for that name. The Save dialog uses both up front so activeSaveName_ is
+    // the stem the Saves page can match, not the raw text the user typed.
+    static juce::String cleanSaveName(const juce::String& name);
+    static juce::String checkSaveName(const juce::String& name, juce::String& clean);
+
     static juce::String save(const pluginrack::Scene& scene);
     static juce::String save(const pluginrack::Scene& scene, const juce::File& file);
     static juce::String saveNamed(const pluginrack::Scene& scene, const juce::String& name);

@@ -107,6 +107,7 @@ TEST_CASE("capturing a scene keeps the mix and drops device settings") {
 TEST_CASE("scene document survives a JSON round trip") {
     pluginrack::SceneDocument document;
     document.name = "Live Rig";
+    document.sourceSave = "Hostel setup";
     document.base = makeSession();
     document.scenes.push_back(pluginrack::captureSceneMix(document.base, "Verse"));
     auto chorus = makeSession();
@@ -121,6 +122,7 @@ TEST_CASE("scene document survives a JSON round trip") {
     REQUIRE(loaded.errors.empty());
     REQUIRE(loaded.document.has_value());
     REQUIRE(loaded.document->name == "Live Rig");
+    REQUIRE(loaded.document->sourceSave == "Hostel setup");
     REQUIRE(loaded.document->scenes.size() == 2);
     REQUIRE(loaded.document->scenes[1].name == "Chorus");
     REQUIRE(loaded.document->scenes[1].channels[0].gainDb == -12.0f);
@@ -156,7 +158,7 @@ TEST_CASE("applying a scene mix keeps the live device fields") {
     REQUIRE(merged.channels[0].sourceDeviceId == "dev-A");
     REQUIRE(merged.channels[0].sourceKind == pluginrack::SourceKind::Hardware);
     REQUIRE(merged.channels[0].inputChannels == std::vector<int>{2});
-    REQUIRE(merged.channels[0].layout == pluginrack::ChannelLayout::Mono);
+    REQUIRE(merged.channels[0].layout == pluginrack::ChannelLayout::Stereo);
     REQUIRE(merged.channels[0].colourHue == 10.0f);
     REQUIRE(merged.channels[0].gainDb == -9.0f);
     REQUIRE(merged.channels[0].trimDb == 4.0f);

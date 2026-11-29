@@ -958,8 +958,8 @@ TEST_CASE("scenes are validated after loading, not only before saving", "[app][s
 TEST_CASE("scene and plugin inputs are bounded before native code runs", "[app][security]") {
     const auto bridge = readSource("app/src/SceneBridge.cpp");
     const auto helper = functionBody(bridge, "std::optional<pluginrack::SceneDocument> loadValidatedDocument");
-    CHECK(contains(bridge, "fileSize > pluginrack::kMaxSceneFileBytes"));
-    CHECK(contains(bridge, "pluginrack::kMaxSceneFileBytes"));
+    CHECK(contains(bridge, "fileSize > pluginrack::kMaxSceneDocumentBytes"));
+    CHECK(contains(bridge, "kMaxSceneDocumentBytes"));
     CHECK(contains(helper, "loadFileAsString"));
 
     const auto host = readSource("app/src/PluginHost.cpp");

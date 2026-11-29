@@ -1379,6 +1379,18 @@ void AudioEngine::render(int frames) {
             output->buffer.applyGain(0, 0, frames, outGain);
             output->buffer.applyGain(1, 0, frames, outGain);
         }
+        const int fadeTotal = sceneSwapFadeTotal_.load(std::memory_order_relaxed);
+        const int fadeRemaining = sceneSwapFadeRemaining_.load(std::memory_order_acquire);
+        if (fadeRemaining > 0 && fadeTotal > 0) {
+            const int n = juce::jmin(frames, fadeRemaining);
+            for (int i = 0; i < n; ++i) {
+                const float gain = static_cast<float>(fadeTotal - fadeRemaining + i)
+                                   / static_cast<float>(fadeTotal);
+                output->buffer.setSample(0, i, output->buffer.getSample(0, i) * gain);
+                output->buffer.setSample(1, i, output->buffer.getSample(1, i) * gain);
+            }
+            sceneSwapFadeRemaining_.store(fadeRemaining - n, std::memory_order_release);
+        }
         if (output->postFaderTap.getNumSamples() >= frames) {
             output->postFaderTap.copyFrom(0, 0, output->buffer, 0, 0, frames);
             output->postFaderTap.copyFrom(1, 0, output->buffer, 1, 0, frames);
@@ -3857,6 +3869,127 @@ pluginrack::Scene AudioEngine::makeScene(bool includePluginState) const {
     return scene;
 }
 
+juce::String AudioEngine::applySceneValues(const pluginrack::Scene& scene) {
+    if (isSceneRestoreActive()) return "The scene is still loading.";
+    juce::StringArray errors;
+
+    for (const auto& channel : channels) {
+        const auto wanted = std::find_if(
+            scene.channels.begin(), scene.channels.end(),
+            [&](const pluginrack::Channel& candidate) { return candidate.id == channel->id; });
+        if (wanted == scene.channels.end()) continue;
+
+        setChannelGain(channel->id, wanted->gainDb);
+        setChannelTrim(channel->id, wanted->trimDb);
+        setChannelPan(channel->id, wanted->pan);
+        setChannelMuted(channel->id, wanted->muted);
+        setChannelSoloed(channel->id, wanted->soloed);
+        setChannelLayout(channel->id, wanted->layout);
+        setChannelEq(channel->id, wanted->eqBands);
+        setChannelEqBypassed(channel->id, wanted->eqEnabled);
+        setChannelEqDelay(channel->id, wanted->eqDelayMs);
+        setChannelEqPhaseFlip(channel->id, wanted->eqPhaseFlip);
+        setChannelEqRtaOffset(channel->id, wanted->eqRtaOffsetDb);
+        setChannelEqRtaWeighting(channel->id, wanted->eqRtaWeighting);
+        setChannelMultibandRtaOffset(channel->id, wanted->multibandRtaOffsetDb);
+        setChannelMultibandRtaWeighting(channel->id, wanted->multibandRtaWeighting);
+        setChannelDeEsserRtaOffset(channel->id, wanted->deEsserRtaOffsetDb);
+        setChannelDeEsserRtaWeighting(channel->id, wanted->deEsserRtaWeighting);
+        setChannelFeedbackSuppressorRtaOffset(channel->id,
+                                              wanted->feedbackSuppressorRtaOffsetDb);
+        setChannelFeedbackSuppressorRtaWeighting(channel->id,
+                                                 wanted->feedbackSuppressorRtaWeighting);
+        setChannelEffects(channel->id, wanted->effects);
+        setChannelMultiband(channel->id, wanted->multibandEffects);
+        setChannelDeEssers(channel->id, wanted->deEsserEffects);
+        setChannelLimiters(channel->id, wanted->limiterEffects);
+        setChannelFeedbackSuppressors(channel->id, wanted->feedbackSuppressorEffects);
+        setChannelSpectralDenoisers(channel->id, wanted->spectralDenoiserEffects);
+
+        for (const auto& insert : channel->inserts) {
+            const auto targetInsert = std::find_if(
+                wanted->inserts.begin(), wanted->inserts.end(),
+                [&](const pluginrack::InsertSlot& candidate) {
+                    return candidate.id == insert->id;
+                });
+            if (targetInsert == wanted->inserts.end()) continue;
+            setPluginBypassed(channel->id, insert->id, targetInsert->bypassed);
+            setPluginSideChain(channel->id, insert->id, targetInsert->sideChainSource,
+                               targetInsert->sideChainSourceId, targetInsert->sideChainTap,
+                               targetInsert->sideChainGainDb);
+            if (!targetInsert->pluginState.empty() &&
+                targetInsert->pluginState != insert->savedPluginState.toStdString()) {
+                juce::String error;
+                if (!insert->pluginHost.applyState(
+                        juce::String(targetInsert->pluginState), 500, error)) {
+                    errors.add("Channel " + juce::String(channel->id) + " plugin " +
+                               juce::String(insert->id) + ": " + error);
+                } else {
+                    insert->savedPluginState = juce::String(targetInsert->pluginState);
+                }
+            }
+        }
+    }
+
+    for (const auto& output : outputs) {
+        const auto wanted = std::find_if(
+            scene.outputs.begin(), scene.outputs.end(),
+            [&](const pluginrack::Output& candidate) { return candidate.id == output->id; });
+        if (wanted == scene.outputs.end()) continue;
+
+        setOutputGain(output->id, wanted->gainDb);
+        setOutputMuted(output->id, wanted->muted);
+        setOutputFlipped(output->id, wanted->flipped);
+        setOutputEq(output->id, wanted->eqBands);
+        setOutputEqBypassed(output->id, wanted->eqEnabled);
+        setOutputEqDelay(output->id, wanted->eqDelayMs);
+        setOutputEqPhaseFlip(output->id, wanted->eqPhaseFlip);
+        setOutputEqRtaOffset(output->id, wanted->eqRtaOffsetDb);
+        setOutputEqRtaWeighting(output->id, wanted->eqRtaWeighting);
+        setOutputMultibandRtaOffset(output->id, wanted->multibandRtaOffsetDb);
+        setOutputMultibandRtaWeighting(output->id, wanted->multibandRtaWeighting);
+        setOutputDeEsserRtaOffset(output->id, wanted->deEsserRtaOffsetDb);
+        setOutputDeEsserRtaWeighting(output->id, wanted->deEsserRtaWeighting);
+        setOutputFeedbackSuppressorRtaOffset(output->id,
+                                             wanted->feedbackSuppressorRtaOffsetDb);
+        setOutputFeedbackSuppressorRtaWeighting(output->id,
+                                                wanted->feedbackSuppressorRtaWeighting);
+        setOutputEffects(output->id, wanted->effects);
+        setOutputMultiband(output->id, wanted->multibandEffects);
+        setOutputDeEssers(output->id, wanted->deEsserEffects);
+        setOutputLimiters(output->id, wanted->limiterEffects);
+        setOutputFeedbackSuppressors(output->id, wanted->feedbackSuppressorEffects);
+        setOutputSpectralDenoisers(output->id, wanted->spectralDenoiserEffects);
+
+        for (const auto& insert : output->inserts) {
+            const auto targetInsert = std::find_if(
+                wanted->inserts.begin(), wanted->inserts.end(),
+                [&](const pluginrack::InsertSlot& candidate) {
+                    return candidate.id == insert->id;
+                });
+            if (targetInsert == wanted->inserts.end()) continue;
+            setOutputPluginBypassed(output->id, insert->id, targetInsert->bypassed);
+            setOutputPluginSideChain(output->id, insert->id, targetInsert->sideChainSource,
+                                     targetInsert->sideChainSourceId,
+                                     targetInsert->sideChainTap,
+                                     targetInsert->sideChainGainDb);
+            if (!targetInsert->pluginState.empty() &&
+                targetInsert->pluginState != insert->savedPluginState.toStdString()) {
+                juce::String error;
+                if (!insert->pluginHost.applyState(
+                        juce::String(targetInsert->pluginState), 500, error)) {
+                    errors.add("Output " + juce::String(output->id) + " plugin " +
+                               juce::String(insert->id) + ": " + error);
+                } else {
+                    insert->savedPluginState = juce::String(targetInsert->pluginState);
+                }
+            }
+        }
+    }
+
+    return errors.joinIntoString("\n");
+}
+
 std::uint64_t AudioEngine::getPluginEditRevision() const {
     // stateLock keeps the live insert list stable while the atomics are read.
     const juce::ScopedLock lock(stateLock);
@@ -3889,23 +4022,32 @@ juce::String AudioEngine::restoreScene(const pluginrack::Scene& scene, bool open
 }
 
 juce::String AudioEngine::beginSceneRestore(const pluginrack::Scene& scene, bool openDevicesNow,
-                                            std::function<void(juce::String)> onFinished) {
+                                            std::function<void(juce::String)> onFinished,
+                                            bool keepClockRunning) {
     if (restoreActive_.load(std::memory_order_acquire)) {
         return "A scene is already loading. Please try again in a moment.";
     }
-    auto error = prepareSceneRestore(scene, openDevicesNow);
+    auto error = prepareSceneRestore(scene, openDevicesNow, keepClockRunning);
     if (error.isNotEmpty()) return error;
+    restoreJob_->keepClockRunning = keepClockRunning;
     restoreJob_->onFinished = std::move(onFinished);
     restoreActive_.store(true, std::memory_order_release);
     startTimer(1);
     return {};
 }
 
-juce::String AudioEngine::prepareSceneRestore(const pluginrack::Scene& scene, bool openDevicesNow) {
+juce::String AudioEngine::prepareSceneRestore(const pluginrack::Scene& scene, bool openDevicesNow,
+                                              bool reuseUnchangedStrips) {
     if (isOpeningDevices()) {
         return "Audio devices are still starting up. Please try again in a moment.";
     }
     restoreJob_ = std::make_unique<SceneRestoreJob>();
+    // A recall builds a shadow only for strips whose structure or values
+    // differ. Everything else keeps its live plugin instances and tails; the
+    // commit moves those strips into the new graph instead of destroying them.
+    pluginrack::Scene liveScene;
+    if (reuseUnchangedStrips) liveScene = makeScene(true);
+    const auto sameForReuse = [](const auto& saved, const auto& live) { return saved == live; };
     auto& job = *restoreJob_;
     job.openDevicesNow = openDevicesNow;
     // Tuning first: the stream open below must already use the saved buffer
@@ -3952,6 +4094,22 @@ juce::String AudioEngine::prepareSceneRestore(const pluginrack::Scene& scene, bo
     job.bufferSize = bufferSize;
 
     for (const auto& savedChannel : scene.channels) {
+        if (reuseUnchangedStrips) {
+            const auto live = std::find_if(
+                liveScene.channels.begin(), liveScene.channels.end(),
+                [&](const pluginrack::Channel& candidate) {
+                    return candidate.id == savedChannel.id;
+                });
+            if (live != liveScene.channels.end() && sameForReuse(savedChannel, *live)) {
+                // Null marks a strip the commit inherits from the live rig.
+                juce::Logger::writeToLog("scene: reusing channel "
+                                         + juce::String(savedChannel.name.c_str()));
+                restoredChannelIds.push_back(savedChannel.id);
+                restoredChannels.push_back(nullptr);
+                maxChannelId = juce::jmax(maxChannelId, savedChannel.id + 1);
+                continue;
+            }
+        }
         auto channel = std::make_unique<Channel>();
         channel->id = savedChannel.id;
         channel->name = savedChannel.name;
@@ -4073,6 +4231,21 @@ juce::String AudioEngine::prepareSceneRestore(const pluginrack::Scene& scene, bo
         restoredChannels.push_back(std::move(channel));
     }
     for (const auto& savedOutput : scene.outputs) {
+        if (reuseUnchangedStrips) {
+            const auto live = std::find_if(
+                liveScene.outputs.begin(), liveScene.outputs.end(),
+                [&](const pluginrack::Output& candidate) {
+                    return candidate.id == savedOutput.id;
+                });
+            if (live != liveScene.outputs.end() && sameForReuse(savedOutput, *live)) {
+                juce::Logger::writeToLog("scene: reusing output "
+                                         + juce::String(savedOutput.name.c_str()));
+                restoredOutputIds.push_back(savedOutput.id);
+                restoredOutputs.push_back(nullptr);
+                maxOutputId = juce::jmax(maxOutputId, savedOutput.id + 1);
+                continue;
+            }
+        }
         auto output = std::make_unique<Output>();
         output->id = savedOutput.id;
         output->name = savedOutput.name;
@@ -4395,7 +4568,7 @@ std::uint32_t AudioEngine::carryOverSceneDevicesLocked(
     };
     std::vector<PooledPlayback> pool;
     for (auto& o : oldOutputs) {
-        if (o->output == nullptr) continue;
+        if (o == nullptr || o->output == nullptr) continue;
         if (o->outputDeviceName.isEmpty() || isSilentDeviceName(o->outputDeviceName)) continue;
         if (o->output->getSampleRate() <= 0.0) continue; // closed/failed: never carry
         pool.push_back({o->outputDeviceName, o->layout, o->firstChannel, o->outputDeviceType,
@@ -4471,7 +4644,7 @@ std::uint32_t AudioEngine::carryOverSceneDevicesLocked(
         std::vector<std::vector<int>> oldMap, newMap;
         int needed = 2;
         for (const auto& c : oldChannels) {
-            if (c->input == entry.capture) oldMap.push_back(c->inputChannels);
+            if (c != nullptr && c->input == entry.capture) oldMap.push_back(c->inputChannels);
         }
         bool anyNew = false;
         if (restoreJob_ != nullptr) {
@@ -4527,9 +4700,9 @@ juce::String AudioEngine::commitSceneRestore() {
     // Park the clock render hook before the swap so no device callback can
     // enter render() while the strips below change hands, and so the old
     // strips' device-close destructors (which wait for in-flight callbacks)
-    // never block on a live render. It is re-armed by the setOutputDevice
-    // hand-offs during device re-apply below, and force-resumed at the end.
-    {
+    // never block on a live render. A scene recall keeps every device stream
+    // and only swaps strips, so it skips the park: audio never stops.
+    if (!job.keepClockRunning) {
         const juce::ScopedLock lock(stateLock);
         for (auto& o : outputs) {
             if (o->id == clockOutputId && o->output != nullptr) {
@@ -4563,6 +4736,7 @@ juce::String AudioEngine::commitSceneRestore() {
         // and side-chain buffers of every strip type by the live block size,
         // and only the bus loop used to re-size them here.
         for (auto& channel : job.channels) {
+            if (channel == nullptr) continue;
             channel->buffer.setSize(2, restoreFrames, false, false, false);
             channel->preInsertTap.setSize(2, restoreFrames, false, false, false);
             channel->postFaderTap.setSize(2, restoreFrames, false, false, false);
@@ -4574,6 +4748,7 @@ juce::String AudioEngine::commitSceneRestore() {
             }
         }
         for (auto& output : job.outputs) {
+            if (output == nullptr) continue;
             output->buffer.setSize(2, restoreFrames, false, false, false);
             output->preInsertTap.setSize(2, restoreFrames, false, false, false);
             output->postFaderTap.setSize(2, restoreFrames, false, false, false);
@@ -4592,14 +4767,45 @@ juce::String AudioEngine::commitSceneRestore() {
                 insert->sideChainBuffer.setSize(2, restoreFrames, false, false, false);
             }
         }
+        // Fill the null placeholders with the live strips they stand for. This
+        // is the per-strip swap: only strips that were actually rebuilt move
+        // through oldChannels/oldOutputs and get destroyed after the lock.
+        std::vector<std::unique_ptr<Channel>> mergedChannels;
+        mergedChannels.reserve(job.channels.size());
+        for (std::size_t i = 0; i < job.channels.size(); ++i) {
+            if (job.channels[i]) {
+                mergedChannels.push_back(std::move(job.channels[i]));
+                continue;
+            }
+            const auto id = i < job.channelIds.size() ? job.channelIds[i] : 0;
+            auto live = std::find_if(channels.begin(), channels.end(),
+                                     [id](const auto& candidate) {
+                                         return candidate != nullptr && candidate->id == id;
+                                     });
+            if (live != channels.end()) mergedChannels.push_back(std::move(*live));
+        }
+        std::vector<std::unique_ptr<Output>> mergedOutputs;
+        mergedOutputs.reserve(job.outputs.size());
+        for (std::size_t i = 0; i < job.outputs.size(); ++i) {
+            if (job.outputs[i]) {
+                mergedOutputs.push_back(std::move(job.outputs[i]));
+                continue;
+            }
+            const auto id = i < job.outputIds.size() ? job.outputIds[i] : 0;
+            auto live = std::find_if(outputs.begin(), outputs.end(),
+                                     [id](const auto& candidate) {
+                                         return candidate != nullptr && candidate->id == id;
+                                     });
+            if (live != outputs.end()) mergedOutputs.push_back(std::move(*live));
+        }
         oldChannels = std::move(channels);
         oldOutputs = std::move(outputs);
         oldRoutes = std::move(routes);
         oldBuses = std::move(buses);
         oldBusSends = std::move(busSends);
         oldBusRoutes = std::move(busRoutes);
-        channels = std::move(job.channels);
-        outputs = std::move(job.outputs);
+        channels = std::move(mergedChannels);
+        outputs = std::move(mergedOutputs);
         buses = std::move(job.buses);
         routes = std::move(job.routes);
         busSends = std::move(job.busSends);
@@ -4634,6 +4840,14 @@ juce::String AudioEngine::commitSceneRestore() {
         // hook, so a scene switch on unchanged hardware never drops audio.
         carryOverSceneDevicesLocked(oldOutputs, oldChannels, oldPlaybacks);
         publishRenderOutputsLocked();
+        if (job.keepClockRunning) {
+            // A recall leaves every stream running, so there is no device fade
+            // to hide the strip swap. Start the new mix at silence and bring it
+            // up over 3 ms; longer would be audible as a dip, shorter clicks.
+            const int fadeFrames = juce::jmax(1, static_cast<int>(restoreRate * 0.003));
+            sceneSwapFadeTotal_.store(fadeFrames, std::memory_order_relaxed);
+            sceneSwapFadeRemaining_.store(fadeFrames, std::memory_order_release);
+        }
         nextInsertId = juce::jmax(nextInsertId, job.maxInsertId);
         nextChannelId = juce::jmax(nextChannelId, job.maxChannelId);
         nextOutputId = juce::jmax(nextOutputId, job.maxOutputId);
@@ -4734,6 +4948,14 @@ void AudioEngine::abortSceneRestore() {
     restoreActive_.store(false, std::memory_order_release);
     restoreDone_.store(0, std::memory_order_relaxed);
     restoreTotal_.store(0, std::memory_order_relaxed);
+}
+
+bool AudioEngine::cancelSceneRestore(const juce::String& reason) {
+    if (!restoreActive_.load(std::memory_order_acquire)) return false;
+    auto finished = restoreJob_ != nullptr ? std::move(restoreJob_->onFinished) : nullptr;
+    abortSceneRestore();
+    if (finished) finished(reason);
+    return true;
 }
 
 juce::String AudioEngine::reassignChannelInputDevice(std::uint32_t channelId,

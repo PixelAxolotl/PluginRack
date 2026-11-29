@@ -16,6 +16,7 @@
 #include "pluginrack/OfflineRenderer.h"
 #include "pluginrack/SceneAvailability.h"
 #include "pluginrack/SceneCodec.h"
+#include "pluginrack/SceneDocument.h"
 #include "pluginrack/SceneValidator.h"
 #include "pluginrack/WavWriter.h"
 
@@ -68,7 +69,7 @@ std::string fileKey(const std::string& fileName) {
 
 void usage() {
     std::cerr << "usage: pluginrack-render <scene.json> <outDir>"
-                 " [--tone <hz>] [--seconds <n>]\n";
+                 " [--scene <name|index>] [--tone <hz>] [--seconds <n>]\n";
 }
 
 } // namespace
@@ -82,11 +83,18 @@ int main(int argc, char** argv) {
     const std::string outDir = argv[2];
     double toneHz = 440.0;
     double seconds = 2.0;
+    std::string sceneChoice;
     for (int i = 3; i < argc; ++i) {
         const std::string arg = argv[i];
         double* destination = nullptr;
         std::string value;
-        if (arg == "--tone" && i + 1 < argc) {
+        if (arg == "--scene" && i + 1 < argc) {
+            sceneChoice = argv[++i];
+            continue;
+        } else if (arg.rfind("--scene=", 0) == 0) {
+            sceneChoice = arg.substr(8);
+            continue;
+        } else if (arg == "--tone" && i + 1 < argc) {
             destination = &toneHz;
             value = argv[++i];
         } else if (arg == "--seconds" && i + 1 < argc) {
@@ -124,17 +132,56 @@ int main(int argc, char** argv) {
     }
     std::ostringstream text;
     text << sceneFile.rdbuf();
-    const pluginrack::SceneLoadResult loaded = pluginrack::fromJson(text.str());
-    if (!loaded.scene.has_value()) {
-        for (const std::string& loadError : loaded.errors) {
+    pluginrack::Scene scene;
+    const auto documentResult = pluginrack::fromJsonDocument(text.str());
+    if (!documentResult.errors.empty()) {
+        for (const std::string& loadError : documentResult.errors) {
             std::cerr << "error: " << loadError << "\n";
-        }
-        if (loaded.errors.empty()) {
-            std::cerr << "error: failed to load scene\n";
         }
         return 1;
     }
-    const pluginrack::Scene& scene = *loaded.scene;
+    if (documentResult.document.has_value()) {
+        pluginrack::SceneDocument document = *documentResult.document;
+        pluginrack::normalizeDocumentScenes(document, false);
+        int index = document.defaultScene;
+        if (!sceneChoice.empty()) {
+            bool numeric = !sceneChoice.empty();
+            for (const char ch : sceneChoice) {
+                if (std::isdigit(static_cast<unsigned char>(ch)) == 0) numeric = false;
+            }
+            if (numeric) {
+                index = std::stoi(sceneChoice);
+            } else {
+                index = -1;
+                const auto key = pluginrack::sceneNameKey(sceneChoice);
+                for (int i = 0; i < static_cast<int>(document.scenes.size()); ++i) {
+                    if (pluginrack::sceneNameKey(
+                            document.scenes[static_cast<std::size_t>(i)].name) == key) {
+                        index = i;
+                        break;
+                    }
+                }
+            }
+        }
+        if (index < 0 || index >= static_cast<int>(document.scenes.size())) {
+            std::cerr << "error: scene '" << sceneChoice << "' was not found in the save\n";
+            return 1;
+        }
+        scene = pluginrack::applySceneMix(
+            document.base, document.scenes[static_cast<std::size_t>(index)]);
+    } else {
+        const pluginrack::SceneLoadResult loaded = pluginrack::fromJson(text.str());
+        if (!loaded.scene.has_value()) {
+            for (const std::string& loadError : loaded.errors) {
+                std::cerr << "error: " << loadError << "\n";
+            }
+            if (loaded.errors.empty()) {
+                std::cerr << "error: failed to load scene\n";
+            }
+            return 1;
+        }
+        scene = *loaded.scene;
+    }
     const std::vector<pluginrack::SceneError> errors = pluginrack::validate(scene);
     if (!errors.empty()) {
         std::cerr << "error: " << errors.front().message << "\n";
