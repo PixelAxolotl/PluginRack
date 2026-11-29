@@ -1,5 +1,6 @@
 #include "DeviceStream.h"
 
+#include "AppPaths.h"
 #include "RealtimeThread.h"
 #include "WasapiLoopbackCapture.h"
 #include "WindowsEndpointFormat.h"
@@ -296,6 +297,87 @@ bool readFormatEndpointFormat (const juce::String& endpointId, WAVEFORMATEXTENSI
 juce::CriticalSection originalFormatsLock;
 std::map<juce::String, WAVEFORMATEXTENSIBLE> originalFormats;
 
+juce::File originalFormatsJournal()
+{
+    return appPaths::file ("endpoint-formats.journal");
+}
+
+juce::String formatToHex (const WAVEFORMATEXTENSIBLE& format)
+{
+    const auto extra = static_cast<size_t> (format.Format.cbSize);
+    const auto maxExtra = sizeof (WAVEFORMATEXTENSIBLE) - sizeof (WAVEFORMATEX);
+    const auto size = sizeof (WAVEFORMATEX) + juce::jmin (extra, maxExtra);
+    const auto* bytes = reinterpret_cast<const unsigned char*> (&format);
+    juce::String hex;
+    hex.preallocateBytes (static_cast<size_t> (size) * 2);
+    for (size_t i = 0; i < size; ++i)
+        hex += juce::String::toHexString (static_cast<int> (bytes[i])).paddedLeft ('0', 2);
+    return hex;
+}
+
+bool formatFromHex (const juce::String& text, WAVEFORMATEXTENSIBLE& out)
+{
+    if (text.length() < static_cast<int> (sizeof (WAVEFORMATEX)) * 2
+        || text.length() % 2 != 0)
+        return false;
+    const auto size = static_cast<size_t> (text.length() / 2);
+    juce::MemoryBlock bytes (size);
+    auto* target = static_cast<unsigned char*> (bytes.getData());
+    const auto nibble = [] (juce_wchar c) -> int
+    {
+        if (c >= '0' && c <= '9') return static_cast<int> (c - '0');
+        if (c >= 'a' && c <= 'f') return static_cast<int> (c - 'a' + 10);
+        if (c >= 'A' && c <= 'F') return static_cast<int> (c - 'A' + 10);
+        return -1;
+    };
+    for (size_t i = 0; i < size; ++i)
+    {
+        const auto high = nibble (text[static_cast<int> (i) * 2]);
+        const auto low = nibble (text[static_cast<int> (i) * 2 + 1]);
+        if (high < 0 || low < 0)
+            return false;
+        target[i] = static_cast<unsigned char> ((high << 4) | low);
+    }
+    std::memset (&out, 0, sizeof (out));
+    std::memcpy (&out, bytes.getData(), juce::jmin (bytes.getSize(), sizeof (out)));
+    return formatLooksLikeAudio (&out.Format);
+}
+
+// The journal is the only record that survives a crash: the in-memory map dies
+// with the process, and TerminateProcess skips every destructor.
+void loadFormatJournalLocked()
+{
+    const auto file = originalFormatsJournal();
+    if (! file.existsAsFile())
+        return;
+    const auto lines = juce::StringArray::fromLines (file.loadFileAsString());
+    for (int i = 0; i + 1 < lines.size(); i += 2)
+    {
+        const auto& idLine = lines[i];
+        const auto& formatLine = lines[i + 1];
+        if (! idLine.startsWith ("ID ") || ! formatLine.startsWith ("FMT "))
+            continue;
+        const auto id = idLine.fromFirstOccurrenceOf ("ID ", false, false);
+        WAVEFORMATEXTENSIBLE format {};
+        if (id.isNotEmpty() && formatFromHex (formatLine.fromFirstOccurrenceOf ("FMT ", false, false),
+                                              format)
+            && originalFormats.find (id) == originalFormats.end())
+            originalFormats[id] = format;
+    }
+}
+
+void writeFormatJournalLocked()
+{
+    juce::String text;
+    for (const auto& [id, format] : originalFormats)
+        text += "ID " + id + "\nFMT " + formatToHex (format) + "\n";
+    const auto file = originalFormatsJournal();
+    if (text.isEmpty())
+        file.deleteFile();
+    else
+        juce::ignoreUnused (file.replaceWithText (text));
+}
+
 // Records the endpoint's current default format the first time this process
 // is about to change it. Records nothing when the endpoint is unknown, when
 // its format cannot be read, or when it already matches wantedRate (the write
@@ -322,6 +404,9 @@ void noteOriginalFormatOnce (const juce::String& endpointName, bool wantInput, d
                 && std::abs (static_cast<double> (current.Format.nSamplesPerSec) - wantedRate) >= 1.0)
             {
                 originalFormats[endpointId] = current;
+                // Written before the rewrite below, so a crash between the
+                // system change and this process's exit still has a record.
+                writeFormatJournalLocked();
             }
         }
     }
@@ -340,6 +425,7 @@ void restoreOriginalFormatsImpl() noexcept
         std::map<juce::String, WAVEFORMATEXTENSIBLE> pending;
         {
             const juce::ScopedLock sl (originalFormatsLock);
+            loadFormatJournalLocked();
             originalFormats.swap (pending);
         }
         if (pending.empty())
@@ -347,6 +433,7 @@ void restoreOriginalFormatsImpl() noexcept
 
         const auto init = CoInitializeEx (nullptr, COINIT_MULTITHREADED);
         const bool shouldUninit = SUCCEEDED (init);
+        std::map<juce::String, WAVEFORMATEXTENSIBLE> failed;
         {
             ComRef<IPolicyConfigVista> policy;
             if (SUCCEEDED (CoCreateInstance (formatPolicyConfigVistaClassId(), nullptr, CLSCTX_ALL,
@@ -360,6 +447,8 @@ void restoreOriginalFormatsImpl() noexcept
                     WAVEFORMATEXTENSIBLE restore = saved;
                     const auto result = policy->setDeviceFormat (idText, &restore.Format,
                                                                  &restore.Format);
+                    if (FAILED (result))
+                        failed[endpointId] = saved;
                     juce::Logger::writeToLog ("device: restore endpoint format id=\""
                         + endpointId + "\" rate=" + juce::String ((int) saved.Format.nSamplesPerSec)
                         + (SUCCEEDED (result) ? " ok" : " failed"));
@@ -367,9 +456,17 @@ void restoreOriginalFormatsImpl() noexcept
             }
             else
             {
+                // No PolicyConfig right now (for example the device service is
+                // still starting): keep every entry for the next launch.
+                failed = pending;
                 juce::Logger::writeToLog ("device: restore endpoint formats skipped"
                                           " (policy config unavailable)");
             }
+        }
+        {
+            const juce::ScopedLock sl (originalFormatsLock);
+            originalFormats = std::move (failed);
+            writeFormatJournalLocked();
         }
         if (shouldUninit)
             CoUninitialize();

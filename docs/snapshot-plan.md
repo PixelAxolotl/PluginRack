@@ -300,10 +300,16 @@ Shipped on 2026-11-28, extended 2026-11-29:
   without it, the document's default scene is rendered.
 - Review follow-up: value recall writes the correct EQ bypass polarity, applies
   plugin state only when the captured live state differs, compares routing by
-  endpoint so send-level changes stay value-only, validates plugin-state size
-  against the loader cap and scene names by code points, prompts before
-  discarding unsaved edits, forces an autosave after two minutes of continuous
-  editing, and keeps `last.json.bak` / named-save backups readable.
+  endpoint and buses by id so send, route and bus-value changes stay value-only,
+  validates plugin-state size against the loader cap and scene names by code
+  points, prompts before discarding unsaved edits, forces an autosave after two
+  minutes of continuous editing, and keeps `last.json.bak` / named-save backups
+  readable.
+- A missed plugin lock during an in-process render repeats the insert's last wet
+  block instead of dropping to dry.
+- Windows endpoint formats are journaled before the system rewrite. The journal
+  is read at the next launch, restored before any device opens, and kept when an
+  endpoint could not be restored.
 
 Deviations from this plan:
 
@@ -311,14 +317,18 @@ Deviations from this plan:
   strip in one staged pass; it does not build one changed strip at a time and
   swap it independently. Value-only recall avoids a rebuild entirely.
 - Plugin state is still captured on the message thread during save and
-  autosave. The periodic safety net captures it only every tenth pass, but a
-  manual save still walks the live inserts.
-- Bus fader/EQ changes are still classified as structural, so they run the
-  staged restore. Sends and routes are value-only; bus values are not applied
-  live yet.
-- The in-process render path still returns a dry block when it cannot take the
-  plugin lock during a state capture or apply. No hold-last-wet fallback or
-  drop-counter telemetry is added yet.
+  autosave. A recall now reuses its one live snapshot for the undo slot and
+  strip-reuse comparison instead of walking the inserts three times, and the
+  periodic safety net captures state only every tenth pass. A manual save still
+  walks the live inserts.
+- A recall cannot isolate an in-process plugin from a crash in its audio
+  callback; the child host remains the isolation boundary. If a child dies the
+  slot renders dry until it is rebuilt. This is unchanged by this work and is
+  documented as the containment limit.
 - Named saves and `last.json` keep one backup each, but there is no scene-count
   confirmation before overwriting a save from Save As (the dialog reports it) or
   a trash folder for deleted saves.
+- The Windows endpoint-format journal is written before the system format
+  changes and read on the next launch. A hardware test that crashes the app
+  between the change and shutdown is still required to prove the restore path
+  on a real endpoint.

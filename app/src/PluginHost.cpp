@@ -242,6 +242,7 @@ PluginHost::PluginHost() {
     // with the child host enabled). 8192 frames stereo is 64 KB per insert.
     childScratch_.setSize(2, pluginHostIpc::kMaxBlockFrames, false, true, true);
     sideChainComposite_.setSize(4, pluginHostIpc::kMaxBlockFrames, false, true, true);
+    lastWet_.setSize(2, pluginHostIpc::kMaxBlockFrames, false, true, true);
 }
 
 PluginHost::~PluginHost() {
@@ -1197,6 +1198,7 @@ void PluginHost::prepareToPlay(double sampleRate, int samplesPerBlock) {
     const juce::ScopedLock lock(pluginLock);
     currentSampleRate = sampleRate;
     currentBufferSize = samplesPerBlock;
+    hasLastWet_.store(false, std::memory_order_relaxed);
     if (plugin != nullptr && !unchanged) {
         pluginprepare::prepareInstance(*plugin, sampleRate, samplesPerBlock);
         prepared = true;
@@ -1283,8 +1285,24 @@ void PluginHost::processBlock(juce::AudioBuffer<float>& buffer, bool bypassed,
 
     // In-process path: only slots that were never published with a child host.
 
+    const int frames = buffer.getNumSamples();
+    const int channels = buffer.getNumChannels();
+    auto rememberWet = [&] {
+        const int copyChannels = juce::jmin(2, channels);
+        for (int channel = 0; channel < copyChannels; ++channel)
+            lastWet_.copyFrom(channel, 0, buffer, channel, 0, frames);
+        hasLastWet_.store(copyChannels > 0 && frames > 0, std::memory_order_relaxed);
+    };
+
     const juce::ScopedTryLock lock(pluginLock);
     if (!lock.isLocked() || plugin == nullptr) {
+        // A state capture or apply holds the plugin lock. Repeating the last
+        // wet block for one block avoids the level jump a dry block makes.
+        if (hasLastWet_.load(std::memory_order_relaxed) &&
+            frames > 0 && lastWet_.getNumSamples() >= frames) {
+            for (int channel = 0; channel < channels; ++channel)
+                buffer.copyFrom(channel, 0, lastWet_, juce::jmin(channel, 1), 0, frames);
+        }
         return;
     }
 
@@ -1293,8 +1311,6 @@ void PluginHost::processBlock(juce::AudioBuffer<float>& buffer, bool bypassed,
     // host, in which case the branch above owns rendering and this path is only
     // ever used by slots that never had a child.
     midiBuffer.clear();
-    const int frames = buffer.getNumSamples();
-    const int channels = buffer.getNumChannels();
     // A block larger than the one this instance was prepared for overruns the
     // plugin's internal buffers. The device-reopen path keeps the render
     // ceiling below the prepared size, but stay dry if a callback slips through.
@@ -1334,12 +1350,14 @@ void PluginHost::processBlock(juce::AudioBuffer<float>& buffer, bool bypassed,
         for (int channel = 0; channel < channels; ++channel) {
             buffer.copyFrom(channel, 0, sideChainComposite_, juce::jmin(channel, 1), 0, frames);
         }
+        rememberWet();
         return;
     }
     if (pluginInputs > channels) {
         return; // dry: never hand a VST3 fewer channels than its active buses
     }
     plugin->processBlock(buffer, midiBuffer);
+    rememberWet();
 }
 
 void PluginHost::noteChildMiss() {

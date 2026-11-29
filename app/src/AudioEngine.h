@@ -987,7 +987,8 @@ public:
     // with the same plugin errors restoreScene returns.
     juce::String beginSceneRestore(const pluginrack::Scene& scene, bool openDevicesNow,
                                    std::function<void(juce::String)> onFinished,
-                                   bool keepClockRunning = false);
+                                   bool keepClockRunning = false,
+                                   const pluginrack::Scene* liveScene = nullptr);
     bool isSceneRestoreActive() const noexcept {
         return restoreActive_.load(std::memory_order_acquire);
     }
@@ -1045,7 +1046,8 @@ private:
     };
 
     juce::String prepareSceneRestore(const pluginrack::Scene& scene, bool openDevicesNow,
-                                     bool reuseUnchangedStrips = false);
+                                     bool reuseUnchangedStrips = false,
+                                     const pluginrack::Scene* liveScene = nullptr);
     bool loadNextPendingInsert();
     juce::String commitSceneRestore();
     void abortSceneRestore();

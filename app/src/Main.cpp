@@ -309,6 +309,10 @@ public:
     void initialise(const juce::String& commandLine) override {
         juce::SystemStats::setApplicationCrashHandler(&writeCrashReport);
 
+        // A previous run can have changed a Windows endpoint's default format
+        // and died before shutdown. Restore it before this run opens any device.
+        DeviceStream::restoreOriginalEndpointFormats();
+
         // Resolve the crash-report directory before any plugin or device code
         // runs, so the handler never has to build a path after a fault.
         const auto logDirectory = pluginRackLogDirectory();

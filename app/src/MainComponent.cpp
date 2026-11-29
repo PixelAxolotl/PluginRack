@@ -1534,8 +1534,11 @@ juce::String MainComponent::recallSceneAt(int index, std::function<void(const ju
     checkInserts(target.channels, current.channels);
     checkInserts(target.outputs, current.outputs);
 
+    // Keep the pre-recall snapshot for the undo slot and the engine's strip
+    // reuse comparison, so a structural recall does one state sweep, not three.
+    auto previous = std::make_shared<pluginrack::Scene>(current);
     auto cancelFinished = onFinished;
-    auto runRecall = [safe, index, sceneName,
+    auto runRecall = [safe, index, sceneName, previous,
                       finished = std::move(onFinished)](pluginrack::Scene scene) mutable {
         if (safe == nullptr) return;
         const auto finishedCopy = finished;
@@ -1569,7 +1572,8 @@ juce::String MainComponent::recallSceneAt(int index, std::function<void(const ju
                 }
                 if (finished) finished(pluginErrors);
             },
-            /*keepClockRunning=*/true);
+            /*keepClockRunning=*/true,
+            /*liveScene=*/previous.get());
         if (startError.isNotEmpty()) {
             safe->recallInProgress_.store(false);
             safe->toolbar.setRestoreActive(false);
@@ -1630,7 +1634,8 @@ juce::String MainComponent::recallSavedScene(const juce::String& saveName, int s
     // top. The live device selection wins, so this still cannot stop a stream.
     auto target = pluginrack::applySceneMix(document->base,
                                             document->scenes[static_cast<std::size_t>(sceneIndex)]);
-    carryLiveDevices(target, audioEngine.makeScene());
+    auto live = audioEngine.makeScene();
+    carryLiveDevices(target, live);
     const auto sceneName = document->scenes[static_cast<std::size_t>(sceneIndex)].name;
     juce::Component::SafePointer<MainComponent> safe(this);
     recallInProgress_.store(true);
@@ -1664,7 +1669,9 @@ juce::String MainComponent::recallSavedScene(const juce::String& saveName, int s
                                 pluginErrors);
             }
             if (finished) finished(pluginErrors);
-        });
+        },
+        /*keepClockRunning=*/true,
+        /*liveScene=*/&live);
     if (startError.isNotEmpty()) {
         recallInProgress_.store(false);
         toolbar.setRestoreActive(false);
@@ -1919,7 +1926,8 @@ void MainComponent::loadScene(bool showMissingMessage) {
 
 juce::String MainComponent::applySceneAsync(const pluginrack::Scene& scene, bool openDevicesNow,
                                             std::function<void(const juce::String&)> onFinished,
-                                            bool keepClockRunning) {
+                                            bool keepClockRunning,
+                                            const pluginrack::Scene* liveScene) {
     // The engine instantiates one insert per message-loop turn; this call only
     // validates, releases editors, and starts the staged build. sceneLoading_
     // keeps menu/Saves loads and saves from overlapping it.
@@ -1931,7 +1939,11 @@ juce::String MainComponent::applySceneAsync(const pluginrack::Scene& scene, bool
     }
     // One-level undo: capture the rig being replaced before any strip is
     // released. Startup has no rig yet, so it must not create a blank undo.
-    if (!audioEngine.getChannels().empty() || !audioEngine.getOutputs().empty())
+    // A recall already captured it for the diff; reusing that snapshot keeps
+    // one plugin-state sweep per recall instead of three.
+    if (liveScene != nullptr)
+        previousScene_ = *liveScene;
+    else if (!audioEngine.getChannels().empty() || !audioEngine.getOutputs().empty())
         previousScene_ = audioEngine.makeScene();
     // An editor must not outlive the processor that backs it; close them while
     // the old strips are still alive. refreshViews re-docks after the commit.
@@ -1947,7 +1959,7 @@ juce::String MainComponent::applySceneAsync(const pluginrack::Scene& scene, bool
             }
             if (onFinished) onFinished(pluginErrors);
         },
-        keepClockRunning);
+        keepClockRunning, liveScene);
     if (error.isNotEmpty()) {
         sceneLoading_.store(false);
         return error;

@@ -228,16 +228,28 @@ SceneDiff diffSceneMix(const Scene& live, const Scene& target) {
         }
     }
 
-    // The bus graph is rebuilt as a unit; a changed bus is structural.
-    if (live.buses.size() != target.buses.size()) {
+    // A bus added or removed changes the graph. Its fader, trim, EQ, effects
+    // and plugin state are values and can be pushed into the live bus.
+    std::unordered_map<std::uint32_t, const Bus*> liveBuses;
+    for (const Bus& bus : live.buses) liveBuses.emplace(bus.id, &bus);
+    std::unordered_map<std::uint32_t, const Bus*> targetBuses;
+    for (const Bus& bus : target.buses) targetBuses.emplace(bus.id, &bus);
+    if (liveBuses.size() != targetBuses.size()) {
         diff.structural = true;
     } else {
-        for (std::size_t i = 0; i < live.buses.size(); ++i) {
-            if (live.buses[i].id != target.buses[i].id ||
-                !sameValueFields(live.buses[i], target.buses[i])) {
+        for (const auto& [id, wanted] : targetBuses) {
+            const auto found = liveBuses.find(id);
+            if (found == liveBuses.end()) {
                 diff.structural = true;
                 break;
             }
+            const Bus& now = *found->second;
+            if (!sameInsertIdentity(now.inserts, wanted->inserts) ||
+                now.chain != wanted->chain) {
+                diff.structural = true;
+                break;
+            }
+            diff.valuesChanged = diff.valuesChanged || !sameValueFields(now, *wanted);
         }
     }
 

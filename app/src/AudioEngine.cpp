@@ -4018,6 +4018,81 @@ juce::String AudioEngine::applySceneValues(const pluginrack::Scene& scene,
         }
     }
 
+    // Bus values use the same Output setters because a bus is the same strip
+    // shape. A bus added or removed is structural; its trim, fader, EQ and
+    // effects are not.
+    for (const auto& bus : buses) {
+        const auto wanted = std::find_if(
+            scene.buses.begin(), scene.buses.end(),
+            [&](const pluginrack::Bus& candidate) { return candidate.id == bus->id; });
+        if (wanted == scene.buses.end()) continue;
+        const auto was = std::find_if(
+            live.buses.begin(), live.buses.end(),
+            [&](const pluginrack::Bus& candidate) { return candidate.id == bus->id; });
+
+        setBusTrim(bus->id, wanted->trimDb);
+        setOutputGain(bus->id, wanted->gainDb);
+        setOutputMuted(bus->id, wanted->muted);
+        setOutputLayout(bus->id, wanted->layout);
+        setOutputEq(bus->id, wanted->eqBands);
+        setOutputEqBypassed(bus->id, !wanted->eqEnabled);
+        setOutputEqDelay(bus->id, wanted->eqDelayMs);
+        setOutputEqPhaseFlip(bus->id, wanted->eqPhaseFlip);
+        setOutputEqRtaOffset(bus->id, wanted->eqRtaOffsetDb);
+        setOutputEqRtaWeighting(bus->id, wanted->eqRtaWeighting);
+        setOutputMultibandRtaOffset(bus->id, wanted->multibandRtaOffsetDb);
+        setOutputMultibandRtaWeighting(bus->id, wanted->multibandRtaWeighting);
+        setOutputDeEsserRtaOffset(bus->id, wanted->deEsserRtaOffsetDb);
+        setOutputDeEsserRtaWeighting(bus->id, wanted->deEsserRtaWeighting);
+        setOutputFeedbackSuppressorRtaOffset(bus->id,
+                                             wanted->feedbackSuppressorRtaOffsetDb);
+        setOutputFeedbackSuppressorRtaWeighting(bus->id,
+                                                wanted->feedbackSuppressorRtaWeighting);
+        setOutputEffects(bus->id, wanted->effects);
+        setOutputMultiband(bus->id, wanted->multibandEffects);
+        setOutputDeEssers(bus->id, wanted->deEsserEffects);
+        setOutputLimiters(bus->id, wanted->limiterEffects);
+        setOutputFeedbackSuppressors(bus->id, wanted->feedbackSuppressorEffects);
+        setOutputSpectralDenoisers(bus->id, wanted->spectralDenoiserEffects);
+
+        for (const auto& insert : bus->inserts) {
+            const auto targetInsert = std::find_if(
+                wanted->inserts.begin(), wanted->inserts.end(),
+                [&](const pluginrack::InsertSlot& candidate) {
+                    return candidate.id == insert->id;
+                });
+            if (targetInsert == wanted->inserts.end()) continue;
+            setOutputPluginBypassed(bus->id, insert->id, targetInsert->bypassed);
+            setOutputPluginSideChain(bus->id, insert->id, targetInsert->sideChainSource,
+                                     targetInsert->sideChainSourceId,
+                                     targetInsert->sideChainTap,
+                                     targetInsert->sideChainGainDb);
+            const auto liveInsert = was == live.buses.end()
+                ? std::optional<pluginrack::InsertSlot>()
+                : [&]() -> std::optional<pluginrack::InsertSlot> {
+                      const auto it = std::find_if(
+                          was->inserts.begin(), was->inserts.end(),
+                          [&](const pluginrack::InsertSlot& candidate) {
+                              return candidate.id == insert->id;
+                          });
+                      if (it == was->inserts.end()) return std::nullopt;
+                      return *it;
+                  }();
+            if (!targetInsert->pluginState.empty() &&
+                (!liveInsert.has_value() ||
+                 targetInsert->pluginState != liveInsert->pluginState)) {
+                juce::String error;
+                if (!insert->pluginHost.applyState(
+                        juce::String(targetInsert->pluginState), 500, error)) {
+                    errors.add("Bus " + juce::String(bus->id) + " plugin " +
+                               juce::String(insert->id) + ": " + error);
+                } else {
+                    insert->savedPluginState = juce::String(targetInsert->pluginState);
+                }
+            }
+        }
+    }
+
     // Send levels are value data: applying them keeps plugin instances and
     // editors alive, while the diff classifies a route added or removed as
     // structural.
@@ -4071,11 +4146,12 @@ juce::String AudioEngine::restoreScene(const pluginrack::Scene& scene, bool open
 
 juce::String AudioEngine::beginSceneRestore(const pluginrack::Scene& scene, bool openDevicesNow,
                                             std::function<void(juce::String)> onFinished,
-                                            bool keepClockRunning) {
+                                            bool keepClockRunning,
+                                            const pluginrack::Scene* liveScene) {
     if (restoreActive_.load(std::memory_order_acquire)) {
         return "A scene is already loading. Please try again in a moment.";
     }
-    auto error = prepareSceneRestore(scene, openDevicesNow, keepClockRunning);
+    auto error = prepareSceneRestore(scene, openDevicesNow, keepClockRunning, liveScene);
     if (error.isNotEmpty()) return error;
     restoreJob_->keepClockRunning = keepClockRunning;
     restoreJob_->onFinished = std::move(onFinished);
@@ -4085,7 +4161,8 @@ juce::String AudioEngine::beginSceneRestore(const pluginrack::Scene& scene, bool
 }
 
 juce::String AudioEngine::prepareSceneRestore(const pluginrack::Scene& scene, bool openDevicesNow,
-                                              bool reuseUnchangedStrips) {
+                                              bool reuseUnchangedStrips,
+                                              const pluginrack::Scene* liveSceneIn) {
     if (isOpeningDevices()) {
         return "Audio devices are still starting up. Please try again in a moment.";
     }
@@ -4094,7 +4171,8 @@ juce::String AudioEngine::prepareSceneRestore(const pluginrack::Scene& scene, bo
     // differ. Everything else keeps its live plugin instances and tails; the
     // commit moves those strips into the new graph instead of destroying them.
     pluginrack::Scene liveScene;
-    if (reuseUnchangedStrips) liveScene = makeScene(true);
+    if (reuseUnchangedStrips)
+        liveScene = liveSceneIn != nullptr ? *liveSceneIn : makeScene(true);
     const auto sameForReuse = [](const auto& saved, const auto& live) { return saved == live; };
     auto& job = *restoreJob_;
     job.openDevicesNow = openDevicesNow;

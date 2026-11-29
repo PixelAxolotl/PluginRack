@@ -245,7 +245,8 @@ private:
     // still starting up.
     juce::String applySceneAsync(const pluginrack::Scene& scene, bool openDevicesNow,
                                  std::function<void(const juce::String&)> onFinished,
-                                 bool keepClockRunning = false);
+                                 bool keepClockRunning = false,
+                                 const pluginrack::Scene* liveScene = nullptr);
     void showMenu();
     void showAudioErrors();
     void refreshViews();

@@ -89,7 +89,7 @@ TEST_CASE("adding or replacing a plugin is structural") {
     CHECK(pluginrack::diffSceneMix(live, replaced).structural);
 }
 
-TEST_CASE("chain edits and bus value edits are structural") {
+TEST_CASE("chain edits are structural and bus values are value-only") {
     auto live = makeScene();
     auto chain = live;
     pluginrack::ChainItem item;
@@ -100,7 +100,17 @@ TEST_CASE("chain edits and bus value edits are structural") {
 
     auto bus = live;
     bus.buses[0].trimDb = -2.0f;
-    CHECK(pluginrack::diffSceneMix(live, bus).structural);
+    bus.buses[0].gainDb = -4.0f;
+    bus.buses[0].eqEnabled = false;
+    const auto diff = pluginrack::diffSceneMix(live, bus);
+    CHECK_FALSE(diff.structural);
+    CHECK(diff.valuesChanged);
+
+    auto added = live;
+    pluginrack::Bus extra;
+    extra.id = 10;
+    added.buses.push_back(extra);
+    CHECK(pluginrack::diffSceneMix(live, added).structural);
 }
 
 TEST_CASE("a send level is value-only and route order is not a change") {
