@@ -18,6 +18,9 @@ public:
 
     // The focused insert. ownerId is the channel, output or bus that holds it.
     void setTarget(AudioEngine::InsertSlot* insert, OwnerKind ownerKind, std::uint32_t ownerId);
+    // Drops the insert pointer before the engine frees that insert. A stale
+    // target would otherwise be dereferenced by the 20 Hz level timer.
+    void clearTarget();
     // Re-reads the engine's lists and the insert's values. Call after strips or
     // buses change.
     void refresh();

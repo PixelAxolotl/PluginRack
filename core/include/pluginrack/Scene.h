@@ -20,7 +20,7 @@ namespace pluginrack {
 // Bumped only when an older file must be read differently. The writer stamps
 // this value, the reader compares against it, and the validator rejects
 // anything newer, so the number lives in one place.
-inline constexpr int kSchemaVersion = 15;
+inline constexpr int kSchemaVersion = 16;
 
 // Where an insert's side-chain input is fed from. None keeps the pre-v8
 // behaviour (the plugin's side-chain bus is disabled). Channel and Output

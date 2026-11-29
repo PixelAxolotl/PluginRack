@@ -1,0 +1,365 @@
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
+
+#include <nlohmann/json.hpp>
+
+#include "pluginrack/SceneCodec.h"
+#include "pluginrack/SceneDocument.h"
+
+namespace {
+
+pluginrack::Scene makeSession() {
+    pluginrack::Scene scene;
+    scene.name = "Session";
+    scene.sampleRate = 96000;
+    scene.bufferFrames = 128;
+
+    pluginrack::Channel channel;
+    channel.id = 1;
+    channel.name = "Vox";
+    channel.sourceKind = pluginrack::SourceKind::Hardware;
+    channel.sourceDeviceId = "dev-A";
+    channel.inputChannels = {2};
+    channel.layout = pluginrack::ChannelLayout::Mono;
+    channel.colourHue = 10.0f;
+    channel.gainDb = 0.0f;
+    channel.trimDb = 0.0f;
+    scene.channels.push_back(channel);
+
+    pluginrack::Output output;
+    output.id = 1;
+    output.name = "Mains";
+    output.kind = pluginrack::OutputKind::Physical;
+    output.deviceId = "out-A";
+    output.firstChannel = 2;
+    scene.outputs.push_back(output);
+
+    pluginrack::Bus bus;
+    bus.id = 9;
+    bus.name = "Reverb";
+    scene.buses.push_back(bus);
+
+    pluginrack::Route route;
+    route.channelId = 1;
+    route.outputId = 1;
+    scene.routes.push_back(route);
+
+    pluginrack::BusSend send;
+    send.channelId = 1;
+    send.busId = 9;
+    scene.busSends.push_back(send);
+
+    pluginrack::AudioSettings audio;
+    audio.inputBuffer = 128;
+    audio.outputBuffer = 128;
+    scene.audio = audio;
+    return scene;
+}
+
+} // namespace
+
+TEST_CASE("capturing a scene keeps the mix and drops device settings") {
+    auto session = makeSession();
+    session.channels[0].gainDb = -6.0f;
+    session.channels[0].pan = 0.25f;
+    pluginrack::InsertSlot slot;
+    slot.id = 3;
+    slot.pluginPath = "C:/plugins/eq.dll";
+    slot.pluginName = "EQ";
+    slot.pluginState = "AAECAwQ=";
+    session.channels[0].inserts.push_back(slot);
+    session.outputs[0].gainDb = -3.0f;
+
+    const pluginrack::Scene mix = pluginrack::captureSceneMix(session, "Clean");
+
+    REQUIRE(mix.name == "Clean");
+    REQUIRE(mix.channels.size() == 1);
+    REQUIRE(mix.channels[0].gainDb == -6.0f);
+    REQUIRE(mix.channels[0].pan == 0.25f);
+    REQUIRE(mix.channels[0].inserts.size() == 1);
+    REQUIRE(mix.channels[0].inserts[0].pluginState == "AAECAwQ=");
+    REQUIRE(mix.outputs[0].gainDb == -3.0f);
+    REQUIRE(mix.buses.size() == 1);
+    REQUIRE(mix.routes.size() == 1);
+    REQUIRE(mix.busSends.size() == 1);
+    REQUIRE(!mix.audio.has_value());
+
+    pluginrack::SceneDocument document;
+    document.base = session;
+    document.scenes.push_back(mix);
+    document.activeScene = 0;
+    const std::string json = pluginrack::toJson(document);
+    const auto parsed = nlohmann::json::parse(json);
+    const auto& sceneJson = parsed["scenes"][0];
+    REQUIRE(sceneJson.find("sourceDeviceId") == sceneJson.end());
+    REQUIRE(sceneJson.find("sourceKind") == sceneJson.end());
+    REQUIRE(sceneJson.find("inputChannels") == sceneJson.end());
+    REQUIRE(sceneJson["channels"][0].find("deviceId") == sceneJson["channels"][0].end());
+    REQUIRE(sceneJson["outputs"][0].find("deviceId") == sceneJson["outputs"][0].end());
+    REQUIRE(sceneJson["outputs"][0].find("firstChannel") == sceneJson["outputs"][0].end());
+    REQUIRE(sceneJson.find("bufferFrames") == sceneJson.end());
+    // The base keeps the device settings; only the scene omits them.
+    REQUIRE(parsed.contains("base"));
+    REQUIRE(parsed["base"].contains("bufferFrames"));
+    REQUIRE(parsed["base"]["channels"][0].contains("sourceDeviceId"));
+}
+
+TEST_CASE("scene document survives a JSON round trip") {
+    pluginrack::SceneDocument document;
+    document.name = "Live Rig";
+    document.base = makeSession();
+    document.scenes.push_back(pluginrack::captureSceneMix(document.base, "Verse"));
+    auto chorus = makeSession();
+    chorus.channels[0].gainDb = -12.0f;
+    chorus.outputs[0].muted = true;
+    document.scenes.push_back(pluginrack::captureSceneMix(chorus, "Chorus"));
+    document.activeScene = 1;
+
+    const std::string json = pluginrack::toJson(document);
+    const auto loaded = pluginrack::fromJsonDocument(json);
+
+    REQUIRE(loaded.errors.empty());
+    REQUIRE(loaded.document.has_value());
+    REQUIRE(loaded.document->name == "Live Rig");
+    REQUIRE(loaded.document->scenes.size() == 2);
+    REQUIRE(loaded.document->scenes[1].name == "Chorus");
+    REQUIRE(loaded.document->scenes[1].channels[0].gainDb == -12.0f);
+    REQUIRE(loaded.document->scenes[1].outputs[0].muted == true);
+    REQUIRE(loaded.document->activeScene == 1);
+    REQUIRE(loaded.document->base.channels[0].sourceDeviceId == "dev-A");
+    REQUIRE(loaded.document->base.sampleRate == 96000);
+}
+
+TEST_CASE("applying a scene mix keeps the live device fields") {
+    auto session = makeSession();
+    auto mix = makeSession();
+    mix.channels[0].name = "Renamed";
+    mix.channels[0].sourceDeviceId = "dev-B";
+    mix.channels[0].sourceKind = pluginrack::SourceKind::SystemLoopback;
+    mix.channels[0].inputChannels = {5, 6};
+    mix.channels[0].layout = pluginrack::ChannelLayout::Stereo;
+    mix.channels[0].colourHue = 200.0f;
+    mix.channels[0].gainDb = -9.0f;
+    mix.channels[0].trimDb = 4.0f;
+    mix.channels[0].pan = -0.5f;
+    mix.outputs[0].deviceId = "out-B";
+    mix.outputs[0].kind = pluginrack::OutputKind::VirtualOutput;
+    mix.outputs[0].firstChannel = 0;
+    mix.outputs[0].gainDb = -3.0f;
+    mix.outputs[0].flipped = true;
+    mix.buses.clear();
+    mix.busSends.clear();
+
+    const pluginrack::Scene merged = pluginrack::applySceneMix(session, mix);
+
+    REQUIRE(merged.channels[0].name == "Vox");
+    REQUIRE(merged.channels[0].sourceDeviceId == "dev-A");
+    REQUIRE(merged.channels[0].sourceKind == pluginrack::SourceKind::Hardware);
+    REQUIRE(merged.channels[0].inputChannels == std::vector<int>{2});
+    REQUIRE(merged.channels[0].layout == pluginrack::ChannelLayout::Mono);
+    REQUIRE(merged.channels[0].colourHue == 10.0f);
+    REQUIRE(merged.channels[0].gainDb == -9.0f);
+    REQUIRE(merged.channels[0].trimDb == 4.0f);
+    REQUIRE(merged.channels[0].pan == -0.5f);
+    REQUIRE(merged.outputs[0].deviceId == "out-A");
+    REQUIRE(merged.outputs[0].kind == pluginrack::OutputKind::Physical);
+    REQUIRE(merged.outputs[0].firstChannel == 2);
+    REQUIRE(merged.outputs[0].gainDb == -3.0f);
+    REQUIRE(merged.outputs[0].flipped == true);
+    REQUIRE(merged.buses.empty());
+    REQUIRE(merged.sampleRate == 96000);
+    REQUIRE(merged.bufferFrames == 128);
+    REQUIRE(merged.audio.has_value());
+}
+
+TEST_CASE("a scene drops strips and routing the session no longer has") {
+    pluginrack::Scene session = makeSession();
+    pluginrack::Scene mix = makeSession();
+
+    pluginrack::Channel extra;
+    extra.id = 2;
+    extra.name = "Gone";
+    mix.channels.push_back(extra);
+
+    pluginrack::Route staleRoute;
+    staleRoute.channelId = 2;
+    staleRoute.outputId = 1;
+    mix.routes.push_back(staleRoute);
+
+    pluginrack::BusSend staleSend;
+    staleSend.channelId = 2;
+    staleSend.busId = 9;
+    mix.busSends.push_back(staleSend);
+
+    pluginrack::InsertSlot slot;
+    slot.id = 4;
+    slot.pluginName = "Gate";
+    slot.sideChainSource = pluginrack::SideChainSource::Channel;
+    slot.sideChainSourceId = 2;
+    mix.channels[0].inserts.push_back(slot);
+
+    const pluginrack::Scene pruned = pluginrack::pruneSceneMix(session, mix);
+    REQUIRE(pruned.channels.size() == 1);
+    REQUIRE(pruned.routes.size() == 1);
+    REQUIRE(pruned.routes[0].channelId == 1);
+    REQUIRE(pruned.busSends.size() == 1);
+    REQUIRE(pruned.busSends[0].channelId == 1);
+    REQUIRE(pruned.channels[0].inserts.size() == 1);
+    REQUIRE(pruned.channels[0].inserts[0].sideChainSource ==
+            pluginrack::SideChainSource::None);
+
+    const pluginrack::Scene merged = pluginrack::applySceneMix(session, mix);
+    REQUIRE(merged.channels.size() == 1);
+    REQUIRE(merged.routes.size() == 1);
+    REQUIRE(merged.busSends.size() == 1);
+    REQUIRE(pluginrack::validate(merged).empty());
+}
+
+TEST_CASE("document validator rejects a scene that names an unknown strip") {
+    pluginrack::SceneDocument document;
+    document.base = makeSession();
+    auto mix = pluginrack::captureSceneMix(document.base, "Bad");
+    mix.channels[0].id = 99;
+    document.scenes.push_back(mix);
+
+    const auto errors = pluginrack::validateDocument(document);
+    REQUIRE(!errors.empty());
+    bool found = false;
+    for (const auto& error : errors)
+        if (error.message.find("unknown channel 99") != std::string::npos) found = true;
+    REQUIRE(found);
+}
+
+TEST_CASE("document validator enforces the scene limit and active index") {
+    pluginrack::SceneDocument document;
+    document.base = makeSession();
+    for (std::size_t i = 0; i < pluginrack::kMaxSceneDocumentScenes + 1; ++i)
+        document.scenes.push_back(
+            pluginrack::captureSceneMix(document.base, "Scene " + std::to_string(i)));
+    document.activeScene = static_cast<int>(document.scenes.size());
+
+    const auto errors = pluginrack::validateDocument(document);
+    REQUIRE(!errors.empty());
+    bool limit = false;
+    bool active = false;
+    for (const auto& error : errors) {
+        if (error.message.find("at most") != std::string::npos) limit = true;
+        if (error.message.find("activeScene") != std::string::npos) active = true;
+    }
+    REQUIRE(limit);
+    REQUIRE(active);
+}
+
+TEST_CASE("a legacy single scene file loads as a document with no scenes") {
+    pluginrack::Scene scene = makeSession();
+    const std::string json = pluginrack::toJson(scene);
+
+    const auto loaded = pluginrack::fromJsonDocument(json);
+    REQUIRE(loaded.errors.empty());
+    REQUIRE(loaded.document.has_value());
+    REQUIRE(loaded.document->scenes.empty());
+    REQUIRE(loaded.document->base == scene);
+    REQUIRE(loaded.document->activeScene == -1);
+}
+
+TEST_CASE("document scenes may not carry device keys") {
+    pluginrack::SceneDocument document;
+    document.base = makeSession();
+    document.scenes.push_back(pluginrack::captureSceneMix(document.base, "Clean"));
+    document.activeScene = 0;
+
+    auto json = nlohmann::json::parse(pluginrack::toJson(document));
+    json["scenes"][0]["channels"][0]["sourceDeviceId"] = "sneaky";
+    json["scenes"][0]["sampleRate"] = 44100.0;
+
+    const auto loaded = pluginrack::fromJsonDocument(json.dump());
+    REQUIRE(!loaded.errors.empty());
+    REQUIRE(loaded.errors[0].find("sourceDeviceId") != std::string::npos);
+}
+
+TEST_CASE("a named save with no scenes gains Default from its base") {
+    pluginrack::SceneDocument document;
+    document.base = makeSession();
+    document.base.channels[0].gainDb = -4.0f;
+
+    pluginrack::normalizeDocumentScenes(document, false);
+
+    REQUIRE(document.scenes.size() == 1);
+    REQUIRE(document.scenes[0].name == "Default");
+    REQUIRE(document.scenes[0].channels[0].gainDb == -4.0f);
+    REQUIRE(document.activeScene == 0);
+    REQUIRE(pluginrack::validateDocument(document).empty());
+}
+
+TEST_CASE("normalizing a legacy named save renames its first scene Default") {
+    pluginrack::SceneDocument document;
+    document.base = makeSession();
+    document.scenes.push_back(pluginrack::captureSceneMix(document.base, "Intro"));
+    auto loud = pluginrack::captureSceneMix(document.base, "Loud");
+    loud.channels[0].gainDb = -12.0f;
+    document.scenes.push_back(loud);
+    document.activeScene = 1;
+
+    pluginrack::normalizeDocumentScenes(document, false);
+
+    REQUIRE(document.scenes.size() == 2);
+    REQUIRE(document.scenes[0].name == "Default");
+    REQUIRE(document.scenes[1].name == "Loud");
+    REQUIRE(document.activeScene == 1);
+    REQUIRE(pluginrack::validateDocument(document).empty());
+}
+
+TEST_CASE("normalizing an autosave collapses it to the active mix") {
+    pluginrack::SceneDocument document;
+    document.base = makeSession();
+    document.scenes.push_back(pluginrack::captureSceneMix(document.base, "Quiet"));
+    auto loud = pluginrack::captureSceneMix(document.base, "Loud");
+    loud.channels[0].gainDb = -12.0f;
+    loud.channels[0].pan = 0.5f;
+    document.scenes.push_back(loud);
+    document.activeScene = 1;
+
+    pluginrack::normalizeDocumentScenes(document, true);
+
+    REQUIRE(document.scenes.size() == 1);
+    REQUIRE(document.scenes[0].name == "Default");
+    REQUIRE(document.scenes[0].channels[0].gainDb == -12.0f);
+    REQUIRE(document.scenes[0].channels[0].pan == 0.5f);
+    REQUIRE(document.activeScene == 0);
+    REQUIRE(document.scenes[0].channels[0].sourceDeviceId == "dev-A");
+    REQUIRE(pluginrack::validateDocument(document).empty());
+}
+
+TEST_CASE("normalizing an autosave ignores stale scenes before validation") {
+    pluginrack::SceneDocument document;
+    document.base = makeSession();
+    document.scenes.push_back(pluginrack::captureSceneMix(document.base, "Default"));
+    auto stale = pluginrack::captureSceneMix(document.base, "Old");
+    stale.channels[0].id = 99;
+    stale.routes[0].channelId = 99;
+    stale.busSends[0].channelId = 99;
+    document.scenes.push_back(std::move(stale));
+    document.activeScene = 0;
+    REQUIRE(!pluginrack::validateDocument(document).empty());
+
+    pluginrack::normalizeDocumentScenes(document, true);
+
+    REQUIRE(document.scenes.size() == 1);
+    REQUIRE(document.scenes[0].name == "Default");
+    REQUIRE(pluginrack::validateDocument(document).empty());
+}
+
+TEST_CASE("normalizing an object with a Default keeps later scene names") {
+    pluginrack::SceneDocument document;
+    document.base = makeSession();
+    document.scenes.push_back(pluginrack::captureSceneMix(document.base, "Default"));
+    document.scenes.push_back(pluginrack::captureSceneMix(document.base, "Scene 2"));
+    document.activeScene = -1;
+
+    pluginrack::normalizeDocumentScenes(document, false);
+
+    REQUIRE(document.scenes.size() == 2);
+    REQUIRE(document.scenes[0].name == "Default");
+    REQUIRE(document.scenes[1].name == "Scene 2");
+    REQUIRE(document.activeScene == -1);
+}

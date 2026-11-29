@@ -3,6 +3,7 @@
 #include "AppPaths.h"
 
 #include <pluginrack/SceneCodec.h>
+#include <pluginrack/SceneDocument.h>
 #include <pluginrack/SceneLimits.h>
 #include <pluginrack/SceneValidator.h>
 
@@ -31,32 +32,53 @@ juce::String firstValidationError(const pluginrack::Scene& scene) {
     return "Could not save the scene: " + juce::String(errors.front().message);
 }
 
-// Parses and validates. A file that is syntactically fine but semantically
-// broken (duplicate ids, unknown route target, out-of-range values) must never
-// reach restoreScene(), which trusts what it is given.
-std::optional<pluginrack::Scene> loadValidatedScene(const juce::File& file,
-                                                    juce::String& errorMessage) {
+juce::String firstValidationError(const pluginrack::SceneDocument& document) {
+    const auto errors = pluginrack::validateDocument(document);
+    if (errors.empty()) return {};
+    return "Could not save this session: " + juce::String(errors.front().message);
+}
+
+// Parses and validates a save file. A file that is syntactically fine but
+// semantically broken must never reach restoreScene(), which trusts what it is
+// given.
+std::optional<pluginrack::SceneDocument> loadValidatedDocument(
+    const juce::File& file, juce::String& errorMessage, bool autosave) {
     errorMessage.clear();
     const auto fileSize = file.getSize();
     if (fileSize < 0 || fileSize > pluginrack::kMaxSceneFileBytes) {
         errorMessage = "The saved scene is too large.";
         return std::nullopt;
     }
-    auto result = pluginrack::fromJson(file.loadFileAsString().toStdString());
+    auto result = pluginrack::fromJsonDocument(file.loadFileAsString().toStdString());
     if (!result.errors.empty()) {
         errorMessage = "Could not load the saved scene: " + juce::String(result.errors.front());
         return std::nullopt;
     }
-    if (!result.scene.has_value()) {
+    if (!result.document.has_value()) {
         errorMessage = "The saved scene is empty.";
         return std::nullopt;
     }
-    const auto errors = pluginrack::validate(*result.scene);
+    // Normalize first: the autosave collapses to its active mix, so a stale
+    // scene left behind by a deleted channel must not fail validation.
+    pluginrack::normalizeDocumentScenes(*result.document, autosave);
+    const auto errors = pluginrack::validateDocument(*result.document);
     if (!errors.empty()) {
         errorMessage = "Could not load the saved scene: " + juce::String(errors.front().message);
         return std::nullopt;
     }
-    return std::move(result.scene);
+    return std::move(result.document);
+}
+
+std::optional<pluginrack::Scene> loadValidatedScene(const juce::File& file,
+                                                    juce::String& errorMessage) {
+    auto document = loadValidatedDocument(file, errorMessage, false);
+    if (!document.has_value()) return std::nullopt;
+    if (document->activeScene >= 0 &&
+        document->activeScene < static_cast<int>(document->scenes.size())) {
+        return pluginrack::applySceneMix(
+            document->base, document->scenes[static_cast<std::size_t>(document->activeScene)]);
+    }
+    return std::move(document->base);
 }
 
 bool isReservedSaveName(const juce::String& name) {
@@ -96,6 +118,20 @@ bool isWindowsReservedName(const juce::String& name) {
 bool isValidSaveName(const juce::String& name) {
     return name.isNotEmpty() && name.length() <= kMaxSaveNameLength
         && !isWindowsReservedName(name);
+}
+
+// Validate a name the user is about to write under and return the cleaned
+// stem. Empty result string means the name was accepted.
+juce::String validateSaveName(const juce::String& name, juce::String& clean) {
+    if (name.trim().endsWithIgnoreCase(".json"))
+        return "The .json extension is added automatically. Please choose a name without it.";
+    clean = sanitizeSaveName(name);
+    if (clean.isEmpty()) return "Please enter a save name.";
+    if (clean.length() > kMaxSaveNameLength)
+        return "Save names must be 64 characters or fewer.";
+    if (isWindowsReservedName(clean)) return "That name is reserved by Windows.";
+    if (isReservedSaveName(clean)) return "That name is reserved. Please choose another.";
+    return {};
 }
 }
 
@@ -161,17 +197,49 @@ juce::String SceneBridge::save(const pluginrack::Scene& scene, const juce::File&
 juce::String SceneBridge::saveNamed(const pluginrack::Scene& scene, const juce::String& name) {
     // "Mix" and "Mix.json" both sanitize to Mix.json, so the second save
     // would overwrite the first without a word.
-    if (name.trim().endsWithIgnoreCase(".json"))
-        return "The .json extension is added automatically. Please choose a name without it.";
-    const auto clean = sanitizeSaveName(name);
-    if (clean.isEmpty()) return "Please enter a save name.";
-    if (clean.length() > kMaxSaveNameLength)
-        return "Save names must be 64 characters or fewer.";
-    if (isWindowsReservedName(clean))
-        return "That name is reserved by Windows.";
-    if (isReservedSaveName(clean)) return "That name is reserved. Please choose another.";
+    juce::String clean;
+    if (const auto error = validateSaveName(name, clean); error.isNotEmpty()) return error;
 
     return save(scene, getSaveFile(clean));
+}
+
+juce::String SceneBridge::saveDocumentNamed(const pluginrack::SceneDocument& document,
+                                            const juce::String& name) {
+    juce::String clean;
+    if (const auto error = validateSaveName(name, clean); error.isNotEmpty()) return error;
+    const auto validationError = firstValidationError(document);
+    if (validationError.isNotEmpty()) return validationError;
+
+    const auto file = getSaveFile(clean);
+    const auto directoryResult = file.getParentDirectory().createDirectory();
+    if (directoryResult.failed()) return directoryResult.getErrorMessage();
+    if (!file.replaceWithText(pluginrack::toJson(document)))
+        return "Could not write the save to " + file.getFullPathName();
+    return {};
+}
+
+juce::String SceneBridge::saveDocumentLast(const pluginrack::SceneDocument& document) {
+    const auto validationError = firstValidationError(document);
+    if (validationError.isNotEmpty()) return validationError;
+
+    juce::String firstError;
+    bool anySuccess = false;
+    for (const auto& file : lastSceneCandidates()) {
+        const auto directoryResult = file.getParentDirectory().createDirectory();
+        if (directoryResult.failed()) {
+            if (firstError.isEmpty()) firstError = directoryResult.getErrorMessage();
+            continue;
+        }
+        if (!file.replaceWithText(pluginrack::toJson(document))) {
+            if (firstError.isEmpty()) firstError = "Could not write the scene to " + file.getFullPathName();
+            continue;
+        }
+        anySuccess = true;
+    }
+    if (!anySuccess) {
+        return firstError.isNotEmpty() ? firstError : "Could not save the scene.";
+    }
+    return {};
 }
 
 juce::String SceneBridge::saveLast(const pluginrack::Scene& scene) {
@@ -343,4 +411,54 @@ std::optional<pluginrack::Scene> SceneBridge::loadDefaultOrLast(juce::String& er
         return scene;
     }
     return loadLast(errorMessage);
+}
+
+std::optional<pluginrack::SceneDocument> SceneBridge::loadDocumentNamed(
+    const juce::String& name, juce::String& errorMessage) {
+    errorMessage.clear();
+    const auto clean = sanitizeSaveName(name);
+    if (!isValidSaveName(clean)) {
+        errorMessage = "Please enter a save name.";
+        return std::nullopt;
+    }
+    const auto file = getSaveFile(clean);
+    if (!file.existsAsFile()) return std::nullopt;
+    return loadValidatedDocument(file, errorMessage, false);
+}
+
+std::optional<pluginrack::SceneDocument> SceneBridge::loadDocumentLast(
+    juce::String& errorMessage) {
+    errorMessage.clear();
+    juce::String firstError;
+    bool anyExisting = false;
+    for (const auto& file : lastSceneCandidates()) {
+        if (!file.existsAsFile()) continue;
+        anyExisting = true;
+        juce::String fileError;
+        auto document = loadValidatedDocument(file, fileError, true);
+        if (!document.has_value()) {
+            // Keep looking: a corrupt last.json must not stop the older
+            // autosave next to it from restoring the session.
+            if (firstError.isEmpty()) firstError = fileError;
+            continue;
+        }
+        return document;
+    }
+    if (anyExisting && firstError.isNotEmpty()) errorMessage = firstError;
+    return std::nullopt;
+}
+
+std::optional<pluginrack::SceneDocument> SceneBridge::loadDocumentDefaultOrLast(
+    juce::String& errorMessage) {
+    errorMessage.clear();
+    const auto defaultName = getDefaultSaveName();
+    if (defaultName.isNotEmpty()) {
+        auto document = loadDocumentNamed(defaultName, errorMessage);
+        if (!document.has_value() && errorMessage.isEmpty()) {
+            errorMessage = "The selected default save '" + defaultName +
+                           "' could not be loaded.";
+        }
+        return document;
+    }
+    return loadDocumentLast(errorMessage);
 }

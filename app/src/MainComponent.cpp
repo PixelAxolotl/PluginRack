@@ -1,5 +1,6 @@
 #include "MainComponent.h"
 
+#include <algorithm>
 #include <cmath>
 #include <vector>
 
@@ -68,8 +69,20 @@ ToolbarComponent::ToolbarComponent() {
     savesButton.setTooltip("Saves view: saved scenes");
     settingsButton.setTooltip("Settings view: buffer, latency tuning, diagnostics");
 
-    snapshotButton.setTooltip("Snapshots arrive in a later task");
+    snapshotButton.setTooltip("Capture the current mix as a scene in this save");
     snapshotButton.onClick = [this] { if (onSnapshot) onSnapshot(); };
+
+    sceneSelector.setColour(juce::ComboBox::backgroundColourId, theme::control());
+    sceneSelector.setColour(juce::ComboBox::textColourId, theme::text());
+    sceneSelector.setColour(juce::ComboBox::arrowColourId, theme::dim());
+    sceneSelector.setColour(juce::ComboBox::outlineColourId, theme::border());
+    sceneSelector.setTextWhenNothingSelected("Scenes");
+    sceneSelector.setTooltip("Recall a saved mix; devices and audio settings do not change");
+    sceneSelector.setVisible(false);
+    sceneSelector.onChange = [this] {
+        const int index = sceneSelector.getSelectedItemIndex();
+        if (index >= 0 && onSceneSelected) onSceneSelected(index);
+    };
 
     latencyLabel.setJustificationType(juce::Justification::centredRight);
     latencyLabel.setFont(theme::ui::captionFont());
@@ -94,6 +107,7 @@ ToolbarComponent::ToolbarComponent() {
     addAndMakeVisible(savesButton);
     addAndMakeVisible(settingsButton);
     addAndMakeVisible(snapshotButton);
+    addAndMakeVisible(sceneSelector);
     addAndMakeVisible(latencyLabel);
     addAndMakeVisible(errorButton);
     addAndMakeVisible(saveButton);
@@ -149,6 +163,25 @@ void ToolbarComponent::setSaveState(const juce::String& saveName, bool dirty) {
                           + (dirty ? " (unsaved edits)" : ""));
 }
 
+void ToolbarComponent::setSnapshotEnabled(bool enabled) {
+    snapshotButton.setEnabled(enabled);
+    snapshotButton.setTooltip(enabled
+        ? "Capture the current mix as a scene in this save"
+        : "Save this session under a name before capturing snapshots");
+}
+
+void ToolbarComponent::setScenes(const juce::StringArray& names, int activeIndex) {
+    sceneSelector.clear(juce::dontSendNotification);
+    sceneSelector.addItemList(names, 1);
+    if (activeIndex >= 0 && activeIndex < names.size())
+        sceneSelector.setSelectedItemIndex(activeIndex, juce::dontSendNotification);
+    const bool show = !names.isEmpty();
+    if (sceneSelector.isVisible() != show) {
+        sceneSelector.setVisible(show);
+        resized();
+    }
+}
+
 void ToolbarComponent::paint(juce::Graphics& g) {
     g.fillAll(theme::panel());
     g.setColour(theme::border());
@@ -194,13 +227,16 @@ void ToolbarComponent::resized() {
     area.removeFromRight(8);
     saveButton.setBounds(area.removeFromRight(50));
     area.removeFromRight(8);
-    // Snapshot stays hidden until the A/B feature lands: a dead button that
-    // pops a modal steals 84 px from the clock readout.
-    snapshotButton.setVisible(false);
-    if (errorButton.isVisible()) {
-        errorButton.setBounds(area.removeFromRight(28));
+    snapshotButton.setBounds(area.removeFromRight(78));
+    if (sceneSelector.isVisible()) {
         area.removeFromRight(8);
+        sceneSelector.setBounds(area.removeFromRight(160));
     }
+    if (errorButton.isVisible()) {
+        area.removeFromRight(8);
+        errorButton.setBounds(area.removeFromRight(28));
+    }
+    area.removeFromRight(8);
     latencyLabel.setBounds(area.removeFromRight(128));
     clockBounds = area;
 }
@@ -222,6 +258,17 @@ ViewRouter::ViewRouter(AudioEngine& engine, MixerComponent& mixerViewIn)
                 },
                 [this](const juce::String& oldName, const juce::String& newName) {
                     if (onSaveIdentityChanged) onSaveIdentityChanged(oldName, newName);
+                },
+                [this](const juce::String& saveName, int sceneIndex,
+                       std::function<void(const juce::String&)> finished) {
+                    return onRecallSceneRequested
+                               ? onRecallSceneRequested(saveName, sceneIndex, std::move(finished))
+                               : juce::String("Scene recall is unavailable.");
+                },
+                [this](const juce::String& saveName, int sceneIndex) {
+                    return onDeleteSceneRequested
+                               ? onDeleteSceneRequested(saveName, sceneIndex)
+                               : juce::String("Snapshot delete is unavailable.");
                 })
     , settingsView(audioEngine) {
     rackView.onJumpToMixer = [this] { setView(AppView::Mixer); };
@@ -333,13 +380,33 @@ MainComponent::MainComponent()
                                        std::function<void(const juce::String&)> finished) {
         return applySceneAsync(scene, true, std::move(finished));
     };
+    router.onRecallSceneRequested = [this](const juce::String& saveName, int sceneIndex,
+                                           std::function<void(const juce::String&)> finished) {
+        return recallSavedScene(saveName, sceneIndex, std::move(finished));
+    };
+    router.onDeleteSceneRequested = [this](const juce::String& saveName, int sceneIndex) {
+        return deleteSceneFromSave(saveName, sceneIndex);
+    };
     router.onSaveLoaded = [this](const juce::String& name) {
         activeSaveName_ = name;
         namedSaveDirty_ = false;
+        // The autosave row has no save name; its file is the last session.
+        if (name.isNotEmpty()) adoptDocumentForName(name);
+        else adoptLastDocument();
     };
     router.onSaveIdentityChanged = [this](const juce::String& oldName,
                                           const juce::String& newName) {
-        if (activeSaveName_.equalsIgnoreCase(oldName)) activeSaveName_ = newName;
+        if (!activeSaveName_.equalsIgnoreCase(oldName)) return;
+        activeSaveName_ = newName;
+        if (newName.isEmpty()) {
+            // Deleting the loaded save makes this session untitled: it is the
+            // autosave's Default until the next write names it again.
+            scenes_.clear();
+            scenes_.push_back(pluginrack::captureSceneMix(audioEngine.makeScene(), "Default"));
+            activeScene_ = 0;
+            namedSaveDirty_ = true;
+        }
+        refreshSceneSelector();
     };
     toolbar.onSave = [this] {
         // Stay where the user is: overwrite the active save, or ask for a
@@ -350,7 +417,7 @@ MainComponent::MainComponent()
             return;
         }
         const auto write = [this] {
-            const auto error = SceneBridge::saveNamed(audioEngine.makeScene(), activeSaveName_);
+            const auto error = writeActiveDocument(true);
             if (error.isNotEmpty()) {
                 showError(error);
                 return;
@@ -369,7 +436,8 @@ MainComponent::MainComponent()
             }));
     };
     toolbar.onMenu = [this] { showMenu(); };
-    toolbar.onSnapshot = [this] { showSnapshotPlaceholder(); };
+    toolbar.onSnapshot = [this] { captureSnapshot(); };
+    toolbar.onSceneSelected = [this](int index) { recallScene(index); };
     toolbar.onErrorClicked = [this] { showAudioErrors(); };
 
     mixer.onStructureChanged = [this] { refreshViews(); };
@@ -488,6 +556,15 @@ void MainComponent::timerCallback() {
     if (!hasError && (report.underruns + report.overruns) > 0) hasError = true;
     if (!hasError) hasError = !audioEngine.getDeviceErrors().empty();
     toolbar.setHasError(hasError);
+    // The autosave always owns one Default scene, even in a fresh session with
+    // no file yet. Build it once the rig exists so the selector and Save have
+    // an identity from the first edit.
+    if (activeSaveName_.isEmpty() && scenes_.empty() && !audioEngine.isOpeningDevices() &&
+        !audioEngine.getChannels().empty() && !audioEngine.getOutputs().empty()) {
+        scenes_.push_back(pluginrack::captureSceneMix(audioEngine.makeScene(), "Default"));
+        activeScene_ = 0;
+        refreshSceneSelector();
+    }
     toolbar.setSaveState(activeSaveName_, namedSaveDirty_);
 
     // Autosave is a debounce, not a repeating snapshot. The cheap poll runs at
@@ -520,6 +597,7 @@ juce::String MainComponent::loadSaveForDiagnostics(const juce::String& name) {
     auto saved = SceneBridge::loadNamed(name, error);
     if (error.isNotEmpty()) return error;
     if (!saved.has_value()) return "Save not found: " + name;
+    adoptDocumentForName(name);
     return applyScene(*saved);
 }
 
@@ -751,6 +829,10 @@ audioEngine.setOutputFeedbackSuppressors(outputId, pluginrack::defaultFeedbackSu
                                                         }
                                                     }
                                                 }
+                                                // Resetting is not a scene recall: no stored
+                                                // scene describes the new default mix.
+                                                activeScene_ = -1;
+                                                refreshSceneSelector();
                                                 refreshViews();
                                                 saveScene();
                                             }));
@@ -816,11 +898,6 @@ void MainComponent::showAudioErrors() {
     showError(lines.joinIntoString("\n"));
 }
 
-void MainComponent::showSnapshotPlaceholder() {
-    juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::InfoIcon, "PluginRack",
-                                           "Snapshots are not implemented yet - scene save/load stays in the toolbar.");
-}
-
 bool MainComponent::refuseSaveWhileRestoring() {
     if (!audioEngine.isSceneRestoreActive()) return false;
     showError("The scene is still loading. Please try saving again in a moment.");
@@ -829,7 +906,7 @@ bool MainComponent::refuseSaveWhileRestoring() {
 
 void MainComponent::saveScene() {
     if (refuseSaveWhileRestoring()) return;
-    const auto error = SceneBridge::save(audioEngine.makeScene());
+    const auto error = writeActiveDocument(true);
     if (error.isNotEmpty()) showError(error);
     else {
         sceneChangedSinceSave_ = false;
@@ -846,19 +923,33 @@ void MainComponent::saveSceneAs() {
     juce::Component::SafePointer<MainComponent> safe(this);
     w->enterModalState(true, juce::ModalCallbackFunction::create([safe, w](int result) {
         if (result == 1 && safe != nullptr) {
-            const auto name = w->getTextEditorContents("name");
+            const auto name = w->getTextEditorContents("name").trim();
             const auto write = [safe, name] {
                 if (safe == nullptr) return;
-                const auto error = SceneBridge::saveNamed(safe->audioEngine.makeScene(), name);
+                if (name.isEmpty()) {
+                    safe->showError("Please enter a save name.");
+                    return;
+                }
+                // A new save starts with one Default scene taken from the live
+                // mix; it does not inherit the scenes of the save it came from.
+                pluginrack::Scene base = safe->audioEngine.makeScene();
+                pluginrack::SceneDocument document;
+                document.name = name.toStdString();
+                document.base = base;
+                document.scenes.push_back(
+                    pluginrack::captureSceneMix(document.base, "Default"));
+                document.activeScene = 0;
+                const auto error = SceneBridge::saveDocumentNamed(document, name);
                 if (error.isNotEmpty()) {
                     safe->showError(error);
                     return;
                 }
-                // The Save button now overwrites this name until another
-                // scene is loaded or saved.
                 safe->activeSaveName_ = name;
+                safe->scenes_ = std::move(document.scenes);
+                safe->activeScene_ = 0;
                 safe->sceneChangedSinceSave_ = false;
                 safe->namedSaveDirty_ = false;
+                safe->refreshSceneSelector();
                 safe->refreshViews();
             };
             // Same guard as toolbar Save: an existing name is overwritten
@@ -878,12 +969,350 @@ void MainComponent::saveSceneAs() {
     }), false);
 }
 
+void MainComponent::captureSnapshot() {
+    if (refuseSaveWhileRestoring()) return;
+    if (activeSaveName_.isEmpty()) {
+        showError("Save this session under a name before capturing snapshots.");
+        return;
+    }
+    if (audioEngine.getChannels().empty() || audioEngine.getOutputs().empty()) {
+        showError("Audio is still starting up. Please try the snapshot again in a moment.");
+        return;
+    }
+    auto* w = new juce::AlertWindow(
+        "Snapshot", "Name this mix. A scene with the same name is replaced.",
+        juce::MessageBoxIconType::QuestionIcon);
+    w->addTextEditor("name", "Scene " + juce::String(scenes_.size() + 1), "Scene name");
+    w->addButton("Capture", 1, juce::KeyPress(juce::KeyPress::returnKey));
+    w->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
+    juce::Component::SafePointer<MainComponent> safe(this);
+    w->enterModalState(true, juce::ModalCallbackFunction::create([safe, w](int result) {
+        if (result != 1 || safe == nullptr) {
+            delete w;
+            return;
+        }
+        auto name = w->getTextEditorContents("name").trim();
+        delete w;
+        if (name.isEmpty()) {
+            safe->showError("Please enter a scene name.");
+            return;
+        }
+        if (name.length() > static_cast<int>(pluginrack::kMaxSceneDocumentNameLength)) {
+            safe->showError("Scene names must be 64 characters or fewer.");
+            return;
+        }
+
+        auto capture = [safe, name] {
+            if (safe == nullptr) return;
+            auto live = safe->audioEngine.makeScene();
+            auto mix = pluginrack::captureSceneMix(live, name.toStdString());
+            const auto previousScenes = safe->scenes_;
+            const int previousActive = safe->activeScene_;
+            int existing = -1;
+            for (int i = 0; i < static_cast<int>(safe->scenes_.size()); ++i) {
+                if (safe->scenes_[static_cast<std::size_t>(i)].name == mix.name) {
+                    existing = i;
+                    break;
+                }
+            }
+            if (existing >= 0) {
+                safe->scenes_[static_cast<std::size_t>(existing)] = std::move(mix);
+                safe->activeScene_ = existing;
+            } else {
+                if (safe->scenes_.size() >= pluginrack::kMaxSceneDocumentScenes) {
+                    safe->showError(
+                        "This save already holds 32 scenes. Delete one before adding another.");
+                    return;
+                }
+                safe->scenes_.push_back(std::move(mix));
+                safe->activeScene_ = static_cast<int>(safe->scenes_.size() - 1);
+            }
+
+            const auto error = safe->writeActiveDocument(false);
+            if (error.isNotEmpty()) {
+                safe->scenes_ = previousScenes;
+                safe->activeScene_ = previousActive;
+                safe->refreshSceneSelector();
+                safe->showError(error);
+                return;
+            }
+            safe->sceneChangedSinceSave_ = false;
+            safe->namedSaveDirty_ = false;
+            safe->refreshSceneSelector();
+            safe->refreshViews();
+        };
+
+        int existing = -1;
+        for (int i = 0; i < static_cast<int>(safe->scenes_.size()); ++i) {
+            if (safe->scenes_[static_cast<std::size_t>(i)].name == name.toStdString()) {
+                existing = i;
+                break;
+            }
+        }
+        if (existing >= 0) {
+            juce::AlertWindow::showOkCancelBox(
+                juce::MessageBoxIconType::QuestionIcon, "Replace snapshot",
+                "\"" + name + "\" already exists in this save. Replace it?",
+                "Replace", "Cancel", nullptr,
+                juce::ModalCallbackFunction::create(
+                    [capture](int confirmed) { if (confirmed == 1) capture(); }));
+            return;
+        }
+        capture();
+    }), false);
+}
+
+juce::String MainComponent::writeActiveDocument(bool updateActiveScene) {
+    const pluginrack::Scene base = audioEngine.makeScene();
+    pluginrack::SceneDocument document = makeDocumentForWrite(base);
+
+    std::optional<pluginrack::Scene> updated;
+    if (updateActiveScene && !scenes_.empty() && activeScene_ >= 0 &&
+        activeScene_ < static_cast<int>(scenes_.size())) {
+        const auto& current = scenes_[static_cast<std::size_t>(activeScene_)];
+        updated = pluginrack::captureSceneMix(base, current.name);
+        if (activeScene_ < static_cast<int>(document.scenes.size()))
+            document.scenes[static_cast<std::size_t>(activeScene_)] = *updated;
+    }
+
+    const auto error = activeSaveName_.isEmpty()
+                           ? SceneBridge::saveDocumentLast(document)
+                           : SceneBridge::saveDocumentNamed(document, activeSaveName_);
+    if (error.isNotEmpty()) return error;
+
+    if (activeSaveName_.isEmpty()) {
+        // The autosave always owns exactly one Default mirroring this write.
+        scenes_ = std::move(document.scenes);
+        activeScene_ = document.activeScene;
+    } else if (updated.has_value() && activeScene_ < static_cast<int>(scenes_.size())) {
+        scenes_[static_cast<std::size_t>(activeScene_)] = std::move(*updated);
+    }
+    return {};
+}
+
+pluginrack::SceneDocument MainComponent::makeAutosaveDocument(pluginrack::Scene base) const {
+    pluginrack::SceneDocument document;
+    document.name = "Autosave";
+    document.base = std::move(base);
+    document.scenes.push_back(pluginrack::captureSceneMix(document.base, "Default"));
+    document.activeScene = 0;
+    return document;
+}
+
+pluginrack::SceneDocument MainComponent::makeDocumentForWrite(pluginrack::Scene base) const {
+    pluginrack::SceneDocument document;
+    document.name = (activeSaveName_.isNotEmpty() ? activeSaveName_ : juce::String("Untitled"))
+                        .toStdString();
+    document.base = std::move(base);
+    if (activeSaveName_.isEmpty()) {
+        document.scenes.clear();
+        document.scenes.push_back(
+            pluginrack::captureSceneMix(document.base, "Default"));
+        document.activeScene = 0;
+        return document;
+    }
+    document.scenes = scenes_;
+    for (auto& scene : document.scenes)
+        scene = pluginrack::pruneSceneMix(document.base, std::move(scene));
+    document.activeScene = activeScene_;
+    return document;
+}
+
+void MainComponent::refreshSceneSelector() {
+    juce::StringArray names;
+    for (const auto& scene : scenes_) names.add(scene.name);
+    toolbar.setScenes(names, activeScene_);
+    toolbar.setSnapshotEnabled(activeSaveName_.isNotEmpty());
+    // Only the loaded save's selected snapshot carries the ACTIVE marker; a
+    // save's last-written active index is not necessarily live now.
+    router.setLiveScene(activeSaveName_, activeScene_);
+}
+
+void MainComponent::adoptDocumentForName(const juce::String& name) {
+    juce::String error;
+    auto document = SceneBridge::loadDocumentNamed(name, error);
+    if (!document.has_value()) return;
+    scenes_ = std::move(document->scenes);
+    activeScene_ = document->activeScene;
+    refreshSceneSelector();
+}
+
+void MainComponent::adoptLastDocument() {
+    juce::String error;
+    auto document = SceneBridge::loadDocumentLast(error);
+    if (!document.has_value()) return;
+    scenes_ = std::move(document->scenes);
+    activeScene_ = document->activeScene;
+    refreshSceneSelector();
+}
+
+namespace {
+// A snapshot recalled from a save other than the active one brings that save's
+// strips, but it still must not move the user's audio devices. Copy the live
+// device selection, input mapping, sample rate, buffer and audio tuning onto
+// the target wherever the strip ids match.
+void carryLiveDevices(pluginrack::Scene& target, const pluginrack::Scene& live) {
+    target.sampleRate = live.sampleRate;
+    target.bufferFrames = live.bufferFrames;
+    target.audio = live.audio;
+    for (auto& channel : target.channels) {
+        const auto match = std::find_if(live.channels.begin(), live.channels.end(),
+                                        [&channel](const pluginrack::Channel& candidate) {
+                                            return candidate.id == channel.id;
+                                        });
+        if (match == live.channels.end()) continue;
+        channel.sourceKind = match->sourceKind;
+        channel.sourceDeviceId = match->sourceDeviceId;
+        channel.inputChannels = match->inputChannels;
+    }
+    for (auto& output : target.outputs) {
+        const auto match = std::find_if(live.outputs.begin(), live.outputs.end(),
+                                        [&output](const pluginrack::Output& candidate) {
+                                            return candidate.id == output.id;
+                                        });
+        if (match == live.outputs.end()) continue;
+        output.kind = match->kind;
+        output.deviceId = match->deviceId;
+        output.firstChannel = match->firstChannel;
+    }
+}
+} // namespace
+
+void MainComponent::recallScene(int index) {
+    const auto error = recallSceneAt(index, {});
+    if (error.isNotEmpty()) showError(error);
+}
+
+juce::String MainComponent::recallSceneAt(int index, std::function<void(const juce::String&)> onFinished) {
+    if (index < 0 || index >= static_cast<int>(scenes_.size())) return "That snapshot no longer exists.";
+    if (audioEngine.isSceneRestoreActive())
+        return "The scene is still loading. Please try again in a moment.";
+    // Device fields come from the live rig at this moment, never from the
+    // stored scene, so recall cannot change a device, input mapping, sample
+    // rate or buffer.
+    const auto current = audioEngine.makeScene();
+    const auto target = pluginrack::applySceneMix(current, scenes_[static_cast<std::size_t>(index)]);
+    if (target == current) {
+        // No audible difference: selecting the scene must not rebuild plugins.
+        activeScene_ = index;
+        refreshSceneSelector();
+        if (onFinished) onFinished({});
+        return {};
+    }
+    const std::string sceneName = scenes_[static_cast<std::size_t>(index)].name;
+    juce::Component::SafePointer<MainComponent> safe(this);
+    const auto startError = applySceneAsync(
+        target, true, [safe, index, sceneName, finished = std::move(onFinished)](const juce::String& pluginErrors) {
+            if (safe == nullptr) return;
+            safe->activeScene_ = index;
+            safe->namedSaveDirty_ = true;
+            safe->refreshSceneSelector();
+            if (pluginErrors.isNotEmpty()) {
+                safe->showError("Scene \"" + juce::String(sceneName) +
+                                "\" was recalled, but some plugins could not be loaded:\n" +
+                                pluginErrors);
+            }
+            if (finished) finished(pluginErrors);
+        });
+    if (startError.isNotEmpty()) {
+        refreshSceneSelector();
+        return startError;
+    }
+    return {};
+}
+
+juce::String MainComponent::recallSavedScene(const juce::String& saveName, int sceneIndex,
+                                             std::function<void(const juce::String&)> finished) {
+    if (audioEngine.isSceneRestoreActive())
+        return "The scene is still loading. Please try again in a moment.";
+
+    const bool autosave = saveName.isEmpty();
+    const bool activeSave = autosave ? activeSaveName_.isEmpty()
+                                     : activeSaveName_.equalsIgnoreCase(saveName);
+    if (activeSave) return recallSceneAt(sceneIndex, std::move(finished));
+
+    juce::String error;
+    auto document = autosave ? SceneBridge::loadDocumentLast(error)
+                             : SceneBridge::loadDocumentNamed(saveName, error);
+    if (!document.has_value())
+        return error.isNotEmpty() ? error : juce::String("That save could not be read.");
+    if (sceneIndex < 0 || sceneIndex >= static_cast<int>(document->scenes.size()))
+        return "That snapshot no longer exists.";
+
+    // Another save: bring its base strips in, then put the chosen snapshot on
+    // top. The live device selection wins, so this still cannot stop a stream.
+    auto target = pluginrack::applySceneMix(document->base,
+                                            document->scenes[static_cast<std::size_t>(sceneIndex)]);
+    carryLiveDevices(target, audioEngine.makeScene());
+    const auto sceneName = document->scenes[static_cast<std::size_t>(sceneIndex)].name;
+    juce::Component::SafePointer<MainComponent> safe(this);
+    auto startError = applySceneAsync(
+        target, true,
+        [safe, document = std::move(*document), saveName, sceneIndex, sceneName,
+         finished = std::move(finished)](const juce::String& pluginErrors) mutable {
+            if (safe == nullptr) return;
+            safe->scenes_ = std::move(document.scenes);
+            safe->activeScene_ = sceneIndex;
+            safe->activeSaveName_ = saveName;
+            safe->namedSaveDirty_ = false;
+            safe->refreshSceneSelector();
+            safe->router.refreshViews();
+            if (pluginErrors.isNotEmpty()) {
+                safe->showError("Scene \"" + juce::String(sceneName) +
+                                "\" was recalled, but some plugins could not be loaded:\n" +
+                                pluginErrors);
+            }
+            if (finished) finished(pluginErrors);
+        });
+    if (startError.isNotEmpty()) return startError;
+    return {};
+}
+
+juce::String MainComponent::deleteSceneFromSave(const juce::String& saveName, int sceneIndex) {
+    if (audioEngine.isSceneRestoreActive())
+        return "The scene is still loading. Please try again in a moment.";
+    if (saveName.isEmpty() || !activeSaveName_.equalsIgnoreCase(saveName))
+        return "Only snapshots of the loaded save can be deleted.";
+    if (activeSaveName_.isEmpty())
+        return "The autosave's Default scene cannot be deleted.";
+
+    juce::String error;
+    auto document = SceneBridge::loadDocumentNamed(saveName, error);
+    if (!document.has_value())
+        return error.isNotEmpty() ? error : juce::String("That save could not be read.");
+    if (sceneIndex < 0 || sceneIndex >= static_cast<int>(document->scenes.size()))
+        return "That snapshot no longer exists.";
+    if (document->scenes[static_cast<std::size_t>(sceneIndex)].name == "Default")
+        return "The Default scene cannot be deleted.";
+
+    // The stored document is the source of truth: deleting a snapshot must not
+    // commit unsaved live fader or plugin edits into the save.
+    document->scenes.erase(document->scenes.begin() + sceneIndex);
+    if (document->activeScene == sceneIndex) document->activeScene = -1;
+    else if (document->activeScene > sceneIndex) --document->activeScene;
+
+    error = SceneBridge::saveDocumentNamed(*document, saveName);
+    if (error.isNotEmpty()) return error;
+
+    scenes_ = std::move(document->scenes);
+    if (activeScene_ == sceneIndex) activeScene_ = -1;
+    else if (activeScene_ > sceneIndex) --activeScene_;
+    refreshSceneSelector();
+    router.refreshViews();
+    return {};
+}
+
 void MainComponent::undoLastLoad() {
     if (!previousScene_.has_value() || refuseSaveWhileRestoring()) return;
     const auto scene = *previousScene_;
     juce::Component::SafePointer<MainComponent> safe(this);
     const auto error = applySceneAsync(scene, true, [safe](const juce::String& pluginErrors) {
-        if (safe == nullptr || pluginErrors.isEmpty()) return;
+        if (safe == nullptr) return;
+        // The restored rig is the mix from before the last load, not a stored
+        // scene, so Save must not fold it back into the selected one.
+        safe->activeScene_ = -1;
+        safe->refreshSceneSelector();
+        if (pluginErrors.isEmpty()) return;
         safe->showError("The previous scene was restored, but some plugins could not be loaded:\n"
                         + pluginErrors);
     });
@@ -908,6 +1337,9 @@ void MainComponent::loadScene(bool showMissingMessage) {
         if (showMissingMessage) showError("No scene has been saved yet.");
         return;
     }
+    const auto defaultName = SceneBridge::getDefaultSaveName();
+    if (defaultName.isNotEmpty()) adoptDocumentForName(defaultName);
+    else adoptLastDocument();
     juce::Component::SafePointer<MainComponent> safe(this);
     const auto startError = applySceneAsync(*saved, true, [safe](const juce::String& pluginErrors) {
         if (safe == nullptr) return;
@@ -922,6 +1354,7 @@ void MainComponent::loadScene(bool showMissingMessage) {
                 safe->namedSaveDirty_ = false;
             }
         }
+        safe->refreshSceneSelector();
     });
     if (startError.isNotEmpty()) showError(startError);
 }
@@ -1025,6 +1458,7 @@ void MainComponent::restoreCrashedSession() {
     } else if (saved.has_value()) {
         // Same staged restore the startup path uses: one plugin per
         // message-loop turn, devices open on the worker once it lands.
+        adoptLastDocument();
         juce::Component::SafePointer<MainComponent> safe(this);
         const auto startError = applySceneAsync(*saved, /*openDevicesNow=*/false,
                                                 [safe](const juce::String& pluginErrors) {
@@ -1063,6 +1497,9 @@ void MainComponent::startNormalSession() {
         // plugin per message-loop turn), then let the engine open the streams
         // on its worker: a slow plugin or WASAPI probe must not take the
         // message thread with it.
+        const auto defaultName = SceneBridge::getDefaultSaveName();
+        if (defaultName.isNotEmpty()) adoptDocumentForName(defaultName);
+        else adoptLastDocument();
         juce::Component::SafePointer<MainComponent> safe(this);
         const auto startError = applySceneAsync(*saved, /*openDevicesNow=*/false,
                                                 [safe](const juce::String& pluginErrors) {
@@ -1070,6 +1507,11 @@ void MainComponent::startNormalSession() {
             if (pluginErrors.isNotEmpty())
                 safe->showError("The scene was loaded, but some plugins could not be restored:\n"
                                 + pluginErrors);
+            // The startup save is the live identity, so the Saves page marks
+            // its snapshot as ACTIVE instead of every save's last selection.
+            const auto defaultName = SceneBridge::getDefaultSaveName();
+            if (defaultName.isNotEmpty()) safe->activeSaveName_ = defaultName;
+            safe->refreshSceneSelector();
             safe->audioEngine.openStripsDevicesAsync();
         });
         if (startError.isNotEmpty()) {
@@ -1098,7 +1540,8 @@ void MainComponent::saveSceneOnExit() {
     }
     // shutdown() terminates the process right after this returns, so a dialog
     // cannot be shown here. Log it and leave a note the next launch surfaces.
-    const auto error = SceneBridge::saveLast(audioEngine.makeScene());
+    pluginrack::SceneDocument document = makeAutosaveDocument(audioEngine.makeScene());
+    const auto error = SceneBridge::saveDocumentLast(document);
     if (error.isNotEmpty()) {
         juce::Logger::writeToLog("exit autosave failed: " + error);
         SceneBridge::writeSaveFailureNote(error);
@@ -1222,7 +1665,8 @@ void MainComponent::autosaveIfChanged() {
     // playing, and an exit save remains the second line of defence. No failure
     // note here, so a transient autosave failure does not make the next launch
     // claim the previous quit was lost.
-    const auto error = SceneBridge::saveLast(scene);
+    pluginrack::SceneDocument document = makeAutosaveDocument(std::move(scene));
+    const auto error = SceneBridge::saveDocumentLast(document);
     if (error.isNotEmpty()) {
         juce::Logger::writeToLog("autosave failed: " + error);
         if (!autosaveFailureShown_) {

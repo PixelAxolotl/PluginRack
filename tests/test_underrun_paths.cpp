@@ -931,7 +931,7 @@ TEST_CASE("exit autosave never swallows a failed save", "[app][session]") {
     // logged and left for the next launch instead of being dropped.
     const auto mainComponent = readSource("app/src/MainComponent.cpp");
     const auto exitSave = functionBody(mainComponent, "void MainComponent::saveSceneOnExit");
-    CHECK(contains(exitSave, "SceneBridge::saveLast"));
+    CHECK(contains(exitSave, "SceneBridge::saveDocumentLast"));
     CHECK(contains(exitSave, "isNotEmpty()"));
     CHECK(contains(exitSave, "writeSaveFailureNote"));
 
@@ -944,8 +944,10 @@ TEST_CASE("exit autosave never swallows a failed save", "[app][session]") {
 
 TEST_CASE("scenes are validated after loading, not only before saving", "[app][scene]") {
     const auto bridge = readSource("app/src/SceneBridge.cpp");
-    const auto helper = functionBody(bridge, "std::optional<pluginrack::Scene> loadValidatedScene");
-    CHECK(contains(helper, "pluginrack::validate"));
+    const auto helper = functionBody(bridge, "std::optional<pluginrack::SceneDocument> loadValidatedDocument");
+    CHECK(contains(helper, "pluginrack::validateDocument"));
+    const auto sceneHelper = functionBody(bridge, "std::optional<pluginrack::Scene> loadValidatedScene");
+    CHECK(contains(sceneHelper, "loadValidatedDocument"));
     const auto load = functionBody(
         bridge, "std::optional<pluginrack::Scene> SceneBridge::load(const juce::File& file");
     CHECK(contains(load, "loadValidatedScene"));
@@ -955,7 +957,7 @@ TEST_CASE("scenes are validated after loading, not only before saving", "[app][s
 
 TEST_CASE("scene and plugin inputs are bounded before native code runs", "[app][security]") {
     const auto bridge = readSource("app/src/SceneBridge.cpp");
-    const auto helper = functionBody(bridge, "std::optional<pluginrack::Scene> loadValidatedScene");
+    const auto helper = functionBody(bridge, "std::optional<pluginrack::SceneDocument> loadValidatedDocument");
     CHECK(contains(bridge, "fileSize > pluginrack::kMaxSceneFileBytes"));
     CHECK(contains(bridge, "pluginrack::kMaxSceneFileBytes"));
     CHECK(contains(helper, "loadFileAsString"));

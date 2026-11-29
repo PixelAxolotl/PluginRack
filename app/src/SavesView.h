@@ -22,22 +22,47 @@ public:
     // button overwrites it instead of asking for a new name.
     // onSaveIdentityChanged reports a rename (old, new) or a delete (old, {})
     // so the host can keep the toolbar's active save name in step.
+    // onRecallScene loads the named save ({} means the autosave) and recalls
+    // one of its mix scenes. It follows the same immediate-error/completion
+    // contract as onRestore.
+    // onDeleteScene removes one snapshot from the loaded save; it returns an
+    // immediate error or {} when the file was rewritten.
     explicit SavesView(std::function<juce::String(const pluginrack::Scene&, std::function<void(const juce::String&)>)>
                            onRestore,
                        std::function<void(const juce::String&)> onLoaded = {},
                        std::function<void(const juce::String&, const juce::String&)>
-                           onSaveIdentityChanged = {});
+                           onSaveIdentityChanged = {},
+                       std::function<juce::String(const juce::String&, int,
+                                                  std::function<void(const juce::String&)>)>
+                           onRecallScene = {},
+                       std::function<juce::String(const juce::String&, int)> onDeleteScene = {});
     ~SavesView() override;
 
     void rebuild();
+    // Marks the scene that is live right now. Only the save currently loaded
+    // can have an active scene; the others show their snapshots without one.
+    void setLiveScene(const juce::String& saveName, int sceneIndex);
     void resized() override;
     void paint(juce::Graphics& g) override;
 
 private:
+    // A chevron that matches the Patches view's disclosure control. Being a
+    // Button keeps it focusable and named for accessibility.
+    class ExpandButton final : public juce::Button {
+    public:
+        ExpandButton();
+        void setExpanded(bool shouldBeExpanded);
+        void paintButton(juce::Graphics& g, bool isMouseOver, bool isButtonDown) override;
+
+    private:
+        bool expanded = false;
+        JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(ExpandButton)
+    };
+
     class SaveRowComponent final : public juce::Component {
     public:
         SaveRowComponent(const juce::String& displayName, const juce::File& file, bool isDefault,
-                         bool isSelected, bool readOnly);
+                         bool isSelected, bool readOnly, int sceneCount, bool expanded);
 
         void setDefaultActive(bool isDefault);
         void setSelected(bool isSelected);
@@ -54,15 +79,18 @@ private:
         std::function<void()> onSetDefault;
         std::function<void()> onRename;
         std::function<void()> onDelete;
+        std::function<void()> onToggleExpand;
 
     private:
         juce::String saveName;
         bool isDefault = false;
         bool isSelected = false;
         bool isReadOnly = false;
+        bool hasScenes = false;
 
         juce::Label nameLabel;
         juce::Label metaLabel;
+        ExpandButton expandButton;
         juce::TextButton defButton{"DEF"};
         juce::TextButton renameButton{"Edit"};
         juce::TextButton deleteButton{"Delete"};
@@ -71,17 +99,59 @@ private:
         JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(SaveRowComponent)
     };
 
+    // One snapshot inside an expanded save. Rows under the loaded save can be
+    // recalled (and deleted unless they are Default); rows under any other
+    // save are read-only names.
+    class SceneRowComponent final : public juce::Component {
+    public:
+        SceneRowComponent(const juce::String& sceneName, bool isActive, bool canRecall,
+                          bool canDelete);
+
+        void setActive(bool isActive);
+        void setRecallEnabled(bool enabled);
+        void setDeleteEnabled(bool enabled);
+        void resized() override;
+        void paint(juce::Graphics& g) override;
+        void mouseUp(const juce::MouseEvent& event) override;
+        bool keyPressed(const juce::KeyPress& key) override;
+
+        std::function<void()> onRecall;
+        std::function<void()> onDelete;
+
+    private:
+        juce::String name;
+        bool active = false;
+        bool recallable = true;
+        bool deletable = false;
+        juce::Label nameLabel;
+        juce::Label stateLabel;
+        juce::TextButton recallButton{"Recall"};
+        juce::TextButton deleteButton{"Delete"};
+
+        JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(SceneRowComponent)
+    };
+
     // A named save, or the previous session's autosave shown read-only.
     struct Entry {
         juce::String name;
         juce::File file;
         bool readOnly = false;
+        std::vector<juce::String> sceneNames;
+        int activeScene = -1;
+    };
+
+    struct SceneRowRef {
+        int entry = -1;
+        int scene = -1;
+        std::unique_ptr<SceneRowComponent> row;
     };
 
     void layoutRows();
     void updateSelection();
     void setLoading(bool isLoading);
     void loadSave(const Entry& entry);
+    void recallSceneFromSave(int entryIndex, int sceneIndex);
+    void confirmDeleteScene(int entryIndex, int sceneIndex);
     void promptRename(const juce::String& oldName);
     void confirmDelete(const juce::String& name);
 
@@ -89,18 +159,29 @@ private:
         onRestore;
     std::function<void(const juce::String&)> onLoaded;
     std::function<void(const juce::String&, const juce::String&)> onSaveIdentityChanged;
+    std::function<juce::String(const juce::String&, int, std::function<void(const juce::String&)>)>
+        onRecallScene;
+    std::function<juce::String(const juce::String&, int)> onDeleteScene;
 
     PageHeader header{"Saves"};
     juce::Viewport viewport;
     juce::Component content;
     std::vector<std::unique_ptr<SaveRowComponent>> rows;
+    std::vector<SceneRowRef> sceneRows;
     std::vector<Entry> entries;
     int selectedRow = -1;
     juce::String selectedName;
+    juce::String expandedSave;
+    // The identity of the rig that is live. Empty save name means the autosave
+    // row; -1 means no snapshot is selected.
+    juce::String liveSaveName;
+    int liveSceneIndex = -1;
     std::atomic<bool> loading_{false};
 
     static constexpr int kRowHeight = 64;
     static constexpr int kRowGap = 8;
+    static constexpr int kSceneRowHeight = 40;
+    static constexpr int kSceneIndent = 28;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(SavesView)
 };

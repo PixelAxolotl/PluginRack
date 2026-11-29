@@ -7,6 +7,7 @@
 #include <optional>
 
 #include "AudioEngine.h"
+#include <pluginrack/SceneDocument.h>
 #include "IoView.h"
 #include "MixerComponent.h"
 #include "PatchesView.h"
@@ -34,11 +35,17 @@ public:
     // Shows which named save the Save button overwrites and whether the live
     // scene has edits that are not in that file yet.
     void setSaveState(const juce::String& saveName, bool dirty);
+    // Scene names for the active save; selecting one recalls its mix.
+    void setScenes(const juce::StringArray& names, int activeIndex);
+    // Snapshots belong to a named save. Until one is loaded the button is
+    // disabled and says why on hover.
+    void setSnapshotEnabled(bool enabled);
 
     std::function<void(AppView)> onViewSelected;
     std::function<void()> onSave;
     std::function<void()> onMenu;
     std::function<void()> onSnapshot;
+    std::function<void(int)> onSceneSelected;
     std::function<void()> onErrorClicked;
 
     juce::Component* getMenuTarget() { return &menuButton; }
@@ -53,6 +60,7 @@ private:
     juce::TextButton ioButton{"I/O"};
     juce::TextButton settingsButton{"Settings"};
     juce::TextButton snapshotButton{"Snapshot"};
+    juce::ComboBox sceneSelector;
     juce::Label latencyLabel;
     juce::TextButton errorButton{"!"};
     juce::TextButton saveButton{"Save"};
@@ -76,6 +84,9 @@ public:
     void setView(AppView view);
     AppView getView() const { return currentView; }
     void refreshViews();
+    void setLiveScene(const juce::String& saveName, int sceneIndex) {
+        savesView.setLiveScene(saveName, sceneIndex);
+    }
     // Device state changed underneath the strips (a background open finished):
     // refresh the device readouts in place so a missing device shows red.
     void refreshDeviceStrips();
@@ -101,6 +112,13 @@ public:
     std::function<juce::String(const pluginrack::Scene&,
                                std::function<void(const juce::String&)>)>
         onRestoreRequested;
+    // Recalls one snapshot from a save shown on the Saves page. saveName is
+    // empty for the autosave row. Same contract as onRestoreRequested.
+    std::function<juce::String(const juce::String&, int,
+                               std::function<void(const juce::String&)>)>
+        onRecallSceneRequested;
+    // Deletes one snapshot from the loaded save. Returns an immediate error.
+    std::function<juce::String(const juce::String&, int)> onDeleteSceneRequested;
 
     // MainComponent calls this before engine strip mutation: every rack editor
     // is backed by a strip's plugin instance, and an editor whose processor
@@ -148,6 +166,33 @@ public:
 private:
     void saveScene();
     void saveSceneAs();
+    // Snapshot: captures the live mix under a name into the active save.
+    void captureSnapshot();
+    // Recalls a stored mix tree on top of the live device base.
+    void recallScene(int index);
+    // Shared by the toolbar selector and the Saves page. Returns the immediate
+    // start error, or {} when the recall started; onFinished receives plugin
+    // load errors.
+    juce::String recallSceneAt(int index, std::function<void(const juce::String&)> onFinished);
+    // Recalls a snapshot listed under any save on the Saves page. The active
+    // save recalls in place; another save is loaded at that scene first.
+    juce::String recallSavedScene(const juce::String& saveName, int sceneIndex,
+                                  std::function<void(const juce::String&)> finished);
+    // Deletes one snapshot from the loaded save's stored document. The live
+    // mix is untouched; only the file and the listed scenes change.
+    juce::String deleteSceneFromSave(const juce::String& saveName, int sceneIndex);
+    // Writes the current session (base) plus the scene list to the active save,
+    // or to the last-session autosave when the save is untitled.
+    juce::String writeActiveDocument(bool updateActiveScene);
+    // Builds the document every write path uses: name, base and scenes with
+    // references to strips the base no longer has already dropped.
+    pluginrack::SceneDocument makeDocumentForWrite(pluginrack::Scene base) const;
+    // The autosave always holds exactly one Default taken from this rig, even
+    // while a named save is the active identity.
+    pluginrack::SceneDocument makeAutosaveDocument(pluginrack::Scene base) const;
+    void refreshSceneSelector();
+    void adoptDocumentForName(const juce::String& name);
+    void adoptLastDocument();
     // Puts back the scene that was live before the most recent load or reset.
     // One level only; it covers the "I loaded the wrong save" mistake without
     // introducing a full undo stack in the middle of a live session.
@@ -182,7 +227,6 @@ private:
                                  std::function<void(const juce::String&)> onFinished);
     void showMenu();
     void showAudioErrors();
-    void showSnapshotPlaceholder();
     void refreshViews();
     void showError(const juce::String& message);
     void timerCallback() override;
@@ -197,6 +241,10 @@ private:
     juce::String activeSaveName_;
     // The scene captured just before the last load/reset, for one-level undo.
     std::optional<pluginrack::Scene> previousScene_;
+    // Mix scenes stored in the active save. Scenes belong to their save and
+    // are never applied to another one.
+    std::vector<pluginrack::Scene> scenes_;
+    int activeScene_ = -1;
     double smoothedLatencyMs = -1.0;
     std::atomic<bool> sceneLoading_{false};
     // Counts UI ticks between device-availability checks (see timerCallback).

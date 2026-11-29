@@ -789,7 +789,10 @@ void RackView::refreshSlots() {
         chainMarker.setVisible(false);
     }
     // Strip and bus lists change with the scene, so the side-chain bar re-reads
-    // them whenever the cards are rebuilt.
+    // them whenever the cards are rebuilt. Re-resolve the focused insert first:
+    // refresh() dereferences its target, and that insert may have died with the
+    // old scene.
+    updateSideChainBar();
     if (sideChainBarVisible) sideChainBar.refresh();
     startMiniTimer();
 }
@@ -1228,6 +1231,9 @@ void RackView::releaseEditorsNow() {
     // engine destroyed the insert is a use-after-free.
     knobWatcher.clear();
     thumbnailWorker.clearRequest();
+    // The bar points at one insert. The caller is about to replace strips, so
+    // drop that pointer before its insert dies.
+    sideChainBar.clearTarget();
 
     const auto destroyEditor = [this](juce::AudioProcessorEditor* editor, PluginHost* host) {
         if (editor == nullptr) return;
@@ -1906,7 +1912,11 @@ void RackView::updateSideChainBar() {
                       && focusedEffectWindow == nullptr;
     sideChainBarVisible = show;
     sideChainBar.setVisible(show);
-    if (!show) return;
+    if (!show) {
+        // The focused insert may belong to the scene that was just released.
+        sideChainBar.clearTarget();
+        return;
+    }
     const auto ownerKind = !selectedIsOutput ? SideChainBar::OwnerKind::Channel
                           : isSelectedBus()   ? SideChainBar::OwnerKind::Bus
                                               : SideChainBar::OwnerKind::Output;

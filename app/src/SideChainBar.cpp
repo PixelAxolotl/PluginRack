@@ -158,6 +158,12 @@ void SideChainBar::setTarget(AudioEngine::InsertSlot* insert, OwnerKind kind,
     refreshValues();
 }
 
+void SideChainBar::clearTarget() {
+    target = nullptr;
+    ownerId = 0;
+    keyLevel.setText("Key -inf", juce::dontSendNotification);
+}
+
 void SideChainBar::refresh() {
     refreshValues();
 }

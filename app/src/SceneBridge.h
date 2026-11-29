@@ -6,6 +6,7 @@
 #include <vector>
 
 #include <pluginrack/Scene.h>
+#include <pluginrack/SceneDocument.h>
 
 class SceneBridge {
 public:
@@ -25,6 +26,13 @@ public:
     static juce::String save(const pluginrack::Scene& scene, const juce::File& file);
     static juce::String saveNamed(const pluginrack::Scene& scene, const juce::String& name);
     static juce::String saveLast(const pluginrack::Scene& scene);
+
+    // Schema 16 documents carry the session plus its mix scenes. Named saves
+    // and the last-session autosave are written as documents so a reopen keeps
+    // the scene list.
+    static juce::String saveDocumentNamed(const pluginrack::SceneDocument& document,
+                                          const juce::String& name);
+    static juce::String saveDocumentLast(const pluginrack::SceneDocument& document);
 
     static bool deleteSave(const juce::String& name);
     static juce::String renameSave(const juce::String& oldName, const juce::String& newName);
@@ -54,4 +62,14 @@ public:
     // Loads the user-selected default save if one is set, otherwise the last
     // autosaved scene.
     static std::optional<pluginrack::Scene> loadDefaultOrLast(juce::String& errorMessage);
+
+    // The document forms: the scene list and base travel together. The plain
+    // load() calls above still work and return the document's active scene
+    // mixed onto its base.
+    static std::optional<pluginrack::SceneDocument> loadDocumentNamed(
+        const juce::String& name, juce::String& errorMessage);
+    static std::optional<pluginrack::SceneDocument> loadDocumentLast(
+        juce::String& errorMessage);
+    static std::optional<pluginrack::SceneDocument> loadDocumentDefaultOrLast(
+        juce::String& errorMessage);
 };
