@@ -76,6 +76,16 @@ TEST_CASE("plugin state changes are value-only") {
     CHECK(diff.valuesChanged);
 }
 
+TEST_CASE("an empty target plugin state rebuilds instead of silently skipping") {
+    auto live = makeScene();
+    live.channels[0].inserts.push_back(makeInsert());
+    auto target = live;
+    target.channels[0].inserts[0].pluginState.clear();
+    const auto diff = pluginrack::diffSceneMix(live, target);
+    CHECK(diff.structural);
+    CHECK_FALSE(diff.valuesChanged);
+}
+
 TEST_CASE("adding or replacing a plugin is structural") {
     auto live = makeScene();
     live.channels[0].inserts.push_back(makeInsert());

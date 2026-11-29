@@ -48,6 +48,20 @@ bool insertStatesDiffer(const std::vector<InsertSlot>& left,
     }
     return false;
 }
+
+// An empty target blob means "plugin defaults". A live plugin that has any
+// saved state cannot be reset through setStateInformation(empty), so such a
+// recall must rebuild the insert instead of reporting a value change it cannot
+// apply.
+bool needsRebuildForDefaultState(const std::vector<InsertSlot>& live,
+                                 const std::vector<InsertSlot>& target) {
+    if (live.size() != target.size()) return false;
+    for (std::size_t i = 0; i < target.size(); ++i) {
+        if (target[i].pluginState.empty() && !live[i].pluginState.empty())
+            return true;
+    }
+    return false;
+}
 bool sameValueFields(Channel live, const Channel& target) {
     const bool statesDiffer = insertStatesDiffer(live.inserts, target.inserts);
     clearChannelIdentity(live);
@@ -197,7 +211,8 @@ SceneDiff diffSceneMix(const Scene& live, const Scene& target) {
             }
             const Channel& now = *found->second;
             if (!sameInsertIdentity(now.inserts, wanted->inserts) ||
-                now.chain != wanted->chain) {
+                now.chain != wanted->chain ||
+                needsRebuildForDefaultState(now.inserts, wanted->inserts)) {
                 diff.structural = true;
                 break;
             }
@@ -220,7 +235,8 @@ SceneDiff diffSceneMix(const Scene& live, const Scene& target) {
             }
             const Output& now = *found->second;
             if (!sameInsertIdentity(now.inserts, wanted->inserts) ||
-                now.chain != wanted->chain) {
+                now.chain != wanted->chain ||
+                needsRebuildForDefaultState(now.inserts, wanted->inserts)) {
                 diff.structural = true;
                 break;
             }
@@ -245,7 +261,8 @@ SceneDiff diffSceneMix(const Scene& live, const Scene& target) {
             }
             const Bus& now = *found->second;
             if (!sameInsertIdentity(now.inserts, wanted->inserts) ||
-                now.chain != wanted->chain) {
+                now.chain != wanted->chain ||
+                needsRebuildForDefaultState(now.inserts, wanted->inserts)) {
                 diff.structural = true;
                 break;
             }

@@ -1,6 +1,8 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
+#include <algorithm>
+
 #include <nlohmann/json.hpp>
 
 #include "pluginrack/SceneCodec.h"
@@ -172,6 +174,31 @@ TEST_CASE("applying a scene mix keeps the live device fields") {
     REQUIRE(merged.sampleRate == 96000);
     REQUIRE(merged.bufferFrames == 128);
     REQUIRE(merged.audio.has_value());
+}
+
+TEST_CASE("a scene keeps live bus routes to outputs it never saw") {
+    auto session = makeSession();
+    pluginrack::Output extra;
+    extra.id = 2;
+    extra.name = "Stage";
+    session.outputs.push_back(extra);
+    pluginrack::BusRoute liveRoute;
+    liveRoute.busId = 9;
+    liveRoute.outputId = 2;
+    session.busRoutes.push_back(liveRoute);
+
+    auto mix = pluginrack::captureSceneMix(session, "Old");
+    mix.outputs.erase(std::remove_if(mix.outputs.begin(), mix.outputs.end(),
+                                     [](const pluginrack::Output& output) {
+                                         return output.id == 2;
+                                     }),
+                      mix.outputs.end());
+    mix.busRoutes.clear();
+
+    const auto merged = pluginrack::applySceneMix(session, mix);
+    REQUIRE(merged.busRoutes.size() == 1);
+    REQUIRE(merged.busRoutes[0].busId == 9);
+    REQUIRE(merged.busRoutes[0].outputId == 2);
 }
 
 TEST_CASE("a scene drops strips and routing the session no longer has") {
@@ -362,6 +389,25 @@ TEST_CASE("normalizing an autosave ignores stale scenes before validation") {
     REQUIRE(document.scenes.size() == 1);
     REQUIRE(document.scenes[0].name == "Default");
     REQUIRE(pluginrack::validateDocument(document).empty());
+}
+
+TEST_CASE("normalizing moves a late Default to the front and remaps indices") {
+    pluginrack::SceneDocument document;
+    document.base = makeSession();
+    document.scenes.push_back(pluginrack::captureSceneMix(document.base, "Verse"));
+    document.scenes.push_back(pluginrack::captureSceneMix(document.base, "Chorus"));
+    document.scenes.push_back(pluginrack::captureSceneMix(document.base, "Default"));
+    document.activeScene = 2;
+    document.defaultScene = 2;
+
+    pluginrack::normalizeDocumentScenes(document, false);
+
+    REQUIRE(document.scenes.size() == 3);
+    REQUIRE(document.scenes[0].name == "Default");
+    REQUIRE(document.scenes[1].name == "Verse");
+    REQUIRE(document.scenes[2].name == "Chorus");
+    REQUIRE(document.activeScene == 0);
+    REQUIRE(document.defaultScene == 0);
 }
 
 TEST_CASE("normalizing an object with a Default keeps later scene names") {

@@ -344,6 +344,22 @@ Scene applySceneMix(const Scene& session, const Scene& mix) {
         if (hasBusSend(live.channelId, live.busId)) continue;
         result.busSends.push_back(live);
     }
+
+    // Same rule for bus outputs: a scene that never saw an output keeps the
+    // live bus route feeding it. The scene's own bus routes still win for
+    // outputs it did see.
+    const auto hasBusRoute = [&](std::uint32_t busId, std::uint32_t outputId) {
+        return std::any_of(result.busRoutes.begin(), result.busRoutes.end(),
+                           [&](const BusRoute& route) {
+                               return route.busId == busId && route.outputId == outputId;
+                           });
+    };
+    for (const BusRoute& live : session.busRoutes) {
+        if (!sceneBuses.contains(live.busId) || sceneOutputs.contains(live.outputId))
+            continue;
+        if (hasBusRoute(live.busId, live.outputId)) continue;
+        result.busRoutes.push_back(live);
+    }
     return result;
 }
 
@@ -355,7 +371,6 @@ bool sameMix(const Scene& left, const Scene& right) {
     return a == b;
 }
 
-namespace {
 // Count Unicode code points, not UTF-8 bytes. The UI limit is characters and a
 // 40-character non-ASCII name must not fail validation after it was accepted.
 std::size_t sceneNameLength(std::string_view name) {
@@ -365,7 +380,6 @@ std::size_t sceneNameLength(std::string_view name) {
     }
     return count;
 }
-} // namespace
 
 std::string sceneNameKey(std::string_view name) {
     const auto isSpace = [](unsigned char c) { return std::isspace(c) != 0; };
@@ -542,7 +556,25 @@ void normalizeDocumentScenes(SceneDocument& document, bool autosave) {
         document.scenes.begin(), document.scenes.end(), [](const Scene& scene) {
             return sceneNameKey(scene.name) == "default";
         });
-    if (defaultIt == document.scenes.end()) document.scenes.front().name = "Default";
+    if (defaultIt == document.scenes.end()) {
+        document.scenes.front().name = "Default";
+    } else {
+        // Default is the first scene by contract, not merely by index checks
+        // in the UI. Hand-edited and old documents may have it anywhere.
+        const auto from = static_cast<int>(std::distance(document.scenes.begin(), defaultIt));
+        if (from != 0) {
+            Scene scene = std::move(*defaultIt);
+            document.scenes.erase(defaultIt);
+            document.scenes.insert(document.scenes.begin(), std::move(scene));
+            const auto remap = [from](int index) {
+                if (index == from) return 0;
+                if (index >= 0 && index < from) return index + 1;
+                return index;
+            };
+            document.defaultScene = remap(document.defaultScene);
+            document.activeScene = remap(document.activeScene);
+        }
+    }
 
     if (document.defaultScene < 0 ||
         document.defaultScene >= static_cast<int>(document.scenes.size())) {

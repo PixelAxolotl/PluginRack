@@ -266,6 +266,9 @@ private:
     // Set while the discard-changes confirmation is calling back into recall,
     // so the same prompt is not shown again.
     bool suppressRecallDirtyPrompt_ = false;
+    // Set for the one re-entry after the user confirms discarding unsaved
+    // edits when recalling a snapshot from another save.
+    bool suppressCrossSaveDirtyPrompt_ = false;
     // Mix scenes stored in the active save. Scenes belong to their save and
     // are never applied to another one.
     std::vector<pluginrack::Scene> scenes_;

@@ -298,6 +298,15 @@ Shipped on 2026-11-28, extended 2026-11-29:
   first scene to `Default`. A named save opens its `defaultScene`.
 - `pluginrack-render` accepts a saved document and `--scene <name|index>`;
   without it, the document's default scene is rendered.
+- Audit follow-up (2026-11-30): a target insert with an empty plugin state is
+  rebuilt instead of being reported as a successful value change; Snapshot
+  mirrors the live strip topology into the save after confirming removal of
+  deleted channels, outputs and buses; live bus routes to outputs a scene never
+  saw are kept; loading another save and cross-save recall ask before
+  discarding unsaved edits; missing-plugin pre-flight includes bus inserts;
+  normalization moves a late `Default` to the first row and remaps indices; and
+  the capture/rename limits count Unicode code points through the same helper
+  the validator uses.
 - Review follow-up: value recall writes the correct EQ bypass polarity, applies
   plugin state only when the captured live state differs, compares routing by
   endpoint and buses by id so send, route and bus-value changes stay value-only,

@@ -67,6 +67,10 @@ bool sameMix(const Scene& left, const Scene& right);
 // Lowercase, trimmed form used to compare scene names case-insensitively.
 std::string sceneNameKey(std::string_view name);
 
+// Unicode code points in a scene name. The UI limit and the document validator
+// must count the same thing; juce::String::length() counts UTF-16 units.
+std::size_t sceneNameLength(std::string_view name);
+
 // Drop everything in `mix` that refers to a channel or output the session no
 // longer has: whole strips, routes, bus sends, bus routes and side-chain
 // sources. Deleting a channel must not make every stored scene unsaveable or

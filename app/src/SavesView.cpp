@@ -592,6 +592,12 @@ void SavesView::loadSave(const Entry& entry) {
         if (safe == nullptr) return;
         safe->loading_.store(false);
         safe->setLoading(false);
+        if (pluginErrors == "Load cancelled.") return;
+        if (pluginErrors.startsWith("Load failed.")) {
+            juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon,
+                                                   "PluginRack", pluginErrors);
+            return;
+        }
         if (pluginErrors.isNotEmpty())
             juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon, "PluginRack",
                 "The scene was loaded, but some plugins could not be restored:\n" + pluginErrors);
@@ -633,7 +639,8 @@ void SavesView::recallSceneFromSave(int entryIndex, int sceneIndex) {
         juce::MessageManager::callAsync([safe, name, pluginErrors] {
             if (safe == nullptr) return;
             if (pluginErrors.isNotEmpty() &&
-                !pluginErrors.startsWith("Scene recall cancelled."))
+                !pluginErrors.startsWith("Scene recall cancelled.") &&
+                !pluginErrors.startsWith("Scene recall failed."))
                 juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon,
                     "PluginRack",
                     "The scene was recalled, but some plugins could not be restored:\n" + pluginErrors);

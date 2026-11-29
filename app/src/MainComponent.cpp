@@ -49,6 +49,97 @@ juce::Image appLogoImage() {
     }
     return cached;
 }
+
+struct RemovedTopology {
+    int channels = 0;
+    int outputs = 0;
+    int buses = 0;
+
+    bool any() const { return channels + outputs + buses > 0; }
+
+    juce::String summary() const {
+        juce::StringArray parts;
+        if (channels > 0)
+            parts.add(juce::String(channels) + (channels == 1 ? " channel" : " channels"));
+        if (outputs > 0)
+            parts.add(juce::String(outputs) + (outputs == 1 ? " output" : " outputs"));
+        if (buses > 0) parts.add(juce::String(buses) + (buses == 1 ? " bus" : " buses"));
+        return parts.joinIntoString(", ");
+    }
+};
+
+template <typename Strip>
+int countMissingStrips(const std::vector<Strip>& base, const std::vector<Strip>& live) {
+    return static_cast<int>(std::count_if(
+        base.begin(), base.end(), [&](const Strip& strip) {
+            return std::none_of(live.begin(), live.end(),
+                                [&](const Strip& candidate) { return candidate.id == strip.id; });
+        }));
+}
+
+RemovedTopology removedTopology(const pluginrack::Scene& base, const pluginrack::Scene& live) {
+    return {countMissingStrips(base.channels, live.channels),
+            countMissingStrips(base.outputs, live.outputs),
+            countMissingStrips(base.buses, live.buses)};
+}
+
+// Make the save's base match the strips that actually exist now. A save that
+// keeps deleted strips brings them back on the next load, even though the live
+// rig no longer has them.
+void mirrorTopology(pluginrack::Scene& base, const pluginrack::Scene& live) {
+    const auto eraseMissing = [](auto& strips, const auto& liveStrips) {
+        std::erase_if(strips, [&](const auto& strip) {
+            return std::none_of(liveStrips.begin(), liveStrips.end(),
+                                [&](const auto& candidate) { return candidate.id == strip.id; });
+        });
+    };
+    eraseMissing(base.channels, live.channels);
+    eraseMissing(base.outputs, live.outputs);
+    eraseMissing(base.buses, live.buses);
+
+    const auto hasChannel = [&](std::uint32_t id) {
+        return std::any_of(base.channels.begin(), base.channels.end(),
+                           [&](const pluginrack::Channel& channel) { return channel.id == id; });
+    };
+    const auto hasOutput = [&](std::uint32_t id) {
+        return std::any_of(base.outputs.begin(), base.outputs.end(),
+                           [&](const pluginrack::Output& output) { return output.id == id; });
+    };
+    const auto hasBus = [&](std::uint32_t id) {
+        return std::any_of(base.buses.begin(), base.buses.end(),
+                           [&](const pluginrack::Bus& bus) { return bus.id == id; });
+    };
+
+    std::erase_if(base.routes, [&](const pluginrack::Route& route) {
+        return !hasChannel(route.channelId) || !hasOutput(route.outputId);
+    });
+    std::erase_if(base.busSends, [&](const pluginrack::BusSend& send) {
+        return !hasChannel(send.channelId) || !hasBus(send.busId);
+    });
+    std::erase_if(base.busRoutes, [&](const pluginrack::BusRoute& route) {
+        return !hasBus(route.busId) || !hasOutput(route.outputId);
+    });
+
+    const auto resetSideChains = [&](auto& strips) {
+        for (auto& strip : strips) {
+            for (auto& insert : strip.inserts) {
+                const bool missing =
+                    (insert.sideChainSource == pluginrack::SideChainSource::Channel &&
+                     !hasChannel(insert.sideChainSourceId))
+                    || (insert.sideChainSource == pluginrack::SideChainSource::Output &&
+                        !hasOutput(insert.sideChainSourceId))
+                    || (insert.sideChainSource == pluginrack::SideChainSource::Bus &&
+                        !hasBus(insert.sideChainSourceId));
+                if (!missing) continue;
+                insert.sideChainSource = pluginrack::SideChainSource::None;
+                insert.sideChainSourceId = 0;
+            }
+        }
+    };
+    resetSideChains(base.channels);
+    resetSideChains(base.outputs);
+    resetSideChains(base.buses);
+}
 } // namespace
 
 ToolbarComponent::ToolbarComponent() {
@@ -420,7 +511,32 @@ MainComponent::MainComponent()
     router.onStructureChanged = [this] { refreshViews(); };
     router.onRestoreRequested = [this](const pluginrack::Scene& scene,
                                        std::function<void(const juce::String&)> finished) {
-        return applySceneAsync(scene, true, std::move(finished));
+        if (!namedSaveDirty_) return applySceneAsync(scene, true, std::move(finished));
+
+        // Opening another save replaces the rig. The autosave keeps the current
+        // mix for crash recovery, but unsaved work in the named save would be
+        // gone with no warning.
+        juce::Component::SafePointer<MainComponent> safe(this);
+        auto target = std::make_shared<pluginrack::Scene>(scene);
+        auto done = std::make_shared<std::function<void(const juce::String&)>>(std::move(finished));
+        juce::AlertWindow::showOkCancelBox(
+            juce::MessageBoxIconType::WarningIcon, "Unsaved changes",
+            "This save has changes that are not stored yet. Opening another save will replace "
+            "the live rig and discard them. Continue?",
+            "Discard and load", "Cancel", nullptr,
+            juce::ModalCallbackFunction::create(
+                [safe, target, done](int confirmed) mutable {
+                    if (confirmed != 1) {
+                        if (*done) (*done)("Load cancelled.");
+                        return;
+                    }
+                    if (safe == nullptr) return;
+                    auto callback = *done;
+                    const auto error =
+                        safe->applySceneAsync(*target, true, std::move(callback));
+                    if (error.isNotEmpty() && *done) (*done)("Load failed: " + error);
+                }));
+        return juce::String();
     };
     router.onRecallSceneRequested = [this](const juce::String& saveName, int sceneIndex,
                                            std::function<void(const juce::String&)> finished) {
@@ -1154,7 +1270,8 @@ void MainComponent::captureSnapshot() {
             safe->showError("Please enter a scene name.");
             return;
         }
-        if (name.length() > static_cast<int>(pluginrack::kMaxSceneDocumentNameLength)) {
+        if (pluginrack::sceneNameLength(name.toStdString())
+            > pluginrack::kMaxSceneDocumentNameLength) {
             safe->showError("Scene names must be 64 characters or fewer.");
             return;
         }
@@ -1169,7 +1286,10 @@ void MainComponent::captureSnapshot() {
             }
         }
 
-        auto capture = [safe, sceneName, key] {
+        auto removalConfirmed = std::make_shared<bool>(false);
+        auto capture = std::make_shared<std::function<void()>>();
+        std::weak_ptr<std::function<void()>> weakCapture = capture;
+        *capture = [safe, sceneName, key, removalConfirmed, weakCapture] {
             if (safe == nullptr) return;
             // A snapshot changes only the scene list. The base (devices, input
             // mapping, audio tuning) comes from the stored save, so pressing
@@ -1183,6 +1303,29 @@ void MainComponent::captureSnapshot() {
             }
 
             auto live = safe->audioEngine.makeScene();
+
+            // The save's base is what comes back on load. If a strip was
+            // deleted from the live rig, keep the base in step; otherwise the
+            // next load resurrects it. Ask first because scenes that use the
+            // strip will lose that part of their mix.
+            const auto removed = removedTopology(document->base, live);
+            if (removed.any() && !*removalConfirmed) {
+                *removalConfirmed = true;
+                juce::AlertWindow::showOkCancelBox(
+                    juce::MessageBoxIconType::WarningIcon, "Remove deleted strips?",
+                    "This save still contains " + removed.summary() +
+                        " that no longer exist in the live rig. Remove them from the save? " +
+                        "Scenes that use them will lose those strips.",
+                    "Remove", "Cancel", nullptr,
+                    juce::ModalCallbackFunction::create(
+                        [weakCapture](int confirmed) {
+                            if (confirmed != 1) return;
+                            if (auto run = weakCapture.lock()) (*run)();
+                        }));
+                return;
+            }
+            if (*removalConfirmed) mirrorTopology(document->base, live);
+
             // A strip added since the save was written is not in its base yet.
             // Add it there, so Snapshot can extend the save without a Save that
             // would overwrite the scene the user wants to keep.
@@ -1232,6 +1375,11 @@ void MainComponent::captureSnapshot() {
                     });
                 if (!known) document->base.busRoutes.push_back(liveRoute);
             }
+
+            // Deleting a strip from the base must also clean the scenes that
+            // used it, or the save would fail validation after the removal.
+            for (auto& stored : document->scenes)
+                stored = pluginrack::pruneSceneMix(document->base, stored);
 
             auto mix = pluginrack::captureSceneMix(live, sceneName);
             mix = pluginrack::pruneSceneMix(document->base, std::move(mix));
@@ -1287,10 +1435,10 @@ void MainComponent::captureSnapshot() {
                 "\"" + name + "\" already exists in this save. Replace it?",
                 "Replace", "Cancel", nullptr,
                 juce::ModalCallbackFunction::create(
-                    [capture](int confirmed) { if (confirmed == 1) capture(); }));
+                    [capture](int confirmed) { if (confirmed == 1) (*capture)(); }));
             return;
         }
-        capture();
+        (*capture)();
     }), false);
 }
 
@@ -1431,6 +1579,7 @@ void carryLiveDevices(pluginrack::Scene& target, const pluginrack::Scene& live) 
         output.firstChannel = match->firstChannel;
     }
 }
+
 } // namespace
 
 void MainComponent::recallScene(int index) {
@@ -1533,6 +1682,7 @@ juce::String MainComponent::recallSceneAt(int index, std::function<void(const ju
     };
     checkInserts(target.channels, current.channels);
     checkInserts(target.outputs, current.outputs);
+    checkInserts(target.buses, current.buses);
 
     // Keep the pre-recall snapshot for the undo slot and the engine's strip
     // reuse comparison, so a structural recall does one state sweep, not three.
@@ -1621,6 +1771,31 @@ juce::String MainComponent::recallSavedScene(const juce::String& saveName, int s
     const bool activeSave = autosave ? activeSaveName_.isEmpty()
                                      : activeSaveName_.equalsIgnoreCase(saveName);
     if (activeSave) return recallSceneAt(sceneIndex, std::move(finished));
+
+    if (namedSaveDirty_ && !suppressCrossSaveDirtyPrompt_) {
+        juce::Component::SafePointer<MainComponent> safe(this);
+        auto done = std::make_shared<std::function<void(const juce::String&)>>(std::move(finished));
+        juce::AlertWindow::showOkCancelBox(
+            juce::MessageBoxIconType::WarningIcon, "Unsaved changes",
+            "This save has changes that are not stored yet. Recalling a snapshot from another "
+            "save will replace the live rig and discard them. Continue?",
+            "Discard and recall", "Cancel", nullptr,
+            juce::ModalCallbackFunction::create(
+                [safe, saveName, sceneIndex, done](int confirmed) mutable {
+                    if (confirmed != 1) {
+                        if (*done) (*done)("Scene recall cancelled.");
+                        return;
+                    }
+                    if (safe == nullptr) return;
+                    auto callback = *done;
+                    safe->suppressCrossSaveDirtyPrompt_ = true;
+                    const auto error =
+                        safe->recallSavedScene(saveName, sceneIndex, std::move(callback));
+                    if (error.isNotEmpty() && *done) (*done)("Scene recall failed: " + error);
+                }));
+        return {};
+    }
+    suppressCrossSaveDirtyPrompt_ = false;
 
     juce::String error;
     auto document = autosave ? SceneBridge::loadDocumentLast(error)
@@ -1756,7 +1931,8 @@ juce::String MainComponent::renameSceneInSave(const juce::String& saveName, int 
         return "Only snapshots of the loaded save can be renamed.";
     const auto clean = newName.trim();
     if (clean.isEmpty()) return "Please enter a snapshot name.";
-    if (clean.length() > static_cast<int>(pluginrack::kMaxSceneDocumentNameLength))
+    if (pluginrack::sceneNameLength(clean.toStdString())
+        > pluginrack::kMaxSceneDocumentNameLength)
         return "Snapshot names must be 64 characters or fewer.";
 
     juce::String error;
@@ -1844,7 +2020,11 @@ juce::String MainComponent::moveSceneInSave(const juce::String& saveName, int sc
     if (sceneIndex < 0 || sceneIndex >= count) return "That snapshot no longer exists.";
     const int target = sceneIndex + delta;
     if (target < 0 || target >= count) return "That snapshot cannot move further.";
-    if (sceneIndex == 0 || target == 0) return "The Default snapshot always stays first.";
+    if (pluginrack::sceneNameKey(document->scenes[static_cast<std::size_t>(sceneIndex)].name)
+            == "default"
+        || pluginrack::sceneNameKey(document->scenes[static_cast<std::size_t>(target)].name)
+               == "default")
+        return "The Default snapshot always stays first.";
 
     const auto mapIndex = [sceneIndex, target](int index) {
         if (index == sceneIndex) return target;
