@@ -325,11 +325,13 @@ Deviations from this plan:
 - Structural recall reuses exact matches but still rebuilds every changed
   strip in one staged pass; it does not build one changed strip at a time and
   swap it independently. Value-only recall avoids a rebuild entirely.
-- Plugin state is still captured on the message thread during save and
-  autosave. A recall now reuses its one live snapshot for the undo slot and
-  strip-reuse comparison instead of walking the inserts three times, and the
-  periodic safety net captures state only every tenth pass. A manual save still
-  walks the live inserts.
+- Manual Save, Save As and Snapshot capture plugin state one insert at a time
+  on the message loop behind a small progress window, so one slow plugin cannot
+  block the UI for the whole write. Autosave and exit still take the synchronous
+  path because they must finish during shutdown; the periodic safety net
+  captures state only every tenth pass. A recall reuses its one live snapshot
+  for the undo slot and strip-reuse comparison instead of walking the inserts
+  three times.
 - A recall cannot isolate an in-process plugin from a crash in its audio
   callback; the child host remains the isolation boundary. If a child dies the
   slot renders dry until it is rebuilt. This is unchanged by this work and is

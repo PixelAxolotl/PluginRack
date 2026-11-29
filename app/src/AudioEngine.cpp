@@ -3869,6 +3869,97 @@ pluginrack::Scene AudioEngine::makeScene(bool includePluginState) const {
     return scene;
 }
 
+void AudioEngine::captureScenePluginStates(pluginrack::Scene scene,
+                                           std::function<void(pluginrack::Scene)> onDone) {
+    struct Target {
+        int kind = 0; // 0 channel, 1 output, 2 bus
+        std::size_t sceneStrip = 0;
+        std::size_t sceneInsert = 0;
+        std::uint32_t stripId = 0;
+        std::uint32_t insertId = 0;
+    };
+    struct CaptureState {
+        pluginrack::Scene scene;
+        std::vector<Target> targets;
+        std::size_t index = 0;
+        std::function<void(pluginrack::Scene)> done;
+        std::function<void()> step;
+    };
+
+    auto state = std::make_shared<CaptureState>();
+    state->scene = std::move(scene);
+    state->done = std::move(onDone);
+    {
+        const juce::ScopedLock lock(stateLock);
+        const auto collect = [&](int kind, const auto& strips, std::size_t sceneCount) {
+            for (std::size_t s = 0; s < strips.size() && s < sceneCount; ++s) {
+                const auto& inserts = strips[s]->inserts;
+                for (std::size_t i = 0; i < inserts.size(); ++i) {
+                    if (inserts[i] == nullptr || inserts[i]->pluginPath.isEmpty()) continue;
+                    state->targets.push_back({kind, s, i, strips[s]->id, inserts[i]->id});
+                }
+            }
+        };
+        collect(0, channels, state->scene.channels.size());
+        collect(1, outputs, state->scene.outputs.size());
+        collect(2, buses, state->scene.buses.size());
+    }
+
+    // The state object owns the step function and the step function holds the
+    // state while it runs. The cycle is broken after the final insert, so a
+    // save does not leak its scene or callbacks.
+    state->step = [this, state] {
+        if (state->index >= state->targets.size()) {
+            auto done = std::move(state->done);
+            auto finished = std::move(state->scene);
+            state->scene = {};
+            state->targets.clear();
+            juce::MessageManager::callAsync([state] { state->step = nullptr; });
+            if (done) done(std::move(finished));
+            return;
+        }
+        const auto target = state->targets[state->index];
+        AudioEngine::InsertSlot* slot = nullptr;
+        {
+            const juce::ScopedLock lock(stateLock);
+            const auto findInsert = [&](auto& strips) {
+                const auto strip = std::find_if(
+                    strips.begin(), strips.end(), [&](const auto& candidate) {
+                        return candidate != nullptr && candidate->id == target.stripId;
+                    });
+                if (strip == strips.end()) return;
+                const auto insert = std::find_if(
+                    (*strip)->inserts.begin(), (*strip)->inserts.end(),
+                    [&](const auto& candidate) {
+                        return candidate != nullptr && candidate->id == target.insertId;
+                    });
+                if (insert != (*strip)->inserts.end()) slot = insert->get();
+            };
+            if (target.kind == 0) findInsert(channels);
+            else if (target.kind == 1) findInsert(outputs);
+            else findInsert(buses);
+        }
+        if (slot != nullptr && slot->pluginHost.hasPlugin()) {
+            auto pluginState = slot->pluginHost.getStateAsBase64();
+            if (!pluginState.isEmpty()) {
+                const auto store = [&](auto& strips) {
+                    if (target.sceneStrip >= strips.size()) return;
+                    auto& strip = strips[target.sceneStrip];
+                    if (target.sceneInsert < strip.inserts.size())
+                        strip.inserts[target.sceneInsert].pluginState =
+                            pluginState.toStdString();
+                };
+                if (target.kind == 0) store(state->scene.channels);
+                else if (target.kind == 1) store(state->scene.outputs);
+                else store(state->scene.buses);
+            }
+        }
+        ++state->index;
+        juce::MessageManager::callAsync([state] { state->step(); });
+    };
+    juce::MessageManager::callAsync([state] { state->step(); });
+}
+
 juce::String AudioEngine::applySceneValues(const pluginrack::Scene& scene,
                                            const pluginrack::Scene& live) {
     if (isSceneRestoreActive()) return "The scene is still loading.";

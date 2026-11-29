@@ -955,6 +955,12 @@ public:
     // strips, routes, buses and device settings, without asking every plugin
     // for its state blob. The autosave polls this cheap form to notice edits.
     pluginrack::Scene makeScene(bool includePluginState = true) const;
+    // Fills pluginState one insert at a time on the message loop, so a slow or
+    // wedged plugin cannot block the UI for the whole save. The engine only
+    // resolves each host when its turn arrives; a strip removed meanwhile is
+    // skipped.
+    void captureScenePluginStates(pluginrack::Scene scene,
+                                  std::function<void(pluginrack::Scene)> onDone);
     // Applies a value-only scene to the live strips without rebuilding plugins:
     // faders, pan, mute, solo, layout, EQ, built-in effects and plugin state go
     // into the existing instances, so editors and tails survive. Routing and

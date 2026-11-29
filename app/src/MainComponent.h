@@ -179,6 +179,7 @@ private:
     void saveSceneAs();
     // Snapshot: captures the live mix under a name into the active save.
     void captureSnapshot();
+    void captureSnapshotWithLive(pluginrack::Scene live);
     // Recalls a stored mix tree on top of the live device base.
     void recallScene(int index);
     // Shared by the toolbar selector and the Saves page. Returns the immediate
@@ -204,6 +205,12 @@ private:
     // Writes the current session (base) plus the scene list to the active save,
     // or to the last-session autosave when the save is untitled.
     juce::String writeActiveDocument(bool updateActiveScene);
+    // Writes a document from an already captured base. Callers that must not
+    // freeze use captureLiveSceneAsync() first.
+    juce::String writeActiveDocumentFromBase(pluginrack::Scene base, bool updateActiveScene);
+    // Captures plugin state one insert at a time with a modal progress window.
+    void captureLiveSceneAsync(pluginrack::Scene partial,
+                               std::function<void(pluginrack::Scene)> done);
     // Builds the document every write path uses: name, base and scenes with
     // references to strips the base no longer has already dropped.
     pluginrack::SceneDocument makeDocumentForWrite(pluginrack::Scene base) const;
