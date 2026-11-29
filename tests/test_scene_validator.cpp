@@ -42,6 +42,41 @@ TEST_CASE("valid scene produces no errors") {
     REQUIRE(pluginrack::validate(scene).empty());
 }
 
+TEST_CASE("an insert state larger than the load cap is rejected") {
+    pluginrack::Scene scene = makeValidScene();
+    pluginrack::InsertSlot slot;
+    slot.id = 1;
+    slot.pluginName = "Sampler";
+    slot.pluginState.assign(
+        static_cast<std::size_t>(pluginrack::kMaxPluginStateBase64Chars) + 1, 'A');
+    scene.channels[0].inserts.push_back(slot);
+
+    const auto errors = pluginrack::validate(scene);
+    REQUIRE(!errors.empty());
+    bool named = false;
+    for (const auto& error : errors)
+        if (error.message.find("Sampler") != std::string::npos &&
+            error.message.find("too large") != std::string::npos)
+            named = true;
+    REQUIRE(named);
+}
+
+TEST_CASE("virtual device kinds are rejected because they are not implemented") {
+    pluginrack::Scene scene = makeValidScene();
+    scene.channels[0].sourceKind = pluginrack::SourceKind::VirtualInput;
+    scene.outputs[0].kind = pluginrack::OutputKind::VirtualOutput;
+    const auto errors = pluginrack::validate(scene);
+    REQUIRE(!errors.empty());
+    bool input = false;
+    bool output = false;
+    for (const auto& error : errors) {
+        if (error.message.find("virtual input") != std::string::npos) input = true;
+        if (error.message.find("virtual output") != std::string::npos) output = true;
+    }
+    CHECK(input);
+    CHECK(output);
+}
+
 TEST_CASE("duplicate route pair is rejected") {
     pluginrack::Scene scene = makeValidScene();
     scene.routes.push_back(scene.routes.front());

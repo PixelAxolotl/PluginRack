@@ -156,9 +156,8 @@ what keeps the shadow overhead at one chain rather than a copy of the whole rig.
 
 ## UI
 
-- Toolbar gets two actions: Save (document) and Snapshot (capture). The hidden
-  placeholder in `MainComponent` (`app/src/MainComponent.cpp:71-72,197-199,819-821`)
-  is replaced by a real control.
+- Toolbar gets two actions: Save (document) and Snapshot (capture). The Snapshot
+  control is enabled only while a named save is loaded.
 - A scene selector sits next to Snapshot: dropdown of the save's scenes, current
   scene name, dirty dot when the live mix differs.
 - Saves page lists each save's scenes under the save row: Load, Set default,
@@ -170,8 +169,8 @@ what keeps the shadow overhead at one chain rather than a copy of the whole rig.
 
 ## Persistence and compatibility
 
-- Schema 16. The reader accepts 15 and builds a document with one default scene
-  equal to the old file. The writer always writes 16.
+- Schema 17. The reader accepts 15 and 16 and builds a document with one
+  default scene equal to the old file. The writer always writes 17.
 - Keep the existing atomic write and failure note behaviour in `SceneBridge`.
 - Limits: 32 scenes per save, 64 characters per scene name, existing plugin
   state size cap applies per insert.
@@ -257,10 +256,12 @@ Shipped on 2026-11-28, extended 2026-11-29:
 - `SceneBridge` reads a legacy scene file as a document with no scenes and
   writes documents for every save path, including autosave and exit. Autosave
   writes only `last.json` and keeps the previous copy as `last.json.bak`.
-- The toolbar has Save, Snapshot and a scene selector. Snapshot touches only
-  the save's scene list, never the stored base, and leaves unrelated unsaved
-  edits alone. Replace asks first. Save writes the document and refreshes the
-  active scene.
+- The toolbar has Save, Snapshot and a scene selector. Snapshot normally touches
+  only the save's scene list; if the live rig gained a strip since the save was
+  written, the strip is added to the stored base first so Snapshot does not
+  require a Save that would overwrite the active scene. Unrelated unsaved edits
+  are left alone. Replace asks first. Save writes the document and refreshes
+  the active scene.
 - Recall merges the scene onto the live session (devices, input mapping, sample
   rate, buffer and audio tuning come from the live session) and never reopens
   devices. Value-only changes (gain, trim, pan, mute, solo, layout, EQ, insert
@@ -268,8 +269,10 @@ Shipped on 2026-11-28, extended 2026-11-29:
   plugin tails, editors and latency readings survive. Mixed or structural
   changes run the staged restore with the clock left running.
 - A missing plugin is checked before a recall starts; the user can skip those
-  inserts or cancel. Routing for strips the scene never saw is kept, so a
-  channel added after a capture is not silenced.
+  inserts or cancel. A skipped insert stays in the scene as a failed ghost slot
+  with its state blob, so the next Save does not erase it. Routing for strips
+  the scene never saw is kept, so a channel added after a capture is not
+  silenced.
 - Strips or routing that refer to a channel or output the live session no
   longer has are pruned before writing and before recall.
 - Every save keeps at least one scene named `Default`. The autosave holds
@@ -295,6 +298,12 @@ Shipped on 2026-11-28, extended 2026-11-29:
   first scene to `Default`. A named save opens its `defaultScene`.
 - `pluginrack-render` accepts a saved document and `--scene <name|index>`;
   without it, the document's default scene is rendered.
+- Review follow-up: value recall writes the correct EQ bypass polarity, applies
+  plugin state only when the captured live state differs, compares routing by
+  endpoint so send-level changes stay value-only, validates plugin-state size
+  against the loader cap and scene names by code points, prompts before
+  discarding unsaved edits, forces an autosave after two minutes of continuous
+  editing, and keeps `last.json.bak` / named-save backups readable.
 
 Deviations from this plan:
 
@@ -304,3 +313,12 @@ Deviations from this plan:
 - Plugin state is still captured on the message thread during save and
   autosave. The periodic safety net captures it only every tenth pass, but a
   manual save still walks the live inserts.
+- Bus fader/EQ changes are still classified as structural, so they run the
+  staged restore. Sends and routes are value-only; bus values are not applied
+  live yet.
+- The in-process render path still returns a dry block when it cannot take the
+  plugin lock during a state capture or apply. No hold-last-wet fallback or
+  drop-counter telemetry is added yet.
+- Named saves and `last.json` keep one backup each, but there is no scene-count
+  confirmation before overwriting a save from Save As (the dialog reports it) or
+  a trash folder for deleted saves.

@@ -15,6 +15,9 @@ namespace {
 // How long the scene must stay unchanged before the autosave writes it.
 // Debounced so a busy edit session produces one write, not one every 30 s.
 constexpr double kAutosaveIntervalMs = 30000.0;
+// Continuous fader/knob movement keeps resetting the debounce. Never let an
+// edit stay unautosaved longer than this, or a plugin crash can lose a set.
+constexpr double kAutosaveMaxStalenessMs = 120000.0;
 
 // Cheap change detection: serializes the scene structure without any plugin
 // state blobs. Once a second is enough to notice an edit and does not enter
@@ -638,8 +641,12 @@ void MainComponent::timerCallback() {
         nextFullSceneCheckMs_ = nowMs + kAutosaveIntervalMs;
         checkFullSceneSafetyNet();
     }
-    if (sceneChangedSinceSave_ && nowMs - lastSceneChangeMs_ >= kAutosaveIntervalMs)
+    if (sceneChangedSinceSave_ &&
+        (nowMs - lastSceneChangeMs_ >= kAutosaveIntervalMs ||
+         (autosaveDueSinceMs_ > 0.0 &&
+          nowMs - autosaveDueSinceMs_ >= kAutosaveMaxStalenessMs))) {
         autosaveIfChanged();
+    }
 }
 
 void MainComponent::selectView(AppView view) {
@@ -968,6 +975,7 @@ void MainComponent::saveScene() {
     const auto error = writeActiveDocument(true);
     if (error.isEmpty()) {
         sceneChangedSinceSave_ = false;
+        autosaveDueSinceMs_ = 0.0;
         namedSaveDirty_ = false;
         return;
     }
@@ -1121,7 +1129,17 @@ void MainComponent::captureSnapshot() {
     auto* w = new juce::AlertWindow(
         "Snapshot", "Name this mix. A scene with the same name is replaced.",
         juce::MessageBoxIconType::QuestionIcon);
-    w->addTextEditor("name", "Scene " + juce::String(scenes_.size() + 1), "Scene name");
+    juce::String suggested = "Scene " + juce::String(scenes_.size() + 1);
+    for (int suffix = 2; suffix < 1000; ++suffix) {
+        const auto candidateKey = pluginrack::sceneNameKey(suggested.toStdString());
+        const bool used = std::any_of(
+            scenes_.begin(), scenes_.end(), [&](const pluginrack::Scene& scene) {
+                return pluginrack::sceneNameKey(scene.name) == candidateKey;
+            });
+        if (!used) break;
+        suggested = "Scene " + juce::String(static_cast<int>(scenes_.size()) + suffix);
+    }
+    w->addTextEditor("name", suggested, "Scene name");
     w->addButton("Capture", 1, juce::KeyPress(juce::KeyPress::returnKey));
     w->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
     juce::Component::SafePointer<MainComponent> safe(this);
@@ -1151,7 +1169,7 @@ void MainComponent::captureSnapshot() {
             }
         }
 
-        auto capture = [safe, sceneName, existing] {
+        auto capture = [safe, sceneName, key] {
             if (safe == nullptr) return;
             // A snapshot changes only the scene list. The base (devices, input
             // mapping, audio tuning) comes from the stored save, so pressing
@@ -1165,19 +1183,71 @@ void MainComponent::captureSnapshot() {
             }
 
             auto live = safe->audioEngine.makeScene();
-            auto mix = pluginrack::captureSceneMix(live, sceneName);
-            const auto pruned = pluginrack::pruneSceneMix(document->base, mix);
-            if (pruned.channels.size() != mix.channels.size() ||
-                pruned.outputs.size() != mix.outputs.size()) {
-                safe->showError(
-                    "This save does not include the current strip list. Press Save once, "
-                    "then take the snapshot.");
-                return;
+            // A strip added since the save was written is not in its base yet.
+            // Add it there, so Snapshot can extend the save without a Save that
+            // would overwrite the scene the user wants to keep.
+            auto addMissingStrips = [&](auto& baseStrips, const auto& liveStrips,
+                                        auto& baseRoutes, auto& liveRoutes) {
+                for (const auto& strip : liveStrips) {
+                    const bool known = std::any_of(
+                        baseStrips.begin(), baseStrips.end(),
+                        [&](const auto& candidate) { return candidate.id == strip.id; });
+                    if (known) continue;
+                    baseStrips.push_back(strip);
+                }
+                for (const auto& route : liveRoutes) {
+                    const bool known = std::any_of(
+                        baseRoutes.begin(), baseRoutes.end(), [&](const auto& candidate) {
+                            return candidate.channelId == route.channelId &&
+                                   candidate.outputId == route.outputId;
+                        });
+                    if (!known) baseRoutes.push_back(route);
+                }
+            };
+            addMissingStrips(document->base.channels, live.channels,
+                             document->base.routes, live.routes);
+            addMissingStrips(document->base.outputs, live.outputs,
+                             document->base.routes, live.routes);
+            for (const auto& liveBus : live.buses) {
+                const bool known = std::any_of(
+                    document->base.buses.begin(), document->base.buses.end(),
+                    [&](const pluginrack::Bus& candidate) { return candidate.id == liveBus.id; });
+                if (!known) document->base.buses.push_back(liveBus);
             }
-            mix = pruned;
+            for (const auto& liveSend : live.busSends) {
+                const bool known = std::any_of(
+                    document->base.busSends.begin(), document->base.busSends.end(),
+                    [&](const pluginrack::BusSend& candidate) {
+                        return candidate.channelId == liveSend.channelId &&
+                               candidate.busId == liveSend.busId;
+                    });
+                if (!known) document->base.busSends.push_back(liveSend);
+            }
+            for (const auto& liveRoute : live.busRoutes) {
+                const bool known = std::any_of(
+                    document->base.busRoutes.begin(), document->base.busRoutes.end(),
+                    [&](const pluginrack::BusRoute& candidate) {
+                        return candidate.busId == liveRoute.busId &&
+                               candidate.outputId == liveRoute.outputId;
+                    });
+                if (!known) document->base.busRoutes.push_back(liveRoute);
+            }
 
-            int index = existing;
-            if (index >= 0 && index < static_cast<int>(document->scenes.size())) {
+            auto mix = pluginrack::captureSceneMix(live, sceneName);
+            mix = pluginrack::pruneSceneMix(document->base, std::move(mix));
+
+            // Resolve the target against the document just loaded, not the
+            // in-memory list: normalization or another window may have changed
+            // the order since the replace prompt appeared.
+            int index = -1;
+            for (int i = 0; i < static_cast<int>(document->scenes.size()); ++i) {
+                if (pluginrack::sceneNameKey(document->scenes[static_cast<std::size_t>(i)].name) ==
+                    key) {
+                    index = i;
+                    break;
+                }
+            }
+            if (index >= 0) {
                 document->scenes[static_cast<std::size_t>(index)] = mix;
             } else {
                 if (document->scenes.size() >= pluginrack::kMaxSceneDocumentScenes) {
@@ -1205,6 +1275,7 @@ void MainComponent::captureSnapshot() {
             safe->defaultScene_ = document->defaultScene;
             // The new scene mirrors the live mix, so there is nothing unsaved.
             safe->sceneChangedSinceSave_ = false;
+            safe->autosaveDueSinceMs_ = 0.0;
             safe->namedSaveDirty_ = false;
             safe->refreshSceneSelector();
             safe->refreshViews();
@@ -1331,23 +1402,6 @@ void MainComponent::adoptLastDocument() {
 }
 
 namespace {
-template <typename Strip>
-void removeMissingInserts(
-    std::vector<Strip>& strips,
-    const std::vector<std::pair<std::uint32_t, std::uint32_t>>& ids) {
-    for (const auto& [stripId, insertId] : ids) {
-        for (auto& strip : strips) {
-            if (strip.id != stripId) continue;
-            strip.inserts.erase(
-                std::remove_if(strip.inserts.begin(), strip.inserts.end(),
-                               [insertId](const auto& slot) {
-                                   return slot.id == insertId;
-                               }),
-                strip.inserts.end());
-        }
-    }
-}
-
 // A snapshot recalled from a save other than the active one brings that save's
 // strips, but it still must not move the user's audio devices. Copy the live
 // device selection, input mapping, sample rate, buffer and audio tuning onto
@@ -1388,6 +1442,29 @@ juce::String MainComponent::recallSceneAt(int index, std::function<void(const ju
     if (index < 0 || index >= static_cast<int>(scenes_.size())) return "That snapshot no longer exists.";
     if (audioEngine.isSceneRestoreActive())
         return "The scene is still loading. Please try again in a moment.";
+    if (namedSaveDirty_ && !suppressRecallDirtyPrompt_ && index != activeScene_) {
+        juce::Component::SafePointer<MainComponent> safe(this);
+        const auto sceneName = juce::String(scenes_[static_cast<std::size_t>(index)].name);
+        auto finished = std::move(onFinished);
+        juce::AlertWindow::showOkCancelBox(
+            juce::MessageBoxIconType::WarningIcon, "Unsaved changes",
+            "The live mix has changes that are not in the active snapshot. "
+            "Recalling \"" + sceneName + "\" discards them.\n\nRecall anyway?",
+            "Discard and recall", "Cancel", nullptr,
+            juce::ModalCallbackFunction::create(
+                [safe, index, finished = std::move(finished)](int confirmed) mutable {
+                    if (safe == nullptr) return;
+                    if (confirmed != 1) {
+                        if (finished) finished("Scene recall cancelled.");
+                        return;
+                    }
+                    safe->suppressRecallDirtyPrompt_ = true;
+                    const auto error = safe->recallSceneAt(index, std::move(finished));
+                    safe->suppressRecallDirtyPrompt_ = false;
+                    if (error.isNotEmpty()) safe->showError(error);
+                }));
+        return {};
+    }
     // Device fields come from the live rig at this moment, never from the
     // stored scene, so recall cannot change a device, input mapping, sample
     // rate or buffer.
@@ -1407,9 +1484,14 @@ juce::String MainComponent::recallSceneAt(int index, std::function<void(const ju
         // Value-only recall: the same plugin instances stay alive, so delay and
         // reverb tails, editors and latency readings survive. This is the
         // common fader/pan/EQ/plugin-knob case and needs no staged restore.
-        const auto valueError = audioEngine.applySceneValues(target);
+        previousScene_ = current;
+        const auto valueError = audioEngine.applySceneValues(target, current);
         activeScene_ = index;
-        sceneChangedSinceSave_ = false;
+        // The recalled mix is the new live state; if the process dies before
+        // the next edit, crash recovery must restore it, not the pre-recall mix.
+        sceneChangedSinceSave_ = true;
+        autosaveDueSinceMs_ = juce::Time::getMillisecondCounterHiRes();
+        lastSceneChangeMs_ = autosaveDueSinceMs_;
         namedSaveDirty_ = false;
         refreshSceneSelector();
         router.refreshViews();
@@ -1428,10 +1510,7 @@ juce::String MainComponent::recallSceneAt(int index, std::function<void(const ju
     // swapped, not an error afterwards. Only inserts that are not already live
     // are checked; a plugin that is playing now stays.
     juce::StringArray missing;
-    std::vector<std::pair<std::uint32_t, std::uint32_t>> missingChannels;
-    std::vector<std::pair<std::uint32_t, std::uint32_t>> missingOutputs;
-    auto checkInserts = [&](const auto& targetStrips, const auto& liveStrips,
-                            auto& missingIds) {
+    auto checkInserts = [&](const auto& targetStrips, const auto& liveStrips) {
         for (const auto& wantedStrip : targetStrips) {
             const auto live = std::find_if(
                 liveStrips.begin(), liveStrips.end(),
@@ -1449,12 +1528,11 @@ juce::String MainComponent::recallSceneAt(int index, std::function<void(const ju
                 if (juce::File(juce::String(slot.pluginPath)).existsAsFile()) continue;
                 missing.add(juce::String(slot.pluginName.empty() ? slot.pluginPath
                                                                  : slot.pluginName));
-                missingIds.emplace_back(wantedStrip.id, slot.id);
             }
         }
     };
-    checkInserts(target.channels, current.channels, missingChannels);
-    checkInserts(target.outputs, current.outputs, missingOutputs);
+    checkInserts(target.channels, current.channels);
+    checkInserts(target.outputs, current.outputs);
 
     auto cancelFinished = onFinished;
     auto runRecall = [safe, index, sceneName,
@@ -1479,7 +1557,9 @@ juce::String MainComponent::recallSceneAt(int index, std::function<void(const ju
                     return;
                 }
                 safe->activeScene_ = index;
-                safe->sceneChangedSinceSave_ = false;
+                safe->sceneChangedSinceSave_ = true;
+                safe->autosaveDueSinceMs_ = juce::Time::getMillisecondCounterHiRes();
+                safe->lastSceneChangeMs_ = safe->autosaveDueSinceMs_;
                 safe->namedSaveDirty_ = false;
                 safe->refreshSceneSelector();
                 if (pluginErrors.isNotEmpty()) {
@@ -1506,8 +1586,7 @@ juce::String MainComponent::recallSceneAt(int index, std::function<void(const ju
                 "\n\nSkip them and recall the scene, or cancel?",
             "Skip missing", "Cancel", nullptr,
             juce::ModalCallbackFunction::create(
-                [safe, target, missingChannels, missingOutputs,
-                 cancelFinished = std::move(cancelFinished),
+                [safe, target, cancelFinished = std::move(cancelFinished),
                  runRecall = std::move(runRecall)](int confirmed) mutable {
                     if (safe == nullptr) return;
                     if (confirmed != 1) {
@@ -1515,8 +1594,12 @@ juce::String MainComponent::recallSceneAt(int index, std::function<void(const ju
                         if (cancelFinished) cancelFinished("Scene recall cancelled.");
                         return;
                     }
-                    removeMissingInserts(target.channels, missingChannels);
-                    removeMissingInserts(target.outputs, missingOutputs);
+                    // Keep the slot and its saved state as a failed insert. The
+                    // engine runs the strip dry and writes the blob back on the
+                    // next save, so uninstalling a plugin never erases years of
+                    // presets from the scene. Erasing the slot instead would
+                    // leave its chain row, taps and side-chain dangling, and
+                    // that scene could never be saved again.
                     runRecall(std::move(target));
                 }));
         return {};
@@ -1569,6 +1652,9 @@ juce::String MainComponent::recallSavedScene(const juce::String& saveName, int s
             safe->activeScene_ = sceneIndex;
             safe->defaultScene_ = document.defaultScene;
             safe->activeSaveName_ = saveName;
+            safe->sceneChangedSinceSave_ = true;
+            safe->autosaveDueSinceMs_ = juce::Time::getMillisecondCounterHiRes();
+            safe->lastSceneChangeMs_ = safe->autosaveDueSinceMs_;
             safe->namedSaveDirty_ = false;
             safe->refreshSceneSelector();
             safe->router.refreshViews();
@@ -2095,6 +2181,7 @@ void MainComponent::pollSceneChanges() {
     lastSceneChangeMs_ = nowMs;
     if (!sceneChangedSinceSave_) {
         sceneChangedSinceSave_ = true;
+        autosaveDueSinceMs_ = nowMs;
         juce::Logger::writeToLog("autosave: change detected, saving after 30 s of quiet");
     }
     namedSaveDirty_ = true;
@@ -2126,6 +2213,7 @@ void MainComponent::checkFullSceneSafetyNet() {
     lastObservedSize_ = size;
     if (!sceneChangedSinceSave_) {
         lastSceneChangeMs_ = juce::Time::getMillisecondCounterHiRes();
+        autosaveDueSinceMs_ = lastSceneChangeMs_;
         sceneChangedSinceSave_ = true;
         juce::Logger::writeToLog("autosave: scene changed without a parameter notification");
     }
@@ -2155,6 +2243,7 @@ void MainComponent::autosaveIfChanged() {
     if (haveSavedBaseline_ && fingerprint == lastSavedHash_ && size == lastSavedSize_) {
         // The edit was undone back to what is already on disk.
         sceneChangedSinceSave_ = false;
+        autosaveDueSinceMs_ = 0.0;
         juce::Logger::writeToLog("autosave: scene matches the save, write skipped");
         return;
     }
@@ -2178,6 +2267,7 @@ void MainComponent::autosaveIfChanged() {
     lastSavedHash_ = fingerprint;
     lastSavedSize_ = size;
     sceneChangedSinceSave_ = false;
+    autosaveDueSinceMs_ = 0.0;
     juce::Logger::writeToLog("autosave: wrote last scene");
 }
 

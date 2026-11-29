@@ -2095,6 +2095,26 @@ TEST_CASE("the engine refuses strips past the scene caps") {
     CHECK(contains(validator, "pluginrack::kMaxChannels"));
 }
 
+TEST_CASE("the autosave reads its backup before legacy aliases") {
+    const auto bridge = readSource("app/src/SceneBridge.cpp");
+    const auto backup = bridge.find("last.json.bak");
+    const auto legacy = bridge.find("autosave.json");
+    CHECK(backup != std::string::npos);
+    CHECK(legacy != std::string::npos);
+    CHECK(backup < legacy);
+    CHECK(contains(bridge, "if (loadValidatedDocument(file, existingError, true).has_value())"));
+}
+
+TEST_CASE("value recall passes the EQ bypassed polarity") {
+    // makeScene stores eqEnabled, while the setter takes bypassed. Passing
+    // eqEnabled directly inverted every EQ on a value-only recall.
+    const auto engine = readSource("app/src/AudioEngine.cpp");
+    CHECK(contains(engine, "setChannelEqBypassed(channel->id, !wanted->eqEnabled)"));
+    CHECK(contains(engine, "setOutputEqBypassed(output->id, !wanted->eqEnabled)"));
+    const auto main = readSource("app/src/MainComponent.cpp");
+    CHECK(contains(main, "audioEngine.applySceneValues(target, current)"));
+}
+
 TEST_CASE("a refused rename keeps the dialog open with its reason") {
     // The dialog used to close on any OK, so an empty or duplicate name just
     // made the rename vanish. The apply callback returns the reason and the

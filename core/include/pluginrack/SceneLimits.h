@@ -12,6 +12,10 @@ inline constexpr std::int64_t kMaxSceneFileBytes = 8 * 1024 * 1024;
 // writer checks this before touching disk; otherwise a save could succeed and
 // the next load refuse it.
 inline constexpr std::int64_t kMaxSceneDocumentBytes = 64 * 1024 * 1024;
+// One insert's plugin state is a base64 string carried through the child-DSP
+// control section. The validator uses the same cap the host refuses to load,
+// so a save can never succeed and then fail on the next open.
+inline constexpr int kMaxPluginStateBase64Chars = 1024 * 1024;
 
 // Bus caps shared by the validator and both engines, so the engine refuses to
 // create what the validator would reject on the next load.

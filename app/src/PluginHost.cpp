@@ -3,6 +3,8 @@
 #include "AppPaths.h"
 #include "PluginPrepare.h"
 
+#include <pluginrack/SceneLimits.h>
+
 #include <algorithm>
 #include <climits>
 #include <cstring>
@@ -821,7 +823,7 @@ bool describeFromJson(const juce::String& text, juce::PluginDescription& descrip
 
 constexpr const char* kScanResultPrefix = "PLUGINDESC ";
 constexpr const char* kScanErrorPrefix = "PLUGINSCANERROR ";
-constexpr int kMaxPluginStateBase64Chars = 1 * 1024 * 1024;
+constexpr int kMaxPluginStateBase64Chars = pluginrack::kMaxPluginStateBase64Chars;
 
 // Scanner bounds (PR-02): a hung plugin must not hold the scan worker
 // forever, and a chatty one must not grow the captured output without end.

@@ -355,6 +355,18 @@ bool sameMix(const Scene& left, const Scene& right) {
     return a == b;
 }
 
+namespace {
+// Count Unicode code points, not UTF-8 bytes. The UI limit is characters and a
+// 40-character non-ASCII name must not fail validation after it was accepted.
+std::size_t sceneNameLength(std::string_view name) {
+    std::size_t count = 0;
+    for (unsigned char c : name) {
+        if ((c & 0xC0) != 0x80) ++count;
+    }
+    return count;
+}
+} // namespace
+
 std::string sceneNameKey(std::string_view name) {
     const auto isSpace = [](unsigned char c) { return std::isspace(c) != 0; };
     std::size_t first = 0;
@@ -598,7 +610,7 @@ std::vector<SceneError> validateDocument(const SceneDocument& document) {
         if (scene.name.empty()) {
             errors.push_back({SceneErrorCode::ValueOutOfRange, 0,
                               "scene name must not be empty"});
-        } else if (scene.name.size() > kMaxSceneDocumentNameLength) {
+        } else if (sceneNameLength(scene.name) > kMaxSceneDocumentNameLength) {
             errors.push_back({SceneErrorCode::ValueOutOfRange, 0,
                               label + " name is longer than " +
                                   std::to_string(kMaxSceneDocumentNameLength) + " characters"});

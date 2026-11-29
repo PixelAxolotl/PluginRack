@@ -802,9 +802,21 @@ void SavesView::promptRename(const juce::String& oldName) {
 }
 
 void SavesView::confirmDelete(const juce::String& name) {
+    int scenes = 0;
+    const auto file = SceneBridge::getSaveFile(name);
+    if (file.existsAsFile()) {
+        const auto parsed = pluginrack::fromJsonDocument(file.loadFileAsString().toStdString());
+        if (parsed.document.has_value()) {
+            scenes = static_cast<int>(parsed.document->scenes.size());
+        }
+    }
+    const auto countNote = scenes > 0
+        ? " and its " + juce::String(scenes) + " snapshot" + (scenes == 1 ? "" : "s")
+        : juce::String();
     juce::Component::SafePointer<SavesView> safe(this);
     juce::AlertWindow::showOkCancelBox(juce::MessageBoxIconType::QuestionIcon, "PluginRack",
-        "Delete save '" + name + "'?", "Delete", "Cancel", nullptr,
+        "Delete save '" + name + "'" + countNote + "? A backup copy is kept.",
+        "Delete", "Cancel", nullptr,
         juce::ModalCallbackFunction::create([safe, name](int result) {
             if (result == 1 && safe != nullptr) {
                 if (SceneBridge::deleteSave(name) && safe->onSaveIdentityChanged)
@@ -820,7 +832,7 @@ void SavesView::paint(juce::Graphics& g) {
     if (!SceneBridge::getSaveNames().isEmpty()) return;  // rows exist but not laid out yet
     g.setColour(theme::dim());
     g.setFont(theme::ui::itemFont());
-    g.drawFittedText("No saves yet. Use Save Scene As... in the Menu.",
+    g.drawFittedText("No saves yet. Use Save in the toolbar or Save Scene As in the menu.",
                      viewport.getBounds().reduced(theme::ui::kSpace3), juce::Justification::centred, 2);
 }
 

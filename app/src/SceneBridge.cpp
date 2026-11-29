@@ -14,6 +14,7 @@ std::vector<juce::File> lastSceneCandidates() {
     const auto dir = appPaths::file("scenes");
     return {
         dir.getChildFile("last.json"),
+        dir.getChildFile("last.json.bak"),
         dir.getChildFile("autosave.json"),
         dir.getChildFile("session.json"),
         dir.getChildFile("previous.json"),
@@ -243,6 +244,16 @@ juce::String SceneBridge::saveDocumentNamed(const pluginrack::SceneDocument& doc
     const auto file = getSaveFile(clean);
     const auto directoryResult = file.getParentDirectory().createDirectory();
     if (directoryResult.failed()) return directoryResult.getErrorMessage();
+    // One previous generation for a named save too. Overwriting a snapshot
+    // list is destructive and there is no trash UI yet.
+    if (file.existsAsFile()) {
+        juce::String existingError;
+        if (loadValidatedDocument(file, existingError, false).has_value()) {
+            const auto backup = file.getSiblingFile(file.getFileName() + ".bak");
+            if (backup.existsAsFile()) backup.deleteFile();
+            juce::ignoreUnused(file.copyFileTo(backup));
+        }
+    }
     if (!file.replaceWithText(json))
         return "Could not write the save to " + file.getFullPathName();
     return {};
@@ -260,10 +271,15 @@ juce::String SceneBridge::saveDocumentLast(const pluginrack::SceneDocument& docu
     const auto directoryResult = file.getParentDirectory().createDirectory();
     if (directoryResult.failed()) return directoryResult.getErrorMessage();
     if (file.existsAsFile()) {
-        const auto backup = file.getSiblingFile("last.json.bak");
-        if (backup.existsAsFile()) backup.deleteFile();
-        // A failed backup must not stop the autosave itself.
-        juce::ignoreUnused(file.copyFileTo(backup));
+        // Rotate only a file that parses and validates. Copying a corrupt
+        // last.json over the good backup would destroy both generations.
+        juce::String existingError;
+        if (loadValidatedDocument(file, existingError, true).has_value()) {
+            const auto backup = file.getSiblingFile("last.json.bak");
+            if (backup.existsAsFile()) backup.deleteFile();
+            // A failed backup must not stop the autosave itself.
+            juce::ignoreUnused(file.copyFileTo(backup));
+        }
     }
     if (!file.replaceWithText(json))
         return "Could not write the scene to " + file.getFullPathName();
@@ -299,6 +315,13 @@ bool SceneBridge::deleteSave(const juce::String& name) {
     if (clean.isEmpty() || isReservedSaveName(clean)) return false;
     const auto file = getSaveFile(clean);
     if (!file.existsAsFile()) return false;
+    // Deleting a save is irreversible; keep one copy for manual recovery.
+    juce::String existingError;
+    if (loadValidatedDocument(file, existingError, false).has_value()) {
+        const auto backup = file.getSiblingFile(file.getFileName() + ".deleted");
+        if (backup.existsAsFile()) backup.deleteFile();
+        juce::ignoreUnused(file.copyFileTo(backup));
+    }
     const bool ok = file.deleteFile();
     if (ok && getDefaultSaveName().equalsIgnoreCase(clean)) setDefaultSaveName({});
     return ok;

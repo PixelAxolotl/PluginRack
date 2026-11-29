@@ -18,7 +18,7 @@
 
 enum class AppView { Rack = 0, Mixer, IO, Saves, Settings, Patches };
 
-// Persistent 56 px header: wordmark, view navigation, snapshot placeholder,
+// Persistent 56 px header: wordmark, view navigation, snapshot actions,
 // audio status, error affordance, scene buttons. Paints the same bar the
 // MainComponent used to paint directly.
 class ToolbarComponent final : public juce::Component {
@@ -262,6 +262,9 @@ private:
     juce::String activeSaveName_;
     // The scene captured just before the last load/reset, for one-level undo.
     std::optional<pluginrack::Scene> previousScene_;
+    // Set while the discard-changes confirmation is calling back into recall,
+    // so the same prompt is not shown again.
+    bool suppressRecallDirtyPrompt_ = false;
     // Mix scenes stored in the active save. Scenes belong to their save and
     // are never applied to another one.
     std::vector<pluginrack::Scene> scenes_;
@@ -287,6 +290,9 @@ private:
     // the message thread every 30 seconds.
     int fullSceneChecks_ = 0;
     double lastSceneChangeMs_ = 0.0;
+    // First unsaved edit in the current streak. Caps the debounce so a live
+    // session that never goes quiet still autosaves.
+    double autosaveDueSinceMs_ = 0.0;
     bool sceneChangedSinceSave_ = false;
     // Edits not yet in the active *named* save. Autosave writes the session
     // snapshot, not the named file, so it must never clear this flag.

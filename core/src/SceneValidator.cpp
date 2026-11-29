@@ -354,6 +354,16 @@ void validateInserts(const char* kind, std::uint32_t id,
                               std::string(kind) + " " + std::to_string(id) +
                                   " has duplicate insert id " + std::to_string(slot.id)});
         }
+        // The host refuses to load a larger blob. Refusing it here keeps the
+        // save from succeeding and the next open from losing the plugin.
+        if (slot.pluginState.size() >
+            static_cast<std::size_t>(kMaxPluginStateBase64Chars)) {
+            errors.push_back({SceneErrorCode::ValueOutOfRange, id,
+                              std::string(kind) + " " + std::to_string(id) + " insert " +
+                                  std::to_string(slot.id) + " (" +
+                                  (slot.pluginName.empty() ? "plugin" : slot.pluginName) +
+                                  ") state is too large to load"});
+        }
     }
 }
 
@@ -604,6 +614,11 @@ std::vector<SceneError> validate(const Scene& scene) {
             errors.push_back({SceneErrorCode::DuplicateChannelId, channel.id,
                               "duplicate channel id " + std::to_string(channel.id)});
         }
+        if (channel.sourceKind == SourceKind::VirtualInput) {
+            errors.push_back({SceneErrorCode::ValueOutOfRange, channel.id,
+                              "channel " + std::to_string(channel.id) +
+                                  " uses a virtual input, which is not implemented"});
+        }
         if (!std::isfinite(channel.trimDb) || channel.trimDb < kMinTrimDb ||
             channel.trimDb > kMaxTrimDb) {
             errors.push_back({SceneErrorCode::ValueOutOfRange, channel.id,
@@ -643,6 +658,11 @@ std::vector<SceneError> validate(const Scene& scene) {
         if (!outputIds.insert(output.id).second) {
             errors.push_back({SceneErrorCode::DuplicateOutputId, output.id,
                               "duplicate output id " + std::to_string(output.id)});
+        }
+        if (output.kind == OutputKind::VirtualOutput) {
+            errors.push_back({SceneErrorCode::ValueOutOfRange, output.id,
+                              "output " + std::to_string(output.id) +
+                                  " uses a virtual output, which is not implemented"});
         }
         if (output.firstChannel < 0 || output.firstChannel > kMaxOutputFirstChannel) {
             errors.push_back({SceneErrorCode::ValueOutOfRange, output.id,

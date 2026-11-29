@@ -960,7 +960,11 @@ public:
     // into the existing instances, so editors and tails survive. Routing and
     // the strip/bus graph are not touched; SceneDiff decides when this is safe.
     // Message thread. Returns plugin-state errors, empty on success.
-    juce::String applySceneValues(const pluginrack::Scene& scene);
+    // `live` is the scene captured from the current rig. Only inserts whose
+    // state differs from that capture are asked to apply state: a shared blob
+    // must not reset a knob the user just moved, and an unchanged recall must
+    // not reset plugin tails.
+    juce::String applySceneValues(const pluginrack::Scene& scene, const pluginrack::Scene& live);
     // Sum of the live inserts' parameter-edit counters. Compared by the
     // autosave so a knob turned inside a plugin editor counts as a change
     // without capturing any plugin state.

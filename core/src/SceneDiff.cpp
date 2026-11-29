@@ -80,42 +80,101 @@ bool sameValueFields(Bus live, const Bus& target) {
     return !statesDiffer && live == wanted;
 }
 
-bool sameRoutes(const std::vector<Route>& left, const std::vector<Route>& right) {
+// Routing is compared by endpoint, not by vector order. Reordering a send does
+// not change a sample; only adding or removing one is structural.
+const Route* findRoute(const std::vector<Route>& routes, const Route& wanted) {
+    for (const auto& route : routes)
+        if (route.channelId == wanted.channelId && route.outputId == wanted.outputId)
+            return &route;
+    return nullptr;
+}
+
+const BusRoute* findBusRoute(const std::vector<BusRoute>& routes, const BusRoute& wanted) {
+    for (const auto& route : routes)
+        if (route.busId == wanted.busId && route.outputId == wanted.outputId)
+            return &route;
+    return nullptr;
+}
+
+bool sameRouteSet(const std::vector<Route>& left, const std::vector<Route>& right) {
     if (left.size() != right.size()) return false;
-    for (std::size_t i = 0; i < left.size(); ++i) {
-        if (left[i].channelId != right[i].channelId ||
-            left[i].outputId != right[i].outputId ||
-            left[i].sendGainDb != right[i].sendGainDb ||
-            left[i].sendGainDbR != right[i].sendGainDbR ||
-            left[i].tap != right[i].tap)
-            return false;
+    for (const auto& route : left)
+        if (findRoute(right, route) == nullptr) return false;
+    return true;
+}
+
+bool sameBusRouteSet(const std::vector<BusRoute>& left, const std::vector<BusRoute>& right) {
+    if (left.size() != right.size()) return false;
+    for (const auto& route : left)
+        if (findBusRoute(right, route) == nullptr) return false;
+    return true;
+}
+
+bool sameRouteTaps(const std::vector<Route>& left, const std::vector<Route>& right) {
+    for (const auto& route : left) {
+        const auto* other = findRoute(right, route);
+        if (other == nullptr || other->tap != route.tap) return false;
     }
     return true;
 }
 
-bool sameBusSends(const std::vector<BusSend>& left, const std::vector<BusSend>& right) {
-    if (left.size() != right.size()) return false;
-    for (std::size_t i = 0; i < left.size(); ++i) {
-        if (left[i].channelId != right[i].channelId ||
-            left[i].busId != right[i].busId ||
-            left[i].sendGainDb != right[i].sendGainDb ||
-            left[i].sendGainDbR != right[i].sendGainDbR ||
-            left[i].tap != right[i].tap)
-            return false;
+bool sameBusSendTaps(const std::vector<BusSend>& left, const std::vector<BusSend>& right) {
+    for (const auto& send : left) {
+        const auto found = std::find_if(
+            right.begin(), right.end(), [&](const BusSend& other) {
+                return other.channelId == send.channelId && other.busId == send.busId;
+            });
+        if (found == right.end() || found->tap != send.tap) return false;
     }
     return true;
 }
 
-bool sameBusRoutes(const std::vector<BusRoute>& left, const std::vector<BusRoute>& right) {
+bool routeGainsDiffer(const std::vector<Route>& left, const std::vector<Route>& right) {
+    for (const auto& route : left) {
+        const auto* other = findRoute(right, route);
+        if (other == nullptr || other->sendGainDb != route.sendGainDb ||
+            other->sendGainDbR != route.sendGainDbR)
+            return true;
+    }
+    return false;
+}
+
+bool busRouteGainsDiffer(const std::vector<BusRoute>& left,
+                         const std::vector<BusRoute>& right) {
+    for (const auto& route : left) {
+        const auto* other = findBusRoute(right, route);
+        if (other == nullptr || other->sendGainDb != route.sendGainDb ||
+            other->sendGainDbR != route.sendGainDbR)
+            return true;
+    }
+    return false;
+}
+
+bool sameBusSendSet(const std::vector<BusSend>& left,
+                    const std::vector<BusSend>& right) {
     if (left.size() != right.size()) return false;
-    for (std::size_t i = 0; i < left.size(); ++i) {
-        if (left[i].busId != right[i].busId ||
-            left[i].outputId != right[i].outputId ||
-            left[i].sendGainDb != right[i].sendGainDb ||
-            left[i].sendGainDbR != right[i].sendGainDbR)
-            return false;
+    for (const auto& send : left) {
+        const auto found = std::find_if(
+            right.begin(), right.end(), [&](const BusSend& other) {
+                return other.channelId == send.channelId && other.busId == send.busId;
+            });
+        if (found == right.end()) return false;
     }
     return true;
+}
+
+bool busSendGainsDiffer(const std::vector<BusSend>& left,
+                        const std::vector<BusSend>& right) {
+    for (const auto& send : left) {
+        const auto found = std::find_if(
+            right.begin(), right.end(), [&](const BusSend& other) {
+                return other.channelId == send.channelId && other.busId == send.busId;
+            });
+        if (found == right.end() || found->sendGainDb != send.sendGainDb ||
+            found->sendGainDbR != send.sendGainDbR)
+            return true;
+    }
+    return false;
 }
 
 } // namespace
@@ -182,10 +241,16 @@ SceneDiff diffSceneMix(const Scene& live, const Scene& target) {
         }
     }
 
-    if (!sameRoutes(live.routes, target.routes) ||
-        !sameBusSends(live.busSends, target.busSends) ||
-        !sameBusRoutes(live.busRoutes, target.busRoutes)) {
+    if (!sameRouteSet(live.routes, target.routes) ||
+        !sameBusRouteSet(live.busRoutes, target.busRoutes) ||
+        !sameBusSendSet(live.busSends, target.busSends) ||
+        !sameRouteTaps(live.routes, target.routes) ||
+        !sameBusSendTaps(live.busSends, target.busSends)) {
         diff.structural = true;
+    } else if (routeGainsDiffer(live.routes, target.routes) ||
+               busRouteGainsDiffer(live.busRoutes, target.busRoutes) ||
+               busSendGainsDiffer(live.busSends, target.busSends)) {
+        diff.valuesChanged = true;
     }
     return diff;
 }

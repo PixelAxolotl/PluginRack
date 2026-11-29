@@ -89,7 +89,7 @@ TEST_CASE("adding or replacing a plugin is structural") {
     CHECK(pluginrack::diffSceneMix(live, replaced).structural);
 }
 
-TEST_CASE("chain edits and routing edits are structural") {
+TEST_CASE("chain edits and bus value edits are structural") {
     auto live = makeScene();
     auto chain = live;
     pluginrack::ChainItem item;
@@ -98,13 +98,42 @@ TEST_CASE("chain edits and routing edits are structural") {
     chain.channels[0].chain.push_back(item);
     CHECK(pluginrack::diffSceneMix(live, chain).structural);
 
-    auto routed = live;
-    routed.routes[0].sendGainDb = -6.0f;
-    CHECK(pluginrack::diffSceneMix(live, routed).structural);
-
     auto bus = live;
     bus.buses[0].trimDb = -2.0f;
     CHECK(pluginrack::diffSceneMix(live, bus).structural);
+}
+
+TEST_CASE("a send level is value-only and route order is not a change") {
+    const auto live = makeScene();
+    auto louder = live;
+    louder.routes[0].sendGainDb = -6.0f;
+    const auto diff = pluginrack::diffSceneMix(live, louder);
+    CHECK_FALSE(diff.structural);
+    CHECK(diff.valuesChanged);
+
+    auto reordered = live;
+    pluginrack::Route second;
+    second.channelId = 1;
+    second.outputId = 2;
+    reordered.routes.push_back(second);
+    reordered.outputs.push_back(pluginrack::Output{});
+    reordered.outputs[1].id = 2;
+    auto shuffled = reordered;
+    std::swap(shuffled.routes[0], shuffled.routes[1]);
+    CHECK_FALSE(pluginrack::diffSceneMix(reordered, shuffled).structural);
+    CHECK_FALSE(pluginrack::diffSceneMix(reordered, shuffled).valuesChanged);
+}
+
+TEST_CASE("adding a route is structural") {
+    const auto live = makeScene();
+    auto target = live;
+    pluginrack::Route extra;
+    extra.channelId = 1;
+    extra.outputId = 2;
+    target.routes.push_back(extra);
+    target.outputs.push_back(pluginrack::Output{});
+    target.outputs[1].id = 2;
+    CHECK(pluginrack::diffSceneMix(live, target).structural);
 }
 
 TEST_CASE("an added strip is structural") {

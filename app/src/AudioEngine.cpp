@@ -3869,7 +3869,8 @@ pluginrack::Scene AudioEngine::makeScene(bool includePluginState) const {
     return scene;
 }
 
-juce::String AudioEngine::applySceneValues(const pluginrack::Scene& scene) {
+juce::String AudioEngine::applySceneValues(const pluginrack::Scene& scene,
+                                           const pluginrack::Scene& live) {
     if (isSceneRestoreActive()) return "The scene is still loading.";
     juce::StringArray errors;
 
@@ -3878,6 +3879,9 @@ juce::String AudioEngine::applySceneValues(const pluginrack::Scene& scene) {
             scene.channels.begin(), scene.channels.end(),
             [&](const pluginrack::Channel& candidate) { return candidate.id == channel->id; });
         if (wanted == scene.channels.end()) continue;
+        const auto was = std::find_if(
+            live.channels.begin(), live.channels.end(),
+            [&](const pluginrack::Channel& candidate) { return candidate.id == channel->id; });
 
         setChannelGain(channel->id, wanted->gainDb);
         setChannelTrim(channel->id, wanted->trimDb);
@@ -3886,7 +3890,7 @@ juce::String AudioEngine::applySceneValues(const pluginrack::Scene& scene) {
         setChannelSoloed(channel->id, wanted->soloed);
         setChannelLayout(channel->id, wanted->layout);
         setChannelEq(channel->id, wanted->eqBands);
-        setChannelEqBypassed(channel->id, wanted->eqEnabled);
+        setChannelEqBypassed(channel->id, !wanted->eqEnabled);
         setChannelEqDelay(channel->id, wanted->eqDelayMs);
         setChannelEqPhaseFlip(channel->id, wanted->eqPhaseFlip);
         setChannelEqRtaOffset(channel->id, wanted->eqRtaOffsetDb);
@@ -3917,8 +3921,20 @@ juce::String AudioEngine::applySceneValues(const pluginrack::Scene& scene) {
             setPluginSideChain(channel->id, insert->id, targetInsert->sideChainSource,
                                targetInsert->sideChainSourceId, targetInsert->sideChainTap,
                                targetInsert->sideChainGainDb);
+            const auto liveInsert = was == live.channels.end()
+                ? std::optional<pluginrack::InsertSlot>()
+                : [&]() -> std::optional<pluginrack::InsertSlot> {
+                      const auto it = std::find_if(
+                          was->inserts.begin(), was->inserts.end(),
+                          [&](const pluginrack::InsertSlot& candidate) {
+                              return candidate.id == insert->id;
+                          });
+                      if (it == was->inserts.end()) return std::nullopt;
+                      return *it;
+                  }();
             if (!targetInsert->pluginState.empty() &&
-                targetInsert->pluginState != insert->savedPluginState.toStdString()) {
+                (!liveInsert.has_value() ||
+                 targetInsert->pluginState != liveInsert->pluginState)) {
                 juce::String error;
                 if (!insert->pluginHost.applyState(
                         juce::String(targetInsert->pluginState), 500, error)) {
@@ -3936,12 +3952,15 @@ juce::String AudioEngine::applySceneValues(const pluginrack::Scene& scene) {
             scene.outputs.begin(), scene.outputs.end(),
             [&](const pluginrack::Output& candidate) { return candidate.id == output->id; });
         if (wanted == scene.outputs.end()) continue;
+        const auto was = std::find_if(
+            live.outputs.begin(), live.outputs.end(),
+            [&](const pluginrack::Output& candidate) { return candidate.id == output->id; });
 
         setOutputGain(output->id, wanted->gainDb);
         setOutputMuted(output->id, wanted->muted);
         setOutputFlipped(output->id, wanted->flipped);
         setOutputEq(output->id, wanted->eqBands);
-        setOutputEqBypassed(output->id, wanted->eqEnabled);
+        setOutputEqBypassed(output->id, !wanted->eqEnabled);
         setOutputEqDelay(output->id, wanted->eqDelayMs);
         setOutputEqPhaseFlip(output->id, wanted->eqPhaseFlip);
         setOutputEqRtaOffset(output->id, wanted->eqRtaOffsetDb);
@@ -3973,8 +3992,20 @@ juce::String AudioEngine::applySceneValues(const pluginrack::Scene& scene) {
                                      targetInsert->sideChainSourceId,
                                      targetInsert->sideChainTap,
                                      targetInsert->sideChainGainDb);
+            const auto liveInsert = was == live.outputs.end()
+                ? std::optional<pluginrack::InsertSlot>()
+                : [&]() -> std::optional<pluginrack::InsertSlot> {
+                      const auto it = std::find_if(
+                          was->inserts.begin(), was->inserts.end(),
+                          [&](const pluginrack::InsertSlot& candidate) {
+                              return candidate.id == insert->id;
+                          });
+                      if (it == was->inserts.end()) return std::nullopt;
+                      return *it;
+                  }();
             if (!targetInsert->pluginState.empty() &&
-                targetInsert->pluginState != insert->savedPluginState.toStdString()) {
+                (!liveInsert.has_value() ||
+                 targetInsert->pluginState != liveInsert->pluginState)) {
                 juce::String error;
                 if (!insert->pluginHost.applyState(
                         juce::String(targetInsert->pluginState), 500, error)) {
@@ -3985,6 +4016,23 @@ juce::String AudioEngine::applySceneValues(const pluginrack::Scene& scene) {
                 }
             }
         }
+    }
+
+    // Send levels are value data: applying them keeps plugin instances and
+    // editors alive, while the diff classifies a route added or removed as
+    // structural.
+    for (const auto& route : scene.routes) {
+        setSendGainL(route.channelId, route.outputId, route.sendGainDb);
+        setSendGainR(route.channelId, route.outputId,
+                     route.sendGainDbR.value_or(route.sendGainDb));
+    }
+    for (const auto& send : scene.busSends) {
+        setBusSend(send.channelId, send.busId, send.sendGainDb,
+                   send.sendGainDbR.value_or(send.sendGainDb));
+    }
+    for (const auto& route : scene.busRoutes) {
+        setBusRoute(route.busId, route.outputId, route.sendGainDb,
+                    route.sendGainDbR.value_or(route.sendGainDb));
     }
 
     return errors.joinIntoString("\n");

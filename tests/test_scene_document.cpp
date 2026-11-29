@@ -232,6 +232,19 @@ TEST_CASE("document validator rejects a scene that names an unknown strip") {
     REQUIRE(found);
 }
 
+TEST_CASE("a multibyte scene name is measured in characters, not bytes") {
+    pluginrack::SceneDocument document;
+    document.base = makeSession();
+    std::string name;
+    for (int i = 0; i < 40; ++i) name += "\xC3\xA9";
+    REQUIRE(name.size() == 80);
+    document.scenes.push_back(pluginrack::captureSceneMix(document.base, name));
+    document.defaultScene = 0;
+    document.activeScene = 0;
+
+    REQUIRE(pluginrack::validateDocument(document).empty());
+}
+
 TEST_CASE("document validator enforces the scene limit and active index") {
     pluginrack::SceneDocument document;
     document.base = makeSession();
