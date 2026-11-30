@@ -592,6 +592,33 @@ TEST_CASE("scene v7 audio probe cap round-trips") {
     REQUIRE(*loaded.scene->audio == audio);
 }
 
+TEST_CASE("scene latency compensation switch round-trips only when set") {
+    pluginrack::Scene original;
+    original.schemaVersion = pluginrack::kSchemaVersion;
+    pluginrack::AudioSettings audio;
+    audio.latencyCompensation = false;
+    original.audio = audio;
+
+    const std::string json = pluginrack::toJson(original);
+    REQUIRE(json.find("\"latencyCompensation\":false") != std::string::npos);
+    const pluginrack::SceneLoadResult loaded = pluginrack::fromJson(json);
+    REQUIRE(loaded.errors.empty());
+    REQUIRE(loaded.scene.has_value());
+    REQUIRE(loaded.scene->audio.has_value());
+    REQUIRE(loaded.scene->audio->latencyCompensation.has_value());
+    CHECK_FALSE(*loaded.scene->audio->latencyCompensation);
+    REQUIRE(*loaded.scene->audio == audio);
+
+    // A scene saved before the switch travelled with the session carries no
+    // key; loading it must leave the live setting unknown, not force it off.
+    const pluginrack::SceneLoadResult legacy = pluginrack::fromJson(
+        R"({"schemaVersion": 8, "audio": {"inputBuffer": 64}})");
+    REQUIRE(legacy.errors.empty());
+    REQUIRE(legacy.scene.has_value());
+    REQUIRE(legacy.scene->audio.has_value());
+    CHECK_FALSE(legacy.scene->audio->latencyCompensation.has_value());
+}
+
 TEST_CASE("pre-v7 scenes never enable the wasapi probe cap") {
     const pluginrack::SceneLoadResult loaded = pluginrack::fromJson(R"({
         "schemaVersion": 6,

@@ -312,6 +312,10 @@ struct AudioSettings {
     // second. Not an audio stream option, but it saves and loads with the
     // rest so a session comes back looking the way it was left.
     int rackThumbnailFps = 15;
+    // Whether automatic delay compensation is on. Optional because a scene
+    // saved before the switch travelled with the session must leave the live
+    // setting alone; an explicit value round-trips and restores it.
+    std::optional<bool> latencyCompensation;
 
     bool operator==(const AudioSettings&) const = default;
 };

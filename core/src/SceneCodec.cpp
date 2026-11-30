@@ -795,6 +795,11 @@ void to_json(nlohmann::json& j, const AudioSettings& settings) {
         {"healthRedUnderrunsPerMinute", settings.healthRedUnderrunsPerMinute},
         {"healthPinnedToEdgeMs", settings.healthPinnedToEdgeMs},
     };
+    // Only written once the session has an explicit value: an older save
+    // that never had the switch stays distinguishable from one that saved it
+    // off, so loading it does not silently change the live setting.
+    if (settings.latencyCompensation.has_value())
+        j["latencyCompensation"] = *settings.latencyCompensation;
 }
 
 void from_json(const nlohmann::json& j, AudioSettings& settings) {
@@ -827,6 +832,10 @@ void from_json(const nlohmann::json& j, AudioSettings& settings) {
     // Absent in scenes written before rack thumbnails existed: the default
     // rate is what those sessions were already running at.
     settings.rackThumbnailFps = j.value("rackThumbnailFps", 15);
+    // Absent means the scene predates the switch; leaving the optional empty
+    // is what tells the engine not to touch its live setting.
+    if (j.contains("latencyCompensation") && !j.at("latencyCompensation").is_null())
+        settings.latencyCompensation = j.at("latencyCompensation").get<bool>();
     // A legacy "rackPreviewMode" (and any other retired key) is ignored here:
     // nlohmann only reads the keys it is asked for, so an older scene loads.
     if (j.contains("watchedDevices")) {
