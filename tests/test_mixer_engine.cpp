@@ -999,6 +999,70 @@ TEST_CASE("mixer aligns a dry route with a bus route through a latency insert") 
     REQUIRE(std::fabs(out[64]) > 1.0e-3f);
 }
 
+TEST_CASE("mixer aligns channels with different insert latencies at one output") {
+    // Two channels meet at one output; one runs a 64-sample insert. The
+    // shorter channel must be padded so the mix point gets one impulse.
+    pluginrack::Scene scene = makeScene();
+    addChannel(scene, 1);
+    addChannel(scene, 2);
+    scene.channels[0].effects.clear();
+    scene.channels[1].effects.clear();
+    pluginrack::InsertSlot slot;
+    slot.id = 3;
+    slot.pluginPath = "/lat64";
+    slot.pluginName = "delay";
+    scene.channels[0].inserts.push_back(slot);
+    scene.channels[0].chain = {{pluginrack::ChainItemType::Insert, 3}};
+    addOutput(scene, 1);
+    addRoute(scene, 1, 1);
+    addRoute(scene, 2, 1);
+
+    LatencyFactory factory;
+    pluginrack::MixerEngine engine;
+    engine.setPluginFactory(&factory);
+    std::string error;
+    REQUIRE(engine.prepare(scene, 256, &error));
+    const auto rendered = renderImpulse(engine, 1);
+    const auto& out = rendered[0];
+    REQUIRE(firstNonZero(out) == 64);
+    for (std::size_t i = 0; i < out.size(); ++i) {
+        if (i != 64) REQUIRE(std::fabs(out[i]) <= 1.0e-6f);
+    }
+}
+
+TEST_CASE("mixer keeps an unrelated direct output free of another output's bus latency") {
+    // Output 1 is a direct route; output 2 receives the same channel through a
+    // 64-sample bus. Aligning output 2 must not delay output 1.
+    pluginrack::Scene scene = makeScene();
+    addChannel(scene, 1);
+    scene.channels[0].effects.clear();
+    addOutput(scene, 1);
+    addOutput(scene, 2);
+    addBus(scene, 4);
+    scene.buses[0].effects.clear();
+    pluginrack::InsertSlot slot;
+    slot.id = 3;
+    slot.pluginPath = "/lat64";
+    slot.pluginName = "delay";
+    scene.buses[0].inserts.push_back(slot);
+    scene.buses[0].chain = {{pluginrack::ChainItemType::Insert, 3}};
+    pluginrack::Tap input;
+    input.kind = pluginrack::Tap::Kind::Input;
+    addTappedBusSend(scene, 1, 4, input);
+    addRoute(scene, 1, 1);
+    addBusRoute(scene, 4, 2);
+
+    LatencyFactory factory;
+    pluginrack::MixerEngine engine;
+    engine.setPluginFactory(&factory);
+    std::string error;
+    REQUIRE(engine.prepare(scene, 256, &error));
+    const auto rendered = renderImpulse(engine, 2);
+    REQUIRE(firstNonZero(rendered[0]) == 0);
+    REQUIRE(firstNonZero(rendered[1]) == 64);
+}
+
+
 TEST_CASE("mixer compensates limiter look-ahead across tap points") {
     // The limiter is a chain row, so it runs; its default 1.5 ms look-ahead
     // (72 samples) must show up in the strip latency the same way the physical

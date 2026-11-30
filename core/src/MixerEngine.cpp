@@ -362,13 +362,44 @@ bool MixerEngine::prepare(const Scene& scene, int maxBlockFrames, std::string* e
             scene.sampleRate,
             itemLatency);
     }
-    int maxBusLatency = 0;
-    for (const BusRoute& route : scene.busRoutes) {
-        const int latency = busLatencies_[busIndex[route.busId]];
-        if (latency > maxBusLatency) {
-            maxBusLatency = latency;
-        }
+
+    // PDC aligns plugin processing latency only: the user's EQ delay is an
+    // intentional timing offset, so it is subtracted from the alignment
+    // figures even though it stays in the tap latency the strip itself bills.
+    std::vector<int> channelAlignment(scene.channels.size(), 0);
+    for (std::size_t c = 0; c < scene.channels.size(); ++c) {
+        const auto& strip = scene.channels[c];
+        channelAlignment[c] = channelLatencies[c]
+            - eqLatencySamples(strip.eqEnabled, false, strip.eqDelayMs, scene.sampleRate);
     }
+    std::vector<int> busAlignment(scene.buses.size(), 0);
+    for (std::size_t b = 0; b < scene.buses.size(); ++b) {
+        const auto& strip = scene.buses[b];
+        busAlignment[b] = busLatencies_[b]
+            - eqLatencySamples(strip.eqEnabled, false, strip.eqDelayMs, scene.sampleRate);
+    }
+
+    // Each bus pads its sends to the longest channel feeding it; each output
+    // pads every path that lands on it to the longest one there. A bus that
+    // feeds a low-latency monitor therefore never stretches another output.
+    std::vector<int> busIncoming(scene.buses.size(), 0);
+    for (const BusSend& send : scene.busSends) {
+        const std::size_t b = static_cast<std::size_t>(busIndex[send.busId]);
+        const std::size_t c = static_cast<std::size_t>(channelIndex[send.channelId]);
+        busIncoming[b] = std::max(busIncoming[b], channelAlignment[c]);
+    }
+    std::vector<int> outputMax(scene.outputs.size(), 0);
+    for (const Route& route : scene.routes) {
+        const std::size_t o = static_cast<std::size_t>(outputIndex[route.outputId]);
+        const std::size_t c = static_cast<std::size_t>(channelIndex[route.channelId]);
+        outputMax[o] = std::max(outputMax[o], channelAlignment[c]);
+    }
+    for (const BusRoute& route : scene.busRoutes) {
+        const std::size_t o = static_cast<std::size_t>(outputIndex[route.outputId]);
+        const std::size_t b = static_cast<std::size_t>(busIndex[route.busId]);
+        outputMax[o] = std::max(outputMax[o], busIncoming[b] + busAlignment[b]);
+    }
+
     busCompensation_.clear();
     busCompensation_.resize(scene.buses.size());
     for (DelayRing& ring : busCompensation_) {
@@ -382,8 +413,10 @@ bool MixerEngine::prepare(const Scene& scene, int maxBlockFrames, std::string* e
             taps, pluginrack::resolveItemTap(
                       scene.channels[cache.channelIndex].chain, scene.routes[i].tap));
         const int tapLatency = taps[cache.tapIndex].latencySamples;
+        const int extra = outputMax[cache.outputIndex]
+                        - channelAlignment[cache.channelIndex];
         cache.delaySamples = clampDelay(
-            channelLatencies[cache.channelIndex] - tapLatency + maxBusLatency);
+            channelLatencies[cache.channelIndex] - tapLatency + std::max(0, extra));
     }
     for (std::size_t i = 0; i < scene.busSends.size(); ++i) {
         BusSendCache& cache = busSends_[i];
@@ -392,12 +425,16 @@ bool MixerEngine::prepare(const Scene& scene, int maxBlockFrames, std::string* e
             taps, pluginrack::resolveItemTap(
                       scene.channels[cache.channelIndex].chain, scene.busSends[i].tap));
         const int tapLatency = taps[cache.tapIndex].latencySamples;
+        const int extra = busIncoming[cache.busIndex]
+                        - channelAlignment[cache.channelIndex];
         cache.delaySamples = clampDelay(
-            channelLatencies[cache.channelIndex] - tapLatency);
+            channelLatencies[cache.channelIndex] - tapLatency + std::max(0, extra));
     }
     for (std::size_t i = 0; i < scene.busRoutes.size(); ++i) {
         BusRouteCache& cache = busRoutes_[i];
-        cache.delaySamples = clampDelay(maxBusLatency - busLatencies_[cache.busIndex]);
+        const int path = busIncoming[cache.busIndex] + busAlignment[cache.busIndex];
+        cache.delaySamples = clampDelay(
+            std::max(0, outputMax[cache.outputIndex] - path));
     }
     return true;
 }
