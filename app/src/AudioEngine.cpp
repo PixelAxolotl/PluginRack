@@ -1280,8 +1280,8 @@ void AudioEngine::render(int frames) {
         // One read pass for both peaks and both RMS levels. The numbers are
         // the ones the four AudioBuffer queries produced.
         const auto meter = measureStereoBlock(channel->buffer, frames);
-        meters.observeChannelRealtime(channel->id, juce::jmax(meter.peakL, meter.peakR));
-        channel->peak = meters.channelPeak(channel->id);
+        channel->peak = meters.observeChannelRealtime(channel->id,
+                                                      juce::jmax(meter.peakL, meter.peakR));
         channel->peakL = meter.peakL;
         channel->peakR = meter.peakR;
         channel->rmsL = meter.rmsL;
@@ -1496,8 +1496,7 @@ void AudioEngine::render(int frames) {
                                    bus->postFaderTap.getReadPointer(1), frames);
         }
         const auto meter = measureStereoBlock(bus->buffer, frames);
-        meters.observeBusRealtime(bus->id, juce::jmax(meter.peakL, meter.peakR));
-        bus->peak = meters.busPeak(bus->id);
+        bus->peak = meters.observeBusRealtime(bus->id, juce::jmax(meter.peakL, meter.peakR));
         bus->peakL = meter.peakL;
         bus->peakR = meter.peakR;
         bus->rmsL = meter.rmsL;
@@ -1636,8 +1635,8 @@ void AudioEngine::render(int frames) {
             output->postFaderTap.copyFrom(1, 0, output->buffer, 1, 0, frames);
         }
         const auto meter = measureStereoBlock(output->buffer, frames);
-        meters.observeOutputRealtime(output->id, juce::jmax(meter.peakL, meter.peakR));
-        output->peak = meters.outputPeak(output->id);
+        output->peak = meters.observeOutputRealtime(output->id,
+                                                    juce::jmax(meter.peakL, meter.peakR));
         output->peakL = meter.peakL;
         output->peakR = meter.peakR;
         output->rmsL = meter.rmsL;

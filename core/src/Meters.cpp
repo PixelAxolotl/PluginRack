@@ -16,11 +16,13 @@ float clampPeak(float peak) noexcept {
     return std::clamp(peak, 0.0f, kMaxMeterPeak);
 }
 
-void raise(std::atomic<float>& slot, float clamped) noexcept {
+float raise(std::atomic<float>& slot, float clamped) noexcept {
     const float current = slot.load(std::memory_order_relaxed);
     if (clamped > current) {
         slot.store(clamped, std::memory_order_relaxed);
+        return clamped;
     }
+    return current;
 }
 
 } // namespace
@@ -52,27 +54,33 @@ void MeterBank::observeBus(std::uint32_t id, float peak) noexcept {
     observe(busPeaks_, id, peak);
 }
 
-void MeterBank::observeChannelRealtime(std::uint32_t id, float peak) noexcept {
-    observeRealtime(channelPeaks_, id, peak);
+float MeterBank::observeChannelRealtime(std::uint32_t id, float peak) noexcept {
+    return observeRealtime(channelPeaks_, id, peak);
 }
 
-void MeterBank::observeOutputRealtime(std::uint32_t id, float peak) noexcept {
-    observeRealtime(outputPeaks_, id, peak);
+float MeterBank::observeOutputRealtime(std::uint32_t id, float peak) noexcept {
+    return observeRealtime(outputPeaks_, id, peak);
 }
 
-void MeterBank::observeBusRealtime(std::uint32_t id, float peak) noexcept {
-    observeRealtime(busPeaks_, id, peak);
+float MeterBank::observeBusRealtime(std::uint32_t id, float peak) noexcept {
+    return observeRealtime(busPeaks_, id, peak);
 }
 
 void MeterBank::advance(int numFrames, double sampleRate) noexcept {
     if (numFrames <= 0 || sampleRate <= 0.0) {
         return;
     }
-    const float multiplier =
-        static_cast<float>(std::pow(10.0, -static_cast<double>(numFrames) / sampleRate));
-    decay(channelPeaks_, multiplier);
-    decay(outputPeaks_, multiplier);
-    decay(busPeaks_, multiplier);
+    // 20 dB/s release. The pow() only reruns when the format changes; a render
+    // loop asks for the same block size at the same rate every block.
+    if (numFrames != releaseFrames_ || sampleRate != releaseRate_) {
+        releaseFrames_ = numFrames;
+        releaseRate_ = sampleRate;
+        releaseMultiplier_ = static_cast<float>(
+            std::pow(10.0, -static_cast<double>(numFrames) / sampleRate));
+    }
+    decay(channelPeaks_, releaseMultiplier_);
+    decay(outputPeaks_, releaseMultiplier_);
+    decay(busPeaks_, releaseMultiplier_);
 }
 
 float MeterBank::channelPeak(std::uint32_t id) const noexcept {
@@ -156,12 +164,12 @@ void MeterBank::observe(Table& table, std::uint32_t id, float peak) noexcept {
     }
 }
 
-void MeterBank::observeRealtime(Table& table, std::uint32_t id, float peak) noexcept {
+float MeterBank::observeRealtime(Table& table, std::uint32_t id, float peak) noexcept {
     auto* slot = findSlot(table, id);
     if (slot == nullptr) {
-        return;
+        return 0.0f;
     }
-    raise(slot->peak, clampPeak(peak));
+    return raise(slot->peak, clampPeak(peak));
 }
 
 void MeterBank::decay(Table& table, float multiplier) noexcept {

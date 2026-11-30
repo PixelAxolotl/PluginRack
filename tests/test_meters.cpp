@@ -165,6 +165,50 @@ TEST_CASE("setTargets replaces the metered id set") {
     REQUIRE(meters.channelPeak(7) == 0.25f);
 }
 
+TEST_CASE("advance applies the release for the current block and rate") {
+    pluginrack::MeterBank meters;
+    meters.observeChannel(1, 1.0f);
+    // 10^(-256/48000): one 256-frame block at 48 kHz on a 20 dB/s release.
+    meters.advance(256, 48000.0);
+    const float afterFirst = meters.channelPeak(1);
+    REQUIRE(afterFirst == Catch::Approx(0.987795f).epsilon(1e-5));
+
+    // The same format reuses the cached multiplier, so the second block decays
+    // by exactly the same factor.
+    meters.advance(256, 48000.0);
+    REQUIRE(meters.channelPeak(1) / afterFirst == Catch::Approx(0.987795f).epsilon(1e-5));
+
+    // A longer block recomputes it instead of reusing the old one.
+    const float beforeLongBlock = meters.channelPeak(1);
+    meters.advance(4800, 48000.0);
+    REQUIRE(meters.channelPeak(1) / beforeLongBlock == Catch::Approx(0.794328f).epsilon(1e-5));
+
+    // A different rate recomputes it too.
+    const float beforeRateChange = meters.channelPeak(1);
+    meters.advance(256, 44100.0);
+    REQUIRE(meters.channelPeak(1) / beforeRateChange == Catch::Approx(0.986723f).epsilon(1e-5));
+}
+
+TEST_CASE("realtime observe returns the stored peak") {
+    pluginrack::MeterBank meters;
+    meters.observeChannel(1, 0.25f);
+    REQUIRE(meters.observeChannelRealtime(1, 0.5f) == 0.5f);
+    // A lower block does not lower the held peak, and the return says so,
+    // because the engine publishes the returned value instead of re-reading.
+    REQUIRE(meters.observeChannelRealtime(1, 0.1f) == 0.5f);
+    REQUIRE(meters.channelPeak(1) == 0.5f);
+
+    // Unknown ids stay unmetered and report zero.
+    REQUIRE(meters.observeChannelRealtime(999, 1.0f) == 0.0f);
+
+    meters.observeOutput(2, 0.0f);
+    meters.observeBus(3, 0.0f);
+    REQUIRE(meters.observeOutputRealtime(2, 0.75f) == 0.75f);
+    REQUIRE(meters.observeBusRealtime(3, 0.125f) == 0.125f);
+    REQUIRE(meters.observeOutputRealtime(998, 1.0f) == 0.0f);
+    REQUIRE(meters.observeBusRealtime(997, 1.0f) == 0.0f);
+}
+
 TEST_CASE("retargeting while the audio thread updates stays memory safe") {
     pluginrack::MeterBank meters;
     std::atomic<bool> stop{false};

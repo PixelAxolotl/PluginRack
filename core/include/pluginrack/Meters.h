@@ -29,9 +29,11 @@ public:
     void observeChannel(std::uint32_t id, float peak) noexcept;
     void observeOutput(std::uint32_t id, float peak) noexcept;
     void observeBus(std::uint32_t id, float peak) noexcept;
-    void observeChannelRealtime(std::uint32_t id, float peak) noexcept;
-    void observeOutputRealtime(std::uint32_t id, float peak) noexcept;
-    void observeBusRealtime(std::uint32_t id, float peak) noexcept;
+    // Realtime variants only update already-registered ids and return the
+    // stored peak, so the audio thread does not look the slot up twice.
+    float observeChannelRealtime(std::uint32_t id, float peak) noexcept;
+    float observeOutputRealtime(std::uint32_t id, float peak) noexcept;
+    float observeBusRealtime(std::uint32_t id, float peak) noexcept;
     void advance(int numFrames, double sampleRate) noexcept; // 20 dB/s release
     float channelPeak(std::uint32_t id) const noexcept;      // 0.0f when unknown
     float outputPeak(std::uint32_t id) const noexcept;       // 0.0f when unknown
@@ -58,7 +60,7 @@ private:
     static Slot* findSlot(Table& table, std::uint32_t id) noexcept;
     static const Slot* findSlot(const Table& table, std::uint32_t id) noexcept;
     static void observe(Table& table, std::uint32_t id, float peak) noexcept;
-    static void observeRealtime(Table& table, std::uint32_t id, float peak) noexcept;
+    static float observeRealtime(Table& table, std::uint32_t id, float peak) noexcept;
     static void decay(Table& table, float multiplier) noexcept;
     static float peakOf(const Table& table, std::uint32_t id) noexcept;
     static void clear(Table& table) noexcept;
@@ -67,6 +69,13 @@ private:
     Table channelPeaks_;
     Table outputPeaks_;
     Table busPeaks_;
+
+    // The release multiplier only changes when the block size or rate does, so
+    // it is computed once per format instead of once per render call. Audio
+    // thread only, so plain fields are enough.
+    int releaseFrames_ = 0;
+    double releaseRate_ = 0.0;
+    float releaseMultiplier_ = 1.0f;
 };
 
 } // namespace pluginrack
