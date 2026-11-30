@@ -51,9 +51,40 @@ Statuses refer to the audit's sections.
 | §2.2 `MeterBank` per-block work | Multiplier cached and the realtime publishers return the peak, so the engine no longer looks a slot up twice per strip. The id→slot index was considered and not added: the remaining cost is a bounded scan of an L1-resident table, and every lock-free index design either spins on the audio thread or briefly mis-attributes a meter during a structural change. |
 | §2.4 CI SDK cloning | **Done** — cached on the pinned commits, with the revision still verified. |
 | §2.5 Checked-in debug PNGs | **Done** — removed. The thumbnail map was already bounded (focused insert only, pruned per chain), so no cap was added. |
-| §2.7 `AudioEngine.cpp` size | Open. The static pins in `tests/test_underrun_paths.cpp` read `app/src/AudioEngine.cpp` by name, so the split has to make those reads file-agnostic first. |
+| §2.7 `AudioEngine.cpp` size | Open. The pin prerequisite is in place; the staging order is under "Planned: splitting `AudioEngine.cpp`" below. |
 
-## Retired documents
+## Planned: splitting `AudioEngine.cpp`
+
+`app/src/AudioEngine.cpp` is ~8,050 lines in one translation unit, which is why
+every change there is a risk and the rebuild is slow. The split is a pure move:
+no behaviour change, not bundled with any fix.
+
+Prerequisite already landed: the pins in `tests/test_underrun_paths.cpp` read
+the whole engine source set through `readAudioEngineSource()`, so moving a
+function between files no longer fails a pin.
+
+Order:
+
+1. **`AudioEngineInternal.h` + `AudioEngineInternal.cpp`** — the helpers at the
+   top of the file (`retireInsert`, `retireStripInserts`, `makeCrashLabel`,
+   `isStripNameTaken`, `isNoSuchDeviceError`, `deviceModeName`,
+   `setWasapiProbeCapEnvironment`, `buildRenderPlan`, `runFallbackSteps`,
+   `prepareProcessorFamily`, `prepareStripProcessors`,
+   `ensureEffectForChainItem`, `healDanglingChainRows`, `chooseDescription`,
+   `deviceCacheFile`) are used by every group, so they move first or nothing can
+   move.
+2. **`AudioEngineScene.cpp`** — `makeScene`, `applySceneValues`, `restoreScene`,
+   `beginSceneRestore`, `loadNextPendingInsert`, `commitSceneRestore`,
+   `cancelSceneRestore`, `copyInserts`.
+3. **`AudioEngineDevices.cpp`** — device open/reload, health and clock failover.
+4. **`AudioEngineLatency.cpp`** — latency profile, report and tuning.
+
+`AudioEngine.cpp` keeps the constructor/destructor, `render()`,
+`prepareToPlayImpl`, output publication and the editor/child-fault plumbing.
+
+Add each file to `app/CMakeLists.txt` in the same commit that creates it, and
+build plus run the full suite after each step: a compile error is cheap, a
+silently moved helper is not.
 
 - `docs/NEXT_SESSION_MIXER.md` — deleted. It described a routing view and an
   unrouted mixer layout that no longer exist, and listed channel renaming as
