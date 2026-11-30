@@ -63,5 +63,9 @@ private:
 
     Tab currentTab = Tab::Inputs;
 
+    // Untested-hardware caveats, drawn under the boards. Kept in the paint so a
+    // long sentence needs no label sizing rules of its own.
+    juce::Rectangle<int> noteBounds;
+
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(IoView)
 };

@@ -8,6 +8,7 @@ constexpr int kTabWidth = 96;
 constexpr int kUnknownDevicePairs = 4;
 constexpr int kPairComboWidth = 86;
 constexpr int kPairRowWidth = 150;
+constexpr int kNoteHeight = 32;
 }
 
 IoView::IoView(AudioEngine& engine)
@@ -144,6 +145,11 @@ void IoView::resized() {
         pairLabel.setBounds(pairArea);
     }
 
+    // Two lines of caveat under the boards. Neither is a defect, and saying so
+    // is cheaper than a user discovering it mid-session.
+    noteBounds = area.removeFromBottom(kNoteHeight);
+    area.removeFromBottom(theme::ui::kRowGap);
+
     inputsBoard.setBounds(area);
     outputsBoard.setBounds(area);
     busesBoard.setBounds(area);
@@ -151,6 +157,13 @@ void IoView::resized() {
 
 void IoView::paint(juce::Graphics& g) {
     g.fillAll(theme::bg());
+    g.setColour(theme::dim());
+    g.setFont(theme::ui::captionFont());
+    g.drawFittedText(
+        "System loopback (WASAPI) is capture-only and never owns the clock; it has not "
+        "been verified against real hardware. Restoring a rewritten endpoint format is "
+        "unit-tested only.",
+        noteBounds, juce::Justification::centredLeft, 2);
 }
 
 void IoView::timerCallback() {
