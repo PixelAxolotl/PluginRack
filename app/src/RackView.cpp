@@ -777,6 +777,9 @@ void RackView::refreshSlots() {
     }
 
     // A thumbnail outlives the card it was captured for, but not the insert.
+    // Only the focused insert is ever captured (see the thumbnail tick), so the
+    // map holds one entry per insert that has been focused in this chain and is
+    // bounded by the chain length; this prune is what enforces that.
     for (auto it = vstThumbs.begin(); it != vstThumbs.end();)
         it = vstCards.count(it->first) != 0 ? std::next(it) : vstThumbs.erase(it);
 
