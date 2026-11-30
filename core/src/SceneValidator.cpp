@@ -617,7 +617,8 @@ std::vector<SceneError> validate(const Scene& scene) {
         if (channel.sourceKind == SourceKind::VirtualInput) {
             errors.push_back({SceneErrorCode::ValueOutOfRange, channel.id,
                               "channel " + std::to_string(channel.id) +
-                                  " uses a virtual input, which is not implemented"});
+                                  " uses a virtual input; virtual endpoints are "
+                                  "planned but not implemented yet"});
         }
         if (!std::isfinite(channel.trimDb) || channel.trimDb < kMinTrimDb ||
             channel.trimDb > kMaxTrimDb) {
@@ -662,7 +663,8 @@ std::vector<SceneError> validate(const Scene& scene) {
         if (output.kind == OutputKind::VirtualOutput) {
             errors.push_back({SceneErrorCode::ValueOutOfRange, output.id,
                               "output " + std::to_string(output.id) +
-                                  " uses a virtual output, which is not implemented"});
+                                  " uses a virtual output; virtual endpoints are "
+                                  "planned but not implemented yet"});
         }
         if (output.firstChannel < 0 || output.firstChannel > kMaxOutputFirstChannel) {
             errors.push_back({SceneErrorCode::ValueOutOfRange, output.id,
