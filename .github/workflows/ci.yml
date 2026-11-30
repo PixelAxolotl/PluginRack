@@ -40,6 +40,22 @@ jobs:
           name: sbom
           path: sbom.cyclonedx.json
 
+  # The core is platform-independent; keep it building with GCC/Clang so a
+  # host-only flag (or a Windows-only header) cannot creep back in.
+  core-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure core/tests
+        run: >
+          cmake -B build/ci-linux
+          -DCMAKE_BUILD_TYPE=Release
+          -DPLUGINRACK_BUILD_APP=OFF
+      - name: Build core and tests
+        run: cmake --build build/ci-linux --parallel 4
+      - name: Run tests
+        run: ctest --test-dir build/ci-linux --output-on-failure
+
   app:
     runs-on: windows-2022
     steps:

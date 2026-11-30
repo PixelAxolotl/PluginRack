@@ -5,4 +5,10 @@ add_library(pluginrack_core STATIC src/SceneCodec.cpp src/SceneDocument.cpp src/
 add_library(pluginrack::core ALIAS pluginrack_core)
 target_include_directories(pluginrack_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(pluginrack_core PUBLIC nlohmann_json::nlohmann_json)
-target_compile_options(pluginrack_core PRIVATE /W4 /WX)
+# MSVC gets its native warning set; other compilers need their own flags or
+# the "flags" become input files and the core cannot configure at all.
+if(MSVC)
+    target_compile_options(pluginrack_core PRIVATE /W4 /WX)
+else()
+    target_compile_options(pluginrack_core PRIVATE -Wall -Wextra)
+endif()
