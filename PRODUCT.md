@@ -40,20 +40,23 @@ and a DAW does not offer this routing surface.
   where an interruption is audible.
 - The engine runs one device clock for the whole app: one sample rate and buffer
   size, negotiated against the devices.
-- Sources include hardware capture devices, system loopback and virtual input
-  endpoints; destinations are physical devices and virtual output endpoints.
+- Sources include hardware capture devices, system loopback, and any third-party
+  virtual cable the user picks as a normal device; the scene model reserves
+  virtual endpoint kinds but rejects them until a driver ships with the app.
 - Sessions are worked on as scenes: channel names, gains, pan, mute/solo, EQ,
   compressor/gate, insert plugin state, routing sends and device choices, saved
   and reloaded as JSON.
 - Latency is measured from inside the app (round-trip measurement) and reported
   to the user.
-- Repository carries its own spec and handoff notes under `docs/`; the build and
-  test commands live in `docs/NEXT_SESSION_MIXER.md`.
+- Repository carries its own spec and status notes under `docs/`; the build and
+  test commands live in `docs/superpowers/HANDOFF.md` and in the README.
 
 ## Capabilities and Constraints
 
 Confirmed by the implementation and its design spec:
 
+- Six views, wired and in use: Rack, Mixer, I/O, Saves, Settings, Patches
+  (`AppView` in `app/src/MainComponent.h`). There is no separate Routing view.
 - Per-strip insert chain of up to 64 VST3 slots, hosted in-process, ordered with built-in effects.
 - Channel processing: six-band EQ with delay, a compressor and a gate, plus
   Multiband Comp, De-esser, and Limiter. The compressor and the gate share one
@@ -61,8 +64,8 @@ Confirmed by the implementation and its design spec:
   each; EQ, Multiband, De-esser, and Limiter keep their own cards with live
   preview thumbnails.
 - Mixer controls: input trim, gain, pan, mute, solo, peak metering.
-- Many-to-many routing matrix; each channel→output cell is a send with its own
-  level. Outputs can be added and removed at runtime.
+- Many-to-many routing edited per strip: each channel→output cell is a send
+  with its own level. Outputs can be added and removed at runtime.
 - Mono and stereo channels; mono is upmixed to stereo for processing.
 - VST3 only. The host interface follows JUCE's AudioPluginInstance, so a VST2
   build would slot in, but the shipped build has VST2 hosting disabled.
@@ -83,8 +86,9 @@ Undecided, and not to be invented:
 
 - `docs/superpowers/specs/2026-10-28-pluginrack-design.md` — approved design
   specification: problem, MVP scope, routing model.
-- `docs/NEXT_SESSION_MIXER.md` and further notes under `docs/superpowers/` —
-  build commands, SDK paths, handoff state.
+- `docs/superpowers/HANDOFF.md` — current status, open items and build commands.
+- `docs/superpowers/plans/2026-11-30-repo-audit.md` — the repository audit the
+  open items are tracked against.
 - No marketing copy, screenshots, testimonials, benchmarks or brand assets exist
   in the repository. Do not fabricate any.
 

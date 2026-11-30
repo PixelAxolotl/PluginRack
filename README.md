@@ -473,6 +473,18 @@ cmake --build build/dev --target pluginrack_tests
 build/dev/tests/pluginrack_tests.exe
 ```
 
+The core and its tests need neither JUCE nor the VST3 SDK, so they can be built
+on their own:
+
+```powershell
+cmake -B build/core -G Ninja -DCMAKE_BUILD_TYPE=Release -DPLUGINRACK_BUILD_APP=OFF
+cmake --build build/core --parallel
+build/core/tests/pluginrack_tests.exe
+```
+
+Last verified on 2026-12-01 (MSVC x64, Release): **564 test cases, 1151651
+assertions, all passing**.
+
 The first CMake configure is slow because Catch2 is fetched from GitHub; JUCE
 and the VST3 SDK are configured from the given paths.
 
@@ -488,8 +500,8 @@ core/    Platform-independent C++20 audio/routing core (no JUCE)
                        offline renderer, WAV writer, validation
   src/
 tests/   Catch2 tests for the core and source-level audio-path invariants
-tools/   render_cli and the build-and-copy helper
-docs/    Design spec and session handoff notes
+tools/   render_cli (pluginrack-render) and the build-and-copy helper
+docs/    Design specs, audits and the current status page
 ```
 
 ### Why the first device open can take a while
@@ -569,9 +581,12 @@ configure/build time; reverse it with
 
 - [PRODUCT.md](PRODUCT.md) — product definition, users, and constraints.
 - [docs/superpowers/specs/2026-10-28-pluginrack-design.md](docs/superpowers/specs/2026-10-28-pluginrack-design.md) — approved design.
-- [docs/NEXT_SESSION_MIXER.md](docs/NEXT_SESSION_MIXER.md) — build commands and handoff notes.
+- [docs/superpowers/HANDOFF.md](docs/superpowers/HANDOFF.md) — current status and what is still open.
+- [docs/superpowers/plans/2026-11-30-repo-audit.md](docs/superpowers/plans/2026-11-30-repo-audit.md) — the audit this work is tracked against.
 
 ## License
 
-No license file is included in this repository. All rights are reserved by the
-repository owner unless a license is added.
+This repository is proprietary. All rights are reserved by the repository owner;
+no licence is granted for use, copying, modification, or distribution, and no
+license file is provided. Public distribution, if it ever happens, requires a
+licence that is deliberately not in place today.

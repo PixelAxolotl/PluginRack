@@ -1,5 +1,11 @@
 # PluginRack improvement plan (for implementation agent)
 
+**Historical record.** This file documents the 2026-11-16 `ponytail-audit` pass.
+Its counts and statuses are as of the session that wrote them. The live task list
+is [`docs/superpowers/plans/2026-11-30-repo-audit.md`](docs/superpowers/plans/2026-11-30-repo-audit.md)
+and the live status is [`docs/superpowers/HANDOFF.md`](docs/superpowers/HANDOFF.md);
+the suite is now 564 cases / 1151651 assertions (verified 2026-12-01).
+
 ## Goal
 Address the highest-impact reliability and UX issues found in the 2026-11-16 `ponytail-audit` pass without changing user-facing behavior except where noted (responsiveness, clearer failure reporting).
 
