@@ -54,6 +54,31 @@ bool contains(const std::string& haystack, const std::string& needle) {
     return haystack.find(needle) != std::string::npos;
 }
 
+// The engine is split across translation units, so the pins read the whole set
+// instead of one file name. A file that is not there yet is skipped, which lets
+// a pin be written before the split lands.
+std::string readAudioEngineSource() {
+    std::string combined;
+    for (const char* relative : {"app/src/AudioEngine.cpp",
+                                 "app/src/AudioEngineScene.cpp",
+                                 "app/src/AudioEngineDevices.cpp",
+                                 "app/src/AudioEngineLatency.cpp"}) {
+        std::ifstream in(std::string(PLUGINRACK_SOURCE_DIR) + "/" + relative,
+                         std::ios::binary);
+        if (!in.is_open()) {
+            continue;
+        }
+        std::ostringstream contents;
+        contents << in.rdbuf();
+        combined += contents.str();
+        combined += '\n';
+    }
+    if (combined.empty()) {
+        FAIL("cannot open any AudioEngine source under " << PLUGINRACK_SOURCE_DIR);
+    }
+    return combined;
+}
+
 int countOccurrences(const std::string& haystack, const std::string& needle) {
     int count = 0;
     for (auto pos = haystack.find(needle); pos != std::string::npos;
@@ -79,7 +104,7 @@ TEST_CASE("OutputPlayback FIFO holds eight device buffers and starts primed",
     CHECK(contains(body, "const int targetFrames = bufferSize * juce::jmax(0, targetFillBlocks)"));
     CHECK(contains(body, "bufferSize * 8"));
     CHECK(contains(body, "65536"));
-    const auto engine = readSource("app/src/AudioEngine.cpp");
+    const auto engine = readAudioEngineSource();
     CHECK(contains(engine, "(isClock && isOpeningDevices())"));
     // Prime before the device callback can read, so a delayed first render
     // cannot expose an empty FIFO.
@@ -138,7 +163,7 @@ TEST_CASE("input read delay ignores the probe capacity reserve", "[underrun][lat
     CHECK(contains(body, "delayPlan_.open(deviceBufferSize, renderBlockFrames, planConfig)"));
     CHECK_FALSE(contains(body, "delayPlan_.open(capacityUnit"));
 
-    const auto engine = readSource("app/src/AudioEngine.cpp");
+    const auto engine = readAudioEngineSource();
     CHECK(contains(engine, "renderBlockFrames = currentBufferSize"));
     CHECK(contains(engine,
                    "capacityReserveFrames = juce::jmax(currentBufferSize, "
@@ -165,7 +190,7 @@ TEST_CASE("input read delay is owned by one bounded controller", "[underrun][lat
     CHECK(contains(body, "const bool starved = window.underrun && primedEnough && settledIn"));
     CHECK_FALSE(contains(body, "window.available) - currentDelay"));
 
-    const auto engine = readSource("app/src/AudioEngine.cpp");
+    const auto engine = readAudioEngineSource();
     CHECK(contains(functionBody(engine,
                                 "void AudioEngine::prepareToPlayImpl(int maxBlockFrames, bool openInputs)"),
                    "applyRenderBlockFrames(maxBlockFrames_)"));
@@ -216,7 +241,7 @@ TEST_CASE("InputCapture publishes lock-free and counts real underruns",
 }
 
 TEST_CASE("AudioEngine::render never allocates on the audio thread", "[underrun][rt]") {
-    const auto body = functionBody(readSource("app/src/AudioEngine.cpp"),
+    const auto body = functionBody(readAudioEngineSource(),
                                    "void AudioEngine::render(int frames)");
     // The heap-allocating silence buffers are gone; the remaining
     // AudioBuffer<float> uses are non-owning views over preallocated data.
@@ -239,7 +264,7 @@ TEST_CASE("render-miss silence path is lock-free on published outputs",
     // This path runs exactly when the message thread holds stateLock, so it
     // must not take it again or it would silently feed nothing and let the
     // output FIFO starve.
-    const auto cpp = readSource("app/src/AudioEngine.cpp");
+    const auto cpp = readAudioEngineSource();
     const auto helper = functionBody(
         cpp, "void AudioEngine::pushSilenceToOutputs(int frames)");
     CHECK_FALSE(contains(helper, "stateLock"));
@@ -256,7 +281,7 @@ TEST_CASE("render-miss silence path is lock-free on published outputs",
 
 TEST_CASE("render waits briefly for the state lock before dropping a block",
           "[underrun][rt]") {
-    const auto cpp = readSource("app/src/AudioEngine.cpp");
+    const auto cpp = readAudioEngineSource();
     const auto guard = functionBody(cpp, "struct BriefTryLock");
     CHECK(contains(guard, "tryEnter"));
     CHECK(contains(guard, "juce::Thread::yield"));
@@ -269,7 +294,7 @@ TEST_CASE("plugin prepare and release run outside the state lock",
           "[underrun][rt]") {
     // Holding stateLock across a VST3 prepareToPlay is the longest known
     // render-miss source (device reopen / scene restore).
-    const auto cpp = readSource("app/src/AudioEngine.cpp");
+    const auto cpp = readAudioEngineSource();
     const auto prepare = functionBody(
         cpp, "void AudioEngine::prepareToPlayImpl(int maxBlockFrames, bool openInputs)");
     CHECK_FALSE(contains(prepare, "insert->pluginHost.prepareToPlay"));
@@ -289,7 +314,7 @@ TEST_CASE("prepareToPlay re-prepares every built-in processor family",
     // multiband crossovers and the denoiser FFT kept their old-rate tables.
     // Every family must be prepared for the new clock, on all three strip
     // kinds, through one shared helper.
-    const auto cpp = readSource("app/src/AudioEngine.cpp");
+    const auto cpp = readAudioEngineSource();
     const auto prepare = functionBody(
         cpp, "void AudioEngine::prepareToPlayImpl(int maxBlockFrames, bool openInputs)");
     CHECK(contains(prepare, "prepareStripProcessors(*channel, prepareRate)"));
@@ -321,7 +346,7 @@ TEST_CASE("prepareToPlay re-prepares every built-in processor family",
 
 TEST_CASE("taps and latency rules cover the paths render actually runs",
           "[underrun][latency]") {
-    const auto cpp = readSource("app/src/AudioEngine.cpp");
+    const auto cpp = readAudioEngineSource();
     const auto header = readSource("app/src/AudioEngine.h");
 
     // EQWindow's Pre mode reads the input side, so both chain copies must
@@ -405,7 +430,7 @@ TEST_CASE("taps and latency rules cover the paths render actually runs",
 }
 
 TEST_CASE("an item tap pushes and bills the same chain row", "[underrun][latency]") {
-    const auto cpp = readSource("app/src/AudioEngine.cpp");
+    const auto cpp = readAudioEngineSource();
     const auto scene = readSource("core/include/pluginrack/Scene.h");
 
     // One identity rule for Tap::Kind::Item, keyed by the row's (id, type):
@@ -458,7 +483,7 @@ TEST_CASE("an item tap pushes and bills the same chain row", "[underrun][latency
 TEST_CASE("patches latency labels come from the engine's one rule table",
           "[underrun][latency]") {
     const auto patches = readSource("app/src/PatchesView.cpp");
-    const auto cpp = readSource("app/src/AudioEngine.cpp");
+    const auto cpp = readAudioEngineSource();
 
     // The badge reads the cumulative latency at the socket, not a residual:
     // Input is 0, the row that adds a delay shows the new total, and Output
@@ -482,7 +507,7 @@ TEST_CASE("patches latency labels come from the engine's one rule table",
 }
 
 TEST_CASE("a chain row always resolves to an effect", "[underrun][chain]") {
-    const auto cpp = readSource("app/src/AudioEngine.cpp");
+    const auto cpp = readAudioEngineSource();
 
     // The row is what runs and bills a built-in; a row with no effect is a
     // dead card. Load and row insertion both restore the family default.
@@ -546,7 +571,7 @@ TEST_CASE("a built-in panel owns the editor bay until its card goes",
 
 TEST_CASE("latency tuning options reach the device opens",
           "[underrun][latency]") {
-    const auto engine = readSource("app/src/AudioEngine.cpp");
+    const auto engine = readAudioEngineSource();
     CHECK(contains(engine, "AudioEngine::setLatencyOption"));
     CHECK(contains(engine, "useLowLatencyInput ? 1 : 2"));
     CHECK(contains(engine, "minimalClockFifo_.load"));
@@ -570,7 +595,7 @@ TEST_CASE("latency tuning options reach the device opens",
 }
 
 TEST_CASE("device startup overlaps probes and opens every stream once", "[underrun][latency]") {
-    const auto engine = readSource("app/src/AudioEngine.cpp");
+    const auto engine = readAudioEngineSource();
     const auto openPass = functionBody(
         engine, "juce::String AudioEngine::openAllDevicesPass");
     CHECK(contains(openPass, "launchOutputs(openRate, outputResults, outputHelpers)"));
@@ -592,13 +617,13 @@ TEST_CASE("device startup overlaps probes and opens every stream once", "[underr
 
 TEST_CASE("failing devices are silenced and named in the progress text",
           "[underrun][latency]") {
-    const auto engine = readSource("app/src/AudioEngine.cpp");
+    const auto engine = readAudioEngineSource();
     const auto pass = functionBody(engine, "juce::String AudioEngine::openAllDevicesPass");
     // Each endpoint reports the endpoint it is opening: the output launcher,
     // the input launcher, and the one clock retry for a single-client driver.
     CHECK(countOccurrences(pass, "beginDeviceOpen(status)") == 3);
     CHECK(countOccurrences(pass, "endDeviceOpen(status)") == 3);
-    const auto engine2 = readSource("app/src/AudioEngine.cpp");
+    const auto engine2 = readAudioEngineSource();
     const auto status = functionBody(engine2, "juce::String AudioEngine::getDeviceOpenStatus");
     CHECK(contains(status, "endpoints in parallel"));
     CHECK(contains(status, " more)"));
@@ -624,7 +649,7 @@ TEST_CASE("each device is opened with one device type and no retry",
 
 TEST_CASE("settings apply fails safe and reloads single devices",
           "[underrun][latency]") {
-    const auto engine = readSource("app/src/AudioEngine.cpp");
+    const auto engine = readAudioEngineSource();
     CHECK(contains(engine, "AudioEngine::applyDeviceSettings"));
     // No "restore the previous settings and try again" second pass.
     CHECK_FALSE(contains(engine, "restored the previous ones"));
@@ -650,7 +675,7 @@ TEST_CASE("settings apply fails safe and reloads single devices",
 
 TEST_CASE("clock reopen keeps feeding other outputs until the new clock runs",
           "[underrun]") {
-    const auto body = functionBody(readSource("app/src/AudioEngine.cpp"),
+    const auto body = functionBody(readAudioEngineSource(),
                                    "juce::String AudioEngine::setOutputDeviceImpl");
     // The old clock must not be cut off before the new device is open: the
     // prevOutput hand-off stop happens after newPlayback->open succeeds.
@@ -679,7 +704,7 @@ TEST_CASE("buffer-size requests must match the device buffer",
 }
 
 TEST_CASE("applying devices releases a reused ASIO client before reopening", "[latency][duplex]") {
-    const auto engine = readSource("app/src/AudioEngine.cpp");
+    const auto engine = readAudioEngineSource();
     const auto pass = functionBody(engine, "juce::String AudioEngine::openAllDevicesPass");
     // The old behavior: outputs and inputs raced for a single-client ASIO
     // driver in parallel, so Apply could hit "No such device" while Force
@@ -741,7 +766,7 @@ TEST_CASE("applying devices releases a reused ASIO client before reopening", "[l
 TEST_CASE("input and output buffer sizes are independently configurable",
           "[underrun][buffer]") {
     const auto header = readSource("app/src/AudioEngine.h");
-    const auto cpp = readSource("app/src/AudioEngine.cpp");
+    const auto cpp = readAudioEngineSource();
     CHECK(contains(header, "setInputBufferSize"));
     CHECK(contains(header, "setOutputBufferSize"));
     CHECK(contains(cpp, "requestedInputBufferSize_"));
@@ -750,7 +775,7 @@ TEST_CASE("input and output buffer sizes are independently configurable",
 
 TEST_CASE("scene restore loads plugins before the device handoff",
           "[plugin][restore]") {
-    const auto cpp = readSource("app/src/AudioEngine.cpp");
+    const auto cpp = readAudioEngineSource();
     const auto prepare = functionBody(cpp, "juce::String AudioEngine::prepareSceneRestore");
     const auto load = functionBody(cpp, "bool AudioEngine::loadNextPendingInsert");
     const auto commit = functionBody(cpp, "juce::String AudioEngine::commitSceneRestore");
@@ -766,7 +791,7 @@ TEST_CASE("scene restore loads plugins before the device handoff",
 }
 
 TEST_CASE("the synchronous restore drains the staged queue", "[plugin][restore]") {
-    const auto body = functionBody(readSource("app/src/AudioEngine.cpp"),
+    const auto body = functionBody(readAudioEngineSource(),
                                    "juce::String AudioEngine::restoreScene");
     CHECK(contains(body, "prepareSceneRestore"));
     CHECK(contains(body, "loadNextPendingInsert"));
@@ -774,7 +799,7 @@ TEST_CASE("the synchronous restore drains the staged queue", "[plugin][restore]"
 }
 
 TEST_CASE("the staged restore keeps the message loop free", "[plugin][restore]") {
-    const auto cpp = readSource("app/src/AudioEngine.cpp");
+    const auto cpp = readAudioEngineSource();
     const auto begin = functionBody(cpp, "juce::String AudioEngine::beginSceneRestore");
     CHECK(contains(begin, "restoreActive_.store(true"));
     CHECK(contains(begin, "startTimer(1)"));
@@ -789,7 +814,7 @@ TEST_CASE("the staged restore keeps the message loop free", "[plugin][restore]")
 }
 
 TEST_CASE("scene save captures the live plugin state", "[plugin][restore]") {
-    const auto body = functionBody(readSource("app/src/AudioEngine.cpp"),
+    const auto body = functionBody(readAudioEngineSource(),
                                    "pluginrack::Scene AudioEngine::makeScene");
     CHECK(contains(body, "getStateAsBase64"));
     CHECK(contains(body, "pluginState"));
@@ -811,7 +836,7 @@ TEST_CASE("views read device strings through the locked snapshot", "[underrun][t
     CHECK(contains(outputRefresh, "audioEngine.getOutputDeviceState(output.id)"));
     CHECK_FALSE(contains(outputRefresh, "setDeviceName(output.outputDeviceName)"));
 
-    const auto engine = readSource("app/src/AudioEngine.cpp");
+    const auto engine = readAudioEngineSource();
     const auto clock = functionBody(engine, "juce::String AudioEngine::getClockDescription");
     CHECK(contains(clock, "const juce::ScopedLock lock(stateLock)"));
     CHECK_FALSE(contains(clock, "getActiveDeviceType"));
@@ -823,7 +848,7 @@ TEST_CASE("views read device strings through the locked snapshot", "[underrun][t
 
 TEST_CASE("an already-open input is reused or released before reopening",
           "[underrun][thread]") {
-    const auto engine = readSource("app/src/AudioEngine.cpp");
+    const auto engine = readAudioEngineSource();
     const auto body =
         functionBody(engine, "juce::String AudioEngine::setChannelInputDeviceImpl");
     // Reuse compares the ring the capture was sized for, not the clock block
@@ -842,7 +867,7 @@ TEST_CASE("an already-open input is reused or released before reopening",
 
 TEST_CASE("adding a VST scans in a child process and creates on the message thread",
           "[plugin][ui]") {
-    const auto engine = readSource("app/src/AudioEngine.cpp");
+    const auto engine = readAudioEngineSource();
     const auto add = functionBody(engine, "void AudioEngine::addPluginAsync");
     // The scan runs in a child process (seconds of enumeration, and a plugin
     // that faults there must not take the app down), so it is safe on a worker.
@@ -904,7 +929,7 @@ TEST_CASE("crashes are logged with a backtrace", "[crash]") {
 TEST_CASE("scene save captures plugin state outside the audio lock", "[underrun][rt]") {
     // render() only yields a few times for stateLock before it pushes silence,
     // so makeScene must not run plugin code while holding it.
-    const auto cpp = readSource("app/src/AudioEngine.cpp");
+    const auto cpp = readAudioEngineSource();
     const auto save = functionBody(cpp, "pluginrack::Scene AudioEngine::makeScene");
     const auto lockStart = save.find("const juce::ScopedLock lock(stateLock)");
     REQUIRE(lockStart != std::string::npos);
@@ -919,7 +944,7 @@ TEST_CASE("scene save captures plugin state outside the audio lock", "[underrun]
 
 TEST_CASE("removing the last channel is refused instead of losing the session",
           "[app][session]") {
-    const auto cpp = readSource("app/src/AudioEngine.cpp");
+    const auto cpp = readAudioEngineSource();
     // A refusal needs a message, so the signature returns one like removeOutput.
     CHECK(contains(cpp, "juce::String AudioEngine::removeChannel"));
     const auto remove = functionBody(cpp, "juce::String AudioEngine::removeChannel");
@@ -1031,7 +1056,7 @@ TEST_CASE("plugin discovery and child scanning are bounded", "[plugin][security]
 }
 
 TEST_CASE("the picked class inside a bundle reaches the loader", "[plugin][ui]") {
-    const auto cpp = readSource("app/src/AudioEngine.cpp");
+    const auto cpp = readAudioEngineSource();
     const auto choose = functionBody(cpp, "juce::PluginDescription chooseDescription");
     CHECK(contains(choose, "description.uniqueId == pluginUniqueId"));
 
@@ -1070,7 +1095,7 @@ TEST_CASE("reset to defaults restores the dynamics rows and the chain", "[app][u
 
 TEST_CASE("the clock callback records render telemetry without locking",
           "[latency][telemetry]") {
-    const auto cpp = readSource("app/src/AudioEngine.cpp");
+    const auto cpp = readAudioEngineSource();
     const auto render = functionBody(cpp, "void AudioEngine::render(int frames)");
     CHECK(contains(render, "std::chrono::steady_clock::now()"));
     // Every exit path that the user can hear must leave a record, or the p99
@@ -1098,7 +1123,7 @@ TEST_CASE("the clock callback records render telemetry without locking",
 
 TEST_CASE("the guided low-latency search only moves through the settings path",
           "[latency][profile]") {
-    const auto cpp = readSource("app/src/AudioEngine.cpp");
+    const auto cpp = readAudioEngineSource();
     const auto tick = functionBody(cpp, "AudioEngine::LatencyProfileState AudioEngine::tickLatencyProfile");
     // Every step is an ordinary Apply, so a refused buffer still restores the
     // previous one through the existing safety net.
@@ -1118,7 +1143,7 @@ TEST_CASE("the guided low-latency search only moves through the settings path",
 }
 
 TEST_CASE("a non-clock output keeps the monitor FIFO depth", "[latency][outputs]") {
-    const auto cpp = readSource("app/src/AudioEngine.cpp");
+    const auto cpp = readAudioEngineSource();
     const auto open = functionBody(cpp, "juce::String AudioEngine::setOutputDeviceImpl");
     CHECK(contains(open, "lowLatencyOutputs_.load(std::memory_order_relaxed) ? 2 : 4"));
     // The retired stream-output class no longer deepens any output.
@@ -1167,7 +1192,7 @@ TEST_CASE("the clock FIFO is trimmed to its running depth after the hand-off",
     // A synchronous open primes four blocks; the hand-off is where that
     // latency is given back — to zero, because the block pushed in a callback
     // is the block that same callback plays.
-    const auto engine = readSource("app/src/AudioEngine.cpp");
+    const auto engine = readAudioEngineSource();
     const auto open = functionBody(engine, "juce::String AudioEngine::setOutputDeviceImpl");
     const auto handoff = open.find("out->output = std::move(newPlayback);");
     REQUIRE(handoff != std::string::npos);
@@ -1223,7 +1248,7 @@ TEST_CASE("the duplex clock carries its captures in one callback", "[latency][du
     CHECK(contains(push, "std::memcpy(dst, src.getReadPointer(srcCh)"));
 
     // Engine: no second client, and the channel reads the callback's buffers.
-    const auto engine = readSource("app/src/AudioEngine.cpp");
+    const auto engine = readAudioEngineSource();
     const auto inputOpen = functionBody(engine, "juce::String AudioEngine::setChannelInputDeviceImpl");
     CHECK(contains(inputOpen, "duplexActive_.load(std::memory_order_acquire)"));
     CHECK(contains(inputOpen, "deviceName == duplexDeviceName_"));
@@ -1242,7 +1267,7 @@ TEST_CASE("the duplex clock carries its captures in one callback", "[latency][du
 }
 
 TEST_CASE("a refused duplex open falls back to the split path", "[latency][duplex]") {
-    const auto engine = readSource("app/src/AudioEngine.cpp");
+    const auto engine = readAudioEngineSource();
     const auto open = functionBody(engine, "juce::String AudioEngine::setOutputDeviceImpl");
     const auto fallback = open.find("if (openErr.isNotEmpty() && duplexInputs > 0)");
     REQUIRE(fallback != std::string::npos);
@@ -1274,7 +1299,7 @@ TEST_CASE("the audio backend is visible on the strips and in the budget",
     }
 
     // The engine exposes it and the Settings clock line prints it.
-    const auto engine = readSource("app/src/AudioEngine.cpp");
+    const auto engine = readAudioEngineSource();
     CHECK(contains(engine, "getActiveDeviceType()"));
     CHECK(contains(engine, "deviceBackendTag(o->outputDeviceType)"));
     const auto budget = readSource("app/src/LatencyBudgetView.h");
@@ -1289,7 +1314,7 @@ TEST_CASE("the clock output is marked with a blue strip dot", "[latency][ui]") {
     const auto control = readSource("app/src/DeviceControl.cpp");
     CHECK(contains(control, "isClock) dot = theme::blue()"));
 
-    const auto engine = readSource("app/src/AudioEngine.cpp");
+    const auto engine = readAudioEngineSource();
     CHECK(contains(engine, "bool AudioEngine::isClockOutput"));
 
     // Every output strip refresh re-reads the role, and a device choice
@@ -1300,7 +1325,7 @@ TEST_CASE("the clock output is marked with a blue strip dot", "[latency][ui]") {
 }
 
 TEST_CASE("Force ASIO picks the interface and reports what it did", "[latency][asio]") {
-    const auto engine = readSource("app/src/AudioEngine.cpp");
+    const auto engine = readAudioEngineSource();
     const auto force = functionBody(engine, "juce::String AudioEngine::forceAsio");
     // It must never guess: no ASIO driver, no clock, or no convincing name all
     // end in an explanation instead of a random device switch.
@@ -1353,7 +1378,7 @@ TEST_CASE("Force ASIO picks the interface and reports what it did", "[latency][a
 
 TEST_CASE("an Auto input buffer follows the clock instead of the driver's mood",
           "[latency][input]") {
-    const auto engine = readSource("app/src/AudioEngine.cpp");
+    const auto engine = readAudioEngineSource();
     const auto open = functionBody(engine, "juce::String AudioEngine::setChannelInputDeviceImpl");
     // Auto must resolve to the render block, and a device that refuses that
     // size must fall back to its own default rather than leaving the strip
@@ -1410,7 +1435,7 @@ TEST_CASE("device teardown and reopen happen on the message thread",
 
     // Quitting must not block the message thread on a worker that is waiting
     // for that same thread to run its close.
-    const auto engine = readSource("app/src/AudioEngine.cpp");
+    const auto engine = readAudioEngineSource();
     const auto stop = functionBody(engine, "void AudioEngine::stopDeviceOpenThread()");
     CHECK(contains(stop, "DeviceThreading::setMessageThreadJoining(true)"));
     CHECK(contains(stop, "DeviceThreading::setMessageThreadJoining(false)"));
@@ -1418,7 +1443,7 @@ TEST_CASE("device teardown and reopen happen on the message thread",
 
 TEST_CASE("the budget says when capture and playback are different devices",
           "[latency][duplex]") {
-    const auto engine = readSource("app/src/AudioEngine.cpp");
+    const auto engine = readAudioEngineSource();
     const auto report = functionBody(engine, "AudioEngine::LatencyReport AudioEngine::getLatencyReport");
     CHECK(contains(report, "report.separateClocks"));
     CHECK(contains(report, "!inputChannel->duplexInput.get()"));
@@ -1450,7 +1475,7 @@ TEST_CASE("input menus are sized by the device, not a fixed 16", "[app][ui]") {
 
 TEST_CASE("latency report splits every stage and reports the unexplained part",
           "[latency][ui]") {
-    const auto cpp = readSource("app/src/AudioEngine.cpp");
+    const auto cpp = readAudioEngineSource();
     const auto report = functionBody(cpp, "AudioEngine::LatencyReport AudioEngine::getLatencyReport");
     // The capture and playback totals each fold a queue into the driver figure;
     // the budget has to show them apart or the user cannot tell which stage to
@@ -1506,7 +1531,7 @@ TEST_CASE("a driver negotiated buffer is accepted when it is supported", "[laten
 
 TEST_CASE("clock loss promotes or falls back instead of ending the session",
           "[clock][failover]") {
-    const auto engine = readSource("app/src/AudioEngine.cpp");
+    const auto engine = readAudioEngineSource();
     // The policy is the tested core helper; the engine only applies it.
     CHECK(contains(engine, "pluginrack::chooseClockFailover"));
     CHECK(contains(engine, "AudioEngine::handleClockLoss"));
@@ -1591,7 +1616,7 @@ TEST_CASE("stream health drives the bounded auto-reload path", "[latency][health
 }
 
 TEST_CASE("device capabilities are cached after a successful open", "[device][cache]") {
-    const auto engine = readSource("app/src/AudioEngine.cpp");
+    const auto engine = readAudioEngineSource();
     CHECK(contains(engine, "device-cache.json"));
     CHECK(contains(engine, "deviceCache_.loadFromFile"));
     CHECK(contains(engine, "deviceCache_.saveToFile"));
@@ -1602,7 +1627,7 @@ TEST_CASE("device capabilities are cached after a successful open", "[device][ca
 }
 
 TEST_CASE("every device open logs its endpoint and probe time", "[device][cache]") {
-    const auto engine = readSource("app/src/AudioEngine.cpp");
+    const auto engine = readAudioEngineSource();
     for (const char* signature : {"juce::String AudioEngine::setChannelInputDeviceImpl",
                                   "juce::String AudioEngine::setOutputDeviceImpl"}) {
         const auto body = functionBody(engine, signature);
@@ -1614,14 +1639,14 @@ TEST_CASE("every device open logs its endpoint and probe time", "[device][cache]
 }
 
 TEST_CASE("the clock retry ladder is one short retry", "[device][latency]") {
-    const auto engine = readSource("app/src/AudioEngine.cpp");
+    const auto engine = readAudioEngineSource();
     CHECK(contains(engine, "constexpr int kClockOpenAttempts = 2;"));
     CHECK(contains(engine, "constexpr int kClockRetryDelayMs = 150;"));
 }
 
 TEST_CASE("WASAPI opens inputs in parallel while an ASIO clock stays serialized",
           "[latency][devices]") {
-    const auto engine = readSource("app/src/AudioEngine.cpp");
+    const auto engine = readAudioEngineSource();
     const auto pass = functionBody(engine, "juce::String AudioEngine::openAllDevicesPass");
     // The gate: any ASIO output, a default that may resolve to ASIO, or an
     // input capturing from the clock endpoint still joins the outputs before
@@ -1657,7 +1682,7 @@ TEST_CASE("WASAPI opens inputs in parallel while an ASIO clock stays serialized"
 
 TEST_CASE("the cached mode is bypassed only for an explicit device apply",
           "[device][cache]") {
-    const auto engine = readSource("app/src/AudioEngine.cpp");
+    const auto engine = readAudioEngineSource();
     const auto apply = functionBody(engine, "void AudioEngine::applyDeviceSettings");
     CHECK(contains(apply, "modeCacheBypass_.store(true"));
     const auto reload = functionBody(engine, "void AudioEngine::reloadDevicesAsync");
@@ -1682,7 +1707,7 @@ TEST_CASE("ASIO enumeration is serialized and never erases a known list",
 }
 
 TEST_CASE("a cached shared mode skips the exclusive probe", "[device][cache]") {
-    const auto engine = readSource("app/src/AudioEngine.cpp");
+    const auto engine = readAudioEngineSource();
     const auto output = functionBody(engine, "juce::String AudioEngine::setOutputDeviceImpl");
     CHECK(contains(output, "cachedSharedMode"));
     CHECK(contains(output, "preferExclusive = false;"));
@@ -1713,7 +1738,7 @@ TEST_CASE("scene v6 hardening switches are opt-in and persisted",
     CHECK(contains(header, "bool slicedRender = false"));
     CHECK(contains(header, "double healthPinnedToEdgeMs = 5000.0"));
 
-    const auto engine = readSource("app/src/AudioEngine.cpp");
+    const auto engine = readAudioEngineSource();
     CHECK(contains(engine, "slicedRender_.load(std::memory_order_relaxed)"));
     CHECK(contains(engine, "nonFiniteScrub_.load(std::memory_order_relaxed)"));
     const auto save = functionBody(engine, "pluginrack::Scene AudioEngine::makeScene");
@@ -1731,7 +1756,7 @@ TEST_CASE("scene v6 hardening switches are opt-in and persisted",
 }
 
 TEST_CASE("the wasapi probe cap reaches the juce backend", "[device][probe]") {
-    const auto engine = readSource("app/src/AudioEngine.cpp");
+    const auto engine = readAudioEngineSource();
     const auto scene = readSource("core/include/pluginrack/Scene.h");
     CHECK(contains(scene, "bool wasapiProbeCapEnabled = false"));
     CHECK(contains(scene, "int wasapiProbeCapChannels = 8"));
@@ -1811,7 +1836,7 @@ TEST_CASE("scene swaps release plugin editors before their processors", "[app][u
     CHECK(releaseIdx < restoreIdx);
 }
 TEST_CASE("a reload detaches the child host before it reaps it", "[app][ipc][audio]") {
-    const auto cpp = readSource("app/src/AudioEngine.cpp");
+    const auto cpp = readAudioEngineSource();
     const auto reload = functionBody(cpp, "bool AudioEngine::reloadInsert");
 
     // render() holds stateLock across processBlock - the submitBlock/fetchBlock
@@ -1993,7 +2018,7 @@ TEST_CASE("a strip fader follows a colour change made after it was built", "[app
 }
 
 TEST_CASE("a scene restore carries matching streams instead of reopening them", "[app][audio]") {
-    const auto engine = readSource("app/src/AudioEngine.cpp");
+    const auto engine = readAudioEngineSource();
     const auto commit = functionBody(engine, "juce::String AudioEngine::commitSceneRestore");
 
     // The commit hands the old strips to the carry-over and only closes what
@@ -2033,7 +2058,7 @@ TEST_CASE("a scene restore carries matching streams instead of reopening them", 
 }
 
 TEST_CASE("a mapping edit reopens captures on the worker, once per split", "[app][audio]") {
-    const auto engine = readSource("app/src/AudioEngine.cpp");
+    const auto engine = readAudioEngineSource();
     // The three UI setters change channel state and queue the reopen: an
     // inline driver open on the message thread is what froze the window.
     for (const auto* setter : {"void AudioEngine::setChannelLayout",
@@ -2074,7 +2099,7 @@ TEST_CASE("the eq slope picker writes 48 for its top item", "[app][ui]") {
     // A slope the validator rejects used to poison the live scene: every
     // autosave then failed, so nothing was written. The engine setters keep
     // the values legal instead of trusting the UI.
-    const auto engine = readSource("app/src/AudioEngine.cpp");
+    const auto engine = readAudioEngineSource();
     CHECK(contains(engine, "snapEqBandSlopes(channel->eqBands);"));
     CHECK(contains(engine, "snapEqBandSlopes(output->eqBands);"));
 }
@@ -2096,7 +2121,7 @@ TEST_CASE("the engine refuses strips past the scene caps") {
     const auto limits = readSource("core/include/pluginrack/SceneLimits.h");
     CHECK(contains(limits, "inline constexpr std::size_t kMaxOutputs = 32;"));
     CHECK(contains(limits, "inline constexpr std::size_t kMaxChannels = 64;"));
-    const auto engine = readSource("app/src/AudioEngine.cpp");
+    const auto engine = readAudioEngineSource();
     CHECK(contains(engine, "channels.size() >= pluginrack::kMaxChannels"));
     CHECK(contains(engine, "outputs.size() >= pluginrack::kMaxOutputs"));
     const auto validator = readSource("core/src/SceneValidator.cpp");
@@ -2117,7 +2142,7 @@ TEST_CASE("the autosave reads its backup before legacy aliases") {
 TEST_CASE("value recall passes the EQ bypassed polarity") {
     // makeScene stores eqEnabled, while the setter takes bypassed. Passing
     // eqEnabled directly inverted every EQ on a value-only recall.
-    const auto engine = readSource("app/src/AudioEngine.cpp");
+    const auto engine = readAudioEngineSource();
     CHECK(contains(engine, "setChannelEqBypassed(channel->id, !wanted->eqEnabled)"));
     CHECK(contains(engine, "setOutputEqBypassed(output->id, !wanted->eqEnabled)"));
     const auto main = readSource("app/src/MainComponent.cpp");
@@ -2132,7 +2157,7 @@ TEST_CASE("a refused rename keeps the dialog open with its reason") {
     CHECK(contains(dialog, "errorText = onApply ? onApply(newName, pickedHue)"));
     CHECK(contains(dialog, "if (errorText.isNotEmpty()) {"));
     CHECK(contains(dialog, "nameEditor.selectAll();"));
-    const auto engine = readSource("app/src/AudioEngine.cpp");
+    const auto engine = readAudioEngineSource();
     CHECK(contains(engine, "juce::String AudioEngine::renameChannel"));
     CHECK(contains(engine, "juce::String AudioEngine::renameOutput"));
     CHECK(contains(engine, "That name is already used."));
