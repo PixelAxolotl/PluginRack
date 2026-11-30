@@ -460,6 +460,28 @@ instance if it has to replace the file).
 If `JUCE_DIR` or `VST3_SDK_DIR` is missing, CMake still builds the core library
 and tests, and prints a warning that the app was skipped.
 
+### Headless rendering (`pluginrack-render`)
+
+The same build produces `pluginrack-render` (`tools/render_cli`). It renders a
+saved scene to WAV files without any audio device, using the same core mixer the
+app uses, so a scene can be checked outside a live session:
+
+```powershell
+pluginrack-render <scene.json> <outDir> [--scene <name|index>] [--tone <hz>] [--seconds <n>]
+```
+
+- `scene.json` — a saved scene, or a document with several scenes.
+- `outDir` — created if missing; one WAV per output, named after the output.
+- `--scene` — which scene to render when the file holds a document (name or
+  zero-based index); defaults to the document's default scene.
+- `--tone` — input tone frequency in Hz (default 440).
+- `--seconds` — length to render (default 2).
+
+Every input is fed the same tone, devices are assumed present, and the exit code
+is non-zero with a message on stderr for an unreadable, oversized or invalid
+scene. It is included in the core-only build, so it needs neither JUCE nor the
+VST3 SDK.
+
 ### Tests
 
 Tests use Catch2 (fetched by CMake on first configure) and cover the core engine,
