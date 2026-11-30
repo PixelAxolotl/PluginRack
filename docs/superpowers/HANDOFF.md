@@ -39,19 +39,19 @@ Statuses refer to the audit's sections.
 
 | Item | State |
 | --- | --- |
-| §1.1 Virtual input/output kinds | Pending design — see `specs/2026-12-01-virtual-device-kinds.md`. The validator keeps rejecting them. |
+| §1.1 Virtual input/output kinds | Pending design — see `specs/2026-12-01-virtual-device-kinds.md`. The validator keeps rejecting them and now says the feature is planned, not broken. |
 | §1.2 Child-process DSP (`--child-dsp`) | Opt-in and experimental. The §11 soak is still outstanding, so it stays off by default. |
-| §1.3 Structural snapshot recall | Not staged. Recall rebuilds every changed strip in one pass. |
-| §1.4 WASAPI loopback | Code complete, not hardware-verified; the I/O view says so. |
-| §1.5 Endpoint-format journal restore | Unit-tested only; the crash window is unverified. |
+| §1.3 Structural snapshot recall | Spec written (`specs/2026-12-01-structural-snapshot-recall.md`); implementation is gated on the five measurements in that spec. Recall still rebuilds every changed strip in one pass. |
+| §1.4 WASAPI loopback | Code complete, not hardware-verified; the I/O page says so. |
+| §1.5 Endpoint-format journal restore | Unit-tested only; the crash window is unverified. The I/O page says so. |
 | §1.7 App-level tests | One JUCE-linked behavioural test (`pluginrack_app_tests`, off by default) covers the meter; the rest of the app is still pinned only by `tests/test_underrun_paths.cpp`. |
 | §1.8 Stale docs | Retired on 2026-12-01 (see below). |
-| §1.9 `pluginrack-render` | Included in the build, documented in the README. |
-| §2.1 Per-strip meter timers | Open. |
-| §2.2 `MeterBank` per-block work | Open. |
-| §2.4 CI SDK cloning | Open. |
-| §2.5 Checked-in debug PNGs | Open. |
-| §2.7 `AudioEngine.cpp` size | Open. |
+| §1.9 `pluginrack-render` | Documented in the README. |
+| §2.1 Per-strip meter timers | **Done** — one `MeterTicker` per view. |
+| §2.2 `MeterBank` per-block work | Multiplier cached and the realtime publishers return the peak, so the engine no longer looks a slot up twice per strip. The id→slot index was considered and not added: the remaining cost is a bounded scan of an L1-resident table, and every lock-free index design either spins on the audio thread or briefly mis-attributes a meter during a structural change. |
+| §2.4 CI SDK cloning | **Done** — cached on the pinned commits, with the revision still verified. |
+| §2.5 Checked-in debug PNGs | **Done** — removed. The thumbnail map was already bounded (focused insert only, pruned per chain), so no cap was added. |
+| §2.7 `AudioEngine.cpp` size | Open. The static pins in `tests/test_underrun_paths.cpp` read `app/src/AudioEngine.cpp` by name, so the split has to make those reads file-agnostic first. |
 
 ## Retired documents
 
