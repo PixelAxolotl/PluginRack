@@ -16,6 +16,7 @@
 #include "SpectralDenoiserWindow.h"
 #include "InsertHost.h"
 #include "LevelMeter.h"
+#include "MeterTicker.h"
 #include "MiniButton.h"
 #include "StripDialog.h"
 #include "Theme.h"
@@ -23,7 +24,7 @@
 
 class ChannelStrip final : public juce::Component, public IInsertHost {
 public:
-    ChannelStrip(AudioEngine::Channel& channel, AudioEngine& engine);
+    ChannelStrip(MeterTicker& ticker, AudioEngine::Channel& channel, AudioEngine& engine);
     ~ChannelStrip() override;
 
     void resized() override;

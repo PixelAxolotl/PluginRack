@@ -5,21 +5,30 @@
 #include <array>
 #include <atomic>
 
+class MeterTicker;
+
 // Stereo level meter for a strip's fader column. The solid bar is RMS, the
 // tinted block above it is peak, and the held peak is a thin line that resets
 // every interval. Bars start and end on the fader's travel, so a height reads
 // against the same dB on the fader beside it; the space above the travel holds
 // the Peak/RMS readouts.
+//
+// The meter owns no clock of its own: it registers with the view's MeterTicker
+// and is refreshed from that single 30 Hz beat.
 class LevelMeter final : public juce::Component,
-                         public juce::SettableTooltipClient,
-                         private juce::Timer {
+                         public juce::SettableTooltipClient {
 public:
-    LevelMeter(juce::Slider& faderToFollow,
+    LevelMeter(MeterTicker& ticker,
+               juce::Slider& faderToFollow,
                juce::Atomic<float>& leftPeakSource,
                juce::Atomic<float>& rightPeakSource,
                juce::Atomic<float>& leftRmsSource,
                juce::Atomic<float>& rightRmsSource,
                juce::Atomic<float>* loudnessSource = nullptr);
+    ~LevelMeter() override;
+
+    // Called by MeterTicker on the message thread.
+    void tick();
 
     void paint(juce::Graphics& g) override;
     void setStereo(bool stereo);
@@ -47,8 +56,6 @@ public:
     static void setReadoutMode(Readout mode) { readoutModeValue.store(static_cast<int>(mode)); }
 
 private:
-    void timerCallback() override;
-
     // Readouts print one decimal place, so a meter bounces through a handful
     // of strings: keep the last glyph run and its natural bounds, keyed by the
     // formatted text, instead of laying the text out on every frame.
@@ -67,6 +74,7 @@ private:
     static juce::Rectangle<int> faderValueBounds(juce::Slider& fader);
 
     juce::Slider& fader;
+    MeterTicker& ticker;
     juce::Atomic<float>& leftPeakSource;
     juce::Atomic<float>& rightPeakSource;
     juce::Atomic<float>& leftRmsSource;

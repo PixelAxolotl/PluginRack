@@ -8,10 +8,11 @@
 #include "FeedbackSuppressorWindow.h"
 #include "MultibandWindow.h"
 
-MixerComponent::OutputStrip::OutputStrip(AudioEngine::Output& outputState,
+MixerComponent::OutputStrip::OutputStrip(MeterTicker& ticker,
+                                                 AudioEngine::Output& outputState,
                                                  AudioEngine& engine, bool isBus)
     : output(outputState), audioEngine(engine), bus(isBus),
-      meter(gainSlider, outputState.peakL, outputState.peakR, outputState.rmsL,
+      meter(ticker, gainSlider, outputState.peakL, outputState.peakR, outputState.rmsL,
             outputState.rmsR) {
     deviceControl.setTitle(output.name);
     if (bus) {
@@ -1380,7 +1381,7 @@ void MixerComponent::refreshStrips() {
 void MixerComponent::rebuildChannelStrips() {
     int stripIndex = 0;
     for (const auto& ch : audioEngine.getChannels()) {
-        auto* s = strips.add(new ChannelStrip(*ch, audioEngine));
+        auto* s = strips.add(new ChannelStrip(meterTicker, *ch, audioEngine));
         const std::uint32_t id = ch->id;
         const int sourceIndex = stripIndex++;
         s->onRemoveRequested = [this, id] {
@@ -1426,7 +1427,7 @@ void MixerComponent::rebuildOutputStrips() {
     const auto& outputs = audioEngine.getOutputs();
     for (std::size_t outputIndex = 0; outputIndex < outputs.size(); ++outputIndex) {
         const auto& out = outputs[outputIndex];
-        auto* s = outputStrips.add(new OutputStrip(*out, audioEngine));
+        auto* s = outputStrips.add(new OutputStrip(meterTicker, *out, audioEngine));
         const std::uint32_t id = out->id;
         s->onRemoveRequested = [this, id] {
             // The rack may have docked an editor owned by this strip: release it
@@ -1476,7 +1477,7 @@ void MixerComponent::rebuildOutputStrips() {
 
 void MixerComponent::rebuildBusStrips() {
     for (const auto& bus : audioEngine.getBuses()) {
-        auto* s = busStrips.add(new OutputStrip(*bus, audioEngine, true));
+        auto* s = busStrips.add(new OutputStrip(meterTicker, *bus, audioEngine, true));
         const std::uint32_t id = bus->id;
         s->onRemoveRequested = [this, id] {
             if (auto release = pluginRemovingHook()) release();

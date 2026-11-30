@@ -2138,3 +2138,32 @@ TEST_CASE("a refused rename keeps the dialog open with its reason") {
     CHECK(contains(engine, "That name is already used."));
     CHECK(contains(engine, "Enter a name."));
 }
+
+TEST_CASE("strips share one meter clock instead of a timer each", "[underrun]") {
+    // A timer in every meter woke the message thread once per strip at 30 Hz;
+    // a full rig meant thousands of firings a second for one visual refresh.
+    // The view's MeterTicker owns the only clock now, and a meter must never
+    // start one of its own.
+    const auto meterHeader = readSource("app/src/LevelMeter.h");
+    const auto meterSource = readSource("app/src/LevelMeter.cpp");
+    CHECK_FALSE(contains(meterHeader, "juce::Timer"));
+    CHECK_FALSE(contains(meterSource, "startTimerHz"));
+    CHECK_FALSE(contains(meterSource, "timerCallback"));
+    CHECK(contains(meterHeader, "MeterTicker& ticker"));
+    CHECK(contains(meterSource, "ticker.add(*this)"));
+    CHECK(contains(meterSource, "ticker.remove(*this)"));
+
+    const auto ticker = readSource("app/src/MeterTicker.cpp");
+    CHECK(contains(ticker, "startTimerHz(30)"));
+    CHECK(contains(ticker, "isTimerRunning()"));
+    // The clock stops when the last meter unregisters, so a hidden view costs
+    // nothing until it is shown again.
+    CHECK(contains(ticker, "if (meters.empty())"));
+
+    // Both owners of strips pass the ticker down instead of letting a strip
+    // construct a meter without one.
+    const auto mixer = readSource("app/src/MixerComponent.cpp");
+    CHECK(contains(mixer, "new ChannelStrip(meterTicker, *ch, audioEngine)"));
+    CHECK(contains(mixer, "new OutputStrip(meterTicker, *out, audioEngine)"));
+    CHECK(contains(mixer, "new OutputStrip(meterTicker, *bus, audioEngine, true)"));
+}

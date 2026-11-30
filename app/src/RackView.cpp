@@ -411,8 +411,8 @@ void RackView::refreshHeader() {
         panSlider.setVisible(true);
         trimCaption.setVisible(true);
         trimKnob.setVisible(true);
-        meter = std::make_unique<LevelMeter>(gainSlider, ch->peakL, ch->peakR, ch->rmsL,
-                                             ch->rmsR);
+        meter = std::make_unique<LevelMeter>(meterTicker, gainSlider, ch->peakL, ch->peakR,
+                                             ch->rmsL, ch->rmsR);
         meter->setStereo(ch->layout != pluginrack::ChannelLayout::Mono);
     } else if (out != nullptr) {
         nameLabel.setText(out->name, juce::dontSendNotification);
@@ -435,8 +435,8 @@ void RackView::refreshHeader() {
         panSlider.setVisible(false);
         trimCaption.setVisible(false);
         trimKnob.setVisible(false);
-        meter = std::make_unique<LevelMeter>(gainSlider, out->peakL, out->peakR, out->rmsL,
-                                             out->rmsR);
+        meter = std::make_unique<LevelMeter>(meterTicker, gainSlider, out->peakL, out->peakR,
+                                             out->rmsL, out->rmsR);
         meter->setStereo(out->layout != pluginrack::ChannelLayout::Mono);
     }
     if (meter != nullptr) addAndMakeVisible(*meter);

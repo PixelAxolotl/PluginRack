@@ -53,6 +53,8 @@ target_sources(pluginrack_app PRIVATE
     src/EQWindow.h
     src/LevelMeter.cpp
     src/LevelMeter.h
+    src/MeterTicker.cpp
+    src/MeterTicker.h
     src/Main.cpp
     src/MainComponent.cpp
     src/MainComponent.h

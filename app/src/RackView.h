@@ -19,6 +19,7 @@
 #include "InsertHost.h"
 #include "InsertMiniView.h"
 #include "LevelMeter.h"
+#include "MeterTicker.h"
 #include "NativeThumbnail.h"
 #include "PluginKnobWatcher.h"
 #include "SideChainBar.h"
@@ -220,6 +221,9 @@ private:
     juce::Label trimCaption;
     ValueEditSlider trimKnob;     // gain/trim rotary
     std::unique_ptr<LevelMeter> meter;
+    // One beat for the single meter this view shows; the meter follows the
+    // selected strip and is rebuilt on every header refresh.
+    MeterTicker meterTicker;
     juce::Label panCaption;
     ValueEditSlider panSlider;    // rotary
     juce::TextButton muteButton{"Mute"};

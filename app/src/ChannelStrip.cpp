@@ -25,11 +25,12 @@ juce::String splitBaseName(const juce::String& name) {
 }
 }
 
-ChannelStrip::ChannelStrip(AudioEngine::Channel& channelState, AudioEngine& engine)
+ChannelStrip::ChannelStrip(MeterTicker& ticker, AudioEngine::Channel& channelState,
+                           AudioEngine& engine)
     : channel(channelState),
       audioEngine(engine),
-      levelMeter(faderSlider, channelState.peakL, channelState.peakR, channelState.rmsL,
-                 channelState.rmsR, &channelState.lufs) {
+      levelMeter(ticker, faderSlider, channelState.peakL, channelState.peakR,
+                 channelState.rmsL, channelState.rmsR, &channelState.lufs) {
     deviceControl.setTitle(channel.name);
     refreshInput();
 

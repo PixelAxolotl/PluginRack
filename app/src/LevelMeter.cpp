@@ -2,6 +2,7 @@
 
 #include <cmath>
 
+#include "MeterTicker.h"
 #include "Theme.h"
 
 namespace {
@@ -88,10 +89,12 @@ juce::Rectangle<int> LevelMeter::faderValueBounds(juce::Slider& fader) {
         .sliderBounds.translated(fader.getX(), fader.getY());
 }
 
-LevelMeter::LevelMeter(juce::Slider& faderToFollow, juce::Atomic<float>& leftPeak,
-                       juce::Atomic<float>& rightPeak, juce::Atomic<float>& leftRms,
-                       juce::Atomic<float>& rightRms, juce::Atomic<float>* loudness)
+LevelMeter::LevelMeter(MeterTicker& meterTicker, juce::Slider& faderToFollow,
+                       juce::Atomic<float>& leftPeak, juce::Atomic<float>& rightPeak,
+                       juce::Atomic<float>& leftRms, juce::Atomic<float>& rightRms,
+                       juce::Atomic<float>* loudness)
     : fader(faderToFollow),
+      ticker(meterTicker),
       leftPeakSource(leftPeak),
       rightPeakSource(rightPeak),
       leftRmsSource(leftRms),
@@ -106,7 +109,11 @@ LevelMeter::LevelMeter(juce::Slider& faderToFollow, juce::Atomic<float>& leftPea
     if (loudnessSource != nullptr) displayedLoudness = loudnessSource->get();
     setTooltip("Peak, RMS, momentary loudness (LUFS) and the held peak "
                "(interval is set in Settings)");
-    startTimerHz(30);
+    ticker.add(*this);
+}
+
+LevelMeter::~LevelMeter() {
+    ticker.remove(*this);
 }
 
 int LevelMeter::peakHoldMs() {
@@ -290,7 +297,7 @@ void LevelMeter::paint(juce::Graphics& g) {
     g.drawRoundedRectangle(getLocalBounds().toFloat().reduced(0.5f), 2.0f, 1.0f);
 }
 
-void LevelMeter::timerCallback() {
+void LevelMeter::tick() {
     const auto now = juce::Time::getMillisecondCounter();
     const int holdMs = peakHoldMs();
 

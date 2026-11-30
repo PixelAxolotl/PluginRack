@@ -12,6 +12,7 @@
 #include "InsertHost.h"
 #include "DeviceMenu.h"
 #include "LevelMeter.h"
+#include "MeterTicker.h"
 #include "MiniButton.h"
 #include "StripDialog.h"
 #include "Theme.h"
@@ -60,7 +61,8 @@ private:
         // Output EQ is keyed by scene-order position (Task 3 asymmetry), so the
         // strip captures its index at construction; rebuild() recreates strips
         // whenever the structure changes, keeping it fresh.
-        OutputStrip(AudioEngine::Output& output, AudioEngine& engine, bool isBus = false);
+        OutputStrip(MeterTicker& ticker, AudioEngine::Output& output, AudioEngine& engine,
+                    bool isBus = false);
         ~OutputStrip() override;
         void resized() override;
         void paint(juce::Graphics& g) override;
@@ -192,6 +194,9 @@ private:
     juce::Viewport channelViewport;
     StripLane stripContent;
     int channelInsertIndex = -1;
+    // One beat for every meter on the board; declared before the strips so it
+    // outlives them.
+    MeterTicker meterTicker;
     juce::OwnedArray<ChannelStrip> strips;
 
     juce::Component masterPanel;
