@@ -489,6 +489,15 @@ void SettingsView::setCloseToTrayEnabled(bool enabled) {
 void SettingsView::refresh() {
     audioEngine.pollLatencyMeasurement();
     if (!dirty_) staged_ = audioEngine.getDeviceSettings();
+    // F02: surface a capped plan instead of silently claiming full alignment.
+    latencyCompensationToggle.setTooltip(
+        audioEngine.isLatencyCompensationIncomplete()
+            ? "Compensation is capped at " + juce::String(pluginrack::kMaxTapDelaySamples)
+                  + " samples; the longest path needs "
+                  + juce::String(audioEngine.getLatencyCompensationRequiredSamples())
+                  + " samples, so the deepest path cannot align fully."
+            : "Waits for the longest tap path at each output, so a mid-chain tap "
+              "lines up with the dry route. Adds the difference as output latency.");
     bool relayout = false;
 
     const auto report = audioEngine.getLatencyReport();

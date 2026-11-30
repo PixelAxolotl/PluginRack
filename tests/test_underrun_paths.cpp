@@ -388,11 +388,20 @@ TEST_CASE("taps and latency rules cover the paths render actually runs",
     CHECK(contains(fallback, "if (!strip.eqBypassed.get()) {"));
 
     // A staged restore can land on a new clock; the six built-in families
-    // must be re-prepared there exactly as in prepareToPlayImpl.
+    // must be re-prepared there exactly as in prepareToPlayImpl. F07 moved
+    // that work into prepareRestoreStrips, which runs before the lock; the
+    // commit only re-runs it when the live format changed meanwhile.
+    const auto prepare = functionBody(cpp, "void AudioEngine::prepareRestoreStrips");
+    CHECK(contains(prepare, "prepareStripProcessors(*channel, rate)"));
+    CHECK(contains(prepare, "prepareStripProcessors(*output, rate)"));
+    CHECK(contains(prepare, "prepareStripProcessors(*bus, rate)"));
     const auto commit = functionBody(cpp, "juce::String AudioEngine::commitSceneRestore");
-    CHECK(contains(commit, "prepareStripProcessors(*channel, restoreRate)"));
-    CHECK(contains(commit, "prepareStripProcessors(*output, restoreRate)"));
-    CHECK(contains(commit, "prepareStripProcessors(*bus, restoreRate)"));
+    CHECK(contains(commit, "prepareRestoreStrips(job"));
+    const auto prepareCall = commit.find("prepareRestoreStrips(job");
+    const auto lockCall = commit.find("const juce::ScopedLock lock(stateLock)", prepareCall);
+    REQUIRE(prepareCall != std::string::npos);
+    REQUIRE(lockCall != std::string::npos);
+    CHECK(prepareCall < lockCall);
 }
 
 TEST_CASE("an item tap pushes and bills the same chain row", "[underrun][latency]") {

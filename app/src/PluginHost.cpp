@@ -263,6 +263,7 @@ PluginHost::~PluginHost() {
         // The parameters belong to the instance, so the listener relationship
         // must not outlive it.
         detachParameterListeners();
+        plugin->removeListener(this);
         plugin->releaseResources();
     }
 }
@@ -282,6 +283,13 @@ void PluginHost::parameterGestureChanged(int, bool) {
     // Some plugins commit a knob only on release, and a gesture is still a
     // user edit even if the value has not moved yet.
     parameterRevision_.fetch_add(1, std::memory_order_relaxed);
+}
+
+void PluginHost::audioProcessorChanged(juce::AudioProcessor*, const ChangeDetails& details) {
+    // May run on the plugin's audio or UI thread. Nothing here may allocate or
+    // take pluginLock: the owner polls the revision and queries elsewhere.
+    if (details.latencyChanged)
+        latencyRevision_.fetch_add(1, std::memory_order_relaxed);
 }
 
 void PluginHost::attachParameterListeners() {
@@ -368,7 +376,7 @@ bool PluginHost::applyState(const juce::String& stateBase64, int timeoutMs,
     return true;
 }
 
-void PluginHost::refreshLatencyCache() {
+bool PluginHost::refreshLatencyCache() {
     // Child-backed slots ask the child (bounded, message thread); the answer is
     // written into the same lock-free cache the audio path never reads
     // directly. A control timeout keeps the previous value.
@@ -377,14 +385,15 @@ void PluginHost::refreshLatencyCache() {
         const int childLatency = host->latencySamples(kChildQueryTimeoutMs);
         if (childLatency >= 0) {
             cachedLatencySamples_.store(childLatency, std::memory_order_relaxed);
-            return;
+            return true;
         }
     }
 
     const juce::ScopedTryLock lock(pluginLock);
-    if (!lock.isLocked()) return;
+    if (!lock.isLocked()) return false;
     cachedLatencySamples_.store(plugin != nullptr ? plugin->getLatencySamples() : 0,
                                 std::memory_order_relaxed);
+    return true;
 }
 
 bool PluginHost::loadChildHost(const juce::File& file, int pluginUniqueId,
@@ -1141,10 +1150,12 @@ void PluginHost::adopt(const LoadedPlugin& loaded, const juce::String& stateBase
     const juce::ScopedLock lock(pluginLock);
     if (plugin != nullptr) {
         detachParameterListeners();
+        plugin->removeListener(this);
         plugin->releaseResources();
     }
     sideChainChannels_.store(loaded.sideChainChannels, std::memory_order_relaxed);
     plugin = loaded.instance;
+    plugin->addListener(this);
     attachParameterListeners();
     const auto prepareStart = juce::Time::getMillisecondCounterHiRes();
     const double preparedRate = currentSampleRate > 0.0 ? currentSampleRate : 48000.0;

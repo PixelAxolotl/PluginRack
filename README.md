@@ -117,9 +117,12 @@ With an insert's editor focused, the bar above it carries its **Side chain**
 controls: source type (None, Channel, Output or an aux **Bus**), the source
 strip, the tap point (**Pre-insert** or **Post-fader**), and a gain trim of
 -60 to +12 dB. The **Key** readout shows the level actually reaching the
-plugin's side-chain input, which makes a quiet or mis-tapped key obvious. **+ Bus**
-creates a dedicated aux bus and **Sources** picks which channels feed it; buses
-are saved with the scene.
+plugin's side-chain input, which makes a quiet or mis-tapped key obvious. Key
+timing does not depend on strip order: pre-insert keys are captured once at the
+start of the block, and a post-fader key reads the previous block (one block of
+delay), because the source's fader is only final after its own chain has run.
+**+ Bus** creates a dedicated aux bus and **Sources** picks which channels feed
+it; buses are saved with the scene.
 
 ### Devices and the clock
 
@@ -142,6 +145,14 @@ what the default output endpoint is playing (shared mode, same rate as the
 engine) without opening a physical input. It is capture-only, so it can feed
 any number of channels but never owns the clock, and only one loopback device
 can be open at a time.
+
+PluginRack does not install its own virtual audio endpoints. To feed another
+application, select a third-party virtual cable (for example VB-CABLE) as the
+output; it appears as a normal Windows playback device, and the other
+application records from its matching input. A virtual microphone works the
+same way in reverse. The `VirtualInput`/`VirtualOutput` scene kinds stay
+reserved and are rejected by the scene validator until a signed driver ships
+with the app.
 
 If the clock device disappears or stops delivering callbacks (unplugged,
 disabled, or the system default switched), the engine promotes the next live
@@ -173,8 +184,10 @@ identical in both places.
 Buffer and latency changes are **staged**: nothing is applied until you press
 **Apply**. **Revert** discards the staged values. The tuning travels with the
 scene: **Save** stores the buffer sizes, the five latency switches, their
-explicit opt-in marker, and the auto-reload state; loading a save restores them
-before the devices reopen. Since scene schema v5 the two self-correcting
+explicit opt-in marker, the **Latency compensation** switch, and the auto-reload
+state; loading a save restores them before the devices reopen. Scenes written
+before the switch became part of the save carry no value for it, so loading one
+leaves the current setting alone. Since scene schema v5 the two self-correcting
 switches (**Low-latency input** and **Low-latency outputs**) are on for a new
 session; exclusive mode and the minimal clock FIFO stay opt-in. Scenes written
 before v5 keep their exact previous behaviour: without the opt-in marker every

@@ -227,6 +227,22 @@ void SideChainBar::refreshValues() {
     }
     tapCombo.setSelectedId(tapToItem(target->sideChainTap), juce::dontSendNotification);
     gainSlider.setValue(target->sideChainGainDb.get(), juce::dontSendNotification);
+    // F09: the child DSP contract carries main audio only, so a key routed
+    // there would still look armed while the child never receives it. Grey the
+    // routing controls and say why instead of implying the key is live.
+    const bool childDsp = audioEngine.getChildProcessDsp();
+    sourceCombo.setEnabled(!childDsp);
+    sourceIdCombo.setEnabled(!childDsp
+        && target->sideChainSource != pluginrack::SideChainSource::None);
+    tapCombo.setEnabled(!childDsp);
+    gainSlider.setEnabled(!childDsp);
+    sourceCombo.setTooltip(childDsp
+        ? "External side-chain is not forwarded to the child DSP (--child-dsp)"
+        : "Where this insert's side-chain signal comes from");
+    caption.setColour(juce::Label::textColourId, childDsp ? theme::amber() : theme::dim());
+    caption.setTooltip(childDsp
+        ? "External side-chain is not forwarded to the child DSP (--child-dsp)"
+        : juce::String());
     updating = false;
 }
 

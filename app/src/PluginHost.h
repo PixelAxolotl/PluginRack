@@ -32,7 +32,9 @@ bool record(const juce::String& path, int exitCode, std::uint32_t insertId);
 int clear(); // returns how many entries dropped
 } // namespace PluginFaultGuard
 
-class PluginHost : private juce::AudioProcessorParameter::Listener, private juce::Timer {
+class PluginHost : private juce::AudioProcessorParameter::Listener,
+                   private juce::AudioProcessorListener,
+                   private juce::Timer {
 public:
     // Result of instantiating a VST3 file. The instance is shared so it can be
     // built on a worker thread (instantiation blocks for as long as the plugin
@@ -191,7 +193,15 @@ public:
     // Lock-free cached latency: refreshed on load/prepare/bypass so the
     // latency report never blocks on pluginLock.
     int getLatencySamples() const;
-    void refreshLatencyCache();
+    // Bumped when the instance reports that its processing latency changed
+    // (AudioProcessorListener). The callback may run on any thread and only
+    // touches this counter; the owner queries and rebuilds elsewhere.
+    std::uint64_t getLatencyRevision() const {
+        return latencyRevision_.load(std::memory_order_relaxed);
+    }
+    // Returns false when the probe could not take the plugin lock (the audio
+    // thread owns it), so callers keep the previous value and retry later.
+    bool refreshLatencyCache();
     void showEditor();
     // Channel-view docking: create an editor the caller owns and embeds inline
     // (addAndMakeVisible). Hides any floating window first. Returns null when
@@ -206,6 +216,13 @@ public:
 private:
     void parameterValueChanged(int parameterIndex, float newValue) override;
     void parameterGestureChanged(int parameterIndex, bool gestureIsStarting) override;
+    void audioProcessorChanged(juce::AudioProcessor* processor,
+                               const ChangeDetails& details) override;
+    // Parameter values already arrive through the per-parameter listeners;
+    // these three exist only to satisfy juce::AudioProcessorListener.
+    void audioProcessorParameterChanged(juce::AudioProcessor*, int, float) override {}
+    void audioProcessorParameterChangeGestureBegin(juce::AudioProcessor*, int) override {}
+    void audioProcessorParameterChangeGestureEnd(juce::AudioProcessor*, int) override {}
     void attachParameterListeners();
     void detachParameterListeners();
 
@@ -224,6 +241,7 @@ private:
     std::shared_ptr<juce::AudioPluginInstance> plugin;
     mutable juce::CriticalSection pluginLock;
     std::atomic<std::uint64_t> parameterRevision_{0};
+    std::atomic<std::uint64_t> latencyRevision_{0};
     juce::MidiBuffer midiBuffer;
     double currentSampleRate = 48000.0;
     int currentBufferSize = 256;

@@ -30,11 +30,31 @@ the message loop. Autosave and exit still take the synchronous path because they
 must finish during shutdown. A wedged plugin can therefore delay an autosave or
 exit by its state-capture timeout.
 
+For an in-process plugin the capture calls the plugin's `getStateInformation`
+under the host's plugin lock with no timeout, so the 500 ms child control
+timeout does not bound it; a hung in-process plugin can repeat the last wet block
+and freeze the UI indefinitely. Bounding in-process plugin code requires a
+separate isolation design (F08) and is not claimed here. In child mode the
+staged restore can also wait up to 20 seconds for a child to start, one insert
+per message-loop turn.
+
+## Child DSP mode
+
+`--child-dsp` remains experimental. Its audio IPC carries the main stereo bus
+only, so an external side-chain selection is not delivered to the child; the
+side-chain bar greys its routing controls and says so while the mode is on.
+Each child insert blocks its render callback for up to half a block (clamped to
+1-20 ms) waiting for the child, so several child inserts can exceed a small
+buffer. A nonblocking pipelined IPC path is required before the mode can claim
+hard real-time safety (F09/F10).
+
 ## Structural recall staging
 
 Changed strips are rebuilt in one staged pass. Exact-match strips are reused, and
 value-only changes never rebuild plugins. The plan's one-strip-at-a-time shadow
-swap is still not implemented.
+swap is still not implemented. That shadow swap should only be built after
+measuring peak memory, recall time, and render misses for large changed scenes;
+the present all-or-nothing commit keeps cancel semantics simple (F12).
 
 ## Documentation
 

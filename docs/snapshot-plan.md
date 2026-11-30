@@ -324,7 +324,13 @@ Deviations from this plan:
 
 - Structural recall reuses exact matches but still rebuilds every changed
   strip in one staged pass; it does not build one changed strip at a time and
-  swap it independently. Value-only recall avoids a rebuild entirely.
+  swap it independently. Value-only recall avoids a rebuild entirely. Buffer,
+  tap-ring and built-in processor preparation now runs before the audio lock;
+  if the device format changed while the staged window was open, the job
+  restages instead of publishing strips sized for the old block. The final lock
+  only swaps ownership, rebuilds plans, retargets meters and publishes outputs.
+  Scene capture snapshots strip pointers under the lock and serialises strings
+  and plugin state outside it.
 - Manual Save, Save As and Snapshot capture plugin state one insert at a time
   on the message loop behind a small progress window, so one slow plugin cannot
   block the UI for the whole write. Autosave and exit still take the synchronous

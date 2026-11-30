@@ -32,7 +32,7 @@
 #include "PluginHost.h"
 #include "DeviceStream.h"
 
-class AudioEngine : private juce::Timer {
+class AudioEngine : private juce::Timer, private juce::AsyncUpdater {
 public:
     // Global VST insert budget: every input and output strip shares this one
     // constant, so the UI's add-row and the engine's refusal can never drift
@@ -78,6 +78,9 @@ public:
         // Written by the message thread without stateLock (bypass/reload paths)
         // and read by render and the latency report under it, so it is atomic.
         std::atomic<int> latencySamples{0};
+        // Last latency revision the message-thread poll has seen. Message
+        // thread only, under stateLock.
+        std::uint64_t seenLatencyRevision = 0;
         // State blob from the scene while the plugin could not be loaded (for
         // example a missing bundle). A save must write it back unchanged
         // instead of recording the empty state of the missing instance.
@@ -132,9 +135,9 @@ public:
     // window's UI-thread timer snapshot-copies a ring and runs the FFT there.
     // Audio-thread work is mode-gated and allocation-free (rings are sized at
     // strip construction); analyzer math never touches the audio thread. The
-    // UI read races the audio write by design (peak/meters precedent): a
-    // torn sample only shifts one visual frame, so mode and cursors are
-    // atomics and the rings are never resized.
+    // rings are shared, so both sides copy under ringLock: the audio side only
+    // try-locks and skips the visual write when the UI holds it, which means
+    // render never waits on the UI and the UI only waits for one memcpy.
     struct AnalyzerTap {
         static constexpr int kSamples = analyzer::kFftSize;
         static constexpr std::uint32_t kOff = 0;  // mirrors EQWindow::kAnalyzerOff
@@ -162,7 +165,33 @@ public:
         juce::Atomic<std::uint32_t> mode{ kOff };
         juce::Atomic<std::uint32_t> preWrite{ 0 };  // next write index (ring cursor)
         juce::Atomic<std::uint32_t> postWrite{ 0 };
+        mutable juce::SpinLock ringLock;
     };
+
+    // A child-DSP fault crosses to the message thread through this bounded
+    // queue: the render thread only copies fixed fields (no allocation, no
+    // message post), and handleChildFaults() writes faults.json later. The
+    // per-slot sequence numbers make producer and consumer own a slot at a
+    // time without either blocking the other.
+    struct ChildFaultRecord {
+        char pluginPath[512] = {};
+        std::uint32_t insertId = 0;
+        int exitCode = 0;
+    };
+    static constexpr std::uint32_t kChildFaultQueueCapacity = 64; // power of two
+    struct ChildFaultSlot {
+        std::atomic<std::uint32_t> sequence{0};
+        ChildFaultRecord record;
+    };
+    std::array<ChildFaultSlot, kChildFaultQueueCapacity> childFaultQueue_{};
+    std::atomic<std::uint32_t> childFaultWrite{0};
+    std::atomic<std::uint32_t> childFaultRead{0};
+    std::atomic<std::uint32_t> childFaultDropped{0};
+    bool enqueueChildFault(const juce::String& path, int exitCode,
+                           std::uint32_t insertId) noexcept;
+    bool reportChildFault(InsertSlot& insert, int exitCode) noexcept;
+    void drainChildFaults();
+    void handleAsyncUpdate() override;
 
     // A tap point on a channel. The ring holds the signal at that point so a
     // send can read it later, aligned with the strip output. Only taps that a
@@ -202,11 +231,14 @@ public:
         juce::AudioBuffer<float> buffer;
         // Side-chain taps, preallocated 2 x maxBlockFrames in
         // prepareToPlayImpl. preInsertTap is the signal entering the chain
-        // (post-trim); postFaderTap is the final strip signal after fader,
-        // pan and mute. Other inserts copy from these, so no insert touches
-        // the live strip buffer while it renders.
+        // (post-trim), captured before any strip runs. postFaderTap is the
+        // final strip signal after fader, pan and mute; sideChainPostTap holds
+        // its previous-block copy so a post-fader key does not depend on strip
+        // order. Other inserts copy from these, so no insert touches the live
+        // strip buffer while it renders.
         juce::AudioBuffer<float> preInsertTap;
         juce::AudioBuffer<float> postFaderTap;
+        juce::AudioBuffer<float> sideChainPostTap;
         // Signal snapshots for sends that tap inside the chain. Guarded by
         // stateLock; the rings are allocated on the message thread and only
         // pushed/read by render.
@@ -226,6 +258,10 @@ public:
         // refreshed whenever it or an insert's latency changes. The audio
         // thread reads it once per block instead of re-walking the chain.
         int cachedChainLatencySamples = 0;
+        // cachedChainLatencySamples minus the user's EQ delay: PDC aligns
+        // plugin processing latency, while an EQ delay is an intentional
+        // timing offset and must not be cancelled by padding other paths.
+        int cachedAlignmentLatencySamples = 0;
         // Six-band channel EQ, tapped before the inserts (pre-fader), mirroring
         // core MixerEngine. Bypassed by default to match scene v3 eqEnabled=false
         // and keep output bit-identical to the pre-EQ engine. eq/eqBands are
@@ -327,9 +363,11 @@ public:
         std::vector<pluginrack::ChainItem> chain;
         juce::AudioBuffer<float> buffer;
         // Side-chain taps, same rules as Channel: preInsertTap is the mixed
-        // signal entering the output chain, postFaderTap the final output.
+        // signal entering the output chain, postFaderTap the final output, and
+        // sideChainPostTap its previous-block copy for deterministic keys.
         juce::AudioBuffer<float> preInsertTap;
         juce::AudioBuffer<float> postFaderTap;
+        juce::AudioBuffer<float> sideChainPostTap;
         // Holds the finished bus so its route can be delayed against a longer
         // path (PDC). Always sized; unused until compensation pads it.
         pluginrack::DelayRing compensation;
@@ -338,6 +376,14 @@ public:
         std::vector<RenderStep> fallbackSteps;
         bool hasEqInChain = false;
         int cachedChainLatencySamples = 0;
+        // Bus input alignment target: the longest alignment latency among the
+        // channels sending here (0 for an output). Rebuilt with the plans.
+        int cachedIncomingLatencySamples = 0;
+        // Output only: longest path arriving at its mix point, including the
+        // channel chain and, for a bus route, the bus input and chain. Shorter
+        // paths are padded to this; unrelated outputs never inherit it.
+        int cachedMaxPathLatencySamples = 0;
+        int cachedAlignmentLatencySamples = 0;
         // Output EQ, tapped before the output inserts, mirroring core's
         // pre-master-write output tap. Same locking rules as Channel.
         pluginrack::EqEngine eq;
@@ -399,6 +445,12 @@ public:
         juce::Atomic<float> sendGainDbR{0.0f};
         // Where on the channel the send taps. Written under stateLock.
         pluginrack::Tap tap;
+        // Pre-resolved strip indexes (P01): refreshLatencyAlignmentLocked
+        // resolves them whenever the routing or strip order changes, so render
+        // does not search every block. Written on the message thread under
+        // stateLock.
+        std::size_t cachedChannelIndex = 0;
+        std::size_t cachedBusIndex = 0;
     };
 
     struct BusRoute {
@@ -406,6 +458,8 @@ public:
         std::uint32_t outputId = 0;
         juce::Atomic<float> sendGainDbL{0.0f};
         juce::Atomic<float> sendGainDbR{0.0f};
+        std::size_t cachedBusIndex = 0;
+        std::size_t cachedOutputIndex = 0;
     };
 
     struct Route {
@@ -415,6 +469,8 @@ public:
         juce::Atomic<float> sendGainDbR{0.0f};
         // Where on the channel the route taps. Written under stateLock.
         pluginrack::Tap tap;
+        std::size_t cachedChannelIndex = 0;
+        std::size_t cachedOutputIndex = 0;
     };
 
     struct LatencyReport {
@@ -690,6 +746,14 @@ public:
     // makes every send/route read the channel output (the old behaviour).
     void setLatencyCompensationEnabled(bool enabled);
     bool isLatencyCompensationEnabled() const;
+    // Longest compensated path at any output, and whether it exceeds the tap
+    // delay cap (in which case paths are padded only up to the cap).
+    int getLatencyCompensationRequiredSamples() const {
+        return latencyCompensationRequiredSamples_.load(std::memory_order_relaxed);
+    }
+    bool isLatencyCompensationIncomplete() const {
+        return latencyCompensationIncomplete_.load(std::memory_order_relaxed);
+    }
     // Fault containment: re-spawn the child host for a failed insert (Reload).
     // Clears `failed` only on a successful HOSTREADY. Message thread only.
     bool reloadInsert(std::uint32_t channelId, std::uint32_t insertId);
@@ -1069,6 +1133,15 @@ private:
     std::atomic<int> sceneSwapFadeTotal_{1};
     std::atomic<int> sceneSwapFadeRemaining_{0};
 
+    // Kept separate from the scene-restore timer, which starts and stops per
+    // recall job; plugin latency changes need a steady poll.
+    struct LatencyPollTimer final : juce::Timer {
+        explicit LatencyPollTimer(AudioEngine& ownerIn) : owner(ownerIn) {}
+        void timerCallback() override { owner.pollPluginLatencyChanges(); }
+        AudioEngine& owner;
+    };
+    LatencyPollTimer latencyPollTimer{*this};
+
     Channel* findChannel(std::uint32_t channelId);
     InsertSlot* findInsert(std::uint32_t channelId, std::uint32_t insertId);
     Output* findOutput(std::uint32_t outputId);
@@ -1099,6 +1172,21 @@ private:
     // the full list).
     void rebuildRenderPlan(Channel& channel, double sampleRate);
     void rebuildRenderPlan(Output& output, double sampleRate);
+    void rebuildAllRenderPlansLocked();
+    // Recomputes the per-bus input target and per-output longest path from the
+    // current routes and the cached strip plans. Message thread, stateLock.
+    void refreshLatencyAlignmentLocked();
+    // Sizes and re-prepares the staged restore strips for one format. Runs
+    // before the publication lock; commitSceneRestore checks that the format
+    // did not change and re-runs it rather than publishing a wrong graph.
+    void prepareRestoreStrips(SceneRestoreJob& job, int frames, double rate,
+                              const std::vector<std::unique_ptr<Route>>& jobRoutes,
+                              const std::vector<std::unique_ptr<BusSend>>& jobBusSends);
+    // F04: an in-process plugin can change its reported latency mid-session or
+    // when a state is recalled. The listener only bumps a counter, so these
+    // message-thread passes query the hosts and republish the plans.
+    void pollPluginLatencyChanges();
+    void republishPluginLatencies();
     // Resolve the side-chain source of one insert from its current settings.
     // Requires stateLock; returns nullptr when no strip carries the id.
     const juce::AudioBuffer<float>* resolveSideChainSource(const InsertSlot& insert,
@@ -1178,6 +1266,14 @@ private:
                                                   strip.eqDelayMs, sampleRate);
         }
         return total;
+    }
+    // Plugin/bus alignment bills everything except the user's EQ delay, which
+    // is an intentional timing offset (see cachedAlignmentLatencySamples).
+    template <typename StripType>
+    static int alignmentLatencySamples(const StripType& strip, double sampleRate) {
+        return chainLatencySamples(strip, sampleRate)
+             - pluginrack::eqLatencySamples(true, strip.eqBypassed.get(),
+                                            strip.eqDelayMs, sampleRate);
     }
     static int tapLatencySamples(const Channel& channel, const pluginrack::Tap& tap,
                                  double sampleRate);
@@ -1310,7 +1406,11 @@ private:
     // allocated in prepareToPlayImpl.
     juce::AudioBuffer<float> tapScratch;
     // Guards the tap compensation maths; toggled from Settings.
-    bool latencyCompensation_ = true;
+    // Written by the Settings switch and by a scene load (which may run
+    // outside stateLock), read by render under it, so it is atomic.
+    std::atomic<bool> latencyCompensation_{true};
+    std::atomic<int> latencyCompensationRequiredSamples_{0};
+    std::atomic<bool> latencyCompensationIncomplete_{false};
     // Ceiling the audio thread may render at. Lowered before a device reopen
     // and raised only after every plugin has been re-prepared, so a callback
     // that lands mid-reprepare can never hand a plugin more frames than it
