@@ -29,8 +29,9 @@ cmake --build build/audit --parallel
 .\build\audit\tests\pluginrack_tests.exe
 ```
 
-Last verified 2026-12-01: **564 test cases, 1151651 assertions, all passing**
-(MSVC x64). The `core-linux` CI job keeps the core building with GCC/Clang.
+Last verified 2026-12-01: **567 test cases, 1151675 assertions, all passing**
+(MSVC x64), plus one JUCE-linked app test (`pluginrack_app_tests`). The
+`core-linux` CI job keeps the core building with GCC/Clang.
 
 ## Open items
 
@@ -43,7 +44,7 @@ Statuses refer to the audit's sections.
 | §1.3 Structural snapshot recall | Not staged. Recall rebuilds every changed strip in one pass. |
 | §1.4 WASAPI loopback | Code complete, not hardware-verified; the I/O view says so. |
 | §1.5 Endpoint-format journal restore | Unit-tested only; the crash window is unverified. |
-| §1.7 App-level tests | No behavioural app test beyond the static source pins in `tests/test_underrun_paths.cpp`. |
+| §1.7 App-level tests | One JUCE-linked behavioural test (`pluginrack_app_tests`, off by default) covers the meter; the rest of the app is still pinned only by `tests/test_underrun_paths.cpp`. |
 | §1.8 Stale docs | Retired on 2026-12-01 (see below). |
 | §1.9 `pluginrack-render` | Included in the build, documented in the README. |
 | §2.1 Per-strip meter timers | Open. |

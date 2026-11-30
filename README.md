@@ -482,8 +482,18 @@ cmake --build build/core --parallel
 build/core/tests/pluginrack_tests.exe
 ```
 
-Last verified on 2026-12-01 (MSVC x64, Release): **564 test cases, 1151651
+Last verified on 2026-12-01 (MSVC x64, Release): **567 test cases, 1151675
 assertions, all passing**.
+
+Those tests never run app code: they read app sources as text to pin the audio
+path. One JUCE-linked target covers that gap. It is off by default because it
+adds a second JUCE application to configure:
+
+```powershell
+cmake -B build/dev -DPLUGINRACK_BUILD_APP_TESTS=ON ...
+cmake --build build/dev --target pluginrack_app_tests
+ctest --test-dir build/dev -R pluginrack_app_tests --output-on-failure
+```
 
 The first CMake configure is slow because Catch2 is fetched from GitHub; JUCE
 and the VST3 SDK are configured from the given paths.

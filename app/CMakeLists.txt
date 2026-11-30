@@ -165,3 +165,45 @@ if(MSVC)
     target_compile_options(pluginrack_app PRIVATE /Zi)
     target_link_options(pluginrack_app PRIVATE /DEBUG)
 endif()
+
+# The core suite never runs app code: it reads app sources as text. This target
+# links JUCE and Catch2 so at least one app behaviour is executed. Off by
+# default because it adds a second JUCE application to configure.
+option(PLUGINRACK_BUILD_APP_TESTS "Build the JUCE-linked app test binary" OFF)
+if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
+    juce_add_console_app(pluginrack_app_tests
+        PRODUCT_NAME "PluginRackAppTests"
+        NEEDS_WEB_BROWSER FALSE
+        NEEDS_CURL FALSE)
+    juce_generate_juce_header(pluginrack_app_tests)
+
+    target_sources(pluginrack_app_tests PRIVATE
+        tests/test_level_meter.cpp
+        src/LevelMeter.cpp
+        src/MeterTicker.cpp)
+
+    target_compile_features(pluginrack_app_tests PRIVATE cxx_std_20)
+    target_include_directories(pluginrack_app_tests PRIVATE src)
+    target_compile_definitions(pluginrack_app_tests PRIVATE
+        JUCE_STANDALONE_APPLICATION=1
+        JUCE_USE_CURL=0
+        JUCE_WEB_BROWSER=0)
+    target_link_libraries(pluginrack_app_tests PRIVATE
+        juce::juce_core
+        juce::juce_events
+        juce::juce_graphics
+        juce::juce_gui_basics
+        juce::juce_recommended_config_flags
+        juce::juce_recommended_warning_flags
+        Catch2::Catch2WithMain)
+
+    if(MSVC)
+        target_compile_options(pluginrack_app_tests PRIVATE /W4 /WX /utf-8)
+    endif()
+
+    # A single ctest entry: one command that runs every app behaviour test, so
+    # CI does not depend on how the console-app artefact path is spelled.
+    add_test(NAME pluginrack_app_tests COMMAND pluginrack_app_tests)
+elseif(PLUGINRACK_BUILD_APP_TESTS)
+    message(WARNING "PLUGINRACK_BUILD_APP_TESTS ignored: Catch2 is not available")
+endif()

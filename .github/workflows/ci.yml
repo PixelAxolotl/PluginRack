@@ -110,7 +110,10 @@ jobs:
           cmake -B build/app -G Ninja
           -DCMAKE_BUILD_TYPE=Release
           -DPLUGINRACK_BUILD_APP=ON
+          -DPLUGINRACK_BUILD_APP_TESTS=ON
           -DJUCE_DIR="$env:JUCE_DIR"
           -DVST3_SDK_DIR="$env:VST3_SDK_DIR"
       - name: Build app
         run: cmake --build build/app --parallel 4
+      - name: Run app tests
+        run: ctest --test-dir build/app --output-on-failure -R pluginrack_app_tests
