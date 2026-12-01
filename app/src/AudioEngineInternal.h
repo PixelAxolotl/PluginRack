@@ -18,6 +18,12 @@
 // unit and each caller links the same instantiation.
 namespace audioengine_detail {
 
+// Device probes can finish in either order. Reserve enough FIFO/ring history
+// for a larger negotiated clock block so outputs and inputs can be opened in
+// parallel without making startup wait for a second, serialized probe. Shared
+// by the scene carry-over and the device openers.
+inline constexpr int kProbeRenderBlockFrames = 4096;
+
 // A removed insert or strip is stopped after stateLock is released:
 // closeFloatingEditor must run on the message thread and stopChildHost joins
 // the sandbox process, so neither may happen while render() holds the lock.
