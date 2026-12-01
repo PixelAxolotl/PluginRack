@@ -56,6 +56,32 @@ swap is still not implemented. That shadow swap should only be built after
 measuring peak memory, recall time, and render misses for large changed scenes;
 the present all-or-nothing commit keeps cancel semantics simple (F12).
 
+## Observed hangs (2026-12-01, live session)
+
+Recorded while trying to measure a recall on a real session. Not diagnosed.
+
+- **Exit.** Closing the window left the process alive for over 50 s with 65
+  threads and 69 MB, and `scenes/last.json` was never rewritten, so the
+  exit-time save had not run. The process had to be terminated. This is the
+  limit described under "Autosave and exit state capture" above, seen live
+  rather than inferred.
+- **Staged load.** Loading a saved scene then showed "Loading..." for more than
+  35 s with no completion, no device reopen (the toolbar still named the old
+  device) and no child process. CPU sat at about 13% of a core, so a timer was
+  still running rather than the process being deadlocked in a spin.
+
+Scene in both cases: one channel with four VST3s (True Panner, Ripeness, KERN
+CHECK, Waveform Compressor). Both episodes involve the same plugin set, which
+makes a wedged plugin the first hypothesis, but nothing here proves it — the
+next session should instrument the staged loader (`loadNextPendingInsert`) with
+the plugin name it is currently instantiating before concluding otherwise.
+
+Context that is *not* the cause: the session's configured outputs (USB PnP
+"Speakers", "Sub (YA USB Audio)") were absent from the machine. With a live
+device (`1 - LS32D39xG (AMD High Definition Audio Device)`, 48 kHz / 480 smp)
+audio ran normally: render p99 1.67 ms, 16.7% of a block, with the session's
+glitches all on the input side (92 input underruns, zero render misses).
+
 ## Documentation
 
 `docs/snapshot-plan.md` records these limits under "Implementation notes" and
