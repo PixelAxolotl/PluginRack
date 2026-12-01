@@ -26,6 +26,7 @@ target_sources(pluginrack_app PRIVATE
     src/AudioEngineInternal.h
     src/AudioEngineScene.cpp
     src/AudioEngineDevices.cpp
+    src/AudioEngineLatency.cpp
     src/ChannelStrip.cpp
     src/ChannelStrip.h
     src/ConsoleLookAndFeel.cpp

@@ -36,6 +36,10 @@ namespace audioengine_detail {
 // by the scene carry-over and the device openers.
 inline constexpr int kProbeRenderBlockFrames = 4096;
 
+// A latency measurement that never hears its impulse gives up after this.
+// Shared by render(), which counts the attempts, and the measurement poller.
+inline constexpr std::uint32_t kLatencyMeasureTimeoutMs = 3000;
+
 // A removed insert or strip is stopped after stateLock is released:
 // closeFloatingEditor must run on the message thread and stopChildHost joins
 // the sandbox process, so neither may happen while render() holds the lock.
