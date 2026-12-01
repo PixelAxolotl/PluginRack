@@ -85,6 +85,14 @@ lasting longer is still a possible explanation. The clock change itself is
 visible in the toolbar within ~20 s, which is the part that never happened on the
 AMD endpoint. Re-test both endpoints before concluding the device is at fault.
 
+Automation note for the next session: driving this UI through the Windows
+accessibility layer works for the toolbar, view tabs and dialogs, but the Saves
+list's `Load` / `DEF` / `Delete` buttons and the scene-recall combo expose no
+actionable affordance — clicks land as hover and `performSecondaryAction` is
+rejected with "node has no actionable affordance or bounds". Measure these by
+hand, or add a headless switch (`--recall-scene <name>`) instead of automating
+the click.
+
 Context that is *not* the cause: the session's configured outputs (USB PnP
 "Speakers", "Sub (YA USB Audio)") were absent from the machine. With a live
 device (`1 - LS32D39xG (AMD High Definition Audio Device)`, 48 kHz / 480 smp)
