@@ -509,15 +509,8 @@ MainComponent::MainComponent()
         juce::Logger::writeToLog("plugin: child DSP enabled via --child-dsp (beta)");
     }
     if (args.contains("--staged-recall")) {
-        // Disabled on 2026-12-01: the headless recall probe crashed with
-        // 0xC0000005 (access violation) on the per-strip path, without printing
-        // a result, while the identical recall on the wholesale path completed.
-        // See docs/snapshot-open-items.md. Do not re-enable until the crash is
-        // found; the switch stays recognised so an old shortcut logs instead of
-        // silently doing nothing.
-        juce::Logger::writeToLog(
-            "scene: --staged-recall is disabled (per-strip recall crashed with 0xC0000005)");
-        std::cerr << "recall-probe: --staged-recall is disabled (crash 0xC0000005)\n";
+        audioEngine.setStagedRecall(true);
+        juce::Logger::writeToLog("scene: per-strip recall enabled via --staged-recall (debug)");
     }
     // --recall-probe "<save>" <sceneIndex>: measure one recall headlessly.
     const int probeIndex = args.indexOf("--recall-probe");

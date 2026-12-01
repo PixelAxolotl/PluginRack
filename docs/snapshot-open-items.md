@@ -99,28 +99,38 @@ device (`1 - LS32D39xG (AMD High Definition Audio Device)`, 48 kHz / 480 smp)
 audio ran normally: render p99 1.67 ms, 16.7% of a block, with the session's
 glitches all on the input side (92 input underruns, zero render misses).
 
-## Per-strip recall crashes (2026-12-01)
+## Per-strip recall: crash found, fixed and measured (2026-12-01)
 
-`--staged-recall` faults during a recall. Measured with the headless probe added
-the same day (`--recall-probe "<save>" <sceneIndex>`, two passes: load, then a
-timed structural recall):
+The first headless probe run of `--staged-recall` faulted with **0xC0000005**.
+The stack named the cause outright:
 
-| Run | Result |
-| --- | --- |
-| Wholesale path (flag off) | completes: 1367 ms / 1385 ms, peak working set 324 MB / 325 MB, render p99 0.30 ms, 0 render misses, 0 underruns |
-| Per-strip path (`--staged-recall`) | process exits **0xC0000005** (access violation), no result emitted |
+```
+PluginRack!audioengine_detail::buildRenderPlan<AudioEngine::Output>+0x14
+  mov rax,qword ptr [r15]  ds:0000000000000530
+```
 
-Not diagnosed. The switch is refused in `MainComponent` so nothing ships a
-reachable crashing path; `commitSceneRestorePerStrip` and
-`stagedRecallGraphMatches` stay in `AudioEngineScene.cpp` with the pins that
-describe their ordering, and the flag member is untouched so the path can be
-repaired and measured again.
+`prepareSceneRestore` stores a **null placeholder** for every strip it intends to
+reuse, and `commitSceneRestorePerStrip` moved the job's output and bus vectors
+straight into the live rig. The wholesale commit replaces those placeholders
+with the live strips first; the per-strip commit did not, so `buildRenderPlan`
+dereferenced a null `Output`. Fixed by merging placeholders by id before any
+plan rebuild, and by rebuilding **every** plan after the route vectors are
+swapped, since each plan caches route and tap indexes into them.
 
-First suspicion to check: the per-strip commit swaps `routes`, `busSends` and
-`busRoutes` wholesale but only rebuilds the plan of the strip it is swapping, so
-every other strip keeps route and tap caches that were resolved against the old
-vectors. The wholesale commit rebuilds every plan after the swap for that
-reason. Confirm with a dump or a debugger before changing anything.
+Measured after the fix, three runs each, same save and scene, clock
+`Speakers (Realtek(R) Audio)` at 48 kHz / 480 smp:
+
+| | elapsed (ms) | peak working set | render p99 | render misses | underruns |
+| --- | --- | --- | --- | --- | --- |
+| wholesale (flag off) | 1364.7 / 1415.3 / 1342.7 | 324 / 325 / 325 MB | 0.29 ms | 0 | 0 |
+| per-strip (`--staged-recall`) | 1384.6 / 1378.6 / 1383.7 | 291 / 326 / 325 MB | 0.30 ms | 0 | 0 |
+
+Verdict: **no measurable difference at this size.** The test rig has two
+channels and one channel changing, so per-strip staging has almost nothing to
+save; the ~8 ms difference is inside run-to-run noise. It is correct and it does
+not regress, but nothing here justifies making it the default. A rig with many
+changed strips is the case that would show the memory bound — measure that
+before flipping anything.
 
 ## Documentation
 

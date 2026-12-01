@@ -1029,16 +1029,52 @@ juce::String AudioEngine::commitSceneRestorePerStrip() {
         for (auto& rebuilt : job.channels) {
             if (rebuilt) pendingSwaps.push_back(std::move(rebuilt));
         }
+        // Reused outputs and buses arrive as null placeholders. Fill them from
+        // the live strips before anything rebuilds a plan, exactly as the
+        // wholesale commit does: leaving nulls in the vector made
+        // buildRenderPlan dereference a null strip (0xC0000005).
+        std::vector<std::unique_ptr<Output>> mergedOutputs;
+        mergedOutputs.reserve(job.outputs.size());
+        for (std::size_t i = 0; i < job.outputs.size(); ++i) {
+            if (job.outputs[i]) {
+                mergedOutputs.push_back(std::move(job.outputs[i]));
+                continue;
+            }
+            const auto id = i < job.outputIds.size() ? job.outputIds[i] : 0;
+            auto live = std::find_if(outputs.begin(), outputs.end(),
+                                     [id](const auto& candidate) {
+                                         return candidate != nullptr && candidate->id == id;
+                                     });
+            if (live != outputs.end()) mergedOutputs.push_back(std::move(*live));
+        }
+        std::vector<std::unique_ptr<Bus>> mergedBuses;
+        mergedBuses.reserve(job.buses.size());
+        for (std::size_t i = 0; i < job.buses.size(); ++i) {
+            if (job.buses[i]) {
+                mergedBuses.push_back(std::move(job.buses[i]));
+                continue;
+            }
+            const auto id = i < job.busIds.size() ? job.busIds[i] : 0;
+            auto live = std::find_if(buses.begin(), buses.end(),
+                                     [id](const auto& candidate) {
+                                         return candidate != nullptr && candidate->id == id;
+                                     });
+            if (live != buses.end()) mergedBuses.push_back(std::move(*live));
+        }
         oldOutputs = std::move(outputs);
         oldRoutes = std::move(routes);
         oldBuses = std::move(buses);
         oldBusSends = std::move(busSends);
         oldBusRoutes = std::move(busRoutes);
-        outputs = std::move(job.outputs);
-        buses = std::move(job.buses);
+        outputs = std::move(mergedOutputs);
+        buses = std::move(mergedBuses);
         routes = std::move(job.routes);
         busSends = std::move(job.busSends);
         busRoutes = std::move(job.busRoutes);
+        // Every plan caches route and tap indexes into the vectors just
+        // replaced, so all of them are re-resolved. Only the strip *element*
+        // swap is per strip; plan resolution never is.
+        for (auto& channel : channels) rebuildRenderPlan(*channel, restoreRate);
         for (auto& output : outputs) rebuildRenderPlan(*output, restoreRate);
         for (auto& bus : buses) rebuildRenderPlan(*bus, restoreRate);
         refreshAllSideChainCachesLocked();
