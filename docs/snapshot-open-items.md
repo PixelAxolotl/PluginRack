@@ -76,6 +76,15 @@ makes a wedged plugin the first hypothesis, but nothing here proves it — the
 next session should instrument the staged loader (`loadNextPendingInsert`) with
 the plugin name it is currently instantiating before concluding otherwise.
 
+**Follow-up, same scene, same plugins, different clock.** With `Speakers
+(Realtek(R) Audio)` as the clock instead of the AMD HDMI endpoint, the identical
+load completed: all four VST3s, both outputs and the full strip came back, and
+the working set settled around 140 MB. So the stalled load is not reproduced on
+every device — the AMD HDMI endpoint is the difference, though that run simply
+lasting longer is still a possible explanation. The clock change itself is
+visible in the toolbar within ~20 s, which is the part that never happened on the
+AMD endpoint. Re-test both endpoints before concluding the device is at fault.
+
 Context that is *not* the cause: the session's configured outputs (USB PnP
 "Speakers", "Sub (YA USB Audio)") were absent from the machine. With a live
 device (`1 - LS32D39xG (AMD High Definition Audio Device)`, 48 kHz / 480 smp)
