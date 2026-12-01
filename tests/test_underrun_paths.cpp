@@ -60,6 +60,7 @@ bool contains(const std::string& haystack, const std::string& needle) {
 std::string readAudioEngineSource() {
     std::string combined;
     for (const char* relative : {"app/src/AudioEngine.cpp",
+                                 "app/src/AudioEngineInternal.cpp",
                                  "app/src/AudioEngineScene.cpp",
                                  "app/src/AudioEngineDevices.cpp",
                                  "app/src/AudioEngineLatency.cpp"}) {
