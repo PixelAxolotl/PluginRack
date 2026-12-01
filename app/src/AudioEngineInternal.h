@@ -8,6 +8,18 @@
 #include <memory>
 #include <vector>
 
+#if JUCE_WINDOWS
+ #include <objbase.h>
+ // COM's headers drag in windows.h, whose min/max macros break
+ // std::numeric_limits<int>::max() and juce::jmax below.
+ #ifdef max
+  #undef max
+ #endif
+ #ifdef min
+  #undef min
+ #endif
+#endif
+
 // Helpers the engine's translation units share. They used to sit in the
 // anonymous namespace at the top of AudioEngine.cpp; they moved here so the
 // scene, device and latency units can call the same code instead of keeping a
@@ -93,3 +105,55 @@ juce::PluginDescription chooseDescription(const juce::Array<juce::PluginDescript
 juce::File deviceCacheFile();
 
 } // namespace audioengine_detail
+
+// The clock-fallback timer and the device-open thread live here because both the
+// core unit (its destructor destroys them) and the device unit (it drives them)
+// need the complete type.
+
+// Free-running fallback clock. When the hardware clock disappears and no
+// other output can take over, this timer keeps calling render() at the last
+// live rate so the remaining output FIFOs drain gracefully instead of
+// snapping. It is the only render driver while it runs; the device callback
+// it replaced is gone.
+class AudioEngine::InternalClock final : public juce::HighResolutionTimer {
+public:
+    explicit InternalClock(AudioEngine& engine) : engine_(engine) {}
+
+    void configure(int blockFrames, double sampleRate) {
+        blockFrames_ = juce::jmax(1, blockFrames);
+        const double intervalMs =
+            1000.0 * static_cast<double>(blockFrames_) / juce::jmax(1.0, sampleRate);
+        startTimer(juce::jmax(1, static_cast<int>(std::lround(intervalMs))));
+    }
+
+    void hiResTimerCallback() override {
+        // The fallback thread is a render thread too: keep the same FTZ/DAZ
+        // guarantee as the device callbacks.
+        juce::ScopedNoDenormals noDenormals;
+        engine_.render(blockFrames_);
+    }
+
+private:
+    AudioEngine& engine_;
+    int blockFrames_ = 256;
+};
+
+class AudioEngine::DeviceOpenThread final : public juce::Thread {
+public:
+    explicit DeviceOpenThread(std::function<void(const std::function<bool()>&)> jobToRun)
+        : juce::Thread("PluginRack device opener"), job(std::move(jobToRun)) {}
+
+    void run() override {
+       #if JUCE_WINDOWS
+        const auto comResult = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+       #endif
+        job([this] { return threadShouldExit(); });
+       #if JUCE_WINDOWS
+        if (SUCCEEDED(comResult)) CoUninitialize();
+       #endif
+    }
+
+private:
+    std::function<void(const std::function<bool()>&)> job;
+};
+

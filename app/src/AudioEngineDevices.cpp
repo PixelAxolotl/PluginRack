@@ -1,0 +1,2187 @@
+// Device open, clock failover and the device-facing getters and setters. The
+// bodies moved out of AudioEngine.cpp unchanged.
+
+#include "AudioEngineInternal.h"
+
+#include "AppPaths.h"
+#include "CrashContext.h"
+#include "DeviceBackend.h"
+#include "DeviceNames.h"
+#include "Theme.h"
+
+#include <pluginrack/AsioDeviceMatch.h>
+#include <pluginrack/AudioDeviceProbe.h>
+#include <pluginrack/ChainOrder.h>
+#include <pluginrack/ClockFailover.h>
+#include <pluginrack/DspMath.h>
+#include <pluginrack/InputBufferPolicy.h>
+#include <pluginrack/InputFollowPolicy.h>
+#include <pluginrack/RenderSlicer.h>
+#include <pluginrack/SampleScrub.h>
+#include <pluginrack/SceneLimits.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <map>
+#include <mutex>
+#include <set>
+#include <thread>
+
+#if JUCE_WINDOWS
+ #include <objbase.h>
+ // COM's headers drag in windows.h, whose min/max macros break
+ // std::numeric_limits<int>::max() and juce::jmax below.
+ #ifdef max
+  #undef max
+ #endif
+ #ifdef min
+  #undef min
+ #endif
+#endif
+
+// The probe reserve is shared with the scene unit; a using-declaration keeps
+// the statements that read it spelled the way they always were.
+using audioengine_detail::kProbeRenderBlockFrames;
+
+namespace {
+
+// A single-client ASIO driver (M-Audio M-Track) refuses a second client for a
+// moment after the previous stream is closed, reporting the bare "No such
+// device" from loadDriver(). The clock gets one short retry; a driver that
+// still refuses is reopened on the message thread, which is the same recovery
+// as pressing Force ASIO by hand.
+constexpr int kClockOpenAttempts = 2;
+constexpr int kClockRetryDelayMs = 150;
+// Prefix of the error shown for an assigned device that is not enumerated.
+const juce::String kNoSuchDevice = "No such device: ";
+
+// A clock callback that has not run for this long is treated as dead. Large
+// driver buffers still call back far more often than this; the grace only has
+// to absorb a busy machine or a sleep/resume hiccup.
+constexpr std::uint64_t kClockStallGraceMs = 2000;
+// Auto-reclaim: the first output is the preferred clock. Reopening a returned
+// endpoint is rate-limited so a dead device is not hammered every UI tick, and
+// bounded so an endpoint that cannot open at the session rate stops trying.
+constexpr std::uint32_t kReclaimRetryMs = 5000;
+constexpr int kReclaimMaxAttempts = 3;
+
+} // namespace
+
+juce::String AudioEngine::reassignChannelInputDevice(std::uint32_t channelId,
+                                                     const juce::String& deviceName) {
+    if (isOpeningDevices()) {
+        return "Audio devices are still starting up. Try again in a moment.";
+    }
+    const auto error = setChannelInputDeviceImpl(channelId, deviceName);
+    // The previous figure described the previous capture chain.
+    if (error.isEmpty()) resetLatencyMeasurement();
+    return error;
+}
+
+juce::String AudioEngine::setChannelInputDevice(std::uint32_t channelId, const juce::String& deviceName) {
+    const auto error = reassignChannelInputDevice(channelId, deviceName);
+    if (error.isEmpty()) bumpStructureRevision();
+    return error;
+}
+
+void AudioEngine::assignChannelInputDevice(std::uint32_t channelId, const juce::String& deviceName) {
+    // State only: the capture is opened by the worker pass the caller queues.
+    const juce::ScopedLock lock(stateLock);
+    auto* channel = findChannel(channelId);
+    if (channel == nullptr) return;
+    channel->inputDeviceName = deviceName;
+    channel->sourceDeviceId = deviceName.toStdString();
+    channel->inputError.clear();
+    channel->duplexInput = false;
+    channel->duplexInputChannels = 0;
+}
+
+juce::String AudioEngine::setChannelInputDeviceImpl(std::uint32_t channelId, const juce::String& deviceName,
+                                                     bool forceReopen, double engineRate) {
+    auto* channel = findChannel(channelId);
+    if (channel == nullptr) {
+        return "The channel no longer exists.";
+    }
+
+    if (isSilentDeviceName(deviceName)) {
+        const juce::ScopedLock sl(stateLock);
+        channel->input.reset();
+        channel->duplexInput = false;
+        channel->duplexInputChannels = 0;
+        channel->inputDeviceName = silentDeviceName();
+        channel->sourceDeviceId.clear();
+        channel->inputError.clear();
+        pruneUnusedCaptures();
+        return {};
+    }
+
+    {
+        // The clock's duplex callback already owns this endpoint for capture.
+        // Opening a second client on it is exactly what ASIO refuses, so the
+        // channel is fed from that callback instead of a capture ring.
+        const juce::ScopedLock sl(stateLock);
+        if (duplexActive_.load(std::memory_order_acquire) && deviceName == duplexDeviceName_) {
+            int available = 0;
+            for (const auto& o : outputs) {
+                if (o->id == clockOutputId && o->output != nullptr) {
+                    available = o->output->getDuplexInputChannels();
+                }
+            }
+            for (auto& c : channels) {
+                if (c->inputDeviceName != deviceName) continue;
+                c->input.reset();
+                c->duplexInput = true;
+                c->duplexInputChannels = available;
+            }
+            channel->inputDeviceName = deviceName;
+            channel->sourceDeviceId = deviceName.toStdString();
+            channel->inputError.clear();
+            pruneUnusedCaptures();
+            return {};
+        }
+        channel->duplexInput = false;
+        channel->duplexInputChannels = 0;
+    }
+
+    // The shared capture for this device must cover the highest physical index
+    // used by any channel on it, including this channel's new mapping.
+    int needed = 2;
+    {
+        const juce::ScopedLock sl(stateLock);
+        for (const auto& c : channels) {
+            if (c.get() == channel || c->inputDeviceName == deviceName) {
+                for (const int index : c->inputChannels) {
+                    needed = juce::jmax(needed, index + 1);
+                }
+            }
+        }
+    }
+
+    int renderBlockFrames = 0;
+    int capacityReserveFrames = 0;
+    {
+        const juce::ScopedLock sl(stateLock);
+        // The read delay must follow the real render block; only the ring
+        // reserves room for a block the clock may still be negotiating.
+        renderBlockFrames = currentBufferSize;
+        capacityReserveFrames = juce::jmax(currentBufferSize, kProbeRenderBlockFrames);
+    }
+
+    std::shared_ptr<InputCapture> reuse;
+    if (!forceReopen) {
+        const juce::ScopedLock sl(stateLock);
+        const auto it = inputCaptures_.find(deviceName);
+        // Compare against the ring the capture was actually sized for, not the
+        // render block: the clock has not negotiated when inputs start, so an
+        // exact block comparison rejects every capture on the next pass and
+        // reopens a device this process already holds open.
+        if (it != inputCaptures_.end() && it->second.requestedChannels >= needed
+            && it->second.requestedBufferSize == requestedInputBufferSize_.load()
+            && it->second.renderBlockFrames >= capacityReserveFrames) {
+            reuse = it->second.capture;
+        }
+    }
+
+    if (reuse != nullptr) {
+        // One device stays open for every logical channel mapped into it.
+        const juce::ScopedLock sl(stateLock);
+        channel->input = reuse;
+        channel->inputDeviceName = deviceName;
+        channel->sourceDeviceId = deviceName.toStdString();
+        // The capture may have been opened for a wider mapping on this device
+        // (or refused inputs it does not have). Report the error for this
+        // strip's own mapping, so narrowing it back clears the message.
+        const int availableInputs = juce::jmax(1, reuse->availableInputCount());
+        juce::StringArray missing;
+        for (int index : channel->inputChannels) {
+            if (index >= availableInputs) missing.add(juce::String(index + 1));
+        }
+        channel->inputError = missing.isEmpty()
+            ? juce::String()
+            : "Missing input" + (missing.size() > 1 ? juce::String("s ") : juce::String(" "))
+                  + missing.joinIntoString(", ");
+        pruneUnusedCaptures();
+        return {};
+    }
+
+    // No usable capture yet (or it is too narrow): open one sized for all
+    // channels on this device. On failure every channel keeps its previous
+    // capture untouched.
+    //
+    // The capture being replaced has to be closed first: a driver hands an
+    // endpoint out once, so opening the replacement while the old stream still
+    // runs fails and leaves the user with an error next to working audio. The
+    // cost is one device-open of silence on an explicit reload.
+    {
+        std::shared_ptr<InputCapture> previous;
+        {
+            const juce::ScopedLock sl(stateLock);
+            const auto it = inputCaptures_.find(deviceName);
+            if (it != inputCaptures_.end()) previous = it->second.capture;
+        }
+        if (previous != nullptr) {
+            {
+                const juce::ScopedLock sl(stateLock);
+                inputCaptures_.erase(deviceName);
+                for (auto& c : channels) {
+                    if (c->input == previous) c->input.reset();
+                }
+            }
+            previous->close();
+        }
+    }
+
+    auto capture = std::make_shared<InputCapture>();
+    juce::String err;
+    // Same-device input usually follows the same hardware clock, so the
+    // optional one-block delay is a reasonable starting point. The capture
+    // promotes itself to a safer delay after a real starvation.
+    const auto clockDevice = getClockOutputDeviceName();
+    const bool inputOnClockDevice = fullDuplexInput_.load(std::memory_order_relaxed)
+                                    && clockDevice.isNotEmpty() && clockDevice == deviceName;
+    const bool useLowLatencyInput = lowLatencyInput_.load(std::memory_order_relaxed)
+                                    || inputOnClockDevice;
+    // Do not create an exclusive input client for an endpoint already used by
+    // the clock output. Two independent exclusive clients cannot share the
+    // endpoint; shared WASAPI is the stable fallback for same-device capture.
+    const bool inputPreferExclusive = preferExclusive_.load(std::memory_order_relaxed)
+                                   && !(clockDevice.isNotEmpty() && clockDevice == deviceName);
+    const double requestedRate = engineRate > 0.0 ? engineRate : currentSampleRate;
+    // Auto (0) follows the render block instead of handing the driver a "you
+    // decide": the driver picks a different shared-mode period between launches
+    // (480 one time, 600 the next) and the read delay moved with it.
+    const auto cachedCap = cachedCapabilities(deviceName);
+    int bufferRequest =
+        pluginrack::inputBufferRequest(requestedInputBufferSize_.load(), renderBlockFrames);
+    // Cache-first hint: with the size on Auto, reuse the buffer this endpoint
+    // negotiated last time. A refused size still falls through to the live
+    // probe, so a stale entry can never wedge a device closed.
+    if (requestedInputBufferSize_.load() == 0) {
+        if (cachedCap.has_value() && cachedCap->negotiatedBuffer > 0) {
+            bufferRequest = cachedCap->negotiatedBuffer;
+        }
+    }
+    const auto openStartMs = juce::Time::getMillisecondCounterHiRes();
+    auto openErr = capture->open(isSystemDefaultName(deviceName) ? juce::String() : deviceName,
+                                 requestedRate, needed, err, bufferRequest,
+                                 renderBlockFrames,
+                                 useLowLatencyInput ? 1 : 2,
+                                 inputPreferExclusive,
+                                 capacityReserveFrames);
+    if (openErr.isNotEmpty() && requestedInputBufferSize_.load() == 0 && bufferRequest > 0) {
+        // This device will not follow the engine's period. Its own default is
+        // still valid, just less predictable; better than a silent strip.
+        openErr = capture->open(isSystemDefaultName(deviceName) ? juce::String() : deviceName,
+                                requestedRate, needed, err, 0,
+                                renderBlockFrames,
+                                useLowLatencyInput ? 1 : 2,
+                                inputPreferExclusive,
+                                capacityReserveFrames);
+    }
+    const int probeMs = static_cast<int>(std::lround(
+        juce::Time::getMillisecondCounterHiRes() - openStartMs));
+    juce::Logger::writeToLog("device: open endpoint=\"" + deviceName
+        + "\" role=input cached=" + juce::String(cachedCap.has_value() ? 1 : 0)
+        + " probe_ms=" + juce::String(probeMs)
+        + " err=" + (openErr.isEmpty() ? juce::String("none") : openErr));
+    if (openErr.isNotEmpty()) {
+        if (!forceReopen) {
+            const juce::ScopedLock sl(stateLock);
+            channel->inputError = openErr;
+        }
+        return openErr;
+    }
+
+    std::shared_ptr<InputCapture> retired;
+    int settledBlockFrames = 0;
+    {
+        const juce::ScopedLock sl(stateLock);
+        settledBlockFrames = maxBlockFrames_;
+        const auto old = inputCaptures_.find(deviceName);
+        if (old != inputCaptures_.end()) retired = old->second.capture;
+        for (auto& c : channels) {
+            if (c.get() == channel || c->inputDeviceName == deviceName) {
+                c->input = capture;
+                c->inputDeviceName = deviceName;
+                c->sourceDeviceId = deviceName.toStdString();
+                c->inputError = capture->getInputError();
+            }
+        }
+        inputCaptures_[deviceName] = SharedInputCapture{capture, needed,
+                                                        requestedInputBufferSize_.load(),
+                                                        capacityReserveFrames};
+        pruneUnusedCaptures();
+        // Configure before releasing stateLock. The channels above already
+        // point at this capture, and render() may be pulling it the moment the
+        // lock opens; the delay target and health window are not atomics.
+        capture->setHealthThresholds(getHealthThresholds());
+        // The clock may have negotiated while this input was probing. Settle
+        // the read delay on the real block here as well, so a capture that
+        // commits after prepareToPlayImpl's sweep cannot keep its provisional
+        // delay.
+        capture->applyRenderBlockFrames(settledBlockFrames);
+    }
+    recordDeviceCapabilities(deviceName, true, capture->availableInputCount(), 0,
+                             capture->getSampleRate(), capture->getDeviceBufferSize(),
+                             probeMs, audioengine_detail::deviceModeName(capture->getActiveDeviceType()));
+    // The old capture closes here, outside stateLock, only after every channel
+    // has moved to the new one. On failure the old one was never detached.
+    return {};
+}
+
+void AudioEngine::prepareInputs() {
+    std::vector<std::pair<std::uint32_t, juce::String>> wanted;
+    {
+        const juce::ScopedLock lock(stateLock);
+        for (const auto& channel : channels) {
+            if (channel->inputDeviceName.isNotEmpty()
+                && !isSilentDeviceName(channel->inputDeviceName)) {
+                wanted.emplace_back(channel->id, channel->inputDeviceName);
+            }
+        }
+    }
+    // setChannelInputDevice reuses an existing capture when the requested
+    // width still covers the mappings and reopens wider when they grew.
+    for (const auto& [id, name] : wanted) {
+        setChannelInputDeviceImpl(id, name);
+    }
+}
+
+void AudioEngine::pruneUnusedCaptures() {
+    for (auto it = inputCaptures_.begin(); it != inputCaptures_.end();) {
+        // Only the map itself holds the capture: no channel uses it anymore.
+        if (it->second.capture == nullptr || it->second.capture.use_count() == 1) {
+            it = inputCaptures_.erase(it);  // destructor closes the device
+        } else {
+            ++it;
+        }
+    }
+}
+
+juce::String AudioEngine::setOutputDevice(std::uint32_t outputId, const juce::String& deviceName) {
+    if (isOpeningDevices()) {
+        return "Audio devices are still starting up. Try again in a moment.";
+    }
+    // Moving the clock to an ASIO interface must take its captures with it,
+    // otherwise the duplex match never fires, the clock opens output-only and
+    // the input keeps its own read delay. Works from the device menu too, not
+    // just the Force ASIO button.
+    bool isClock = false;
+    {
+        const juce::ScopedLock lock(stateLock);
+        isClock = clockOutputId == outputId;
+    }
+    int retargeted = 0;
+    std::vector<std::pair<std::uint32_t, juce::String>> previous;
+    if (isClock && fullDuplexInput_.load(std::memory_order_relaxed))
+        retargeted = retargetInputsToClockDevice(deviceName, &previous);
+
+    const auto error = setOutputDeviceImpl(outputId, deviceName, currentSampleRate);
+    if (!error.isEmpty() && retargeted > 0) {
+        // The clock refused: put the captures back, or those strips stay
+        // flagged as duplex with nothing feeding them and go silent.
+        {
+            const juce::ScopedLock lock(stateLock);
+            for (auto& c : channels) {
+                for (const auto& [id, name] : previous) {
+                    if (c->id != id) continue;
+                    c->input.reset();
+                    c->duplexInput = false;
+                    c->duplexInputChannels = 0;
+                    c->inputDeviceName = name;
+                    c->sourceDeviceId = name.toStdString();
+                }
+            }
+        }
+        prepareInputs();
+    }
+    if (!error.isEmpty() && isClock) {
+        // Opening a replacement clock closes the previous stream first, so a
+        // refusal would otherwise leave every other output with no render
+        // driver at all. Promote one of them or fall back to the internal clock.
+        checkClockHealth();
+    }
+    // The previous figure described the previous output chain.
+    if (error.isEmpty()) {
+        resetLatencyMeasurement();
+        // The strip's saved device id changed (the output assignment is what a
+        // scene stores), so the autosave poll must see this edit.
+        bumpStructureRevision();
+    }
+    return error;
+}
+
+int AudioEngine::retargetInputsToClockDevice(
+    const juce::String& clockDevice,
+    std::vector<std::pair<std::uint32_t, juce::String>>* previous) {
+    const juce::StringArray asio = DeviceEnumeration::asioDevices();
+    if (asio.isEmpty() || clockDevice.isEmpty() || isSilentDeviceName(clockDevice)) return 0;
+
+    std::vector<std::string> names;
+    names.reserve(static_cast<std::size_t>(asio.size()));
+    for (const auto& name : asio) names.push_back(name.toStdString());
+
+    std::vector<std::pair<std::uint32_t, std::string>> assignments;
+    {
+        const juce::ScopedLock lock(stateLock);
+        for (const auto& c : channels)
+            assignments.emplace_back(c->id, c->inputDeviceName.toStdString());
+    }
+
+    int retargeted = 0;
+    for (const auto id : pluginrack::inputsToRetargetForClock(assignments, clockDevice.toStdString(), names)) {
+        const juce::ScopedLock lock(stateLock);
+        for (auto& c : channels) {
+            if (c->id != id) continue;
+            if (previous != nullptr) previous->emplace_back(c->id, c->inputDeviceName);
+            // Release the endpoint now: the clock's duplex callback will feed
+            // this strip, and a single-client driver refuses a second client.
+            c->input.reset();
+            c->inputDeviceName = clockDevice;
+            c->sourceDeviceId = clockDevice.toStdString();
+            c->duplexInput = true;
+            c->inputError.clear();
+            ++retargeted;
+        }
+    }
+    if (retargeted > 0) {
+        pruneUnusedCaptures();
+        bumpStructureRevision();
+    }
+    return retargeted;
+}
+
+juce::String AudioEngine::setOutputDeviceImpl(std::uint32_t outputId, const juce::String& deviceName,
+                                              double engineRate, bool forceReopen) {
+    AudioEngine::Output* out = findOutput(outputId);
+    // findOutput also resolves buses; only a physical output can take a device.
+    // The physical-existence scan reads `outputs`, which moveOutput reorders on
+    // the message thread, so it has to run under stateLock like everything
+    // else this background opener touches.
+    bool missing = (out == nullptr);
+    bool isClock = false;
+    bool sharesClockInput = false;
+    int renderBlockFrames = 0;
+    {
+        const juce::ScopedLock sl(stateLock);
+        if (!missing) {
+            missing = std::none_of(outputs.begin(), outputs.end(),
+                                   [outputId](const auto& o) { return o->id == outputId; });
+        }
+        if (!missing) {
+            // The startup opener can open several outputs at once. Read the clock
+            // role under the same lock that the clock hand-off updates it with;
+            // otherwise the first output's negotiation can race another worker's
+            // role check.
+            isClock = (clockOutputId == outputId) || (clockOutputId == 0);
+            renderBlockFrames = juce::jmax(currentBufferSize, kProbeRenderBlockFrames);
+            if (isClock) {
+                sharesClockInput = std::any_of(
+                    channels.begin(), channels.end(), [&deviceName](const auto& channel) {
+                        return channel->inputDeviceName == deviceName;
+                    });
+            }
+        }
+    }
+    if (missing) {
+        return "The output no longer exists.";
+    }
+
+    if (isSilentDeviceName(deviceName)) {
+        bool wasClock = false;
+        OutputPlayback* retiredPlayback = nullptr;
+        {
+            const juce::ScopedLock sl(stateLock);
+            wasClock = (clockOutputId == outputId);
+            if (wasClock) {
+                // Dropping the clock also drops the duplex capture path.
+                duplexActive_.store(false, std::memory_order_release);
+                duplexDeviceName_.clear();
+                duplexInputBuffers_ = nullptr;
+                duplexInputBufferCount_ = 0;
+                for (auto& c : channels) {
+                    c->duplexInput = false;
+                    c->duplexInputChannels = 0;
+                }
+            }
+            if (out->output != nullptr) {
+                // Keep the object alive: the lock-free render-miss path may
+                // still hold its raw pointer until the snapshot is rebuilt.
+                retiredOutputs_.push_back(std::move(out->output));
+                retiredPlayback = retiredOutputs_.back().get();
+            }
+            out->outputDeviceName.clear();
+            out->outputDeviceType.clear();
+            out->outputError.clear();
+            if (wasClock) {
+                clockOutputId = 0;
+                for (auto& o2 : outputs) {
+                    if (o2->output != nullptr) {
+                        clockOutputId = o2->id;
+                        o2->output->setTargetFillBlocks(0);
+                        o2->output->setRenderActive(true);
+                        break;
+                    }
+                }
+            }
+            publishRenderOutputsLocked();
+        }
+        // Close outside stateLock: removing the callback can wait for an
+        // in-flight callback that itself takes stateLock.
+        if (retiredPlayback != nullptr) retiredPlayback->close();
+        return {};
+    }
+
+    std::unique_ptr<OutputPlayback> prevOutput;
+    // The strip's pair travels with the new stream: the open below requests
+    // room for it, and a changed pair defeats the same-device fast path.
+    int pairOffset = 0;
+    {
+        const juce::ScopedLock sl(stateLock);
+        pairOffset = juce::jmax(0, out->firstChannel);
+    }
+    if (!forceReopen) {
+        // The commit above may already have carried this exact stream over:
+        // it already runs at the wanted format, so reopening it here would
+        // put the seconds of silence back. A stale error or a format change
+        // still falls through to the open below.
+        const juce::ScopedLock sl(stateLock);
+        if (!missing && out->output != nullptr && out->outputError.isEmpty()
+            && out->outputDeviceName == deviceName
+            && out->output->getSampleRate() > 0.0
+            && out->output->getSampleRate() == (engineRate > 0.0 ? engineRate : currentSampleRate)
+            && (requestedOutputBufferSize_ == 0
+                || out->output->getBufferSize() == requestedOutputBufferSize_)
+            && out->output->getNumDeviceOutputChannels()
+                   >= (out->layout == pluginrack::ChannelLayout::Mono ? 1 : 2)
+            && out->output->getFirstChannel() == pairOffset) {
+            return {};
+        }
+    }
+    {
+        // Move the live playback under stateLock: render() dereferences
+        // out->output while holding it, so handing it off outside the lock
+        // races the audio thread.
+        const juce::ScopedLock sl(stateLock);
+        prevOutput = std::move(out->output);
+    }
+    // Keep the old clock rendering while the new device opens: stopping it
+    // here would leave every other output's FIFO undrained for the whole
+    // open() (plus prepareToPlay) window. It is stopped at the hand-off
+    // below, inside stateLock, so a second render hook never runs.
+
+    auto newPlayback = std::make_unique<OutputPlayback>();
+    // Every stream gets the same hook before open() starts its callback. Only
+    // the stream holding the clock role is active, so a non-clock callback
+    // just drains its FIFO. Keeping the hook immutable means the audio thread
+    // never observes a torn std::function, and a clock hand-off is one atomic
+    // store instead of a live closure assignment.
+    newPlayback->setRenderHook([this](int n) { this->render(n); });
+    newPlayback->setRenderActive(false);
+    newPlayback->setFirstChannel(pairOffset);
+
+    juce::String err;
+    const auto openName = isSystemDefaultName(deviceName) ? juce::String() : deviceName;
+    // The endpoint's last successful open is advisory: the mode below can skip
+    // a probe this endpoint already refused, and the buffer hint below starts
+    // from the negotiated size. A refusal always falls through to the live
+    // probe inside open(), so a stale entry cannot wedge a device closed.
+    const auto cachedCap = cachedCapabilities(openName);
+    // Always offer the engine rate, including for the clock: exclusive-mode
+    // WASAPI can only negotiate when a concrete sample rate is requested.
+    // The clock renders and drains in the same callback, so during the async
+    // startup open it needs almost no FIFO depth. A synchronous clock change
+    // (prepareToPlay before the hand-off) still keeps the full margin, since
+    // the device callbacks run while the FIFO is not being refilled.
+    int targetBlocks = 4;
+    int primeBlocks = 4;
+    if (isClock && isOpeningDevices()) {
+        targetBlocks = 1;
+        primeBlocks = minimalClockFifo_.load(std::memory_order_relaxed) ? 0 : 1;
+    } else if (!isClock) {
+        targetBlocks = lowLatencyOutputs_.load(std::memory_order_relaxed) ? 2 : 4;
+        primeBlocks = targetBlocks;
+    }
+    // Exclusive mode is limited to a standalone clock output. It is not safe
+    // for non-clock outputs (which may share an endpoint) or for a clock whose
+    // endpoint is also used by an input capture.
+    bool preferExclusive = preferExclusive_.load(std::memory_order_relaxed)
+                        && isClock && !sharesClockInput;
+    // A warm start does not re-probe a mode this endpoint already refused: if
+    // its last successful open was shared, exclusive is not attempted again.
+    // Only an output-side record is evidence here: an input record says the
+    // capture opened shared, which says nothing about the output's exclusive
+    // support (recordDeviceCapabilities writes outputChannels = 0 for inputs).
+    // Any explicit Apply/Reload clears modeCacheBypass_, so the user's toggle
+    // still forces a fresh probe instead of being pinned to the old answer.
+    const bool cachedSharedMode = cachedCap.has_value()
+        && cachedCap->outputChannels > 0
+        && (cachedCap->mode == pluginrack::deviceModeId(pluginrack::DeviceBackend::Shared)
+            || cachedCap->mode == pluginrack::deviceModeId(pluginrack::DeviceBackend::SharedLowLatency));
+    if (preferExclusive && cachedSharedMode
+        && !modeCacheBypass_.load(std::memory_order_relaxed)) {
+        preferExclusive = false;
+        juce::Logger::writeToLog("device: exclusive skipped for \"" + openName
+                                 + "\" (cached mode " + cachedCap->mode.c_str() + ")");
+    }
+
+    // Duplex: when a capture is assigned to this same endpoint and the user
+    // opted in, open both directions in one driver client. ASIO refuses a
+    // second client on the same interface, and for any driver this removes the
+    // capture ring and the clock FIFO from the path.
+    int duplexInputs = 0;
+    if (isClock && fullDuplexInput_.load(std::memory_order_relaxed)) {
+        const juce::ScopedLock sl(stateLock);
+        for (const auto& c : channels) {
+            if (c->inputDeviceName != deviceName) continue;
+            duplexInputs = juce::jmax(1, duplexInputs);
+            for (const int index : c->inputChannels) {
+                duplexInputs = juce::jmax(duplexInputs, index + 1);
+            }
+        }
+        if (duplexInputs > 0) {
+            // A separate capture that already holds this endpoint would make
+            // the duplex open fail on any single-client driver (ASIO), and the
+            // fallback would silently keep the input on its own clock. Release
+            // it first: prepareToPlayImpl re-marks these strips as duplex.
+            for (auto& c : channels) {
+                if (c->inputDeviceName == deviceName) c->input.reset();
+            }
+            const auto it = inputCaptures_.find(deviceName);
+            if (it != inputCaptures_.end()) inputCaptures_.erase(it);
+        }
+    }
+
+    // ASIO is single-client: reopening the same endpoint while the prior
+    // playback still holds it makes the driver refuse the second open
+    // ("No such device" / "(the previous stream is still running)"). Release
+    // it first. In duplex mode nothing is queued, so closing costs no drain;
+    // otherwise the push-silence fallback keeps other outputs fed.
+    if (prevOutput != nullptr) {
+        prevOutput->close();
+    }
+    // Cache-first hint: reuse the buffer this endpoint negotiated last time
+    // when the user left the size on Auto. A refusal falls through to the live
+    // probe, so the cache remains advisory.
+    int outputBufferRequest = requestedOutputBufferSize_;
+    if (outputBufferRequest == 0) {
+        if (cachedCap.has_value() && cachedCap->negotiatedBuffer > 0) {
+            outputBufferRequest = cachedCap->negotiatedBuffer;
+        }
+    }
+    const auto openStartMs = juce::Time::getMillisecondCounterHiRes();
+    auto openErr = newPlayback->open(openName, engineRate, err, outputBufferRequest,
+                                     targetBlocks, primeBlocks, preferExclusive,
+                                     renderBlockFrames,
+                                     isClock ? pluginrack::StreamRole::Clock
+                                             : pluginrack::StreamRole::Output,
+                                     duplexInputs);
+    if (openErr.isNotEmpty() && duplexInputs > 0) {
+        // This endpoint has no usable input side, or another client holds it.
+        // Falling back keeps the clock alive; the split path still works.
+        openErr = newPlayback->open(openName, engineRate, err, outputBufferRequest,
+                                     targetBlocks, primeBlocks, preferExclusive,
+                                     renderBlockFrames,
+                                     isClock ? pluginrack::StreamRole::Clock
+                                            : pluginrack::StreamRole::Output,
+                                     0);
+        duplexInputs = 0;
+    }
+    const int probeMs = static_cast<int>(std::lround(
+        juce::Time::getMillisecondCounterHiRes() - openStartMs));
+    juce::Logger::writeToLog("device: open endpoint=\"" + deviceName
+        + "\" role=" + juce::String(isClock ? "clock" : "output")
+        + " cached=" + juce::String(cachedCap.has_value() ? 1 : 0)
+        + " probe_ms=" + juce::String(probeMs)
+        + " err=" + (openErr.isEmpty() ? juce::String("none") : openErr));
+
+    // Publish the duplex decision before the inputs are prepared below: that
+    // pass decides whether a channel opens its own capture or is fed by this
+    // callback.
+    if (isClock) {
+        duplexInputBuffers_ = nullptr;
+        duplexInputBufferCount_ = 0;
+        {
+            const juce::ScopedLock sl(stateLock);
+            duplexDeviceName_ = duplexInputs > 0 ? deviceName : juce::String();
+        }
+        duplexActive_.store(duplexInputs > 0, std::memory_order_release);
+    }
+    if (openErr.isNotEmpty()) {
+        const juce::ScopedLock sl(stateLock);
+        out->output = std::move(prevOutput);
+        // A clock that failed to open cannot feed its duplex inputs; leaving
+        // the flag set would make those channels wait forever for a callback
+        // that no longer exists.
+        if (isClock) {
+            duplexDeviceName_.clear();
+            duplexActive_.store(false, std::memory_order_release);
+        }
+        // A restored stream is closed, so this is mostly belt and braces. Do
+        // not leave a non-clock stream active: every stream now carries a
+        // render hook and would double-drive the session.
+        if (out->output != nullptr) out->output->setRenderActive(isClock);
+        // Nothing is playing: keep the name the user assigned so the strip and
+        // the saved scene still say which device is missing, instead of
+        // dropping back to "Choose device" with only an error line.
+        if (out->output == nullptr) out->outputDeviceName = deviceName;
+        // The prior playback was closed above, so its name no longer applies;
+        // openErr itself is the reason (and a reopened candidate may already
+        // have failed above for a different endpoint).
+        auto message = openErr;
+        out->outputError = message;
+        return message;
+    }
+
+    if (isClock) {
+        const double newRate = newPlayback->getSampleRate();
+        int newBuf = newPlayback->getBufferSize();
+        if (newBuf <= 0) newBuf = 256;
+        {
+            const juce::ScopedLock sl(stateLock);
+            currentSampleRate = newRate;
+            // Publish the same value lock-free for the UI timers.
+            atomicSampleRate_.store(newRate, std::memory_order_relaxed);
+            currentBufferSize = newBuf;
+            clockOutputId = outputId;
+            clockFailoverActive_ = false;
+            // The cached chain/tap latency is rate-dependent (EQ delay,
+            // limiter look-ahead). Recompute it here so the first block at the
+            // new rate already compensates correctly; prepareToPlayImpl
+            // refreshes it again once the processors are re-prepared.
+            for (auto& channel : channels) rebuildRenderPlan(*channel, newRate);
+            for (auto& output : outputs) rebuildRenderPlan(*output, newRate);
+            for (auto& bus : buses) rebuildRenderPlan(*bus, newRate);
+        }
+        // A real device owns the clock again: the free-running fallback must
+        // not keep rendering in parallel with it.
+        stopInternalClock();
+        // Plugins are prepared on the message thread only: some synchronise
+        // with it inside prepareToPlay, and the device worker must never wait
+        // on a message thread that may itself be waiting for the worker.
+        // During startup the input captures are still closed; the opener
+        // sizes them for this block when it starts them in parallel.
+        if (isOpeningDevices()) {
+            auto alive = prepareAliveToken_;
+            const int block = newBuf;
+            juce::MessageManager::callAsync([this, alive, block] {
+                if (!alive->load(std::memory_order_acquire)) return;
+                prepareToPlayImpl(block, false);
+            });
+        } else {
+            prepareToPlayImpl(newBuf, true);
+        }
+    }
+
+    if (openErr.isEmpty()) {
+        // A stream opened after the settings were applied still needs the
+        // scene's health thresholds, not the tracker's defaults.
+        newPlayback->setHealthThresholds(getHealthThresholds());
+        recordDeviceCapabilities(
+            openName, false, duplexInputs,
+            juce::jmax(2, newPlayback->getNumDeviceOutputChannels()),
+            newPlayback->getSampleRate(), newPlayback->getBufferSize(), probeMs,
+            audioengine_detail::deviceModeName(newPlayback->getActiveDeviceType()));
+    }
+
+    OutputPlayback* retiredPlayback = nullptr;
+    {
+        const juce::ScopedLock sl(stateLock);
+        // render() holds stateLock for its whole body, so acquiring it here
+        // excludes any in-flight render from prevOutput's thread; the flag
+        // stops its next callback. Deactivate before activating the new
+        // clock so exactly one hook feeds the outputs.
+        if (isClock && prevOutput != nullptr) {
+            prevOutput->setRenderActive(false);
+        }
+        if (prevOutput != nullptr) {
+            retiredPlayback = prevOutput.get();
+            retiredOutputs_.push_back(std::move(prevOutput));
+        }
+        out->output = std::move(newPlayback);
+        if (isClock) {
+            // Duplex: the callback now owns both directions, so hand render()
+            // the capture pointers as they arrive.
+            if (duplexInputs > 0) {
+                out->output->setDuplexInputHook([this](const float* const* in, int count) {
+                    duplexInputBuffers_ = in;
+                    duplexInputBufferCount_ = count;
+                });
+            }
+            // A synchronous open (Apply, scene load, device change) primes the
+            // clock FIFO four blocks deep so the hand-off cannot starve. Once
+            // the hook below is running the clock renders and drains in the
+            // same callback, so that prime is pure latency: retarget it to the
+            // running depth (zero — the block pushed this callback is the
+            // block the device plays) and let the callback drop the backlog.
+            out->output->setTargetFillBlocks(0);
+            out->output->setRenderActive(true);
+        }
+        out->outputDeviceName = deviceName;
+        out->outputDeviceType = out->output->getActiveDeviceType();
+        out->outputError.clear();
+        publishRenderOutputsLocked();
+    }
+    if (retiredPlayback != nullptr) {
+        // Close outside stateLock: removing the callback and closing the
+        // device can wait for an in-flight callback. The object itself stays
+        // in retiredOutputs_ so a concurrent silence push is still safe.
+        retiredPlayback->close();
+    }
+    return {};
+}
+
+juce::String AudioEngine::setDeviceBufferSize(int size) {
+    const auto inputError = setInputBufferSize(size);
+    const auto outputError = setOutputBufferSize(size);
+    return inputError.isNotEmpty() ? inputError : outputError;
+}
+
+juce::String AudioEngine::setInputBufferSize(int size) {
+    if (isOpeningDevices()) return "Audio devices are still starting up. Try again in a moment.";
+    const int previous = requestedInputBufferSize_.load();
+    requestedInputBufferSize_.store(size);
+    juce::String firstError;
+    for (auto& channel : channels) {
+        if (channel->inputDeviceName.isNotEmpty() &&
+            !isSilentDeviceName(channel->inputDeviceName)) {
+            const auto e = setChannelInputDeviceImpl(channel->id, channel->inputDeviceName,
+                                                     /*forceReopen=*/true);
+            if (firstError.isEmpty() && e.isNotEmpty()) firstError = e;
+        }
+    }
+    if (firstError.isNotEmpty() && previous != size) {
+        // The device refused: put every capture back on the old size so the
+        // setting that was working stays in effect.
+        requestedInputBufferSize_.store(previous);
+        for (auto& channel : channels) {
+            if (channel->inputDeviceName.isNotEmpty() &&
+                !isSilentDeviceName(channel->inputDeviceName)) {
+                setChannelInputDeviceImpl(channel->id, channel->inputDeviceName,
+                                          /*forceReopen=*/true);
+            }
+        }
+        return "The input device refused the new buffer size; kept the previous one.\n"
+             + firstError;
+    }
+    bumpStructureRevision();
+    return firstError;
+}
+
+juce::String AudioEngine::setOutputBufferSize(int size) {
+    if (isOpeningDevices()) return "Audio devices are still starting up. Try again in a moment.";
+    const int previous = requestedOutputBufferSize_;
+    requestedOutputBufferSize_ = size;
+    juce::String firstError;
+    for (auto& output : outputs) {
+        if (output->outputDeviceName.isNotEmpty() &&
+            !isSilentDeviceName(output->outputDeviceName)) {
+            const auto e = setOutputDeviceImpl(output->id, output->outputDeviceName,
+                                                currentSampleRate, /*forceReopen=*/true);
+            if (firstError.isEmpty() && e.isNotEmpty()) firstError = e;
+        }
+    }
+    if (firstError.isNotEmpty() && previous != size) {
+        requestedOutputBufferSize_ = previous;
+        for (auto& output : outputs) {
+            if (output->outputDeviceName.isNotEmpty() &&
+                !isSilentDeviceName(output->outputDeviceName)) {
+                setOutputDeviceImpl(output->id, output->outputDeviceName, currentSampleRate,
+                                    /*forceReopen=*/true);
+            }
+        }
+        return "The output device refused the new buffer size; kept the previous one.\n"
+             + firstError;
+    }
+    bumpStructureRevision();
+    return firstError;
+}
+
+void AudioEngine::handleClockLoss() {
+    std::vector<pluginrack::ClockCandidate> candidates;
+    std::uint32_t lost = 0;
+    int lastRate = 48000;
+    pluginrack::ClockFailoverDecision decision;
+    juce::String promotedName;
+    int promotedBuffer = 0;
+    const auto nowMs = juce::Time::getMillisecondCounter();
+    {
+        const juce::ScopedLock lock(stateLock);
+        lastRate = static_cast<int>(std::lround(
+            currentSampleRate > 0.0 ? currentSampleRate : 48000.0));
+        lost = clockOutputId;
+        for (const auto& output : outputs) {
+            if (output->id == lost) continue;
+            pluginrack::ClockCandidate candidate;
+            // Promoting a stream that already stopped (a second unplugged
+            // interface, for example) would only move the silence: it has no
+            // callback to drive the engine. Treat it as unavailable so the
+            // free-running internal clock takes over instead.
+            const auto* stream = output->output.get();
+            const bool live = stream != nullptr && !stream->isDeviceStopped()
+                              && !stream->isCallbackStalled(nowMs, kClockStallGraceMs);
+            candidate.outputId = output->id;
+            candidate.clockCapable = live;
+            candidate.deviceOpen = live;
+            candidate.sampleRate =
+                live ? static_cast<int>(std::lround(stream->getSampleRate())) : 0;
+            candidates.push_back(candidate);
+        }
+        decision = pluginrack::chooseClockFailover(candidates, lost, lastRate);
+        // Whatever the decision, the lost stream must stop acting as a render
+        // driver. If it is only stalled and later resumes, leaving it active
+        // would let it render in parallel with the promoted stream or the
+        // internal timer, doubling every push.
+        for (auto& old : outputs) {
+            if (old->id == lost && old->output != nullptr) {
+                old->output->setRenderActive(false);
+            }
+        }
+        // A duplex clock also owned the capture callback. Its buffers stop
+        // updating (and may be freed with the device), so stop the channels
+        // reading them; they fall back to their own capture.
+        duplexActive_.store(false, std::memory_order_release);
+        duplexDeviceName_.clear();
+        duplexInputBuffers_ = nullptr;
+        duplexInputBufferCount_ = 0;
+        for (auto& c : channels) {
+            c->duplexInput = false;
+            c->duplexInputChannels = 0;
+        }
+        if (decision.action == pluginrack::ClockAction::Promote) {
+            for (auto& output : outputs) {
+                if (output->id != decision.outputId || output->output == nullptr) continue;
+                // The promoted stream already owns an open device; it only
+                // needs to become the render driver. Its FIFO backlog was
+                // headroom for an independent output clock, so drop it to the
+                // clock's zero target instead of paying that latency forever.
+                output->output->setTargetFillBlocks(0);
+                // The hook was installed before the stream was opened.
+                output->output->setRenderActive(true);
+                clockOutputId = output->id;
+                promotedName = output->outputDeviceName;
+                promotedBuffer = output->output->getBufferSize();
+                break;
+            }
+        } else {
+            clockOutputId = 0;
+        }
+        publishRenderOutputsLocked();
+    }
+
+    // Logging is file IO: never do it while holding stateLock, or a render
+    // callback that misses the lock pays for the write with silence.
+    if (decision.action == pluginrack::ClockAction::Promote) {
+        stopInternalClock();
+        // The promoted output can have a different driver buffer from the clock
+        // it replaces. The render ceiling and plugin buffers must follow the
+        // stream that now drives the session, or render() would reject its
+        // blocks as oversized and push silence. A device job runs this on a
+        // worker, and plugins must be prepared on the message thread only.
+        if (promotedBuffer > 0 && promotedBuffer != currentBufferSize) {
+            if (isOpeningDevices()) {
+                auto alive = prepareAliveToken_;
+                juce::MessageManager::callAsync([this, alive, promotedBuffer] {
+                    if (!alive->load(std::memory_order_acquire)) return;
+                    prepareToPlayImpl(promotedBuffer, true);
+                });
+            } else {
+                prepareToPlayImpl(promotedBuffer, true);
+            }
+        }
+        if (promotedName.isNotEmpty())
+            juce::Logger::writeToLog("Clock promoted to " + promotedName);
+    } else {
+        startInternalClock(lastRate);
+        juce::Logger::writeToLog(
+            "Clock output was lost; rendering on the internal clock at "
+            + juce::String(lastRate) + " Hz");
+    }
+}
+
+bool AudioEngine::checkClockHealth() {
+    const auto nowMs = juce::Time::getMillisecondCounter();
+    bool clockLost = false;
+    {
+        const juce::ScopedLock lock(stateLock);
+        bool otherOutputOpen = false;
+        for (const auto& output : outputs) {
+            if (output->id == clockOutputId) {
+                const auto* stream = output->output.get();
+                clockLost = stream == nullptr
+                            || stream->isDeviceStopped()
+                            || stream->isCallbackStalled(nowMs, kClockStallGraceMs);
+                if (clockLost && output->outputError.isEmpty()) {
+                    const auto name = isSilentDeviceName(output->outputDeviceName)
+                                          ? systemDefaultDeviceName()
+                                          : output->outputDeviceName;
+                    output->outputError = "Clock device stopped: " + name;
+                }
+            } else if (output->output != nullptr) {
+                otherOutputOpen = true;
+            }
+        }
+        // A session with no other open output has nothing to keep alive; the
+        // strips already report the missing clock. Do not start a timer that
+        // renders into nothing.
+        if (clockLost && !otherOutputOpen) clockLost = false;
+    }
+    if (!clockLost || clockFailoverActive_) return false;
+    clockFailoverActive_ = true;
+    handleClockLoss();
+    clockFailoverActive_ = false;
+    return true;
+}
+
+bool AudioEngine::maybeReclaimClock() {
+    if (isOpeningDevices()) return false;
+
+    std::uint32_t preferredId = 0;
+    juce::String preferredName;
+    juce::String preferredLabel;
+    bool reclaimed = false;
+    int reclaimedBuffer = 0;
+    std::uint32_t oldClockId = 0;
+
+    {
+        const juce::ScopedLock lock(stateLock);
+        if (outputs.empty()) return false;
+
+        // The output pinned by the last reload owns the clock. The first
+        // non-silent output is only the fallback when that strip was removed
+        // or set to "None - silent", and it becomes the new pin then. A
+        // reorder on its own therefore never hands the clock over.
+        Output* preferred = nullptr;
+        for (auto& output : outputs) {
+            if (isSilentDeviceName(output->outputDeviceName)) continue;
+            if (preferred == nullptr) preferred = output.get();
+            if (output->id == preferredClockOutputId) {
+                preferred = output.get();
+                break;
+            }
+        }
+        if (preferred == nullptr) return false;
+        preferredClockOutputId = preferred->id;
+        preferredId = preferred->id;
+        preferredName = preferred->outputDeviceName;
+        preferredLabel = preferred->name;
+        auto* stream = preferred->output.get();
+
+        // System Default is a moving target: after a change it may name a
+        // different endpoint, so it is not reclaimed by name. The OS default
+        // path still covers it through the normal device selection.
+        if (isSystemDefaultName(preferredName)) {
+            reclaimGate_.reset();
+            return false;
+        }
+
+        // Same 32-bit millisecond clock the callback stamps; HiRes has a
+        // different epoch and cannot be compared with it.
+        const auto nowHi = juce::Time::getMillisecondCounter();
+        const bool live = stream != nullptr && !stream->isDeviceStopped()
+                          && !stream->isCallbackStalled(nowHi, kClockStallGraceMs);
+        // open() seeds the heartbeat, so a just-reopened stream can look live
+        // before its driver has called back once. Do not promote it until a
+        // real callback has arrived; the fallback keeps playing meanwhile.
+        const bool seenCallback = live && stream->getCallbackCount() > 0;
+        const int streamRate =
+            stream != nullptr ? juce::roundToInt(stream->getSampleRate()) : 0;
+        const int engineRate = juce::roundToInt(currentSampleRate);
+        const bool liveSameRate = pluginrack::canReclaimClock(
+            stream != nullptr, seenCallback, streamRate, engineRate);
+
+        if (clockOutputId == preferredId && live) {
+            // Already the clock; do not fight an open that is still starting
+            // (its first callback may be a buffer period away).
+            reclaimGate_.onSuccess();
+            return false;
+        }
+
+        if (liveSameRate) {
+            // Do not touch the stream here: the old driver still owns the
+            // render role. Stop it, demote it and activate this stream in one
+            // ordered hand-off below.
+            oldClockId = clockOutputId;
+            reclaimedBuffer = stream->getBufferSize();
+            reclaimed = true;
+        } else if (stream != nullptr && live) {
+            // Open but not reclaimable yet: another rate class, or its first
+            // callback has not arrived. Reclaim must never change the session
+            // rate, and a still-starting clock must not be reopened.
+            reclaimGate_.reset();
+            return false;
+        }
+    }
+
+    if (reclaimed) {
+        const bool blockChange = reclaimedBuffer > 0
+                                 && reclaimedBuffer != currentBufferSize;
+        // A larger block can be prepared while the old driver still runs: the
+        // ceiling stays at the old size until the hosts are ready, then rises,
+        // and the old blocks remain valid. A smaller block must wait until
+        // after the hand-off, because prepareToPlayImpl lowers the ceiling
+        // immediately and would reject the old driver's oversized blocks.
+        const bool grew = blockChange && reclaimedBuffer > currentBufferSize;
+        if (grew) prepareToPlayImpl(reclaimedBuffer, true);
+
+        // Stop the free-running timer before the new clock starts, so the two
+        // drivers never render the same block. stopTimer() can wait for a
+        // render that needs stateLock, so it cannot run under the lock.
+        stopInternalClock();
+
+        {
+            const juce::ScopedLock lock(stateLock);
+            for (auto& output : outputs) {
+                if (output->output == nullptr) continue;
+                if (output->id == oldClockId && output->id != preferredId) {
+                    output->output->setRenderActive(false);
+                    // Demoted outputs go back to the same headroom a normal
+                    // non-clock open uses, so Low Latency Mode keeps its depth.
+                    output->output->setTargetFillBlocks(
+                        lowLatencyOutputs_.load(std::memory_order_relaxed) ? 2 : 4);
+                } else if (output->id == preferredId) {
+                    // The hook was installed before open(); this stream was
+                    // inactive, so the depth and the role change together with
+                    // no callback rendering between them.
+                    output->output->setTargetFillBlocks(0);
+                    output->output->setRenderActive(true);
+                    output->outputError.clear();
+                }
+            }
+            clockOutputId = preferredId;
+            publishRenderOutputsLocked();
+        }
+
+        // The new stream now drives at its native block, which the old ceiling
+        // still admits. Shrink the graph after the switch.
+        if (blockChange && !grew)
+            prepareToPlayImpl(reclaimedBuffer, true);
+        else if (!blockChange)
+            prepareInputs();  // a duplex clock loss released these captures
+
+        reclaimGate_.onSuccess();
+        juce::Logger::writeToLog("audio: Clock reclaimed by " + preferredName);
+        return true;
+    }
+
+    // No usable stream yet: reopen the preferred endpoint once its name is
+    // back in the cached enumeration. A missing device is never hammered.
+    const auto present = getAvailableOutputDevices();
+    if (present.isEmpty()) return false;
+    if (present.indexOf(preferredName, true) < 0) {
+        // Gone: the next appearance is a fresh episode with a fresh budget.
+        reclaimGate_.onAbsent();
+        return false;
+    }
+
+    const auto nowMs = juce::Time::getMillisecondCounter();
+    if (!reclaimGate_.shouldAttempt(preferredName.toStdString(), nowMs,
+                                    kReclaimRetryMs, kReclaimMaxAttempts))
+        return false;
+
+    ReloadableDevice device;
+    device.label = preferredLabel;
+    device.deviceName = preferredName;
+    device.stripId = preferredId;
+    device.isInput = false;
+    // A missing endpoint can still be in the cached enumeration for a few
+    // seconds. Do not interrupt playback with a dialog for every retry; the
+    // strip already carries the driver error.
+    device.quiet = true;
+    reloadDevicesAsync({device});
+    return false;
+}
+
+void AudioEngine::startInternalClock(int sampleRate) {
+    if (sampleRate <= 0) sampleRate = 48000;
+    if (!internalClock_) {
+        internalClock_ = std::make_unique<InternalClock>(*this);
+    }
+    const int block = maxBlockFrames_ > 0 ? maxBlockFrames_ : juce::jmax(1, currentBufferSize);
+    internalClock_->configure(block, static_cast<double>(sampleRate));
+    internalClockActive_.store(true, std::memory_order_relaxed);
+}
+
+void AudioEngine::stopInternalClock() {
+    if (internalClock_ != nullptr) internalClock_->stopTimer();
+    internalClockActive_.store(false, std::memory_order_relaxed);
+}
+
+void AudioEngine::recordDeviceCapabilities(const juce::String& endpoint, bool input,
+                                           int inputChannels, int outputChannels,
+                                           double sampleRate, int bufferSize, int probeMs,
+                                           const juce::String& mode) {
+    if (endpoint.isEmpty()) return;
+    pluginrack::EndpointCapabilities capabilities;
+    capabilities.inputChannels = input ? juce::jmax(0, inputChannels) : 0;
+    capabilities.outputChannels = input ? 0 : juce::jmax(0, outputChannels);
+    if (sampleRate > 0.0) {
+        capabilities.sampleRates.push_back(
+            static_cast<int>(std::lround(sampleRate)));
+    }
+    capabilities.negotiatedRate = capabilities.sampleRates.empty()
+                                      ? 0
+                                      : capabilities.sampleRates.front();
+    capabilities.negotiatedBuffer = bufferSize;
+    capabilities.mode = mode.isEmpty() ? "shared" : mode.toStdString();
+    capabilities.probeMs = probeMs;
+    const auto now = juce::Time::getCurrentTime();
+    capabilities.lastGood = now.toISO8601(true).toStdString();
+    capabilities.lastGoodUnixMs = now.toMilliseconds();
+
+    std::vector<std::string> errors;
+    {
+        const juce::ScopedLock lock(deviceCacheLock_);
+        deviceCache_.put(endpoint.toStdString(), capabilities);
+        const auto file = audioengine_detail::deviceCacheFile();
+        file.getParentDirectory().createDirectory();
+        if (!deviceCache_.saveToFile(file.getFullPathName().toStdString(), &errors)) {
+            for (const auto& error : errors) {
+                juce::Logger::writeToLog("device cache: " + juce::String(error));
+            }
+        }
+    }
+}
+
+juce::String AudioEngine::getClockDescription() const {
+    // Called from the UI timer while the device opener may be rewriting these
+    // strings, so every read here happens under the lock.
+    const juce::ScopedLock lock(stateLock);
+    const auto khzValue = currentSampleRate / 1000.0;
+    const auto khz = std::abs(khzValue - std::round(khzValue)) < 0.001
+                         ? juce::String((int)std::round(khzValue))
+                         : juce::String(khzValue, 1);
+    if (clockOutputId == 0) {
+        // The fallback timer is a real clock: keep reporting it, or the header
+        // would claim there is no output while every strip is still playing.
+        if (internalClockActive_.load(std::memory_order_relaxed)) {
+            return "Internal clock  -  " + khz + " kHz  -  "
+                 + juce::String(currentBufferSize) + " smp";
+        }
+        return "No output device - click a master strip";
+    }
+    for (const auto& o : outputs) {
+        if (o->id == clockOutputId) {
+            const auto device = isSilentDeviceName(o->outputDeviceName) ? systemDefaultDeviceName()
+                                                              : o->outputDeviceName;
+            auto desc = o->name + "  -  " + device + "  -  " + khz + " kHz  -  "
+                      + juce::String(currentBufferSize) + " smp";
+            if (o->outputDeviceType.isNotEmpty())
+                desc += " [" + deviceBackendTag(o->outputDeviceType) + "]";
+            return desc;
+        }
+    }
+    return "No output device - click a master strip";
+}
+
+juce::StringArray AudioEngine::getAvailableInputDevices() const {
+    return DeviceEnumeration::inputs();
+}
+
+juce::StringArray AudioEngine::getAvailableOutputDevices() const {
+    return DeviceEnumeration::outputs();
+}
+
+juce::StringArray AudioEngine::getAsioDeviceNames() const {
+    return DeviceEnumeration::asioDevices();
+}
+
+juce::String AudioEngine::forceAsio() {    const auto asio = DeviceEnumeration::asioDevices();
+    if (asio.isEmpty()) {
+        return "No ASIO driver found. Install the interface driver (or an ASIO "
+               "bridge such as ASIO4ALL) and reopen Settings.";
+    }
+
+    std::uint32_t clockId = 0;
+    juce::String currentDevice;
+    {
+        const juce::ScopedLock lock(stateLock);
+        clockId = clockOutputId;
+        for (const auto& o : outputs) {
+            if (o->id == clockOutputId) {
+                currentDevice = o->outputDeviceName;
+                break;
+            }
+        }
+    }
+    if (clockId == 0) {
+        return "Assign an output device first: the ASIO device becomes the clock.";
+    }
+
+    std::vector<std::string> names;
+    names.reserve(static_cast<std::size_t>(asio.size()));
+    for (const auto& name : asio) names.push_back(name.toStdString());
+    std::string match = pluginrack::bestAsioDeviceMatch(currentDevice.toStdString(), names);
+    bool movedClockToInput = false;
+    if (match.empty()) {
+        // The clock endpoint has no ASIO driver of its own (a virtual Windows
+        // cable, for example) but an input strip is already on an interface.
+        // Duplex is impossible across two devices, so move the clock onto that
+        // interface instead: that is the only way to lose the read delay.
+        std::vector<std::string> inputNames;
+        {
+            const juce::ScopedLock lock(stateLock);
+            for (const auto& c : channels) {
+                if (c->inputDeviceName.isNotEmpty() && !isSilentDeviceName(c->inputDeviceName))
+                    inputNames.push_back(c->inputDeviceName.toStdString());
+            }
+        }
+        match = pluginrack::asioClockFromInputs(inputNames, names);
+        movedClockToInput = !match.empty();
+        if (match.empty()) {
+            return "Pick the ASIO device for the clock by hand: " + asio.joinIntoString(", ")
+                 + ". The capture buffer cannot be removed while capture and playback "
+                   "run on different devices.";
+        }
+    }
+    const juce::String target(match);
+
+    // 1. Arm duplex without a device job: applyDeviceSettings would start an
+    //    async reopen, and setOutputDevice refuses to run while that is in
+    //    flight ("devices are still starting up"), so the clock never moved.
+    auto settings = getDeviceSettings();
+    settings.fullDuplexInput = true;
+    settings.latencyTuningOptIn = true;
+    applySettingsValues(settings);
+
+    // 2. Point the input strips on this interface at the ASIO device, before
+    //    the clock moves: the duplex match is "capture device == clock device",
+    //    so doing it afterwards leaves the clock on the split path. Keep the
+    //    previous assignments: setOutputDevice only rolls back what *it*
+    //    retargets, and these inputs are already on the clock name by then.
+    std::vector<std::pair<std::uint32_t, juce::String>> previous;
+    const int retargeted = retargetInputsToClockDevice(target, &previous);
+
+    // 3. Move the clock. It now sees a duplex capture, so one driver client
+    //    carries both directions and the read delay disappears.
+    const auto error = setOutputDevice(clockId, target);
+    if (error.isNotEmpty()) {
+        // The clock refused: undo step 2, or these strips stay flagged duplex
+        // with no capture behind them and stay silent.
+        if (!previous.empty()) {
+            {
+                const juce::ScopedLock lock(stateLock);
+                for (auto& c : channels) {
+                    for (const auto& [id, name] : previous) {
+                        if (c->id != id) continue;
+                        c->input.reset();
+                        c->duplexInput = false;
+                        c->duplexInputChannels = 0;
+                        c->inputDeviceName = name;
+                        c->sourceDeviceId = name.toStdString();
+                    }
+                }
+            }
+            prepareInputs();
+        }
+        return "ASIO refused: " + error;
+    }
+
+    if (retargeted > 0) {
+        return "Clock and " + juce::String(retargeted) + " input"
+             + (retargeted == 1 ? "" : "s") + " are now on " + target
+             + " - one callback, no capture delay.";
+    }
+    if (movedClockToInput) {
+        return "Clock moved onto " + target + " to share the input's driver - "
+               "the capture read delay is gone.";
+    }
+    return "Clock is now on " + target
+         + ". Assign an input on that interface to use it for capture too.";
+}
+
+bool AudioEngine::refreshDeviceAvailability() {
+    // Enumerate before taking stateLock: the scan creates a device manager and
+    // must never run with the audio lock held.
+    const auto outputsPresent = getAvailableOutputDevices();
+    const auto inputsPresent = getAvailableInputDevices();
+    // An empty list means the enumeration itself failed; do not report every
+    // strip as missing in that case.
+    const auto markMissing = [](juce::String& error, const juce::String& name,
+                                const juce::StringArray& present, bool listUsable) {
+        if (!listUsable || isSilentDeviceName(name) || isSystemDefaultName(name))
+            return false;
+        if (error.isNotEmpty()) return false; // a real open error already explains it
+        if (present.indexOf(name, true) >= 0) return false;
+        error = kNoSuchDevice + name;
+        return true;
+    };
+
+    bool changed = false;
+    bool clockLost = false;
+    {
+        const juce::ScopedLock lock(stateLock);
+        for (auto& output : outputs) {
+            const bool missing = markMissing(output->outputError, output->outputDeviceName,
+                                             outputsPresent, !outputsPresent.isEmpty());
+            changed |= missing;
+            if (missing && output->id == clockOutputId) clockLost = true;
+        }
+        for (auto& channel : channels) {
+            changed |= markMissing(channel->inputError, channel->inputDeviceName,
+                                   inputsPresent, !inputsPresent.isEmpty());
+        }
+    }
+    if (clockLost && !clockFailoverActive_) {
+        clockFailoverActive_ = true;
+        handleClockLoss();
+        clockFailoverActive_ = false;
+        changed = true;
+    }
+    return changed;
+}
+
+bool AudioEngine::startDeviceJob(std::function<void(const std::function<bool()>&)> job) {
+    if (openingDevices_.exchange(true)) return false;
+    {
+        const juce::ScopedLock lock(deviceOpenErrorsLock_);
+        deviceOpenErrors_.clear();
+    }
+    deviceOpenProgress_.store(0);
+    deviceOpenTotal_.store(0);
+    deviceOpenFinished_.store(false);
+    clearDeviceOpens();
+
+    if (deviceOpenThread_ != nullptr) {
+        // The previous run has finished (openingDevices_ was false); join it
+        // before handing the thread object to a fresh run.
+        deviceOpenThread_->stopThread(2000);
+        deviceOpenThread_.reset();
+    }
+    deviceOpenThread_ = std::make_unique<DeviceOpenThread>(std::move(job));
+    deviceOpenThread_->startThread();
+    return true;
+}
+
+void AudioEngine::reopenInputsAsync() {
+    // The channel state already holds the new mapping; this only reopens the
+    // shared capture (or widens it) for it. A capture open is a driver call
+    // that can block for seconds, so it runs on the device worker. When a job
+    // is already running, flag a second input pass for when it finishes
+    // rather than dropping the edit.
+    const auto job = [this](const std::function<bool()>& shouldExit) {
+        juce::ignoreUnused(shouldExit);
+        // A mapping edit that lands while this pass is already reading the
+        // channel state only sets the flag (startDeviceJob refuses a second
+        // worker), so keep going until no edit is pending.
+        do {
+            inputsReopenPending_.store(false, std::memory_order_acq_rel);
+            prepareInputs();
+        } while (inputsReopenPending_.load(std::memory_order_acquire));
+
+        clearDeviceOpens();
+        deviceOpenFinished_.store(true, std::memory_order_release);
+        openingDevices_.store(false, std::memory_order_release);
+
+        // Close the gap between the last check and releasing the worker slot:
+        // an edit there saw the worker busy, so its pass would otherwise wait
+        // for an unrelated device operation.
+        if (inputsReopenPending_.exchange(false, std::memory_order_acq_rel)) {
+            prepareInputs();
+            clearDeviceOpens();
+            deviceOpenFinished_.store(true, std::memory_order_release);
+        }
+    };
+    if (!startDeviceJob(job))
+        inputsReopenPending_.store(true, std::memory_order_release);
+}
+
+void AudioEngine::openStripsDevicesAsync() {
+    startDeviceJob([this](const std::function<bool()>& shouldExit) {
+        openStripsDevicesNow(shouldExit, /*forceInputs=*/false);
+    });
+}
+
+void AudioEngine::openStripsDevicesNow(const std::function<bool()>& shouldExit, bool forceInputs) {
+    // Exactly one pass. A device that refuses is reported and left silent
+    // instead of being retried with another type, rate, or buffer size.
+    juce::Logger::writeToLog("audio: opening devices");
+    const auto errors = openAllDevicesPass(shouldExit, forceInputs);
+    modeCacheBypass_.store(false, std::memory_order_relaxed);
+    clearDeviceOpens();
+    // A mapping edit arrived while this pass was running: the pass may have
+    // read the old channel state, so reopen the captures once more.
+    if (inputsReopenPending_.exchange(false, std::memory_order_acq_rel)) prepareInputs();
+    juce::Logger::writeToLog(errors.isNotEmpty() ? "audio: devices open with errors\n" + errors
+                                                 : juce::String("audio: devices open"));
+
+    {
+        const juce::ScopedLock lock(deviceOpenErrorsLock_);
+        deviceOpenErrors_ = errors;
+    }
+    // Publish completion before clearing the flag the UI uses to show progress.
+    deviceOpenFinished_.store(true, std::memory_order_release);
+    openingDevices_.store(false, std::memory_order_release);
+}
+
+void AudioEngine::stopDeviceOpenThread() {
+    if (deviceOpenThread_ != nullptr) {
+        // Device workers marshal their teardown onto this thread. While this
+        // thread is blocked joining them it cannot dispatch that work, so they
+        // must close in place: waiting on a queue we are not pumping would
+        // deadlock the shutdown.
+        const bool joiningFromMessageThread =
+            juce::MessageManager::existsAndIsCurrentThread();
+        if (joiningFromMessageThread) DeviceThreading::setMessageThreadJoining(true);
+        deviceOpenThread_->signalThreadShouldExit();
+        // Wait for an in-flight driver probe: the alternative is freeing the
+        // strips this thread is still reading.
+        deviceOpenThread_->stopThread(-1);
+        deviceOpenThread_.reset();
+        if (joiningFromMessageThread) DeviceThreading::setMessageThreadJoining(false);
+    }
+    openingDevices_.store(false);
+}
+
+juce::String AudioEngine::takeDeviceOpenErrors() {
+    const juce::ScopedLock lock(deviceOpenErrorsLock_);
+    auto errors = deviceOpenErrors_;
+    deviceOpenErrors_.clear();
+    return errors;
+}
+
+void AudioEngine::beginDeviceOpen(const juce::String& label) {
+    const juce::ScopedLock lock(deviceOpenActiveLock_);
+    deviceOpenActive_.push_back(label);
+}
+
+void AudioEngine::endDeviceOpen(const juce::String& label) {
+    const juce::ScopedLock lock(deviceOpenActiveLock_);
+    const auto it = std::find(deviceOpenActive_.begin(), deviceOpenActive_.end(), label);
+    if (it != deviceOpenActive_.end()) deviceOpenActive_.erase(it);
+}
+
+void AudioEngine::clearDeviceOpens() {
+    const juce::ScopedLock lock(deviceOpenActiveLock_);
+    deviceOpenActive_.clear();
+}
+
+juce::String AudioEngine::getDeviceOpenStatus() const {
+    const juce::ScopedLock lock(deviceOpenActiveLock_);
+    if (deviceOpenActive_.empty()) return {};
+    if (deviceOpenActive_.size() == 1) return "opening " + deviceOpenActive_.front();
+
+    // The clock and every strip start together; say so instead of showing one.
+    const auto count = (int) deviceOpenActive_.size();
+    juce::String text = "opening " + juce::String(count) + " endpoints in parallel: "
+                      + deviceOpenActive_[0] + ", " + deviceOpenActive_[1];
+    if (count > 2) text << " (+" + juce::String(count - 2) + " more)";
+    return text;
+}
+
+juce::String AudioEngine::getClockOutputDeviceName() const {
+    const juce::ScopedLock lock(stateLock);
+    for (const auto& output : outputs) {
+        if (output->id == clockOutputId) return output->outputDeviceName;
+    }
+    return {};
+}
+
+bool AudioEngine::isClockOutput(std::uint32_t outputId) const {
+    const juce::ScopedLock lock(stateLock);
+    return outputId != 0 && clockOutputId == outputId;
+}
+
+AudioEngine::DeviceSettings AudioEngine::getDeviceSettings() const {
+    DeviceSettings settings;
+    settings.inputBuffer = requestedInputBufferSize_.load();
+    settings.outputBuffer = requestedOutputBufferSize_;
+    settings.latencyTuningOptIn = latencyTuningOptIn_.load();
+    settings.lowLatencyInput = lowLatencyInput_.load();
+    settings.preferExclusive = preferExclusive_.load();
+    settings.lowLatencyOutputs = lowLatencyOutputs_.load();
+    settings.minimalClockFifo = minimalClockFifo_.load();
+    settings.fullDuplexInput = fullDuplexInput_.load();
+    settings.wasapiProbeCapEnabled = wasapiProbeCapEnabled_.load();
+    settings.wasapiProbeCapChannels = wasapiProbeCapChannels_.load();
+    settings.autoReloadDevices = autoReloadDevices_.load();
+    settings.slicedRender = slicedRender_.load();
+    settings.nonFiniteScrub = nonFiniteScrub_.load();
+    settings.healthReload = healthReload_.load();
+    settings.healthYellowUnderrunsPerMinute =
+        healthYellowUnderrunsPerMinute_.load();
+    settings.healthRedUnderrunsPerMinute =
+        healthRedUnderrunsPerMinute_.load();
+    settings.healthPinnedToEdgeMs = healthPinnedToEdgeMs_.load();
+    settings.rackThumbnailFps = rackThumbnailFps_.load();
+    settings.latencyCompensation = latencyCompensation_.load();
+    settings.watchedDevices = getWatchedDevices();
+    return settings;
+}
+
+void AudioEngine::setAutoReloadDevices(bool enabled) {
+    autoReloadDevices_.store(enabled);
+    bumpStructureRevision();
+}
+
+void AudioEngine::setWatchedDevices(const std::vector<pluginrack::WatchedDevice>& devices) {
+    const juce::ScopedLock lock(watchedDevicesLock_);
+    watchedDevices_ = devices;
+    bumpStructureRevision();
+}
+
+std::vector<pluginrack::WatchedDevice> AudioEngine::getWatchedDevices() const {
+    const juce::ScopedLock lock(watchedDevicesLock_);
+    return watchedDevices_;
+}
+
+pluginrack::StreamHealth AudioEngine::getChannelHealth(std::uint32_t channelId) const {
+    const juce::ScopedLock lock(stateLock);
+    for (const auto& channel : channels) {
+        if (channel->id != channelId) continue;
+        if (channel->input == nullptr) return pluginrack::StreamHealth::Green;
+        return channel->input->healthState();
+    }
+    return pluginrack::StreamHealth::Green;
+}
+
+pluginrack::StreamHealth AudioEngine::getOutputHealth(std::uint32_t outputId) const {
+    const juce::ScopedLock lock(stateLock);
+    for (const auto& output : outputs) {
+        if (output->id != outputId) continue;
+        if (output->output == nullptr) return pluginrack::StreamHealth::Green;
+        return output->output->healthState();
+    }
+    return pluginrack::StreamHealth::Green;
+}
+
+pluginrack::StreamHealthThresholds AudioEngine::getHealthThresholds() const {
+    pluginrack::StreamHealthThresholds thresholds;
+    thresholds.yellowUnderrunsPerMinute = healthYellowUnderrunsPerMinute_.load();
+    thresholds.redUnderrunsPerMinute = healthRedUnderrunsPerMinute_.load();
+    thresholds.pinnedToEdgeMs = healthPinnedToEdgeMs_.load();
+    return thresholds;
+}
+
+std::optional<pluginrack::EndpointCapabilities> AudioEngine::cachedCapabilities(
+    const juce::String& endpoint) const {
+    if (endpoint.isEmpty()) return std::nullopt;
+    const juce::ScopedLock lock(deviceCacheLock_);
+    return deviceCache_.lookupUsable(endpoint.toStdString(),
+                                     juce::Time::currentTimeMillis());
+}
+
+void AudioEngine::applyHealthThresholdsToStreams() {
+    const auto thresholds = getHealthThresholds();
+    const juce::ScopedLock lock(stateLock);
+    for (const auto& channel : channels) {
+        if (channel->input != nullptr) channel->input->setHealthThresholds(thresholds);
+    }
+    for (const auto& output : outputs) {
+        if (output->output != nullptr) output->output->setHealthThresholds(thresholds);
+    }
+}
+
+AudioEngine::DeviceState AudioEngine::getChannelDeviceState(std::uint32_t channelId) const {
+    const juce::ScopedLock lock(stateLock);
+    for (const auto& channel : channels) {
+        if (channel->id == channelId) {
+            juce::String type;
+            if (channel->input != nullptr) {
+                type = channel->input->getActiveDeviceType();
+            } else if (channel->duplexInput.get()) {
+                // Fed by the clock's callback: that is the device's backend.
+                for (const auto& o : outputs) {
+                    if (o->id == clockOutputId) {
+                        type = o->outputDeviceType;
+                        break;
+                    }
+                }
+            }
+            return {channel->inputDeviceName, channel->inputError,
+                    channel->input != nullptr ? channel->input->availableInputCount()
+                                              : channel->duplexInputChannels,
+                    type};
+        }
+    }
+    return {};
+}
+
+AudioEngine::DeviceState AudioEngine::getOutputDeviceState(std::uint32_t outputId) const {
+    const juce::ScopedLock lock(stateLock);
+    for (const auto& output : outputs) {
+        if (output->id == outputId)
+            return {output->outputDeviceName, output->outputError, 0, output->outputDeviceType};
+    }
+    return {};
+}
+
+std::vector<std::pair<juce::String, juce::String>> AudioEngine::getDeviceErrors() const {
+    std::vector<std::pair<juce::String, juce::String>> errors;
+    const juce::ScopedLock lock(stateLock);
+    for (const auto& channel : channels) {
+        if (channel->inputError.isNotEmpty())
+            errors.emplace_back(channel->name, channel->inputError);
+    }
+    for (const auto& output : outputs) {
+        if (output->outputError.isNotEmpty())
+            errors.emplace_back(output->name, output->outputError);
+    }
+    return errors;
+}
+
+std::vector<juce::String> AudioEngine::getAssignedInputDeviceNames() const {
+    std::vector<juce::String> names;
+    const juce::ScopedLock lock(stateLock);
+    for (const auto& channel : channels) {
+        if (channel->input == nullptr || channel->inputDeviceName.isEmpty())
+            continue;
+        if (std::find(names.begin(), names.end(), channel->inputDeviceName) == names.end())
+            names.push_back(channel->inputDeviceName);
+    }
+    return names;
+}
+
+void AudioEngine::applySettingsValues(const DeviceSettings& settings) {
+    requestedInputBufferSize_.store(settings.inputBuffer);
+    requestedOutputBufferSize_ = settings.outputBuffer;
+    latencyTuningOptIn_.store(settings.latencyTuningOptIn);
+    lowLatencyInput_.store(settings.latencyTuningOptIn && settings.lowLatencyInput);
+    preferExclusive_.store(settings.latencyTuningOptIn && settings.preferExclusive);
+    lowLatencyOutputs_.store(settings.latencyTuningOptIn && settings.lowLatencyOutputs);
+    minimalClockFifo_.store(settings.latencyTuningOptIn && settings.minimalClockFifo);
+    fullDuplexInput_.store(settings.latencyTuningOptIn && settings.fullDuplexInput);
+    wasapiProbeCapEnabled_.store(settings.wasapiProbeCapEnabled);
+    wasapiProbeCapChannels_.store(settings.wasapiProbeCapChannels);
+    audioengine_detail::setWasapiProbeCapEnvironment(settings.wasapiProbeCapEnabled,
+                                 settings.wasapiProbeCapChannels);
+    autoReloadDevices_.store(settings.autoReloadDevices);
+    slicedRender_.store(settings.slicedRender);
+    nonFiniteScrub_.store(settings.nonFiniteScrub);
+    healthReload_.store(settings.healthReload);
+    healthYellowUnderrunsPerMinute_.store(settings.healthYellowUnderrunsPerMinute);
+    healthRedUnderrunsPerMinute_.store(settings.healthRedUnderrunsPerMinute);
+    healthPinnedToEdgeMs_.store(settings.healthPinnedToEdgeMs);
+    applyHealthThresholdsToStreams();
+    if (settings.rackThumbnailFps > 0) rackThumbnailFps_.store(settings.rackThumbnailFps);
+    // Older scenes carry no value: leave the live switch exactly as it is.
+    if (settings.latencyCompensation.has_value())
+        latencyCompensation_.store(*settings.latencyCompensation);
+    // Buffer and stream-mode changes replace every device, so a measurement
+    // taken against the old configuration is no longer true.
+    resetLatencyMeasurement();
+}
+
+void AudioEngine::applyDeviceSettings(const DeviceSettings& settings) {
+    if (isOpeningDevices()) return;
+    applySettingsValues(settings);
+    setWatchedDevices(settings.watchedDevices);
+    // A user-initiated apply must re-probe the mode: the cached answer is only
+    // trusted by the automatic startup pass.
+    modeCacheBypass_.store(true, std::memory_order_relaxed);
+    startDeviceJob([this](const std::function<bool()>& shouldExit) {
+        openStripsDevicesNow(shouldExit, /*forceInputs=*/true);
+    });
+}
+
+void AudioEngine::setLatencyOption(LatencyOption option, bool enabled) {
+    auto settings = getDeviceSettings();
+    switch (option) {
+        case LatencyOption::LowLatencyInput:   settings.lowLatencyInput = enabled; break;
+        case LatencyOption::PreferExclusive:   settings.preferExclusive = enabled; break;
+        case LatencyOption::LowLatencyOutputs: settings.lowLatencyOutputs = enabled; break;
+        case LatencyOption::MinimalClockFifo:  settings.minimalClockFifo = enabled; break;
+        case LatencyOption::FullDuplexInput:   settings.fullDuplexInput = enabled; break;
+    }
+    settings.latencyTuningOptIn = settings.lowLatencyInput
+                               || settings.preferExclusive
+                               || settings.lowLatencyOutputs
+                               || settings.minimalClockFifo
+                               || settings.fullDuplexInput;
+    applyDeviceSettings(settings);
+}
+
+void AudioEngine::reloadAllDevicesAsync() {
+    applyDeviceSettings(getDeviceSettings());
+}
+
+std::vector<AudioEngine::ReloadableDevice> AudioEngine::getReloadableDevices() const {
+    std::vector<ReloadableDevice> devices;
+    const juce::ScopedLock lock(stateLock);
+    for (const auto& output : outputs) {
+        if (output->outputDeviceName.isNotEmpty()
+            && !isSilentDeviceName(output->outputDeviceName)) {
+            devices.push_back({"Output  " + output->name + "  -  " + output->outputDeviceName,
+                               output->outputDeviceName, output->id, false});
+        }
+    }
+    std::set<juce::String> seenInputs;
+    for (const auto& channel : channels) {
+        if (channel->inputDeviceName.isNotEmpty()
+            && !isSilentDeviceName(channel->inputDeviceName)
+            && seenInputs.insert(channel->inputDeviceName).second) {
+            devices.push_back({"Input  " + channel->name + "  -  " + channel->inputDeviceName,
+                               channel->inputDeviceName, channel->id, true});
+        }
+    }
+    return devices;
+}
+
+void AudioEngine::reloadDeviceAsync(const ReloadableDevice& device) {
+    reloadDevicesAsync({device});
+}
+
+void AudioEngine::reloadDevicesAsync(const std::vector<ReloadableDevice>& devices) {
+    if (devices.empty()) return;
+    // A background reclaim retry must not disturb the visible latency readout
+    // or the opening banner; only user-visible reloads reset that state.
+    bool anyVisible = false;
+    for (const auto& device : devices) {
+        if (!device.quiet) {
+            anyVisible = true;
+            break;
+        }
+    }
+    if (anyVisible) resetLatencyMeasurement();
+    startDeviceJob([this, devices](const std::function<bool()>& shouldExit) {
+        // A single-device Reload is an explicit request too: re-probe the mode
+        // instead of trusting the cached answer, like Reload All does.
+        modeCacheBypass_.store(true, std::memory_order_relaxed);
+        deviceOpenTotal_.store((int) devices.size());
+        deviceOpenProgress_.store(0);
+        juce::StringArray failures;
+
+        for (const auto& device : devices) {
+            if (shouldExit()) break;
+            const auto status = "reloading " + device.label;
+            if (!device.quiet) beginDeviceOpen(status);
+            // Single attempt: a device that refuses stays silent and is
+            // reported, instead of being retried with a 400 ms pause.
+            const auto error = device.isInput
+                                   ? setChannelInputDeviceImpl(device.stripId, device.deviceName,
+                                                               /*forceReopen=*/true)
+                                   : setOutputDeviceImpl(device.stripId, device.deviceName,
+                                                         currentSampleRate, /*forceReopen=*/true);
+            if (!device.quiet) endDeviceOpen(status);
+            if (error.isNotEmpty() && !device.quiet)
+                failures.add(device.label + ": " + error);
+            deviceOpenProgress_.fetch_add(1);
+        }
+
+        // A failed clock reload closes the old stream before trying the new
+        // endpoint. Hand the render role to a live output or the internal
+        // clock now, so the other devices do not stay silent until the next UI
+        // availability poll.
+        checkClockHealth();
+
+        clearDeviceOpens();
+        modeCacheBypass_.store(false, std::memory_order_relaxed);
+        if (failures.isEmpty())
+            juce::Logger::writeToLog("audio: reloaded " + juce::String((int) devices.size())
+                                     + " device(s)");
+        else
+            juce::Logger::writeToLog("audio: reload failed\n" + failures.joinIntoString("\n"));
+        {
+            const juce::ScopedLock lock(deviceOpenErrorsLock_);
+            deviceOpenErrors_ = failures.joinIntoString("\n");
+        }
+        deviceOpenFinished_.store(true, std::memory_order_release);
+        openingDevices_.store(false, std::memory_order_release);
+    });
+}
+
+juce::String AudioEngine::openAllDevicesPass(const std::function<bool()>& shouldExit, bool forceInputs) {
+    struct Request {
+        std::uint32_t id = 0;
+        juce::String name;
+        // Strip name, used for the progress line and the error text so the
+        // user can see which strip a device belongs to.
+        juce::String label;
+    };
+
+    // Snapshot the assignments under stateLock. Structural mutators bail out
+    // while openingDevices_ is set, so the strips stay valid for this run.
+    std::vector<Request> outputsWanted, inputsWanted;
+    double openRate = 48000.0;
+    // Index of the clock in outputsWanted: normally the first strip, or the
+    // carried live clock a scene restore kept. Set under stateLock below.
+    std::size_t clockRequestIdx = 0;
+    {
+        const juce::ScopedLock lock(stateLock);
+        for (const auto& output : outputs) {
+            if (output->outputDeviceName.isNotEmpty()
+                && !isSilentDeviceName(output->outputDeviceName)) {
+                outputsWanted.push_back({output->id, output->outputDeviceName, output->name});
+            }
+        }
+        std::set<juce::String> seenInputs;
+        for (const auto& channel : channels) {
+            if (isSilentDeviceName(channel->inputDeviceName)) {
+                continue;
+            }
+            // Channels sharing one device share one capture: open it once.
+            if (seenInputs.insert(channel->inputDeviceName).second) {
+                inputsWanted.push_back({channel->id, channel->inputDeviceName, channel->name});
+            }
+        }
+        openRate = currentSampleRate;
+        // Claim the clock role before the parallel open: the first output in
+        // the strip list defines the engine rate, and no other stream may take
+        // over. Reordering the strips and reloading moves the clock. A scene
+        // restore may have carried a live clock into its strip: keep it (and
+        // its FIFO) instead of moving the role and reopening a working device.
+        clockRequestIdx = 0;
+        if (!outputsWanted.empty()) {
+            bool carriedClockAlive = false;
+            for (const auto& output : outputs) {
+                if (output->id == clockOutputId && output->output != nullptr
+                    && output->output->getSampleRate() > 0.0) {
+                    carriedClockAlive = true;
+                    break;
+                }
+            }
+            if (!carriedClockAlive) {
+                clockOutputId = outputsWanted.front().id;
+                // Pin the choice for the reclaim tick: only a reload may move it.
+                preferredClockOutputId = clockOutputId;
+            }
+            for (std::size_t i = 0; i < outputsWanted.size(); ++i) {
+                if (outputsWanted[i].id == clockOutputId) {
+                    clockRequestIdx = i;
+                    break;
+                }
+            }
+        }
+    }
+
+    deviceOpenTotal_.store((int) (outputsWanted.size() + inputsWanted.size()));
+    juce::String errors;
+
+    // Open the clock first, on its own. ASIO is single-client:
+    // an input probe that grabs the endpoint first makes the clock fail with
+    // "No such device" while Force ASIO (which opens the clock synchronously
+    // first) works. Releasing any separate capture on the clock device before
+    // the clock reopens is what lets Apply do in one pass what Force ASIO did.
+    if (!outputsWanted.empty())
+        releaseDeviceInputsForClock(outputsWanted[clockRequestIdx].name);
+
+    // Only a single-client ASIO clock, or an input capturing from the clock
+    // endpoint, needs the outputs fully open before any input starts. On WASAPI
+    // the two groups are independent, so probe them together and let the
+    // slowest endpoint — not their sum — set the startup time.
+    bool serializeForClock = false;
+    if (!outputsWanted.empty()) {
+        const auto& clockName = outputsWanted[clockRequestIdx].name;
+        const auto asioNames = DeviceEnumeration::asioDevices();
+        // Any ASIO output is single-client, so an input probe can block it —
+        // not only the clock. "System Default" resolves to the first type that
+        // carries a device, which is ASIO when a driver is installed: unknown
+        // means serialize.
+        const bool anyAsioOutput = std::any_of(
+            outputsWanted.begin(), outputsWanted.end(),
+            [&asioNames](const Request& request) {
+                return asioNames.contains(request.name);
+            });
+        const bool defaultMayBeAsio =
+            !asioNames.isEmpty() && isSystemDefaultName(clockName);
+        const bool inputSharesClock = std::any_of(
+            inputsWanted.begin(), inputsWanted.end(),
+            [&clockName](const Request& request) { return request.name == clockName; });
+        serializeForClock = anyAsioOutput || defaultMayBeAsio || inputSharesClock;
+    }
+
+    // Device probes are the expensive part of startup. Keep each probe on its
+    // own COM thread and let output and input probes overlap. Every stream is
+    // attempted exactly once: a refusal is reported against its strip and the
+    // device stays closed and silent, never retried.
+    auto launchOutputs = [this, &shouldExit, &outputsWanted](double rate,
+                                                             std::vector<juce::String>& results,
+                                                             std::vector<std::thread>& helpers) {
+        for (std::size_t i = 0; i < outputsWanted.size(); ++i) {
+            const auto request = outputsWanted[i];
+            helpers.emplace_back([this, &shouldExit, &results, request, rate, i] {
+                if (shouldExit()) return;
+               #if JUCE_WINDOWS
+                const auto comResult = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+               #endif
+                const auto status = "output \"" + request.label + "\" - " + request.name;
+                beginDeviceOpen(status);
+                results[i] = setOutputDeviceImpl(request.id, request.name, rate);
+                endDeviceOpen(status);
+                deviceOpenProgress_.fetch_add(1);
+               #if JUCE_WINDOWS
+                if (SUCCEEDED(comResult)) CoUninitialize();
+               #endif
+            });
+        }
+    };
+
+    auto launchInputs = [this, &shouldExit, &inputsWanted](double rate,
+                                                           bool force,
+                                                           std::vector<juce::String>& results,
+                                                           std::vector<std::thread>& helpers) {
+        for (std::size_t i = 0; i < inputsWanted.size(); ++i) {
+            const auto request = inputsWanted[i];
+            helpers.emplace_back([this, &shouldExit, &results, request, rate, force, i] {
+                if (shouldExit()) return;
+               #if JUCE_WINDOWS
+                const auto comResult = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+               #endif
+                const auto status = "input \"" + request.label + "\" - " + request.name;
+                beginDeviceOpen(status);
+                results[i] = setChannelInputDeviceImpl(request.id, request.name, force, rate);
+                endDeviceOpen(status);
+                deviceOpenProgress_.fetch_add(1);
+               #if JUCE_WINDOWS
+                if (SUCCEEDED(comResult)) CoUninitialize();
+               #endif
+            });
+        }
+    };
+
+    std::vector<juce::String> outputResults(outputsWanted.size());
+    std::vector<juce::String> inputResults(inputsWanted.size());
+    std::vector<std::thread> outputHelpers;
+    std::vector<std::thread> inputHelpers;
+    outputHelpers.reserve(outputsWanted.size());
+    inputHelpers.reserve(inputsWanted.size());
+
+    // Outputs start first. On WASAPI the inputs join them immediately; only a
+    // single-client ASIO output, or an input capturing from the clock endpoint,
+    // waits for the outputs to finish — the old always-serial order kept for
+    // that single-client race.
+    if (!shouldExit()) {
+        launchOutputs(openRate, outputResults, outputHelpers);
+        if (!serializeForClock) {
+            // WASAPI: inputs do not depend on the clock open, so they probe
+            // while the outputs are still negotiating.
+            launchInputs(openRate, forceInputs, inputResults, inputHelpers);
+        }
+    }
+    for (auto& helper : outputHelpers) helper.join();
+
+    // retryClockOpen: a single-client ASIO driver (M-Audio M-Track) keeps
+    // refusing CoCreateInstance for a moment after the previous stream is
+    // closed — JUCE only releases the driver when the old device object is
+    // destroyed — and reports the bare "No such device" from loadDriver().
+    // Retry the clock a bounded number of times before any input opens, which
+    // is exactly the recovery pressing Force ASIO performs by hand.
+    if (!shouldExit() && !outputResults.empty() && !outputsWanted.empty()) {
+        const auto firstError = outputResults[clockRequestIdx];
+        for (int attempt = 2;
+             attempt <= kClockOpenAttempts && outputResults[clockRequestIdx].isNotEmpty();
+             ++attempt) {
+            // Only a driver-busy refusal is worth retrying; a rejected buffer
+            // size or a missing endpoint would fail the same way again.
+            if (!audioengine_detail::isNoSuchDeviceError(outputResults[clockRequestIdx])) break;
+            juce::Thread::sleep(kClockRetryDelayMs);
+            const auto status = "output \"" + outputsWanted[clockRequestIdx].label + "\" - "
+                              + outputsWanted[clockRequestIdx].name + " (retry "
+                              + juce::String(attempt) + ")";
+            beginDeviceOpen(status);
+            const auto retryError = setOutputDeviceImpl(outputsWanted[clockRequestIdx].id,
+                                                        outputsWanted[clockRequestIdx].name, openRate);
+            endDeviceOpen(status);
+            juce::Logger::writeToLog("audio: clock retry " + juce::String(attempt)
+                                     + (retryError.isEmpty() ? juce::String(" ok")
+                                                             : " failed: " + retryError));
+            if (retryError.isEmpty()) outputResults[clockRequestIdx].clear();
+        }
+
+        // A single-client ASIO driver can keep refusing while the open runs on
+        // this worker thread's throwaway COM apartment — retrying forever makes
+        // no difference. Force ASIO succeeds because it opens from the message
+        // thread, so a clock that is still refused is reopened there, which is
+        // the same call on the same thread the user's workaround uses. The wait
+        // is interruptible: quitting must not leave the message thread blocked
+        // in stopDeviceOpenThread() while this worker waits for it to dispatch
+        // the reopen.
+        if (!shouldExit() && outputResults[clockRequestIdx].isNotEmpty()
+            && audioengine_detail::isNoSuchDeviceError(outputResults[clockRequestIdx])
+            && !juce::MessageManager::existsAndIsCurrentThread()) {
+            struct ClockReopen {
+                std::uint32_t id = 0;
+                juce::String name;
+                double rate = 0.0;
+                juce::String result;
+                juce::WaitableEvent done{false};
+            };
+            auto state = std::make_shared<ClockReopen>();
+            state->id = outputsWanted[clockRequestIdx].id;
+            state->name = outputsWanted[clockRequestIdx].name;
+            state->rate = openRate;
+            auto alive = prepareAliveToken_;
+            juce::MessageManager::callAsync([this, alive, state] {
+                if (!alive->load(std::memory_order_acquire)) {
+                    state->done.signal();
+                    return;
+                }
+                state->result = setOutputDeviceImpl(state->id, state->name, state->rate);
+                state->done.signal();
+            });
+            while (!state->done.wait(100)) {
+                if (shouldExit()) break;
+            }
+            if (!shouldExit()) {
+                outputResults[clockRequestIdx] = state->result;
+                juce::Logger::writeToLog("audio: clock reopened on the message thread: "
+                                         + (outputResults[clockRequestIdx].isEmpty()
+                                                ? juce::String("ok")
+                                                : outputResults[clockRequestIdx]));
+            }
+        }
+        if (outputResults[clockRequestIdx].isNotEmpty()) outputResults[clockRequestIdx] = firstError;
+    }
+
+    if (serializeForClock && !shouldExit()) {
+        // The clock just opened and may have negotiated a new rate; inputs
+        // joined after it must follow that rate, not the pre-open snapshot.
+        {
+            const juce::ScopedLock sl(stateLock);
+            openRate = currentSampleRate;
+        }
+        launchInputs(openRate, forceInputs, inputResults, inputHelpers);
+    }
+    for (auto& helper : inputHelpers) helper.join();
+
+    // The saved clock endpoint can be gone (unplugged or disabled since the
+    // scene was saved). Its refusal must not silence every other output:
+    // promote a live one or fall back to the internal clock before reporting.
+    const bool clockRecovered = checkClockHealth();
+
+    // Every stream the new rig still needs was attempted exactly once, except
+    // the ones the restore carried over: those already run at the wanted
+    // format, so setOutputDeviceImpl leaves them alone. Report each refusal
+    // against the strip it belongs to; the failing device is already closed
+    // and silent.
+    for (std::size_t i = 0; i < outputResults.size(); ++i) {
+        if (outputResults[i].isEmpty()) continue;
+        const auto label = "Output \"" + outputsWanted[i].label + "\" ("
+                         + outputsWanted[i].name + ")";
+        if (i == clockRequestIdx) {
+            errors += label + " could not be opened as the clock";
+            if (clockRecovered)
+                errors += "; playback continues on " + getClockDescription();
+            else
+                errors += ", so nothing can play";
+            errors += ": " + outputResults[i] + "\n";
+        } else {
+            errors += label + ": " + outputResults[i] + "\n";
+        }
+    }
+    for (std::size_t i = 0; i < inputResults.size(); ++i) {
+        if (inputResults[i].isEmpty()) continue;
+        errors += "Input \"" + inputsWanted[i].label + "\" (" + inputsWanted[i].name
+               + "): " + inputResults[i] + "\n";
+    }
+
+    return errors;
+}
+
+void AudioEngine::releaseDeviceInputsForClock(const juce::String& deviceName) {
+    if (isSilentDeviceName(deviceName)) return;
+    std::shared_ptr<InputCapture> previous;
+    {
+        const juce::ScopedLock lock(stateLock);
+        const auto it = inputCaptures_.find(deviceName);
+        if (it != inputCaptures_.end()) previous = it->second.capture;
+        for (auto& c : channels) {
+            if (c->inputDeviceName == deviceName) c->input.reset();
+        }
+        if (it != inputCaptures_.end()) inputCaptures_.erase(it);
+    }
+    if (previous != nullptr) previous->close();
+}
