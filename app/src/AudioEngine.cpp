@@ -5265,6 +5265,35 @@ void AudioEngine::prepareRestoreStrips(SceneRestoreJob& job, int frames, double 
 
 juce::String AudioEngine::commitSceneRestore() {
     if (restoreJob_ == nullptr) return {};
+    // A recall (clock still running) with the same strip graph can swap strips
+    // one at a time; every other case uses the wholesale swap below.
+    if (restoreJob_->keepClockRunning && getStagedRecall() && stagedRecallGraphMatches())
+        return commitSceneRestorePerStrip();
+    return commitSceneRestoreWholeRig();
+}
+
+bool AudioEngine::stagedRecallGraphMatches() {
+    if (restoreJob_ == nullptr) return false;
+    const auto& job = *restoreJob_;
+    const juce::ScopedLock lock(stateLock);
+    if (job.channelIds.size() != channels.size() || job.outputIds.size() != outputs.size()
+        || job.busIds.size() != buses.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < job.channelIds.size(); ++i) {
+        if (channels[i] == nullptr || channels[i]->id != job.channelIds[i]) return false;
+    }
+    for (std::size_t i = 0; i < job.outputIds.size(); ++i) {
+        if (outputs[i] == nullptr || outputs[i]->id != job.outputIds[i]) return false;
+    }
+    for (std::size_t i = 0; i < job.busIds.size(); ++i) {
+        if (buses[i] == nullptr || buses[i]->id != job.busIds[i]) return false;
+    }
+    return true;
+}
+
+juce::String AudioEngine::commitSceneRestoreWholeRig() {
+    if (restoreJob_ == nullptr) return {};
     auto& job = *restoreJob_;
 
     // Park the clock render hook before the swap so no device callback can
@@ -5438,6 +5467,142 @@ juce::String AudioEngine::commitSceneRestore() {
         for (const auto& [id, name] : job.desiredOutputDevices) {
             if (auto* output = findOutput(id)) {
                 // setOutputDevice treats the silent choice as "no device".
+                output->outputDeviceName = isSilentDeviceName(name) ? juce::String{} : name;
+                output->outputError.clear();
+            }
+        }
+    }
+
+    if (job.openDevicesNow)
+        openStripsDevicesAsync();
+
+    const juce::String errors = job.errors;
+    restoreJob_.reset();
+    bumpStructureRevision();
+    return errors;
+}
+
+// Per-strip recall. The rig keeps every strip it has (the graph guard checked
+// that), so the target order is already the live order: each rebuilt channel
+// waits in pendingSwaps while the live rig keeps playing the old chain in that
+// slot, then swaps in on its own with a short lock window and its own 3 ms
+// ramp. Outputs, buses and routing publish once with the same lock as the
+// wholesale path, because carrying device streams between output strips is a
+// whole-rig operation and recalls normally keep them.
+juce::String AudioEngine::commitSceneRestorePerStrip() {
+    if (restoreJob_ == nullptr) return {};
+    auto& job = *restoreJob_;
+
+    const int preparedFrames = juce::jmax(1, maxBlockFrames_);
+    const double preparedRate = currentSampleRate > 0.0 ? currentSampleRate : job.sampleRate;
+    prepareRestoreStrips(job, preparedFrames, preparedRate, job.routes, job.busSends);
+
+    std::vector<std::unique_ptr<Channel>> pendingSwaps;
+    std::vector<std::unique_ptr<Channel>> oldChannels;
+    std::vector<std::unique_ptr<Output>> oldOutputs;
+    std::vector<std::unique_ptr<Bus>> oldBuses;
+    std::vector<std::unique_ptr<BusSend>> oldBusSends;
+    std::vector<std::unique_ptr<BusRoute>> oldBusRoutes;
+    std::vector<std::unique_ptr<Route>> oldRoutes;
+    std::map<juce::String, SharedInputCapture> retiredCaptures;
+    std::vector<OutputPlayback*> oldPlaybacks;
+    {
+        const juce::ScopedLock lock(stateLock);
+        // The staged window can outlive a clock reopen, exactly as in the
+        // wholesale path: restage rather than publish strips sized for a block
+        // the device no longer uses.
+        const int restoreFrames = juce::jmax(1, maxBlockFrames_);
+        const double restoreRate = currentSampleRate > 0.0 ? currentSampleRate : job.sampleRate;
+        if (restoreFrames != preparedFrames || restoreRate != preparedRate)
+            prepareRestoreStrips(job, restoreFrames, restoreRate, job.routes, job.busSends);
+
+        // Rebuilt channels are held back; reused entries are null and the live
+        // strip already sits in the slot that owns its id.
+        for (auto& rebuilt : job.channels) {
+            if (rebuilt) pendingSwaps.push_back(std::move(rebuilt));
+        }
+        oldOutputs = std::move(outputs);
+        oldRoutes = std::move(routes);
+        oldBuses = std::move(buses);
+        oldBusSends = std::move(busSends);
+        oldBusRoutes = std::move(busRoutes);
+        outputs = std::move(job.outputs);
+        buses = std::move(job.buses);
+        routes = std::move(job.routes);
+        busSends = std::move(job.busSends);
+        busRoutes = std::move(job.busRoutes);
+        for (auto& output : outputs) rebuildRenderPlan(*output, restoreRate);
+        for (auto& bus : buses) rebuildRenderPlan(*bus, restoreRate);
+        refreshAllSideChainCachesLocked();
+        meters.setTargets(job.channelIds.data(), job.channelIds.size(),
+                          job.outputIds.data(), job.outputIds.size(),
+                          job.busIds.data(), job.busIds.size());
+        // No channel is retired here, so the capture sweep finds nothing; it is
+        // still the one place that retires output playbacks.
+        retiredCaptures.clear();
+        carryOverSceneDevicesLocked(oldOutputs, oldChannels, oldPlaybacks);
+        publishRenderOutputsLocked();
+        nextInsertId = juce::jmax(nextInsertId, job.maxInsertId);
+        nextChannelId = juce::jmax(nextChannelId, job.maxChannelId);
+        nextOutputId = juce::jmax(nextOutputId, job.maxOutputId);
+    }
+    oldRoutes.clear();
+    oldBuses.clear();
+    oldBusSends.clear();
+    oldBusRoutes.clear();
+    oldOutputs.clear();
+    oldChannels.clear();
+    for (auto* playback : oldPlaybacks) {
+        playback->close();
+    }
+
+    // One channel at a time. The swap is a single pointer change under the
+    // lock, the plan and side-chain caches are rebuilt inside it so render()
+    // never walks a stale plan, and the old strip's teardown happens after the
+    // lock is released.
+    const double swapRate =
+        currentSampleRate > 0.0 ? currentSampleRate : juce::jmax(1.0, job.sampleRate);
+    for (auto& rebuilt : pendingSwaps) {
+        if (rebuilt == nullptr) continue;
+        const auto id = rebuilt->id;
+        std::unique_ptr<Channel> previous;
+        {
+            const juce::ScopedLock lock(stateLock);
+            const auto slot = std::find_if(channels.begin(), channels.end(),
+                                           [id](const auto& candidate) {
+                                               return candidate != nullptr
+                                                      && candidate->id == id;
+                                           });
+            if (slot == channels.end()) {
+                // The strip left the rig while this job ran; drop its shadow.
+                continue;
+            }
+            previous = std::move(*slot);
+            *slot = std::move(rebuilt);
+            rebuildRenderPlan(**slot, swapRate);
+            refreshAllSideChainCachesLocked();
+            publishRenderOutputsLocked();
+            const int fadeFrames = juce::jmax(1, static_cast<int>(swapRate * 0.003));
+            sceneSwapFadeTotal_.store(fadeFrames, std::memory_order_relaxed);
+            sceneSwapFadeRemaining_.store(fadeFrames, std::memory_order_release);
+        }
+        previous.reset();
+    }
+
+    // Device assignments settle only after every strip is in place, so the
+    // recall never reopens a device for a strip that is about to be replaced.
+    {
+        const juce::ScopedLock lock(stateLock);
+        for (const auto& [id, name] : job.desiredInputDevices) {
+            if (auto* channel = findChannel(id)) {
+                channel->inputDeviceName = name;
+                channel->sourceDeviceId = isSilentDeviceName(name) ? std::string{}
+                                                                   : name.toStdString();
+                channel->inputError.clear();
+            }
+        }
+        for (const auto& [id, name] : job.desiredOutputDevices) {
+            if (auto* output = findOutput(id)) {
                 output->outputDeviceName = isSilentDeviceName(name) ? juce::String{} : name;
                 output->outputError.clear();
             }

@@ -502,6 +502,10 @@ MainComponent::MainComponent()
         audioEngine.setChildProcessDsp(true);
         juce::Logger::writeToLog("plugin: child DSP enabled via --child-dsp (beta)");
     }
+    if (args.contains("--staged-recall")) {
+        audioEngine.setStagedRecall(true);
+        juce::Logger::writeToLog("scene: per-strip recall enabled via --staged-recall");
+    }
     addAndMakeVisible(toolbar);
     addAndMakeVisible(router);
 

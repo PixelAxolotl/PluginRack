@@ -88,6 +88,16 @@ int countOccurrences(const std::string& haystack, const std::string& needle) {
     return count;
 }
 
+// The restore commit has two shapes (whole rig and per strip) behind one
+// dispatcher. Both have to keep the same invariants, so the pins below read
+// both bodies rather than the few lines of the dispatcher.
+std::string restoreCommitBodies(const std::string& engineSource) {
+    return functionBody(engineSource,
+                        "juce::String AudioEngine::commitSceneRestoreWholeRig")
+           + functionBody(engineSource,
+                          "juce::String AudioEngine::commitSceneRestorePerStrip");
+}
+
 } // namespace
 
 TEST_CASE("OutputPlayback FIFO holds eight device buffers and starts primed",
@@ -420,7 +430,7 @@ TEST_CASE("taps and latency rules cover the paths render actually runs",
     CHECK(contains(prepare, "prepareStripProcessors(*channel, rate)"));
     CHECK(contains(prepare, "prepareStripProcessors(*output, rate)"));
     CHECK(contains(prepare, "prepareStripProcessors(*bus, rate)"));
-    const auto commit = functionBody(cpp, "juce::String AudioEngine::commitSceneRestore");
+    const auto commit = restoreCommitBodies(cpp);
     CHECK(contains(commit, "prepareRestoreStrips(job"));
     const auto prepareCall = commit.find("prepareRestoreStrips(job");
     const auto lockCall = commit.find("const juce::ScopedLock lock(stateLock)", prepareCall);
@@ -778,7 +788,7 @@ TEST_CASE("scene restore loads plugins before the device handoff",
     const auto cpp = readAudioEngineSource();
     const auto prepare = functionBody(cpp, "juce::String AudioEngine::prepareSceneRestore");
     const auto load = functionBody(cpp, "bool AudioEngine::loadNextPendingInsert");
-    const auto commit = functionBody(cpp, "juce::String AudioEngine::commitSceneRestore");
+    const auto commit = restoreCommitBodies(cpp);
     // Building queues every insert with its saved state; only the staged
     // loader instantiates them, and the commit never loads a plugin itself.
     CHECK(contains(prepare, "savedInsert.pluginState"));
@@ -2019,7 +2029,7 @@ TEST_CASE("a strip fader follows a colour change made after it was built", "[app
 
 TEST_CASE("a scene restore carries matching streams instead of reopening them", "[app][audio]") {
     const auto engine = readAudioEngineSource();
-    const auto commit = functionBody(engine, "juce::String AudioEngine::commitSceneRestore");
+    const auto commit = restoreCommitBodies(engine);
 
     // The commit hands the old strips to the carry-over and only closes what
     // it retires: an unchanged rig keeps its devices, FIFOs and render hooks,
@@ -2162,6 +2172,47 @@ TEST_CASE("a refused rename keeps the dialog open with its reason") {
     CHECK(contains(engine, "juce::String AudioEngine::renameOutput"));
     CHECK(contains(engine, "That name is already used."));
     CHECK(contains(engine, "Enter a name."));
+}
+
+TEST_CASE("a per-strip recall swaps each rebuilt channel on its own", "[underrun]") {
+    const auto engine = readAudioEngineSource();
+
+    // The dispatcher only takes the per-strip path for a recall (audio must
+    // keep running) that leaves the strip graph alone; anything else is the
+    // wholesale swap's job.
+    const auto dispatch = functionBody(engine, "juce::String AudioEngine::commitSceneRestore");
+    CHECK(contains(dispatch, "keepClockRunning"));
+    CHECK(contains(dispatch, "getStagedRecall()"));
+    CHECK(contains(dispatch, "stagedRecallGraphMatches()"));
+    CHECK(dispatch.find("stagedRecallGraphMatches()")
+          < dispatch.find("commitSceneRestoreWholeRig()"));
+
+    // Same ids, same order, or the guard refuses.
+    const auto guard = functionBody(engine, "bool AudioEngine::stagedRecallGraphMatches");
+    CHECK(contains(guard, "job.channelIds.size() != channels.size()"));
+    CHECK(contains(guard, "channels[i]->id != job.channelIds[i]"));
+    CHECK(contains(guard, "outputs[i]->id != job.outputIds[i]"));
+    CHECK(contains(guard, "buses[i]->id != job.busIds[i]"));
+
+    // One channel swaps at a time: pointer change, plan rebuild, publish, and
+    // only then the old strip's teardown outside the lock.
+    const auto perStrip =
+        functionBody(engine, "juce::String AudioEngine::commitSceneRestorePerStrip");
+    const auto swap = perStrip.find("previous = std::move(*slot);");
+    const auto plan = perStrip.find("rebuildRenderPlan(**slot, swapRate);");
+    REQUIRE(swap != std::string::npos);
+    REQUIRE(plan != std::string::npos);
+    const auto publish = perStrip.find("publishRenderOutputsLocked();", plan);
+    REQUIRE(publish != std::string::npos);
+    CHECK(swap < plan);
+    CHECK(plan < publish);
+    const auto teardown = perStrip.find("previous.reset();", publish);
+    REQUIRE(teardown != std::string::npos);
+    CHECK(publish < teardown);
+    // The rebuilt strips wait in a queue, so the live rig keeps playing the old
+    // chain in that slot until its turn.
+    CHECK(contains(perStrip, "pendingSwaps"));
+    CHECK(contains(perStrip, "if (rebuilt) pendingSwaps.push_back(std::move(rebuilt));"));
 }
 
 TEST_CASE("strips share one meter clock instead of a timer each", "[underrun]") {

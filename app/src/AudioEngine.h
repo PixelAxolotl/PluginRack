@@ -973,6 +973,14 @@ public:
     // persisted scene/schema changes are deferred until Stage 2 passes.
     void setChildProcessDsp(bool enabled) { childProcessDsp_.store(enabled, std::memory_order_release); }
     bool getChildProcessDsp() const { return childProcessDsp_.load(std::memory_order_acquire); }
+    // Per-strip recall (--staged-recall, off by default): a structural recall
+    // swaps each rebuilt channel in its own short lock window instead of one
+    // rig-wide swap, so a dragged-out plugin preparation only holds up its own
+    // strip. It applies when the strip graph is unchanged (same channels,
+    // outputs and buses in the same order) and falls back to the single swap
+    // otherwise, because carrying device streams is the wholesale path's job.
+    void setStagedRecall(bool enabled) { stagedRecall_.store(enabled, std::memory_order_release); }
+    bool getStagedRecall() const { return stagedRecall_.load(std::memory_order_acquire); }
     pluginrack::StreamHealthThresholds getHealthThresholds() const;
     // Render-load summary from the clock callback: percentiles of the time
     // spent inside render(), the share of a block period that p99 costs, and
@@ -1120,7 +1128,13 @@ private:
                                      const pluginrack::Scene* liveScene = nullptr);
     bool loadNextPendingInsert();
     juce::String commitSceneRestore();
-    void abortSceneRestore();
+    // The two commit shapes. The dispatcher above picks one per job.
+    juce::String commitSceneRestoreWholeRig();
+    juce::String commitSceneRestorePerStrip();
+    // True when the job keeps every strip the live rig already has, in the
+    // same order, so a per-strip swap can publish the target order once and
+    // then replace one channel at a time.
+    bool stagedRecallGraphMatches();    void abortSceneRestore();
     void timerCallback() override;
 
     std::unique_ptr<SceneRestoreJob> restoreJob_;
@@ -1504,6 +1518,7 @@ private:
     std::atomic<bool> nonFiniteScrub_{false};
     std::atomic<bool> healthReload_{false};
     std::atomic<bool> childProcessDsp_{false};
+    std::atomic<bool> stagedRecall_{false};
     std::atomic<double> healthYellowUnderrunsPerMinute_{1.0};
     std::atomic<double> healthRedUnderrunsPerMinute_{10.0};
     std::atomic<double> healthPinnedToEdgeMs_{5000.0};
