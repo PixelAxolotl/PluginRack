@@ -973,12 +973,11 @@ public:
     // persisted scene/schema changes are deferred until Stage 2 passes.
     void setChildProcessDsp(bool enabled) { childProcessDsp_.store(enabled, std::memory_order_release); }
     bool getChildProcessDsp() const { return childProcessDsp_.load(std::memory_order_acquire); }
-    // Per-strip recall (--staged-recall, off by default): a structural recall
-    // swaps each rebuilt channel in its own short lock window instead of one
-    // rig-wide swap, so a dragged-out plugin preparation only holds up its own
-    // strip. It applies when the strip graph is unchanged (same channels,
-    // outputs and buses in the same order) and falls back to the single swap
-    // otherwise, because carrying device streams is the wholesale path's job.
+    // Per-strip recall (--staged-recall, off by default). DISABLED 2026-12-01:
+    // the headless recall probe crashed with 0xC0000005 on this path while the
+    // wholesale path completed the same recall. The switch is refused in
+    // MainComponent until the crash is fixed; see docs/snapshot-open-items.md.
+    // Kept as a member so the commit shapes stay testable once repaired.
     void setStagedRecall(bool enabled) { stagedRecall_.store(enabled, std::memory_order_release); }
     bool getStagedRecall() const { return stagedRecall_.load(std::memory_order_acquire); }
     pluginrack::StreamHealthThresholds getHealthThresholds() const;

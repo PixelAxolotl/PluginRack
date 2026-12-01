@@ -159,6 +159,8 @@ target_link_libraries(pluginrack_app PRIVATE
 # AppContainer profile API (RestrictedHost.cpp) lives in userenv.lib.
 if(MSVC)
     target_link_libraries(pluginrack_app PRIVATE userenv)
+    # --recall-probe reports PeakWorkingSetSize via GetProcessMemoryInfo.
+    target_link_libraries(pluginrack_app PRIVATE psapi)
 endif()
 
 if(MSVC)

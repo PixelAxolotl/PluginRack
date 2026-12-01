@@ -11,6 +11,12 @@
 #include <pluginrack/SceneCodec.h>
 #include <pluginrack/SceneDiff.h>
 
+#include <iostream>
+
+#if JUCE_WINDOWS
+ #include <psapi.h>
+#endif
+
 namespace {
 // How long the scene must stay unchanged before the autosave writes it.
 // Debounced so a busy edit session produces one write, not one every 30 s.
@@ -503,8 +509,22 @@ MainComponent::MainComponent()
         juce::Logger::writeToLog("plugin: child DSP enabled via --child-dsp (beta)");
     }
     if (args.contains("--staged-recall")) {
-        audioEngine.setStagedRecall(true);
-        juce::Logger::writeToLog("scene: per-strip recall enabled via --staged-recall");
+        // Disabled on 2026-12-01: the headless recall probe crashed with
+        // 0xC0000005 (access violation) on the per-strip path, without printing
+        // a result, while the identical recall on the wholesale path completed.
+        // See docs/snapshot-open-items.md. Do not re-enable until the crash is
+        // found; the switch stays recognised so an old shortcut logs instead of
+        // silently doing nothing.
+        juce::Logger::writeToLog(
+            "scene: --staged-recall is disabled (per-strip recall crashed with 0xC0000005)");
+        std::cerr << "recall-probe: --staged-recall is disabled (crash 0xC0000005)\n";
+    }
+    // --recall-probe "<save>" <sceneIndex>: measure one recall headlessly.
+    const int probeIndex = args.indexOf("--recall-probe");
+    if (probeIndex >= 0 && probeIndex + 2 < args.size()) {
+        recallProbeSave_ = args[probeIndex + 1];
+        recallProbeScene_ = args[probeIndex + 2].getIntValue();
+        recallProbePending_ = recallProbeScene_ >= 0;
     }
     addAndMakeVisible(toolbar);
     addAndMakeVisible(router);
@@ -643,6 +663,7 @@ MainComponent::MainComponent()
 }
 
 void MainComponent::timerCallback() {
+    if (recallProbePending_) startRecallProbeIfRequested();
     audioEngine.pollLatencyMeasurement();
     if (audioEngine.isSceneRestoreActive()) {
         // A staged restore instantiates one plugin per message-loop turn; the
@@ -1804,6 +1825,71 @@ juce::String MainComponent::recallSceneAt(int index, std::function<void(const ju
     }
     runRecall(std::move(target));
     return {};
+}
+
+void MainComponent::startRecallProbeIfRequested() {
+    if (!recallProbePending_ || recallProbeScene_ < 0) return;
+    // Wait until the app has finished its own startup restore and opened the
+    // devices, or the probe would measure a rig that is still being built.
+    if (audioEngine.isOpeningDevices() || audioEngine.isSceneRestoreActive()) return;
+
+    recallProbePending_ = false;
+    // A headless run must never stop on a modal. The live rig at startup is the
+    // app's own restore, not unsaved work worth protecting.
+    namedSaveDirty_ = false;
+    suppressCrossSaveDirtyPrompt_ = true;
+    recallProbePass_ = 0;
+    // Pass 0 only opens the save and settles it on scene 0, so the timed pass
+    // that follows has the save already active and no document read in front of
+    // the recall it is measuring.
+    juce::Component::SafePointer<MainComponent> safe(this);
+    const auto error = recallSavedScene(
+        recallProbeSave_, 0, [safe](const juce::String& result) {
+            if (safe != nullptr) safe->finishRecallProbe(result);
+        });
+    if (error.isNotEmpty()) {
+        std::cout << "recall-probe: could not start: " << error << std::endl;
+        juce::JUCEApplication::quit();
+    }
+}
+
+void MainComponent::finishRecallProbe(const juce::String& result) {
+    if (recallProbePass_ == 0) {
+        recallProbePass_ = 1;
+        recallProbeStartMs_ = juce::Time::getMillisecondCounterHiRes();
+        juce::Component::SafePointer<MainComponent> safe(this);
+        const auto error = recallSavedScene(
+            recallProbeSave_, recallProbeScene_, [safe](const juce::String& next) {
+                if (safe != nullptr) safe->finishRecallProbe(next);
+            });
+        if (error.isNotEmpty()) {
+            std::cout << "recall-probe: could not start timed pass: " << error << std::endl;
+            juce::JUCEApplication::quit();
+        }
+        return;
+    }
+    const auto elapsedMs = juce::Time::getMillisecondCounterHiRes() - recallProbeStartMs_;
+    const auto telemetry = audioEngine.getRenderTelemetry();
+    std::uint64_t peakBytes = 0;
+#if JUCE_WINDOWS
+    PROCESS_MEMORY_COUNTERS counters{};
+    counters.cb = sizeof(counters);
+    if (GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof(counters)))
+        peakBytes = static_cast<std::uint64_t>(counters.PeakWorkingSetSize);
+#endif
+    std::cout << "recall-probe:"
+              << " staged=" << (audioEngine.getStagedRecall() ? "on" : "off")
+              << " save=\"" << recallProbeSave_ << "\""
+              << " scene=" << recallProbeScene_
+              << " elapsedMs=" << juce::String(elapsedMs, 1)
+              << " peakWorkingSetMb=" << (peakBytes / (1024 * 1024))
+              << " renderP99Ms=" << juce::String(telemetry.renderP99Ms, 2)
+              << " renderMisses=" << telemetry.renderMisses
+              << " inputUnderruns=" << telemetry.inputUnderruns
+              << " outputUnderruns=" << telemetry.outputUnderruns
+              << " result=\"" << result << "\""
+              << std::endl;
+    juce::JUCEApplication::quit();
 }
 
 juce::String MainComponent::recallSavedScene(const juce::String& saveName, int sceneIndex,

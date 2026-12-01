@@ -190,6 +190,15 @@ private:
     // save recalls in place; another save is loaded at that scene first.
     juce::String recallSavedScene(const juce::String& saveName, int sceneIndex,
                                   std::function<void(const juce::String&)> finished);
+
+    // Headless measurement harness: `--recall-probe "<save>" <sceneIndex>`
+    // recalls one scene through the same path the toolbar uses, prints the
+    // elapsed time, peak working set and render telemetry as one line on
+    // stdout, then quits. It exists because the Saves list and the scene
+    // selector cannot be driven through the Windows accessibility layer, so a
+    // before/after comparison could not be reproduced by hand or by script.
+    void startRecallProbeIfRequested();
+    void finishRecallProbe(const juce::String& result);
     // Deletes one snapshot from the loaded save's stored document. The live
     // mix is untouched; only the file and the listed scenes change.
     juce::String deleteSceneFromSave(const juce::String& saveName, int sceneIndex);
@@ -308,6 +317,13 @@ private:
     // Edits not yet in the active *named* save. Autosave writes the session
     // snapshot, not the named file, so it must never clear this flag.
     bool namedSaveDirty_ = false;
+
+    // Set from the command line; consumed once the session is up.
+    juce::String recallProbeSave_;
+    int recallProbeScene_ = -1;
+    bool recallProbePending_ = false;
+    int recallProbePass_ = 0;
+    double recallProbeStartMs_ = 0.0;
     // One warning per session when autosave cannot write: a failing validator
     // used to leave the user with no save and only a log line.
     bool autosaveFailureShown_ = false;

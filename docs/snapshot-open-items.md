@@ -99,6 +99,29 @@ device (`1 - LS32D39xG (AMD High Definition Audio Device)`, 48 kHz / 480 smp)
 audio ran normally: render p99 1.67 ms, 16.7% of a block, with the session's
 glitches all on the input side (92 input underruns, zero render misses).
 
+## Per-strip recall crashes (2026-12-01)
+
+`--staged-recall` faults during a recall. Measured with the headless probe added
+the same day (`--recall-probe "<save>" <sceneIndex>`, two passes: load, then a
+timed structural recall):
+
+| Run | Result |
+| --- | --- |
+| Wholesale path (flag off) | completes: 1367 ms / 1385 ms, peak working set 324 MB / 325 MB, render p99 0.30 ms, 0 render misses, 0 underruns |
+| Per-strip path (`--staged-recall`) | process exits **0xC0000005** (access violation), no result emitted |
+
+Not diagnosed. The switch is refused in `MainComponent` so nothing ships a
+reachable crashing path; `commitSceneRestorePerStrip` and
+`stagedRecallGraphMatches` stay in `AudioEngineScene.cpp` with the pins that
+describe their ordering, and the flag member is untouched so the path can be
+repaired and measured again.
+
+First suspicion to check: the per-strip commit swaps `routes`, `busSends` and
+`busRoutes` wholesale but only rebuilds the plan of the strip it is swapping, so
+every other strip keeps route and tap caches that were resolved against the old
+vectors. The wholesale commit rebuilds every plan after the swap for that
+reason. Confirm with a dump or a debugger before changing anything.
+
 ## Documentation
 
 `docs/snapshot-plan.md` records these limits under "Implementation notes" and
