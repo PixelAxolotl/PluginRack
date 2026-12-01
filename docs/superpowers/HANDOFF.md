@@ -35,7 +35,9 @@ Last verified 2026-12-01: **567 test cases, 1151675 assertions, all passing**
 
 ## Open items
 
-Statuses refer to the audit's sections.
+Statuses refer to the audit's sections. The next session's plan is
+[`plans/2026-12-01-hang-investigation.md`](plans/2026-12-01-hang-investigation.md):
+it covers the two hangs below and the measurement that is still missing.
 
 | Item | State |
 | --- | --- |
@@ -52,6 +54,8 @@ Statuses refer to the audit's sections.
 | §2.4 CI SDK cloning | **Done** — cached on the pinned commits, with the revision still verified. |
 | §2.5 Checked-in debug PNGs | **Done** — removed. The thumbnail map was already bounded (focused insert only, pruned per chain), so no cap was added. |
 | §2.7 `AudioEngine.cpp` size | **Done** — split into four units plus the shared internal helper unit. See "The engine's file layout" below. |
+| Exit hang | **Open, highest priority.** The window closes and the process stays alive; `last.json` is never rewritten. See `docs/snapshot-open-items.md`. |
+| Staged-load stall | **Open, once.** Stalled on the AMD HDMI clock, completed on Realtek. |
 
 ## The engine's file layout
 
