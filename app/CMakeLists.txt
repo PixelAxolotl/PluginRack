@@ -22,6 +22,8 @@ juce_generate_juce_header(pluginrack_app)
 target_sources(pluginrack_app PRIVATE
     src/AudioEngine.cpp
     src/AudioEngine.h
+    src/AudioEngineInternal.cpp
+    src/AudioEngineInternal.h
     src/ChannelStrip.cpp
     src/ChannelStrip.h
     src/ConsoleLookAndFeel.cpp
