@@ -744,14 +744,34 @@ TEST_CASE("multiband band gains are range-checked") {
     REQUIRE(errors.front().code == pluginrack::SceneErrorCode::ValueOutOfRange);
 }
 
-TEST_CASE("multiband bands need exactly one fewer crossover") {
-    pluginrack::Scene scene = makeValidScene();
-    auto effect = pluginrack::makeDefaultMultibandEffect();
-    effect.crossovers.clear();
-    scene.channels.front().multibandEffects.push_back(effect);
-    const auto errors = pluginrack::validate(scene);
-    REQUIRE_FALSE(errors.empty());
-    REQUIRE(errors.front().code == pluginrack::SceneErrorCode::ValueOutOfRange);
+TEST_CASE("multiband band frequency and Q are range-checked") {
+    {
+        pluginrack::Scene scene = makeValidScene();
+        auto effect = pluginrack::makeDefaultMultibandEffect();
+        effect.bands.front().freqHz = 0.0f;
+        scene.channels.front().multibandEffects.push_back(effect);
+        const auto errors = pluginrack::validate(scene);
+        REQUIRE_FALSE(errors.empty());
+        REQUIRE(errors.front().code == pluginrack::SceneErrorCode::ValueOutOfRange);
+    }
+    {
+        pluginrack::Scene scene = makeValidScene();
+        auto effect = pluginrack::makeDefaultMultibandEffect();
+        effect.bands.front().q = 0.0f;
+        scene.channels.front().multibandEffects.push_back(effect);
+        const auto errors = pluginrack::validate(scene);
+        REQUIRE_FALSE(errors.empty());
+        REQUIRE(errors.front().code == pluginrack::SceneErrorCode::ValueOutOfRange);
+    }
+    {
+        pluginrack::Scene scene = makeValidScene();
+        auto effect = pluginrack::makeDefaultMultibandEffect();
+        effect.bands.front().rangeDb = 100.0f;
+        scene.channels.front().multibandEffects.push_back(effect);
+        const auto errors = pluginrack::validate(scene);
+        REQUIRE_FALSE(errors.empty());
+        REQUIRE(errors.front().code == pluginrack::SceneErrorCode::ValueOutOfRange);
+    }
 }
 
 TEST_CASE("duplicate bus id is rejected") {

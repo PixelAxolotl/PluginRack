@@ -164,17 +164,25 @@ void validateMultiband(const char* kind, std::uint32_t id, const std::vector<Mul
     if (effects.size() > 3) errors.push_back({SceneErrorCode::ValueOutOfRange, id, std::string(kind) + " multibandEffects too many"});
     for (const auto& e : effects) {
         if (e.bands.empty() || e.bands.size() > 6) errors.push_back({SceneErrorCode::ValueOutOfRange, id, std::string(kind) + " multiband band count out of range [1,6]"});
-        // Always exactly bands - 1 crossovers. An empty list with 4 bands
-        // reads as "active" in the scene/UI but MultibandProcessor refuses to
-        // prepare it, so it would silently do nothing.
-        if (e.crossovers.size() + 1 != e.bands.size()) errors.push_back({SceneErrorCode::ValueOutOfRange, id, std::string(kind) + " multiband crossover count mismatch"});
-        for (std::size_t i = 1; i < e.crossovers.size(); ++i) if (!(e.crossovers[i] > e.crossovers[i-1])) errors.push_back({SceneErrorCode::ValueOutOfRange, id, std::string(kind) + " multiband crossovers not ascending"});
-        for (float f : e.crossovers) if (!std::isfinite(f) || f < 20.0f || f > 20000.0f) errors.push_back({SceneErrorCode::ValueOutOfRange, id, std::string(kind) + " multiband crossover out of range"});
+        if (!std::isfinite(e.inputGainDb) || e.inputGainDb < kMinDynamicsMakeupDb || e.inputGainDb > kMaxDynamicsMakeupDb)
+            errors.push_back({SceneErrorCode::ValueOutOfRange, id, std::string(kind) + " multiband inputGainDb out of range [-24, 24]"});
+        if (!std::isfinite(e.outputGainDb) || e.outputGainDb < kMinDynamicsMakeupDb || e.outputGainDb > kMaxDynamicsMakeupDb)
+            errors.push_back({SceneErrorCode::ValueOutOfRange, id, std::string(kind) + " multiband outputGainDb out of range [-24, 24]"});
+        if (!std::isfinite(e.mixPercent) || e.mixPercent < kDynamicsMinMixPercent || e.mixPercent > kDynamicsMaxMixPercent)
+            errors.push_back({SceneErrorCode::ValueOutOfRange, id, std::string(kind) + " multiband mixPercent out of range [0, 100]"});
+        if (!std::isfinite(e.lookaheadMs) || e.lookaheadMs < kMultibandMinLookaheadMs || e.lookaheadMs > kMultibandMaxLookaheadMs)
+            errors.push_back({SceneErrorCode::ValueOutOfRange, id, std::string(kind) + " multiband lookaheadMs out of range [0, 5]"});
         for (const auto& b : e.bands) {
-            if (!std::isfinite(b.thresholdDb) || b.thresholdDb < -60.0f || b.thresholdDb > 0.0f || !std::isfinite(b.ratio) || b.ratio < 1.0f || b.ratio > 80.0f || !std::isfinite(b.attackMs) || b.attackMs <= 0.0f || b.attackMs > 200.0f || !std::isfinite(b.releaseMs) || b.releaseMs <= 0.0f || b.releaseMs > 1000.0f ||
+            if (!std::isfinite(b.freqHz) || b.freqHz < kMultibandMinFreqHz || b.freqHz > kMultibandMaxFreqHz ||
+                !std::isfinite(b.q) || b.q < kMultibandMinQ || b.q > kMultibandMaxQ ||
+                !std::isfinite(b.thresholdDb) || b.thresholdDb < -60.0f || b.thresholdDb > 0.0f ||
+                !std::isfinite(b.rangeDb) || b.rangeDb < kMultibandMinRangeDb || b.rangeDb > kMultibandMaxRangeDb ||
+                !std::isfinite(b.attackMs) || b.attackMs <= 0.0f || b.attackMs > 200.0f ||
+                !std::isfinite(b.releaseMs) || b.releaseMs <= 0.0f || b.releaseMs > 1000.0f ||
+                !std::isfinite(b.holdMs) || b.holdMs < kMultibandMinHoldMs || b.holdMs > kMultibandMaxHoldMs ||
                 !std::isfinite(b.makeupDb) || b.makeupDb < kMinDynamicsMakeupDb || b.makeupDb > kMaxDynamicsMakeupDb ||
-                !std::isfinite(b.inputGainDb) || b.inputGainDb < kMinDynamicsInputGainDb || b.inputGainDb > kMaxDynamicsInputGainDb ||
-                !std::isfinite(b.kneeDb) || b.kneeDb < kMinDynamicsKneeDb || b.kneeDb > kMaxDynamicsKneeDb) errors.push_back({SceneErrorCode::ValueOutOfRange, id, std::string(kind) + " invalid multiband band parameters"});
+                !std::isfinite(b.kneeDb) || b.kneeDb < kMinDynamicsKneeDb || b.kneeDb > kMaxDynamicsKneeDb)
+                errors.push_back({SceneErrorCode::ValueOutOfRange, id, std::string(kind) + " invalid multiband band parameters"});
         }
     }
 }

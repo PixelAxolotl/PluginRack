@@ -314,19 +314,23 @@ void InsertMiniView::paintMultiband(juce::Graphics& g) {
     const auto graph = TraceGraphComponent::miniGraphBounds(getLocalBounds());
     g.setColour(theme::bg());
     g.fillRoundedRectangle(graph, 2.0f);
-    TraceGraphComponent::drawMiniTrace(g, graph, multibandTarget, theme::cyan(), true);
+    // Match the editor: RTA behind, grey = the maximum change (Range), amber =
+    // the change applied now, nodes at (frequency, Range).
     TraceGraphComponent::drawSpectrum(g, graph, spectrum, sampleRateHz,
                                       kTraceRtaDefaultOffsetDb + spectrumOffsetDb,
                                       weightingFromIndex(weightingIndex));
-    TraceGraphComponent::drawMiniTrace(g, graph, multibandGainChange, theme::green(), false);
+    TraceGraphComponent::drawMiniTrace(g, graph, multibandTarget, theme::dim().withAlpha(0.6f), false);
+    TraceGraphComponent::drawMiniTrace(g, graph, multibandGainChange, theme::amber(), false);
     const auto freqToX = [graph](double hz) {
         const double pos = std::log(juce::jlimit(20.0, 20000.0, hz) / 20.0) / std::log(1000.0);
         return graph.getX() + static_cast<float>(pos) * graph.getWidth();
     };
-    for (std::size_t i = 0; i < multiband.crossovers.size(); ++i) {
-        const float x = freqToX(multiband.crossovers[i]);
-        g.setColour(theme::text().withAlpha(0.75f));
-        g.drawVerticalLine(juce::roundToInt(x), graph.getY(), graph.getBottom());
+    for (std::size_t i = 0; i < multiband.bands.size(); ++i) {
+        const auto& band = multiband.bands[i];
+        const float x = freqToX(band.freqHz);
+        const float y = TraceGraphComponent::miniTraceDb(band.rangeDb, graph);
+        g.setColour(MultibandCurveComponent::bandColour(i));
+        g.fillEllipse(x - 2.5f, y - 2.5f, 5.0f, 5.0f);
     }
     g.setColour(theme::dim());
     g.setFont(juce::Font(juce::FontOptions(7.0f)));

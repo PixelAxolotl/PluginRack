@@ -1252,6 +1252,15 @@ private:
             }
             return 0;
         }
+        if (item.type == pluginrack::ChainItemType::Multiband) {
+            for (const auto& effect : strip.multibandEffects) {
+                if (effect.id == item.id)
+                    return effect.bypassed
+                               ? 0
+                               : pluginrack::multibandLatencySamples(effect, sampleRate);
+            }
+            return 0;
+        }
         if (item.type == pluginrack::ChainItemType::Eq) {
             return pluginrack::eqLatencySamples(true, strip.eqBypassed.get(),
                                                 strip.eqDelayMs, sampleRate);

@@ -23,14 +23,6 @@ float logFrequency(float position, float minHz, float maxHz) {
     return safeMin * std::pow(safeMax / safeMin, std::clamp(position, 0.0f, 1.0f));
 }
 
-std::size_t bandForFrequency(const MultibandEffect& effect, float frequency) {
-    for (std::size_t i = 0; i < effect.crossovers.size(); ++i) {
-        if (frequency < finiteOr(effect.crossovers[i], 20000.0f))
-            return std::min(i, effect.bands.empty() ? std::size_t{0} : effect.bands.size() - 1);
-    }
-    return effect.bands.empty() ? 0 : effect.bands.size() - 1;
-}
-
 } // namespace
 
 std::vector<float> makeMultibandTargetTrace(const MultibandEffect& effect,
@@ -40,24 +32,26 @@ std::vector<float> makeMultibandTargetTrace(const MultibandEffect& effect,
                                             double sampleRateHz) {
     std::vector<float> trace(binCount, 0.0f);
     if (binCount == 0 || effect.bands.empty()) return trace;
-
+    // Mirror the editor's curve: skip bands that are off, bypassed, or muted
+    // by another band's solo. Input/output trims are flat and stay out of the
+    // shape so both views draw the same response.
+    bool anySolo = false;
+    for (const auto& band : effect.bands)
+        if (band.soloed && band.enabled && !band.bypassed) { anySolo = true; break; }
     for (std::size_t bin = 0; bin < binCount; ++bin) {
         const float position = binCount > 1
             ? static_cast<float>(bin) / static_cast<float>(binCount - 1)
             : 0.5f;
         const float frequency = logFrequency(position, minHz, maxHz);
-        const auto bandIndex = bandForFrequency(effect, frequency);
-        const auto& band = effect.bands[bandIndex];
-        // The band's real LR4 split magnitude at this bin plus its trims. The
-        // static curve is evaluated at the band's threshold, where it is
-        // exactly 0 dB, so the target is the shape the audio path produces
-        // rather than a per-band level.
-        const float magnitude = multibandBandMagnitude(effect, bandIndex, frequency, sampleRateHz);
-        const float gainDb = dsp::gainToDb(std::max(magnitude, 1.0e-6f))
-            + finiteOr(band.inputGainDb, 0.0f)
-            + finiteOr(band.makeupDb, 0.0f)
-            + multibandStaticGainDb(finiteOr(band.thresholdDb, -18.0f), band);
-        trace[bin] = clampGraphDb(gainDb);
+        // The band set's maximum change: each active band's Range weighted by
+        // its |H|, summed. The live reduction is drawn by the editor on top.
+        float maxDb = 0.0f;
+        for (const auto& band : effect.bands) {
+            if (!band.enabled || band.bypassed || (anySolo && !band.soloed)) continue;
+            const float magnitude = multibandBandMagnitude(band, frequency, sampleRateHz);
+            maxDb += finiteOr(band.rangeDb, 0.0f) * magnitude;
+        }
+        trace[bin] = clampGraphDb(maxDb);
     }
     return trace;
 }
@@ -77,14 +71,18 @@ void fillMultibandGainChangeTrace(const MultibandEffect& effect,
             ? static_cast<float>(bin) / static_cast<float>(binCount - 1)
             : 0.5f;
         const float frequency = logFrequency(position, minHz, maxHz);
-        const auto bandIndex = bandForFrequency(effect, frequency);
-        const float reduction = bandIndex < reductionsDb.size()
-            ? std::abs(finiteOr(reductionsDb[bandIndex], 0.0f))
-            : 0.0f;
-        // The band only reduces where it has signal: weight the meter value by
-        // the split's power response at this bin.
-        const float magnitude = multibandBandMagnitude(effect, bandIndex, frequency, sampleRateHz);
-        out[bin] = clampGraphDb(-reduction * magnitude * magnitude);
+        float gainDb = 0.0f;
+        for (std::size_t b = 0; b < effect.bands.size(); ++b) {
+            const float change = b < reductionsDb.size()
+                ? finiteOr(reductionsDb[b], 0.0f)
+                : 0.0f;
+            // Signed, weighted by the band's magnitude, exactly like the
+            // editor: a compression reduction dips, an expansion boost rises.
+            const float weight = std::clamp(
+                multibandBandMagnitude(effect.bands[b], frequency, sampleRateHz), 0.0f, 1.0f);
+            gainDb += change * weight;
+        }
+        out[bin] = clampGraphDb(gainDb);
     }
 }
 

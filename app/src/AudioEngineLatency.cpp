@@ -375,6 +375,23 @@ int stripEqLatencySamples(const Strip& strip, double sampleRate) {
     return pluginrack::eqLatencySamples(true, strip.eqBypassed.get(), strip.eqDelayMs,
                                         sampleRate);
 }
+template <typename Strip>
+int stripMultibandLatencySamples(const Strip& strip, double sampleRate) {
+    // The multiband lookahead delays the signal only while the effect is not
+    // bypassed (its processor skips the delay line then), so it bills through
+    // the same per-item rule as the limiter's lookahead.
+    int samples = 0;
+    for (const auto& item : strip.chain) {
+        if (item.type != pluginrack::ChainItemType::Multiband) continue;
+        for (const auto& effect : strip.multibandEffects) {
+            if (effect.id == item.id) {
+                samples += pluginrack::multibandLatencySamples(effect, sampleRate);
+                break;
+            }
+        }
+    }
+    return samples;
+}
 } // namespace
 
 AudioEngine::LatencyReport AudioEngine::getLatencyReport() const {
@@ -440,7 +457,8 @@ AudioEngine::LatencyReport AudioEngine::getLatencyReport() const {
             maxInsertName = "Spectral Denoiser";
         }
         pluginSamples += stripLimiterLatencySamples(*inputChannel, sampleRate)
-                       + stripEqLatencySamples(*inputChannel, sampleRate);
+                       + stripEqLatencySamples(*inputChannel, sampleRate)
+                       + stripMultibandLatencySamples(*inputChannel, sampleRate);
     }
 
     int outputDeviceSamples = 0;
@@ -474,7 +492,8 @@ AudioEngine::LatencyReport AudioEngine::getLatencyReport() const {
                     maxInsertName = "Spectral Denoiser";
                 }
                 pluginSamples += stripLimiterLatencySamples(*output, sampleRate)
-                               + stripEqLatencySamples(*output, sampleRate);
+                               + stripEqLatencySamples(*output, sampleRate)
+                               + stripMultibandLatencySamples(*output, sampleRate);
                 valid = true;
                 break;
             }

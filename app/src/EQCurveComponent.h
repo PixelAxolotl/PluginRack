@@ -88,6 +88,8 @@ public:
     // frequency, gain, Q and enabled/solo state) and pushes it to the engine.
     void mouseDoubleClick(const juce::MouseEvent& e) override;
     void mouseDrag(const juce::MouseEvent& e) override;
+    // Wheel over a node: Q for bells/shelves, slope for the high/low cuts.
+    void mouseWheelMove(const juce::MouseEvent& e, const juce::MouseWheelDetails& wheel) override;
     void mouseUp(const juce::MouseEvent&) override { dragBand = -1; }
 
 private:

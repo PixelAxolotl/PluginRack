@@ -16,7 +16,7 @@ namespace pluginrack {
 // input mapping, sample rate, buffer size or audio tuning, so recalling one
 // cannot stop or reopen a stream. Plugin state blobs are stored once in a
 // content-addressed table and referenced by each insert.
-inline constexpr int kSceneDocumentSchemaVersion = 17;
+inline constexpr int kSceneDocumentSchemaVersion = 18;
 inline constexpr std::size_t kMaxSceneDocumentScenes = 32;
 inline constexpr std::size_t kMaxSceneDocumentNameLength = 64;
 

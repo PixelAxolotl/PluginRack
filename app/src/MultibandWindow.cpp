@@ -60,21 +60,28 @@ MultibandWindow::MultibandWindow(const juce::String& title,
     content.addAndMakeVisible(enableButton);
     content.addAndMakeVisible(presetCombo);
     content.addAndMakeVisible(bandLabel);
+    content.addAndMakeVisible(freq);
+    content.addAndMakeVisible(freqLabel);
+    content.addAndMakeVisible(q);
+    content.addAndMakeVisible(qLabel);
     content.addAndMakeVisible(threshold);
     content.addAndMakeVisible(thresholdLabel);
-    content.addAndMakeVisible(ratio);
-    content.addAndMakeVisible(ratioLabel);
+    content.addAndMakeVisible(range);
+    content.addAndMakeVisible(rangeLabel);
     content.addAndMakeVisible(attack);
     content.addAndMakeVisible(attackLabel);
     content.addAndMakeVisible(release);
     content.addAndMakeVisible(releaseLabel);
-    content.addAndMakeVisible(knee);
-    content.addAndMakeVisible(kneeLabel);
-    content.addAndMakeVisible(makeup);
-    content.addAndMakeVisible(makeupLabel);
+    content.addAndMakeVisible(hold);
+    content.addAndMakeVisible(holdLabel);
     content.addAndMakeVisible(inputGain);
     content.addAndMakeVisible(inputGainLabel);
-    content.addAndMakeVisible(modeButton);
+    content.addAndMakeVisible(outputGain);
+    content.addAndMakeVisible(outputGainLabel);
+    content.addAndMakeVisible(mix);
+    content.addAndMakeVisible(mixLabel);
+    content.addAndMakeVisible(lookahead);
+    content.addAndMakeVisible(lookaheadLabel);
     content.addAndMakeVisible(soloButton);
     content.addAndMakeVisible(muteButton);
     content.addAndMakeVisible(addBandButton);
@@ -93,7 +100,6 @@ MultibandWindow::MultibandWindow(const juce::String& title,
     enableButton.setClickingTogglesState(true);
     enableButton.setToggleState(!effect.bypassed, juce::dontSendNotification);
     theme::ui::styleButton(enableButton);
-    theme::ui::styleButton(modeButton);
     theme::ui::styleButton(soloButton);
     theme::ui::styleButton(muteButton);
     theme::ui::styleButton(addBandButton);
@@ -153,15 +159,41 @@ MultibandWindow::MultibandWindow(const juce::String& title,
         slider.setColour(juce::Slider::textBoxOutlineColourId, theme::line());
     };
     styleRotary(inputGain, -24.0, 24.0, " dB", theme::cyan());
+    styleRotary(outputGain, -24.0, 24.0, " dB", theme::cyan());
+    styleRotary(freq, 20.0, 20000.0, " Hz", theme::cyan());
+    freq.setSkewFactorFromMidPoint(1000.0);
+    styleRotary(q, 0.1, 18.0, "", theme::green());
     styleRotary(threshold, -60.0, 0.0, " dB", theme::cyan());
-    styleRotary(ratio, 1.0, 20.0, ":1", theme::green());
+    styleRotary(range, -36.0, 36.0, " dB", theme::green());
     styleRotary(attack, 0.1, 200.0, " ms", theme::amber());
     // 10 ms floor: the engine clamps band release to std::max(band.releaseMs,
     // 10.0f), so offering less would show a value the engine never honours.
     styleRotary(release, 10.0, 1000.0, " ms", theme::violet());
-    styleRotary(knee, 0.0, 24.0, " dB", theme::blue());
-    styleRotary(makeup, -24.0, 24.0, " dB", theme::green());
+    styleRotary(hold, 0.0, 1000.0, " ms", theme::violet());
+    styleRotary(mix, 0.0, 100.0, " %", theme::amber());
+    styleRotary(lookahead, 0.0, 5.0, " ms", theme::violet());
+    // The mix knob spans 0..100, which the helper would reset to 0 (dry) on
+    // double-click; the sensible default is fully wet.
+    mix.setDoubleClickReturnValue(true, 100.0);
 
+    freq.onValueChange = [this] {
+        if (selectedBand >= 0 && selectedBand < static_cast<int>(effect.bands.size())) {
+            effect.bands[static_cast<std::size_t>(selectedBand)].freqHz =
+                static_cast<float>(freq.getValue());
+            curve.setEffect(effect);
+            if (apply) apply(effect, false);
+            syncPresetLabel();
+        }
+    };
+    q.onValueChange = [this] {
+        if (selectedBand >= 0 && selectedBand < static_cast<int>(effect.bands.size())) {
+            effect.bands[static_cast<std::size_t>(selectedBand)].q =
+                static_cast<float>(q.getValue());
+            curve.setEffect(effect);
+            if (apply) apply(effect, false);
+            syncPresetLabel();
+        }
+    };
     threshold.onValueChange = [this] {
         if (selectedBand >= 0 && selectedBand < static_cast<int>(effect.bands.size())) {
             effect.bands[static_cast<std::size_t>(selectedBand)].thresholdDb =
@@ -171,10 +203,10 @@ MultibandWindow::MultibandWindow(const juce::String& title,
             syncPresetLabel();
         }
     };
-    ratio.onValueChange = [this] {
+    range.onValueChange = [this] {
         if (selectedBand >= 0 && selectedBand < static_cast<int>(effect.bands.size())) {
-            effect.bands[static_cast<std::size_t>(selectedBand)].ratio =
-                static_cast<float>(ratio.getValue());
+            effect.bands[static_cast<std::size_t>(selectedBand)].rangeDb =
+                static_cast<float>(range.getValue());
             curve.setEffect(effect);
             if (apply) apply(effect, false);
             syncPresetLabel();
@@ -198,51 +230,48 @@ MultibandWindow::MultibandWindow(const juce::String& title,
             syncPresetLabel();
         }
     };
-    knee.onValueChange = [this] {
+    hold.onValueChange = [this] {
         if (selectedBand >= 0 && selectedBand < static_cast<int>(effect.bands.size())) {
-            effect.bands[static_cast<std::size_t>(selectedBand)].kneeDb =
-                static_cast<float>(knee.getValue());
-            curve.setEffect(effect);
-            if (apply) apply(effect, false);
-            syncPresetLabel();
-        }
-    };
-    makeup.onValueChange = [this] {
-        if (selectedBand >= 0 && selectedBand < static_cast<int>(effect.bands.size())) {
-            effect.bands[static_cast<std::size_t>(selectedBand)].makeupDb =
-                static_cast<float>(makeup.getValue());
+            effect.bands[static_cast<std::size_t>(selectedBand)].holdMs =
+                static_cast<float>(hold.getValue());
             curve.setEffect(effect);
             if (apply) apply(effect, false);
             syncPresetLabel();
         }
     };
     inputGain.onValueChange = [this] {
-        if (selectedBand >= 0 && selectedBand < static_cast<int>(effect.bands.size())) {
-            effect.bands[static_cast<std::size_t>(selectedBand)].inputGainDb =
-                static_cast<float>(inputGain.getValue());
-            curve.setEffect(effect);
-            if (apply) apply(effect, false);
-            syncPresetLabel();
-        }
+        effect.inputGainDb = static_cast<float>(inputGain.getValue());
+        curve.setEffect(effect);
+        if (apply) apply(effect, false);
+        syncPresetLabel();
+    };
+    outputGain.onValueChange = [this] {
+        effect.outputGainDb = static_cast<float>(outputGain.getValue());
+        curve.setEffect(effect);
+        if (apply) apply(effect, false);
+        syncPresetLabel();
+    };
+    mix.onValueChange = [this] {
+        effect.mixPercent = static_cast<float>(mix.getValue());
+        curve.setEffect(effect);
+        if (apply) apply(effect, false);
+        syncPresetLabel();
+    };
+    lookahead.onValueChange = [this] {
+        effect.lookaheadMs = static_cast<float>(lookahead.getValue());
+        curve.setEffect(effect);
+        if (apply) apply(effect, false);
+        syncPresetLabel();
     };
 
-    for (auto* label : {&thresholdLabel, &ratioLabel, &attackLabel, &releaseLabel,
-                        &kneeLabel, &makeupLabel, &inputGainLabel}) {
+    for (auto* label : {&freqLabel, &qLabel, &thresholdLabel, &rangeLabel, &attackLabel,
+                        &releaseLabel, &holdLabel, &inputGainLabel, &outputGainLabel,
+                        &mixLabel, &lookaheadLabel}) {
         label->setJustificationType(juce::Justification::centred);
         label->setFont(juce::Font(juce::FontOptions(10.0f, juce::Font::bold)));
         label->setColour(juce::Label::textColourId, theme::dim());
     }
 
-    modeButton.onClick = [this] {
-        if (selectedBand < 0 || selectedBand >= static_cast<int>(effect.bands.size())) return;
-        auto& band = effect.bands[static_cast<std::size_t>(selectedBand)];
-        band.mode = band.mode == MultibandMode::Compress ? MultibandMode::Expand
-                                                          : MultibandMode::Compress;
-        syncControls();
-        curve.setEffect(effect);
-        if (apply) apply(effect, false);
-        syncPresetLabel();
-    };
     soloButton.setClickingTogglesState(true);
     soloButton.onClick = [this] {
         if (selectedBand < 0 || selectedBand >= static_cast<int>(effect.bands.size())) return;
@@ -261,9 +290,11 @@ MultibandWindow::MultibandWindow(const juce::String& title,
     };
     addBandButton.onClick = [this] {
         if (effect.bands.size() >= 6) return;
-        effect.bands.push_back(MultibandBand{});
-        const float previous = effect.crossovers.empty() ? 200.0f : effect.crossovers.back();
-        effect.crossovers.push_back(std::min(18000.0f, previous * 2.0f));
+        MultibandBand newBand;
+        const float last = effect.bands.empty() ? 1000.0f : effect.bands.back().freqHz;
+        newBand.freqHz = juce::jlimit(20.0f, 20000.0f, last * 1.7f);
+        newBand.q = 1.0f;
+        effect.bands.push_back(newBand);
         MultibandCurveComponent::normaliseEffect(effect);
         selectBand(static_cast<int>(effect.bands.size()) - 1);
         curve.setEffect(effect);
@@ -273,7 +304,6 @@ MultibandWindow::MultibandWindow(const juce::String& title,
     removeBandButton.onClick = [this] {
         if (effect.bands.size() <= 2) return;
         effect.bands.pop_back();
-        effect.crossovers.pop_back();
         MultibandCurveComponent::normaliseEffect(effect);
         selectBand(std::min(selectedBand, static_cast<int>(effect.bands.size()) - 1));
         curve.setEffect(effect);
@@ -327,14 +357,17 @@ void MultibandWindow::selectBand(int index) {
 void MultibandWindow::syncControls() {
     if (selectedBand < 0 || selectedBand >= static_cast<int>(effect.bands.size())) return;
     const auto& band = effect.bands[static_cast<std::size_t>(selectedBand)];
+    freq.setValue(band.freqHz, juce::dontSendNotification);
+    q.setValue(band.q, juce::dontSendNotification);
     threshold.setValue(band.thresholdDb, juce::dontSendNotification);
-    ratio.setValue(band.ratio, juce::dontSendNotification);
+    range.setValue(band.rangeDb, juce::dontSendNotification);
     attack.setValue(band.attackMs, juce::dontSendNotification);
     release.setValue(band.releaseMs, juce::dontSendNotification);
-    knee.setValue(band.kneeDb, juce::dontSendNotification);
-    makeup.setValue(band.makeupDb, juce::dontSendNotification);
-    inputGain.setValue(band.inputGainDb, juce::dontSendNotification);
-    modeButton.setButtonText(band.mode == MultibandMode::Compress ? "Compress" : "Expand");
+    hold.setValue(band.holdMs, juce::dontSendNotification);
+    inputGain.setValue(effect.inputGainDb, juce::dontSendNotification);
+    outputGain.setValue(effect.outputGainDb, juce::dontSendNotification);
+    mix.setValue(effect.mixPercent, juce::dontSendNotification);
+    lookahead.setValue(effect.lookaheadMs, juce::dontSendNotification);
     soloButton.setToggleState(band.soloed, juce::dontSendNotification);
     muteButton.setToggleState(band.bypassed, juce::dontSendNotification);
     bandLabel.setText("Band " + juce::String(selectedBand + 1) + " / "
@@ -349,14 +382,14 @@ void MultibandWindow::applyPreset(int id) {
     } else if (id == 3) {
         for (auto& band : effect.bands) {
             band.thresholdDb = -18.0f;
-            band.ratio = 2.0f;
+            band.rangeDb = -6.0f;
             band.attackMs = 20.0f;
             band.releaseMs = 200.0f;
         }
     } else if (id == 4) {
         for (auto& band : effect.bands) {
             band.thresholdDb = -12.0f;
-            band.ratio = 8.0f;
+            band.rangeDb = -18.0f;
             band.attackMs = 3.0f;
             band.releaseMs = 80.0f;
         }
@@ -378,20 +411,20 @@ void MultibandWindow::syncPresetLabel() {
     if (effect == def) {
         match = 2;
     } else {
-        // Gentle/Tight only rewrite threshold/ratio/attack/release on every
+        // Gentle/Tight only rewrite threshold/range/attack/release on every
         // band, so the match checks just those four fields; knee, makeup,
-        // input gain, mode, crossovers, band count and auto-makeup are
-        // ignored (inexact by construction — see report).
-        const auto allBands = [&](float thr, float rat, float atk, float rel) {
+        // global input/output, slope, crossovers, band count and auto-makeup
+        // are ignored (inexact by construction — see report).
+        const auto allBands = [&](float thr, float rng, float atk, float rel) {
             if (effect.bands.empty()) return false;
             for (const auto& b : effect.bands)
-                if (b.thresholdDb != thr || b.ratio != rat || b.attackMs != atk
+                if (b.thresholdDb != thr || b.rangeDb != rng || b.attackMs != atk
                     || b.releaseMs != rel)
                     return false;
             return true;
         };
-        if (allBands(-18.0f, 2.0f, 20.0f, 200.0f)) match = 3;
-        else if (allBands(-12.0f, 8.0f, 3.0f, 80.0f)) match = 4;
+        if (allBands(-18.0f, -6.0f, 20.0f, 200.0f)) match = 3;
+        else if (allBands(-12.0f, -18.0f, 3.0f, 80.0f)) match = 4;
     }
     // Notification off: re-entrant onChange would re-apply a preset, as in EQWindow.
     presetCombo.setSelectedId(match, juce::dontSendNotification);
@@ -421,17 +454,48 @@ void MultibandWindow::timerCallback() {
     // shows the multiband's output, so it reads the post ring.
     if (pullAnalyzerTap) pullAnalyzerTap(false, tapL.data(), tapR.data(), kAnalyzerFftSize);
 
-    float sum = 0.0f;
-    for (int i = 0; i < kAnalyzerFftSize; ++i) {
-        const std::size_t idx = static_cast<std::size_t>(i);
-        const float sample = (tapL[idx] + tapR[idx]) * 0.5f;
-        sum += sample * sample;
-    }
-    const float levelDb = 20.0f * std::log10(std::max(1.0e-5f, std::sqrt(sum / kAnalyzerFftSize)));
-    gainReductionDb.resize(effect.bands.size());
-    for (std::size_t i = 0; i < effect.bands.size(); ++i) {
-        const float gain = MultibandCurveComponent::compressionGainDb(levelDb, effect.bands[i]);
-        gainReductionDb[i] = std::max(0.0f, -gain);
+    // Per-band level from the pre-effect tap: each band's own band-pass level
+    // drives its Range law, so the live curve dips on the bands that are
+    // actually above threshold instead of on the whole mix's RMS.
+    const std::size_t bandCount = effect.bands.size();
+    if (gainReductionDb.size() != bandCount) gainReductionDb.assign(bandCount, 0.0f);
+    if (displayHoldMs.size() != bandCount) displayHoldMs.assign(bandCount, 0.0f);
+    const double nowSeconds = juce::Time::getMillisecondCounterHiRes() * 0.001;
+    double dt = lastTimerSeconds > 0.0 ? nowSeconds - lastTimerSeconds : 0.016;
+    dt = juce::jlimit(0.001, 0.25, dt);
+    lastTimerSeconds = nowSeconds;
+    for (std::size_t b = 0; b < bandCount; ++b) {
+        const auto coeffs = pluginrack::multibandBandCoefficients(effect.bands[b], sampleRateHz);
+        float s1L = 0.0f, s2L = 0.0f, s1R = 0.0f, s2R = 0.0f;
+        float peak = 0.0f;
+        for (int i = 0; i < kAnalyzerFftSize; ++i) {
+            const std::size_t idx = static_cast<std::size_t>(i);
+            const float bl = pluginrack::dsp::applyBiquadSample(tapL[idx], coeffs, s1L, s2L);
+            const float br = pluginrack::dsp::applyBiquadSample(tapR[idx], coeffs, s1R, s2R);
+            // Peak, not RMS: the render path's detector compares a peak
+            // envelope against the threshold, so this matches when it engages.
+            peak = std::max(peak, std::max(std::abs(bl), std::abs(br)));
+        }
+        const float bandLevelDb = 20.0f * std::log10(std::max(1.0e-5f, peak));
+        // Signed dB change: negative compresses, positive expands. Smooth it
+        // with the band's attack/release (and hold) so the amber curve follows
+        // the audio instead of snapping to the static law.
+        const auto& band = effect.bands[b];
+        float targetDb = MultibandCurveComponent::compressionGainDb(
+            bandLevelDb, band, effect.inputGainDb);
+        const bool engaged = band.rangeDb < 0.0f ? targetDb < 0.0f
+                           : band.rangeDb > 0.0f ? targetDb > 0.0f : false;
+        if (engaged) {
+            displayHoldMs[b] = std::max(0.0f, band.holdMs);
+        } else if (displayHoldMs[b] > 0.0f) {
+            displayHoldMs[b] = std::max(0.0f, displayHoldMs[b] - static_cast<float>(dt) * 1000.0f);
+            targetDb = gainReductionDb[b]; // hold the displayed reduction
+        }
+        const float tauMs = std::abs(targetDb) > std::abs(gainReductionDb[b])
+            ? band.attackMs : band.releaseMs;
+        const float tau = std::max(tauMs, 0.1f) * 0.001f;
+        const float coef = 1.0f - std::exp(-static_cast<float>(dt) / tau);
+        gainReductionDb[b] += (targetDb - gainReductionDb[b]) * coef;
     }
     curve.setGainReduction(gainReductionDb);
 
@@ -478,7 +542,26 @@ void MultibandWindow::resized() {
     presetCombo.setBounds(header.preset);
     enableButton.setBounds(header.enable);
 
-    auto controls = area.removeFromBottom(132);
+    // One knob size for the whole window: the global strip and the band row
+    // share the same slot width and height, so Input/Output/Dry-Wet/Lookahead
+    // read at the same size as Freq/Gain/Q/...
+    const int bandSlotWidth = juce::jmax(64, (area.getWidth() - 158) / 7);
+    auto globalStrip = area.removeFromTop(120);
+    {
+        auto knobs = globalStrip;
+        auto placeGlobal = [&](ValueEditSlider& slider, juce::Label& label) {
+            auto slot = knobs.removeFromLeft(bandSlotWidth);
+            theme::ui::placeWindowKnob(slot, label, slider);
+        };
+        placeGlobal(inputGain, inputGainLabel);
+        placeGlobal(outputGain, outputGainLabel);
+        placeGlobal(mix, mixLabel);
+        placeGlobal(lookahead, lookaheadLabel);
+        knobs.removeFromLeft(8);
+        autoMakeupButton.setBounds(knobs.removeFromLeft(120).withSizeKeepingCentre(120, 26));
+    }
+
+    auto controls = area.removeFromBottom(120);
     area.removeFromBottom(8);
     auto analyzerRow = area.removeFromTop(28);
     analyzerRow.removeFromBottom(3);
@@ -498,34 +581,30 @@ void MultibandWindow::resized() {
     area.removeFromTop(8);
     curve.setBounds(area);
 
-    auto command = controls.removeFromLeft(204);
+    auto command = controls.removeFromLeft(150);
     bandLabel.setBounds(command.removeFromTop(20));
     command.removeFromTop(4);
-    modeButton.setBounds(command.removeFromTop(24));
+    auto soloRow = command.removeFromTop(24);
+    soloButton.setBounds(soloRow.removeFromLeft(68));
+    soloRow.removeFromLeft(4);
+    muteButton.setBounds(soloRow.removeFromLeft(68));
     command.removeFromTop(4);
-    auto buttonRow = command.removeFromTop(24);
-    soloButton.setBounds(buttonRow.removeFromLeft(58));
-    buttonRow.removeFromLeft(4);
-    muteButton.setBounds(buttonRow.removeFromLeft(58));
-    buttonRow.removeFromLeft(4);
-    addBandButton.setBounds(buttonRow.removeFromLeft(62));
-    command.removeFromTop(4);
-    auto removeRow = command.removeFromTop(24);
-    removeBandButton.setBounds(removeRow.removeFromLeft(80));
-    command.removeFromTop(4);
-    autoMakeupButton.setBounds(command.removeFromTop(24));
+    auto bandRow = command.removeFromTop(24);
+    addBandButton.setBounds(bandRow.removeFromLeft(68));
+    bandRow.removeFromLeft(4);
+    removeBandButton.setBounds(bandRow.removeFromLeft(68));
 
     controls.removeFromLeft(8);
-    const int knobWidth = juce::jmax(70, controls.getWidth() / 7);
+    const int knobWidth = bandSlotWidth;
     auto placeKnob = [&](ValueEditSlider& slider, juce::Label& label) {
         auto slot = controls.removeFromLeft(knobWidth);
         theme::ui::placeWindowKnob(slot, label, slider);
     };
-    placeKnob(inputGain, inputGainLabel);
+    placeKnob(freq, freqLabel);
+    placeKnob(q, qLabel);
     placeKnob(threshold, thresholdLabel);
-    placeKnob(ratio, ratioLabel);
+    placeKnob(range, rangeLabel);
     placeKnob(attack, attackLabel);
     placeKnob(release, releaseLabel);
-    placeKnob(knee, kneeLabel);
-    placeKnob(makeup, makeupLabel);
+    placeKnob(hold, holdLabel);
 }

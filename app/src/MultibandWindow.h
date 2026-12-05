@@ -52,11 +52,13 @@ private:
     juce::Label modeLabel{"MULTIBAND", "MULTIBAND"};
     juce::ComboBox presetCombo;
     juce::Label bandLabel{"", "Band"};
-    ValueEditSlider threshold, ratio, attack, release, knee, makeup, inputGain;
-    juce::Label thresholdLabel{"", "Threshold"}, ratioLabel{"", "Ratio"},
-               attackLabel{"", "Attack"}, releaseLabel{"", "Release"},
-               kneeLabel{"", "Knee"}, makeupLabel{"", "Output"}, inputGainLabel{"", "Input"};
-    juce::TextButton modeButton{"Compress"};
+    ValueEditSlider freq, q, threshold, range, attack, release, hold;
+    ValueEditSlider inputGain, outputGain, mix, lookahead;
+    juce::Label freqLabel{"", "Freq"}, qLabel{"", "Q"},
+               thresholdLabel{"", "Threshold"}, rangeLabel{"", "Range"},
+               attackLabel{"", "Attack"}, releaseLabel{"", "Release"}, holdLabel{"", "Hold"};
+    juce::Label inputGainLabel{"", "Input"}, outputGainLabel{"", "Output"},
+               mixLabel{"", "Dry/Wet"}, lookaheadLabel{"", "Lookahead"};
     juce::TextButton soloButton{"Solo"};
     juce::TextButton muteButton{"Mute"};
     juce::TextButton addBandButton{"+ Band"};
@@ -85,6 +87,10 @@ private:
     std::vector<float> spectrumDb;
     std::vector<float> spectrumAvg;
     std::vector<float> gainReductionDb;
+    // Smoothed per-band hold countdown (ms) so the amber curve follows the
+    // same attack/release/hold the audio does.
+    std::vector<float> displayHoldMs;
+    double lastTimerSeconds = 0.0;
     void selectBand(int i);
     void applyPreset(int id);
     void syncPresetLabel();

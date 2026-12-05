@@ -175,6 +175,24 @@ inline Biquad highPass(double freqHz, double sampleRateHz, double q = kButterwor
                      1.0 + alpha, -2.0 * cosW, 1.0 - alpha);
 }
 
+// First-order (6 dB/oct) Butterworth sections, used for the multiband's 6 dB
+// crossover. A bilinear single pole; the pair is complementary, so
+// lowPassFirstOrder + highPassFirstOrder sums to exactly unity (a zero-phase
+// allpass), which is what makes a first-order crossover flat by construction.
+inline Biquad lowPassFirstOrder(double freqHz, double sampleRateHz,
+                                double minHz = 10.0, double maxHz = 20000.0) noexcept {
+    const double f = clampFrequency(freqHz, sampleRateHz, minHz, maxHz);
+    const double k = std::tan(kPi * f / sampleRateHz);
+    return normalise(k, k, 0.0, k + 1.0, k - 1.0, 0.0);
+}
+
+inline Biquad highPassFirstOrder(double freqHz, double sampleRateHz,
+                                 double minHz = 10.0, double maxHz = 20000.0) noexcept {
+    const double f = clampFrequency(freqHz, sampleRateHz, minHz, maxHz);
+    const double k = std::tan(kPi * f / sampleRateHz);
+    return normalise(1.0, -1.0, 0.0, k + 1.0, k - 1.0, 0.0);
+}
+
 // Constant 0 dB peak gain band-pass (b0 = alpha normalises the centre to
 // unity). Unity 0 dB in the pass band, so a de-esser can subtract it from
 // the input and leave the rest untouched.

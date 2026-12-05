@@ -1032,11 +1032,6 @@ void RackView::timerCallback() {
         // De-esser RTAs can differ as soon as their settings differ.
         if (mbTap != nullptr) mbTap->snapshot(true, tapLeft.data(), tapRight.data(), MiniSpectrum::kFftSize);
         else if (tap != nullptr) tap->snapshot(true, tapLeft.data(), tapRight.data(), MiniSpectrum::kFftSize);
-        float peak = 0.0f;
-        for (int i = 0; i < MiniSpectrum::kFftSize; ++i)
-            peak = std::max(peak, std::max(std::abs(tapLeft[static_cast<std::size_t>(i)]),
-                                           std::abs(tapRight[static_cast<std::size_t>(i)])));
-        const float levelDb = 20.0f * std::log10(std::max(peak, 1.0e-6f));
         if (multibandCard != nullptr) {
             multibandSpectrum.refresh(tapLeft.data(), tapRight.data());
             const auto* effect = [&] {
@@ -1055,12 +1050,13 @@ void RackView::timerCallback() {
                     mini->setMultiband(*effect, liveRateHz);
                     // clear() keeps the capacity, so the card's reductions do
                     // not allocate on every thumbnail tick.
-                    auto& reductions = multibandReductionScratch_;
-                    reductions.clear();
-                    for (const auto& band : effect->bands)
-                        reductions.push_back(std::max(0.0f, -MultibandCurveComponent::compressionGainDb(
-                            levelDb, band)));
-                    mini->setGainReduction(reductions);
+                    // Per-band band-pass level, the same detector the editor
+                    // runs, so the thumbnail and the editor agree on which
+                    // bands are actually reducing.
+                    MultibandCurveComponent::estimateBandReductions(
+                        *effect, tapLeft.data(), tapRight.data(), MiniSpectrum::kFftSize,
+                        liveRateHz > 0.0 ? liveRateHz : 48000.0, multibandReductionScratch_);
+                    mini->setGainReduction(multibandReductionScratch_);
                 }
             }
         }

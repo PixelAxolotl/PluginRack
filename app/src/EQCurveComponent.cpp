@@ -471,3 +471,32 @@ void EQCurveComponent::mouseDrag(const juce::MouseEvent& e) {
     repaint();
     if (onBandsChanged) onBandsChanged();
 }
+
+void EQCurveComponent::mouseWheelMove(const juce::MouseEvent& e,
+                                      const juce::MouseWheelDetails& wheel) {
+    const int index = bandIndexAt(e.position);
+    if (index < 0 || wheel.deltaY == 0.0f) {
+        juce::Component::mouseWheelMove(e, wheel);
+        return;
+    }
+    pluginrack::EqBand& band = bands[static_cast<std::size_t>(index)];
+    const bool up = wheel.deltaY > 0.0f;
+    if (isGainlessBand(band)) {
+        // High/low cut: step the slope 12 -> 24 -> 48 and back.
+        static constexpr int kSlopes[] = {12, 24, 48};
+        int slot = band.slopeDbPerOct >= 48 ? 2 : (band.slopeDbPerOct >= 24 ? 1 : 0);
+        slot = juce::jlimit(0, 2, slot + (up ? 1 : -1));
+        band.slopeDbPerOct = kSlopes[slot];
+    } else {
+        // Bell/shelf: Q, multiplicative so the feel is even across the range.
+        const double factor = std::pow(1.3, static_cast<double>(wheel.deltaY) * 2.0);
+        band.q = static_cast<float>(juce::jlimit(kMinQ, kMaxQ, band.q * factor));
+    }
+    if (index != selectedBand) {
+        selectedBand = index;
+        if (onBandSelected) onBandSelected();
+    }
+    invalidateCurvePaths();
+    repaint();
+    if (onBandsChanged) onBandsChanged();
+}

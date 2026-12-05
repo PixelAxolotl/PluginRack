@@ -124,6 +124,31 @@ float displayRtaLevelDbAtWeight(float measuredDb, float displayOffsetDb, float w
     return static_cast<float>(db);
 }
 
+// Level for one log pixel: when the pixel spans several linear FFT bins (the
+// high end), power-average them so the trace reads the band's energy instead
+// of one sampled bin. That is what makes a log axis look smooth instead of
+// jagged; below one bin per pixel it falls back to the linear interpolation.
+float spectrumBandLevelAtDb(const std::vector<float>& values, double centreHz,
+                            double spanHz, double sampleRateHz) {
+    if (values.size() < 2 || sampleRateHz <= 0.0) return kMinDb;
+    if (!(spanHz > 0.0)) return TraceGraphComponent::spectrumLevelAtDb(values, centreHz, sampleRateHz);
+    const double nyquist = sampleRateHz * 0.5;
+    const double last = static_cast<double>(values.size() - 1);
+    const double lo = juce::jlimit(0.0, last, (centreHz - spanHz * 0.5) / nyquist * last);
+    const double hi = juce::jlimit(0.0, last, (centreHz + spanHz * 0.5) / nyquist * last);
+    if (hi - lo < 1.0) return TraceGraphComponent::spectrumLevelAtDb(values, centreHz, sampleRateHz);
+    const std::size_t loBin = static_cast<std::size_t>(std::floor(lo));
+    const std::size_t hiBin = juce::jmin(static_cast<std::size_t>(std::ceil(hi)), values.size() - 1);
+    double power = 0.0;
+    std::size_t n = 0;
+    for (std::size_t b = loBin; b <= hiBin; ++b) {
+        power += std::pow(10.0, static_cast<double>(values[b]) / 10.0);
+        ++n;
+    }
+    if (n == 0) return kMinDb;
+    return static_cast<float>(10.0 * std::log10(power / static_cast<double>(n)));
+}
+
 } // namespace
 
 float weightingDb(SpectrumWeighting weighting, double hz) {
@@ -228,10 +253,13 @@ void TraceGraphComponent::drawSpectrum(juce::Graphics& g,
     juce::Path path;
     for (std::size_t i = 0; i < pixels.size(); ++i) {
         const auto& pixel = pixels[i];
+        const double spanHz = (i + 1 < pixels.size())
+            ? static_cast<double>(pixels[i + 1].freqHz - pixel.freqHz)
+            : (i > 0 ? static_cast<double>(pixel.freqHz - pixels[i - 1].freqHz) : 0.0);
         // Table hit: frequency and IEC weight are precomputed, only the bin
         // interpolation and the display knee remain per pixel.
-        const auto level = TraceGraphComponent::spectrumLevelAtDb(
-            values, static_cast<double>(pixel.freqHz), sampleRateHz);
+        const auto level = spectrumBandLevelAtDb(
+            values, static_cast<double>(pixel.freqHz), spanHz, sampleRateHz);
         const auto y = dbToY(displayRtaLevelDbAtWeight(level, displayOffsetDb, pixel.weightDb), graph);
         const auto px = graph.getX() + static_cast<float>(i);
         if (i == 0) path.startNewSubPath(px, y);

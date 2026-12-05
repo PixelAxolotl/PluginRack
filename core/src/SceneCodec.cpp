@@ -174,25 +174,13 @@ void from_json(const nlohmann::json& j, EqBand& band) {
     band.slopeDbPerOct = j.value("slopeDbPerOct", 12);
 }
 
-void to_json(nlohmann::json& j, MultibandMode mode) {
-    switch (mode) {
-        case MultibandMode::Compress: j = "Compress"; break;
-        case MultibandMode::Expand: j = "Expand"; break;
-    }
-}
-
-void from_json(const nlohmann::json& j, MultibandMode& mode) {
-    const auto name = j.get<std::string>();
-    if (name == "Compress") mode = MultibandMode::Compress;
-    else if (name == "Expand") mode = MultibandMode::Expand;
-    else throw nlohmann::json::other_error::create(502, "unknown MultibandMode '" + name + "'", &j);
-}
-
 void to_json(nlohmann::json& j, const MultibandBand& band) {
     j = nlohmann::json{{"bypassed", band.bypassed}, {"soloed", band.soloed}, {"enabled", band.enabled},
-                       {"mode", band.mode}, {"thresholdDb", band.thresholdDb}, {"ratio", band.ratio},
-                       {"attackMs", band.attackMs}, {"releaseMs", band.releaseMs}, {"makeupDb", band.makeupDb},
-                       {"inputGainDb", band.inputGainDb}, {"kneeDb", band.kneeDb}};
+                       {"freqHz", band.freqHz}, {"q", band.q},
+                       {"rangeDb", band.rangeDb}, {"thresholdDb", band.thresholdDb},
+                       {"attackMs", band.attackMs}, {"releaseMs", band.releaseMs}, {"holdMs", band.holdMs},
+                       {"makeupDb", band.makeupDb},
+                       {"kneeDb", band.kneeDb}};
 }
 
 void from_json(const nlohmann::json& j, MultibandBand& band) {
@@ -200,19 +188,27 @@ void from_json(const nlohmann::json& j, MultibandBand& band) {
     band.bypassed = j.value("bypassed", false);
     band.soloed = j.value("soloed", false);
     band.enabled = j.value("enabled", true);
-    if (j.contains("mode")) j.at("mode").get_to(band.mode);
+    band.freqHz = j.value("freqHz", band.freqHz);
+    band.q = j.value("q", band.q);
+    // Legacy v18 scenes carried a static gainDb; the band is now pure dynamic
+    // (Range is the max change), so the field is dropped on load.
+    // Legacy v17 scenes carried mode/ratio/inputGainDb; the Range law replaces
+    // ratio + mode and input gain became a global trim, so an old scene loads
+    // its bands neutral (rangeDb 0) and the old fields are simply dropped.
+    band.rangeDb = j.value("rangeDb", band.rangeDb);
     band.thresholdDb = j.value("thresholdDb", band.thresholdDb);
-    band.ratio = j.value("ratio", band.ratio);
     band.attackMs = j.value("attackMs", band.attackMs);
     band.releaseMs = j.value("releaseMs", band.releaseMs);
+    band.holdMs = j.value("holdMs", band.holdMs);
     band.makeupDb = j.value("makeupDb", band.makeupDb);
-    band.inputGainDb = j.value("inputGainDb", band.inputGainDb);
     band.kneeDb = j.value("kneeDb", band.kneeDb);
 }
 
 void to_json(nlohmann::json& j, const MultibandEffect& effect) {
     j = nlohmann::json{{"id", effect.id}, {"bypassed", effect.bypassed}, {"autoMakeup", effect.autoMakeup},
-                       {"bands", effect.bands}, {"crossovers", effect.crossovers}};
+                       {"inputGainDb", effect.inputGainDb}, {"outputGainDb", effect.outputGainDb},
+                       {"mixPercent", effect.mixPercent}, {"lookaheadMs", effect.lookaheadMs},
+                       {"bands", effect.bands}};
 }
 
 void from_json(const nlohmann::json& j, MultibandEffect& effect) {
@@ -220,8 +216,26 @@ void from_json(const nlohmann::json& j, MultibandEffect& effect) {
     effect.id = j.value("id", 1u);
     effect.bypassed = j.value("bypassed", false);
     effect.autoMakeup = j.value("autoMakeup", false);
+    effect.inputGainDb = j.value("inputGainDb", effect.inputGainDb);
+    effect.outputGainDb = j.value("outputGainDb", effect.outputGainDb);
+    effect.mixPercent = j.value("mixPercent", effect.mixPercent);
+    effect.lookaheadMs = j.value("lookaheadMs", effect.lookaheadMs);
     if (j.contains("bands")) j.at("bands").get_to(effect.bands);
-    if (j.contains("crossovers")) j.at("crossovers").get_to(effect.crossovers);
+    // Legacy scenes split bands by crossovers and carried no per-band frequency;
+    // map each band to the geometric centre of its old region so an old scene
+    // opens with a usable layout instead of every band stacked at the default.
+    if (j.contains("crossovers") && effect.bands.size() >= 2) {
+        std::vector<float> crossovers;
+        try { j.at("crossovers").get_to(crossovers); } catch (...) { crossovers.clear(); }
+        if (crossovers.size() + 1 == effect.bands.size()) {
+            for (std::size_t i = 0; i < effect.bands.size(); ++i) {
+                const float lo = i == 0 ? 20.0f : crossovers[i - 1];
+                const float hi = i + 1 == effect.bands.size() ? 20000.0f : crossovers[i];
+                effect.bands[i].freqHz = std::sqrt(std::max(lo, 1.0f) * std::max(hi, 1.0f));
+                effect.bands[i].q = 1.0f;
+            }
+        }
+    }
 }
 
 void to_json(nlohmann::json& j, DeEsserMode mode) {

@@ -12,9 +12,13 @@
 #include "pluginrack/MultibandEffect.h"
 #include "pluginrack/TraceData.h"
 
-TEST_CASE("multiband target trace is the real LR4 split response") {
+TEST_CASE("multiband target trace is the maximum Range curve") {
     auto effect = pluginrack::makeDefaultMultibandEffect();
-    for (auto& band : effect.bands) band.ratio = 1.0f;
+    effect.bands.resize(1);
+    effect.bands[0].freqHz = 1000.0f;
+    effect.bands[0].q = 2.0f;
+    effect.bands[0].rangeDb = -12.0f;
+
     constexpr std::size_t kBins = 512;
     const auto trace = pluginrack::makeMultibandTargetTrace(effect, kBins);
 
@@ -22,36 +26,44 @@ TEST_CASE("multiband target trace is the real LR4 split response") {
     REQUIRE(std::all_of(trace.begin(), trace.end(), [](float value) {
         return std::isfinite(value) && value >= -60.0f && value <= 12.0f;
     }));
-    // Pass bands sit at the band trims (0 dB with the default effect).
-    const auto peak = *std::max_element(trace.begin(), trace.end());
-    REQUIRE(peak > -0.1f);
-    REQUIRE(peak < 0.1f);
 
-    // Each LR4 split is -6 dB on both sides at the crossover, so the drawn
-    // curve dips there. The old heuristic drew a constant +1.85 dB instead.
-    for (const float crossover : effect.crossovers) {
+    const auto binAt = [](float hz) {
         std::size_t nearest = 0;
         float distance = 1.0e9f;
         for (std::size_t bin = 0; bin < kBins; ++bin) {
-            const float hz = 20.0f * std::pow(1000.0f, static_cast<float>(bin)
-                                                         / static_cast<float>(kBins - 1));
-            const float candidate = std::abs(std::log(hz / crossover));
+            const float candidateHz = 20.0f * std::pow(1000.0f, static_cast<float>(bin)
+                                                                    / static_cast<float>(kBins - 1));
+            const float candidate = std::abs(std::log(candidateHz / hz));
             if (candidate < distance) { distance = candidate; nearest = bin; }
         }
-        INFO("crossover " << crossover << " Hz draws " << trace[nearest] << " dB");
-        REQUIRE(trace[nearest] < -5.6f);
-        REQUIRE(trace[nearest] > -6.6f);
-    }
+        return nearest;
+    };
+
+    // At the band centre the curve reaches the Range (the max possible change);
+    // away from the band it returns to 0 dB.
+    INFO("band centre draws " << trace[binAt(1000.0f)] << " dB");
+    REQUIRE(trace[binAt(1000.0f)] <= -9.0f);
+    REQUIRE(trace[binAt(1000.0f)] >= -13.0f);
+    REQUIRE(trace[binAt(18000.0f)] > -1.0f);
 }
 
-TEST_CASE("multiband gain-change trace maps all bands to negative dB") {
+TEST_CASE("multiband gain-change trace is signed") {
     auto effect = pluginrack::makeDefaultMultibandEffect();
-    const auto trace = pluginrack::makeMultibandGainChangeTrace(effect, {2.0f, 4.0f, 6.0f, 8.0f}, 64);
-
-    REQUIRE(trace.size() == 64);
-    REQUIRE(*std::min_element(trace.begin(), trace.end()) < -7.0f);
-    REQUIRE(std::all_of(trace.begin(), trace.end(), [](float value) {
+    // Negative changes (compression) draw a dip...
+    const auto compression =
+        pluginrack::makeMultibandGainChangeTrace(effect, {-2.0f, -4.0f, -6.0f, -8.0f}, 64);
+    REQUIRE(compression.size() == 64);
+    REQUIRE(*std::min_element(compression.begin(), compression.end()) < -7.0f);
+    REQUIRE(std::all_of(compression.begin(), compression.end(), [](float value) {
         return std::isfinite(value) && value <= 0.0f && value >= -60.0f;
+    }));
+
+    // ...positive changes (upward expansion) draw a boost.
+    const auto expansion =
+        pluginrack::makeMultibandGainChangeTrace(effect, {2.0f, 4.0f, 6.0f, 8.0f}, 64);
+    REQUIRE(*std::max_element(expansion.begin(), expansion.end()) > 7.0f);
+    REQUIRE(std::all_of(expansion.begin(), expansion.end(), [](float value) {
+        return std::isfinite(value) && value >= 0.0f && value <= 12.0f;
     }));
 }
 
