@@ -470,6 +470,8 @@ SettingsView::SettingsView(AudioEngine& engine)
         refresh();
     };
     add(autoReloadToggle);
+    body.addAndMakeVisible(lastOpenLabel);
+    lastOpenLabel.setColour(juce::Label::textColourId, theme::dim());
 
     // The engine rewrites a shared-mode endpoint's Windows default format to
     // reach the engine rate; layoutBody() places it under the reload toggle.
@@ -700,6 +702,23 @@ void SettingsView::refresh() {
     refreshReloadDevices();
     refreshListenChoices();
     updateMeasurement(report);
+    {
+        // Say what the last pass did with each endpoint: opened, refused, or
+        // timed out. The toolbar only shows the pass while it runs.
+        const auto lastOpen = audioEngine.getLastDeviceOpenResults();
+        juce::StringArray summary;
+        for (const auto& result : lastOpen) {
+            summary.add(result.label + " (" + result.endpoint + "): "
+                        + (result.outcome.isNotEmpty() ? result.outcome
+                                                       : juce::String("opened"))
+                        + " - " + juce::String(result.elapsedMs / 1000.0, 1) + " s");
+        }
+        relayout |= setWrappedText(lastOpenLabel,
+                                   summary.isEmpty()
+                                       ? juce::String()
+                                       : "Last open: " + summary.joinIntoString("; "),
+                                   theme::dim());
+    }
     // pollAutoReload() is not called here: timerCallback() drives it on every
     // tick whether or not this page is on screen, so a refresh would only run
     // it a second time on the same tick.
@@ -1243,8 +1262,13 @@ int SettingsView::layoutBody(int width) {
         // The disclosure wraps, so reserve its height at this width.
         const int noteH = WrappedLabel::heightFor(sharedModeNoteText(), innerW,
                                                   theme::ui::captionFont());
+        const int lastOpenH = lastOpenLabel.getText().isEmpty()
+                                  ? 0
+                                  : WrappedLabel::heightFor(lastOpenLabel.getText(), innerW,
+                                                            lastOpenLabel.getFont());
         const int panelH = pad + theme::ui::kControlH + (hasDevices ? kRowGap + listH : 0)
-                           + kRowGap + theme::ui::kControlH + kRowGap + noteH + pad;
+                           + kRowGap + theme::ui::kControlH + kRowGap + noteH
+                           + (lastOpenH > 0 ? kRowGap + lastOpenH : 0) + pad;
         const auto panel = juce::Rectangle<int>(0, panelTop, width, panelH);
         auto inner = panel.reduced(pad);
 
@@ -1265,6 +1289,12 @@ int SettingsView::layoutBody(int width) {
         inner.removeFromTop(kRowGap);
         if (auto* note = body.findChildWithID("sharedModeNote"))
             note->setBounds(inner.removeFromTop(noteH));
+        if (lastOpenH > 0) {
+            inner.removeFromTop(kRowGap);
+            lastOpenLabel.setBounds(inner.removeFromTop(lastOpenH));
+        } else {
+            lastOpenLabel.setBounds({});
+        }
         endSection(panel);
     }
 

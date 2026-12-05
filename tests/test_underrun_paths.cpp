@@ -7,9 +7,13 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "DeviceOpenGate.h"
+
+#include <atomic>
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <thread>
 
 namespace {
 
@@ -609,9 +613,15 @@ TEST_CASE("device startup overlaps probes and opens every stream once", "[underr
     const auto engine = readAudioEngineSource();
     const auto openPass = functionBody(
         engine, "juce::String AudioEngine::openAllDevicesPass");
-    CHECK(contains(openPass, "launchOutputs(openRate, outputResults, outputHelpers)"));
-    CHECK(contains(openPass, "launchInputs(openRate, forceInputs, inputResults, inputHelpers)"));
-    CHECK(contains(openPass, "setChannelInputDeviceImpl(request.id, request.name, force, rate)"));
+    CHECK(contains(openPass, "launchOutputs(openRate, outputProbes)"));
+    CHECK(contains(openPass, "launchInputs(openRate, forceInputs, inputProbes)"));
+    CHECK(contains(openPass, "setChannelInputDeviceImpl(request.id, request.name, force, rate,"));
+    // Every probe is bounded by its own deadline, and a probe that committed
+    // to an install is joined (its driver open is bounded inside the probe).
+    CHECK(contains(openPass, "settleProbes(outputProbes"));
+    CHECK(contains(openPass, "kDeviceOpenTimeoutMs"));
+    CHECK_FALSE(contains(openPass, "helper.join"));
+    CHECK_FALSE(contains(openPass, "thread.detach"));
     // No rollback wave, no second rate pass: exactly one attempt per stream.
     CHECK_FALSE(contains(openPass, "retryInputs"));
     CHECK_FALSE(contains(openPass, "clockOpened"));
@@ -630,19 +640,170 @@ TEST_CASE("failing devices are silenced and named in the progress text",
           "[underrun][latency]") {
     const auto engine = readAudioEngineSource();
     const auto pass = functionBody(engine, "juce::String AudioEngine::openAllDevicesPass");
-    // Each endpoint reports the endpoint it is opening: the output launcher,
-    // the input launcher, and the one clock retry for a single-client driver.
-    CHECK(countOccurrences(pass, "beginDeviceOpen(status)") == 3);
-    CHECK(countOccurrences(pass, "endDeviceOpen(status)") == 3);
+    // Each endpoint reports the endpoint it is opening: both launchers, plus
+    // the one clock retry for a single-client driver.
+    CHECK(countOccurrences(pass, "beginDeviceOpen(probe->status)") == 2);
+    CHECK(countOccurrences(pass, "endDeviceOpen(probe->status)") == 2);
+    CHECK(countOccurrences(pass, "beginDeviceOpen(status)") == 1);
+    CHECK(countOccurrences(pass, "endDeviceOpen(status)") == 1);
     const auto engine2 = readAudioEngineSource();
     const auto status = functionBody(engine2, "juce::String AudioEngine::getDeviceOpenStatus");
     CHECK(contains(status, "endpoints in parallel"));
     CHECK(contains(status, " more)"));
+    // A slow endpoint keeps its label on screen and shows how long it has run.
+    CHECK(contains(status, "getMillisecondCounter"));
+    CHECK(contains(status, " s)"));
     // A refusal is reported against the strip and endpoint it belongs to, and
     // a refused clock explains why nothing plays.
     CHECK(contains(pass, "outputsWanted[i].label"));
     CHECK(contains(pass, "inputsWanted[i].label"));
     CHECK(contains(pass, "could not be opened as the clock"));
+}
+
+TEST_CASE("a stuck device open times out instead of stalling the pass",
+          "[underrun][devices]") {
+    const auto engine = readAudioEngineSource();
+    const auto header = readSource("app/src/AudioEngine.h");
+    CHECK(contains(header, "kDeviceOpenTimeoutMs = 20000"));
+    CHECK(contains(header, "struct DeviceOpenResult"));
+    CHECK(contains(header, "getLastDeviceOpenResults"));
+    // cancel() and beginInstall() are CAS on the same single state, so they
+    // are mutually exclusive: a cancelled probe can never reach the mutation.
+    const auto gate = readSource("app/src/DeviceOpenGate.h");
+    CHECK(contains(gate, "class DeviceOpenGate"));
+    CHECK(contains(gate, "compare_exchange_strong(expected, State::Cancelled)"));
+    CHECK(contains(gate, "compare_exchange_strong(expected, State::Installing)"));
+    const auto deadline = functionBody(header, "class DeviceOpenDeadline");
+    CHECK(contains(deadline, "gate_.cancel()"));
+    CHECK(contains(deadline, "gate_.beginInstall()"));
+
+    const auto pass = functionBody(engine, "juce::String AudioEngine::openAllDevicesPass");
+    // A probe past its deadline is cancelled and joined; the driver open is
+    // bounded inside the probe, so the join cannot outlive the pass and no
+    // detached worker can commit routing afterwards.
+    CHECK(contains(pass, "probe.deadline->cancel()"));
+    CHECK(contains(pass, "probe.thread.join()"));
+    CHECK_FALSE(contains(pass, "probe.thread.detach()"));
+    CHECK(contains(pass, "device: open timeout"));
+    CHECK(contains(pass, "lastDeviceOpenResults_ = std::move(summary)"));
+    CHECK_FALSE(contains(pass, "helper.join"));
+
+    // The open itself is bounded by the shared deadline and checks it before
+    // it publishes anything, so a cancelled opener cannot install into a rig
+    // that moved on. The replaced stream is closed on the same bounded helper,
+    // so joining a probe that won the install gate cannot wait on the message
+    // thread.
+    const auto output = functionBody(engine, "juce::String AudioEngine::setOutputDeviceImpl");
+    CHECK(contains(output, "runBoundedOpen("));
+    CHECK(contains(output, "deadline->remainingMs()"));
+    CHECK(contains(output, "deadline->markTimedOut()"));
+    CHECK(contains(output, "deadline->beginInstall()"));
+    CHECK_FALSE(contains(output, "deadline->cancelled()"));
+    CHECK(contains(output, "Timed out after"));
+    CHECK(contains(output, "(*prevHolder)->close()"));
+    CHECK(output.find("(*prevHolder)->close()") > output.find("runBoundedOpen("));
+    CHECK(output.find("(*prevHolder)->close()") < output.find("playback.open("));
+    const auto input = functionBody(engine, "juce::String AudioEngine::setChannelInputDeviceImpl");
+    CHECK(contains(input, "runBoundedOpen("));
+    CHECK(contains(input, "deadline->remainingMs()"));
+    CHECK(contains(input, "deadline->markTimedOut()"));
+    CHECK(contains(input, "deadline->beginInstall()"));
+    CHECK_FALSE(contains(input, "deadline->cancelled()"));
+    CHECK(contains(input, "Timed out after"));
+    CHECK(contains(input, "previousCapture->close()"));
+    CHECK(input.find("previousCapture->close()") > input.find("runBoundedOpen("));
+    CHECK(input.find("previousCapture->close()") < input.find("capture->open("));
+    // The last references to a retired stream are dropped off the probe
+    // thread: a destructor here would run close() and wait on the message
+    // thread, making the supervisor's join unbounded.
+    CHECK(contains(input, "previousCapture.reset()"));
+    CHECK(input.find("previousCapture.reset()") > input.find("previousCapture->close()"));
+    CHECK(contains(input, "releaseOffProbeThreadAfter"));
+    CHECK(contains(output, "releaseOffProbeThreadAfter"));
+
+    // Settings reports what happened to each endpoint, including the timeout.
+    const auto settings = readSource("app/src/SettingsView.cpp");
+    CHECK(contains(settings, "getLastDeviceOpenResults"));
+    CHECK(contains(settings, "body.addAndMakeVisible(lastOpenLabel)"));
+    CHECK(contains(settings, "Last open:"));
+}
+
+TEST_CASE("cancel and beginInstall cannot both win the device open gate",
+          "[underrun][devices][gate]") {
+    for (int run = 0; run < 500; ++run) {
+        pluginrack::DeviceOpenGate gate;
+        std::atomic<bool> go{false};
+        std::atomic<int> installWins{0};
+        std::atomic<int> cancelWins{0};
+        std::thread installer([&] {
+            while (!go.load(std::memory_order_acquire)) {}
+            if (gate.beginInstall()) installWins.fetch_add(1, std::memory_order_relaxed);
+        });
+        std::thread supervisor([&] {
+            while (!go.load(std::memory_order_acquire)) {}
+            if (gate.cancel()) cancelWins.fetch_add(1, std::memory_order_relaxed);
+        });
+        go.store(true, std::memory_order_release);
+        installer.join();
+        supervisor.join();
+
+        // Exactly one of them owns the decision; the loser cannot move it.
+        CHECK(installWins.load() + cancelWins.load() == 1);
+        if (cancelWins.load() == 1) {
+            CHECK(gate.timedOut());
+            CHECK_FALSE(gate.beginInstall());
+            CHECK(gate.state() == pluginrack::DeviceOpenGate::State::Cancelled);
+        } else {
+            CHECK_FALSE(gate.timedOut());
+            CHECK_FALSE(gate.cancel());
+            CHECK(gate.state() == pluginrack::DeviceOpenGate::State::Installing);
+        }
+    }
+
+    // A refusal after a cancel never overwrites it: the supervisor's timeout
+    // stays the reported outcome.
+    pluginrack::DeviceOpenGate cancelled;
+    CHECK(cancelled.cancel());
+    cancelled.fail();
+    cancelled.finish();
+    CHECK(cancelled.state() == pluginrack::DeviceOpenGate::State::Cancelled);
+
+    // A refusal after the install gate is terminal; finish lands in Done.
+    pluginrack::DeviceOpenGate refused;
+    CHECK(refused.beginInstall());
+    refused.fail();
+    CHECK(refused.state() == pluginrack::DeviceOpenGate::State::Failed);
+    pluginrack::DeviceOpenGate done;
+    CHECK(done.beginInstall());
+    done.finish();
+    CHECK(done.state() == pluginrack::DeviceOpenGate::State::Done);
+}
+
+TEST_CASE("capture pruning never closes a device under the state lock",
+          "[underrun][devices][deadlock]") {
+    const auto header = readSource("app/src/AudioEngine.h");
+    CHECK(contains(header,
+                   "pruneUnusedCaptures(std::vector<std::shared_ptr<InputCapture>>& retired)"));
+
+    const auto engine = readAudioEngineSource();
+    const auto prune = functionBody(engine, "void AudioEngine::pruneUnusedCaptures");
+    // The last reference moves to the caller; the map erase itself must not
+    // destroy the capture, because InputCapture::close() waits on the message
+    // thread while the caller holds stateLock.
+    CHECK(contains(prune, "retired.push_back(std::move(it->second.capture))"));
+    CHECK(contains(prune, "inputCaptures_.erase(it)"));
+    CHECK_FALSE(contains(prune, "capture->close()"));
+
+    // No call site may prune without a retirement list, or the destructor
+    // would run under stateLock again.
+    CHECK_FALSE(contains(engine, "pruneUnusedCaptures();"));
+    CHECK(countOccurrences(engine, "pruneUnusedCaptures(retiredCaptures)") >= 5);
+
+    // The duplex output path erases the capture map directly; it has to keep
+    // that reference alive until the lock is released too.
+    const auto output = functionBody(engine, "juce::String AudioEngine::setOutputDeviceImpl");
+    CHECK(contains(output, "duplexRetiredCaptures.push_back"));
+    CHECK(contains(output, "std::move(it->second.capture)"));
 }
 
 TEST_CASE("each device is opened with one device type and no retry",
@@ -688,11 +849,11 @@ TEST_CASE("clock reopen keeps feeding other outputs until the new clock runs",
           "[underrun]") {
     const auto body = functionBody(readAudioEngineSource(),
                                    "juce::String AudioEngine::setOutputDeviceImpl");
-    // The old clock must not be cut off before the new device is open: the
-    // prevOutput hand-off stop happens after newPlayback->open succeeds.
-    const auto open = body.find("newPlayback->open(");
+    // The old clock keeps rendering until the hand-off: the replacement is
+    // opened on the bounded helper, and the old stream is retired after it.
+    const auto open = body.find("playback.open(");
     REQUIRE(open != std::string::npos);
-    const auto stopOld = body.find("prevOutput->setRenderActive(false)");
+    const auto stopOld = body.find("(*prevHolder)->setRenderActive(false)");
     REQUIRE(stopOld != std::string::npos);
     CHECK(stopOld > open);
     // The incoming clock starts inactive and is activated with the hand-off,
@@ -731,7 +892,7 @@ TEST_CASE("applying devices releases a reused ASIO client before reopening", "[l
     // must be live before any input opens, or the input thread can still win
     // the single-client race.
     const auto serialIn = pass.find("if (serializeForClock && !shouldExit())");
-    const auto clockJoin = pass.find("for (auto& helper : outputHelpers) helper.join()");
+    const auto clockJoin = pass.find("settleProbes(outputProbes, outputResults, summary)");
     REQUIRE(serialIn != std::string::npos);
     REQUIRE(clockJoin != std::string::npos);
     CHECK(clockJoin < serialIn);
@@ -739,13 +900,15 @@ TEST_CASE("applying devices releases a reused ASIO client before reopening", "[l
     // endpoint while the clock fronts the join.
     CHECK(contains(pass, "releaseDeviceInputsForClock"));
     // The prior playback must be closed before the new open or the driver
-    // refuses the second client and Apply reports "No such device".
+    // refuses the second client and Apply reports "No such device". Both run
+    // on the bounded helper, so the probe's join never waits on the close.
     const auto open = functionBody(engine, "juce::String AudioEngine::setOutputDeviceImpl");
-    const auto closeIdx = open.find("prevOutput->close()");
-    const auto openIdx = open.find("newPlayback->open(");
+    const auto closeIdx = open.find("(*prevHolder)->close()");
+    const auto openIdx = open.find("playback.open(");
     REQUIRE(closeIdx != std::string::npos);
     REQUIRE(openIdx != std::string::npos);
     CHECK(closeIdx < openIdx);
+    CHECK(closeIdx > open.find("runBoundedOpen("));
     // ASIO's single-client driver keeps refusing CoCreateInstance for a while
     // after the previous stream closes (JUCE only releases it on destruction).
     // The clock is therefore retried, bounded, before any input launches — the
@@ -868,12 +1031,14 @@ TEST_CASE("an already-open input is reused or released before reopening",
     // and the user sees an error next to working audio.
     CHECK(contains(body, "it->second.renderBlockFrames >= capacityReserveFrames"));
     CHECK_FALSE(contains(body, "it->second.renderBlockFrames >= currentBufferSize"));
-    // Any real reopen releases the endpoint first.
-    const auto close = body.find("previous->close()");
+    // Any real reopen releases the endpoint first, on the same bounded helper
+    // as the open, so the probe's join cannot wait on the message thread.
+    const auto close = body.find("previousCapture->close()");
     const auto open = body.find("capture->open(");
     REQUIRE(close != std::string::npos);
     REQUIRE(open != std::string::npos);
     CHECK(close < open);
+    CHECK(close > body.find("runBoundedOpen("));
 }
 
 TEST_CASE("adding a VST scans in a child process and creates on the message thread",
@@ -985,6 +1150,25 @@ TEST_CASE("exit autosave never swallows a failed save", "[app][session]") {
     CHECK(contains(bridge, "SceneBridge::takeSaveFailureNote"));
     const auto startup = functionBody(mainComponent, "void MainComponent::startNormalSession");
     CHECK(contains(startup, "takeSaveFailureNote"));
+}
+
+TEST_CASE("a headless recall probe waits for an idle rig and never opens a modal",
+          "[app][session]") {
+    // The probe used to start inside the window where a load has set
+    // sceneLoading_ but the engine has not yet reported a restore, so it hit
+    // "A scene is already loading." and the alert wedged the run with the
+    // process still alive.
+    const auto cpp = readSource("app/src/MainComponent.cpp");
+    const auto probe = functionBody(cpp, "void MainComponent::startRecallProbeIfRequested");
+    CHECK(contains(probe, "sceneLoading_"));
+    CHECK(contains(probe, "isSceneRestoreActive()"));
+    CHECK(contains(probe, "isOpeningDevices()"));
+
+    // A headless run has nobody to dismiss an alert.
+    CHECK(contains(cpp, "headlessProbe_ = probeIndex"));
+    const auto showError = functionBody(cpp, "void MainComponent::showError");
+    CHECK(contains(showError, "headlessProbe_"));
+    CHECK(contains(showError, "writeToLog"));
 }
 
 TEST_CASE("scenes are validated after loading, not only before saving", "[app][scene]") {
@@ -1205,7 +1389,7 @@ TEST_CASE("the clock FIFO is trimmed to its running depth after the hand-off",
     // is the block that same callback plays.
     const auto engine = readAudioEngineSource();
     const auto open = functionBody(engine, "juce::String AudioEngine::setOutputDeviceImpl");
-    const auto handoff = open.find("out->output = std::move(newPlayback);");
+    const auto handoff = open.find("out->output = std::move(*playbackHolder);");
     REQUIRE(handoff != std::string::npos);
     const auto settle = open.find("setTargetFillBlocks(0)", handoff);
     const auto activate = open.find("setRenderActive(true)", handoff);
@@ -1280,7 +1464,7 @@ TEST_CASE("the duplex clock carries its captures in one callback", "[latency][du
 TEST_CASE("a refused duplex open falls back to the split path", "[latency][duplex]") {
     const auto engine = readAudioEngineSource();
     const auto open = functionBody(engine, "juce::String AudioEngine::setOutputDeviceImpl");
-    const auto fallback = open.find("if (openErr.isNotEmpty() && duplexInputs > 0)");
+    const auto fallback = open.find("if (openErr.isNotEmpty() && usedDuplex > 0)");
     REQUIRE(fallback != std::string::npos);
     // Exactly one retry, and it is the output-only variant.
     const auto retry = open.find("0);", fallback);
@@ -1396,7 +1580,7 @@ TEST_CASE("an Auto input buffer follows the clock instead of the driver's mood",
     // silent.
     CHECK(contains(open, "pluginrack::inputBufferRequest(requestedInputBufferSize_.load(), renderBlockFrames)"));
     CHECK(contains(open, "err, bufferRequest,"));
-    CHECK(contains(open, "requestedInputBufferSize_.load() == 0 && bufferRequest > 0"));
+    CHECK(contains(open, "autoBuffer && bufferRequest > 0"));
     CHECK(contains(open, "err, 0,"));
 
     const auto policy = readSource("core/include/pluginrack/InputBufferPolicy.h");
@@ -1670,22 +1854,18 @@ TEST_CASE("WASAPI opens inputs in parallel while an ASIO clock stays serialized"
     CHECK(contains(pass, "serializeForClock = anyAsioOutput || defaultMayBeAsio || inputSharesClock"));
     // The parallel launch is inside the gate and before the clock join.
     const auto parallelGate = pass.find("if (!serializeForClock) {");
-    const auto parallelLaunch =
-        pass.find("launchInputs(openRate, forceInputs, inputResults, inputHelpers)");
-    const auto clockJoin = pass.find("for (auto& helper : outputHelpers) helper.join()");
+    const auto parallelLaunch = pass.find("launchInputs(openRate, forceInputs, inputProbes)");
+    const auto clockJoin = pass.find("settleProbes(outputProbes, outputResults, summary)");
     REQUIRE(parallelGate != std::string::npos);
     REQUIRE(parallelLaunch != std::string::npos);
     REQUIRE(clockJoin != std::string::npos);
     CHECK(parallelGate < parallelLaunch);
     CHECK(parallelLaunch < clockJoin);
     // Two call sites: the parallel branch and the serialized branch.
-    CHECK(countOccurrences(pass,
-                           "launchInputs(openRate, forceInputs, inputResults, inputHelpers)")
-          == 2);
+    CHECK(countOccurrences(pass, "launchInputs(openRate, forceInputs, inputProbes)") == 2);
     const auto serialGate = pass.find("if (serializeForClock && !shouldExit()) {");
-    const auto serialLaunch = pass.find(
-        "launchInputs(openRate, forceInputs, inputResults, inputHelpers)",
-        parallelLaunch + 1);
+    const auto serialLaunch = pass.find("launchInputs(openRate, forceInputs, inputProbes)",
+                                        parallelLaunch + 1);
     REQUIRE(serialGate != std::string::npos);
     REQUIRE(serialLaunch != std::string::npos);
     CHECK(serialGate < serialLaunch);

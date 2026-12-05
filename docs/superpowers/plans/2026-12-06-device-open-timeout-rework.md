@@ -1,11 +1,26 @@
 # Device-open timeout rework
 
-Status: open. The multiband redesign is committed (`f45f5a3`) and pushed. The
-device-open-timeout / input-capture-retirement work is still uncommitted in the
-working tree (`app/src/AudioEngineDevices.cpp`, `app/src/AudioEngine.h`,
-`app/src/AudioEngine.cpp`, `app/src/SettingsView.*`, `app/src/MainComponent.*`,
-`app/src/Main.cpp`, `tests/test_underrun_paths.cpp`, and the hang-investigation
-docs).
+Status: resolved 2026-12-06. The multiband redesign is committed (`f45f5a3`) and
+pushed. The device-open-timeout / input-capture-retirement work is committed
+separately as `fix(devices): bound device opens and retire captures off the
+audio lock` (`app/src/AudioEngineDevices.cpp`, `app/src/AudioEngine.h`,
+`app/src/AudioEngine.cpp`, `app/src/DeviceOpenGate.h`, `app/src/SettingsView.*`,
+`tests/test_underrun_paths.cpp`, and the hang-investigation docs). The headless
+recall-probe change in `app/src/MainComponent.*` / `app/src/Main.cpp` is a
+separate commit.
+
+Resolution: the abortable-open option. The driver call and the replaced
+stream's close now run on a helper bounded by the probe's remaining deadline
+(`runBoundedOpen` in `app/src/AudioEngineDevices.cpp`); the probe waits on it up
+to the deadline and leaves a stuck helper behind. The irrevocable
+`beginInstall()` gate sits inside `stateLock` immediately before the first
+destructive teardown; `cancel()` settles the same state, so a cancelled probe
+returns at the gate without touching routing and a probe that won the gate is
+joined and finishes its commit. No probe thread is detached. The probe also
+never owns the last reference to a retired stream: references it would
+otherwise destroy are handed to a helper that waits for the bounded open to
+stop, so a stream destructor (which runs `close()`) never executes on the
+joined probe thread.
 
 ## Why this is a separate task
 

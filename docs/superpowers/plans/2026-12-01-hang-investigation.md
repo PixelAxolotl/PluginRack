@@ -16,7 +16,20 @@ worse than a recall that is a few milliseconds slower.
 Everything below happened on one scene: a single channel carrying four VST3s
 (True Panner, Ripeness, KERN CHECK, Waveform Compressor).
 
-## 1. The app hangs on exit (highest priority)
+## 1. The app hangs on exit — RESOLVED 2026-12-01: not a defect
+
+> **Outcome, before the work below was done.** This was close-to-tray, not a
+> hang. `closeToTray` is on by default and `MainWindow::closeButtonPressed`
+> hides the window and returns without quitting, so the process is *meant* to
+> stay alive and no exit save is due. With close-to-tray off, a real quit runs
+> `shutdown()`, captures every insert and rewrites `last.json` in 0.26 s.
+> Do not bound the capture and do not move it off the message thread:
+> `getStateInformation` returns only on the message thread, and a worker-thread
+> capture blocks in every plugin. Evidence in
+> [`../../snapshot-open-items.md`](../../snapshot-open-items.md). The original
+> text is kept below for history.
+
+### Original text
 
 **Observed twice.** The window closes, the process stays alive for over 50 s
 with ~65 threads and ~69 MB, and `scenes/last.json` is never rewritten. Both
@@ -46,6 +59,21 @@ state capture or teardown, not file I/O.
 of seconds, and a plugin that refuses to answer cannot prevent that.
 
 ## 2. The staged load stalled (device-specific, once)
+
+> **Bounded 2026-12-02; hardened 2026-12-06.** The device pass joined every
+> endpoint thread with no deadline, and the scene restore waits for
+> `isOpeningDevices()`, so one driver `open()` that never returned stalled the
+> commit. Each probe now has a shared deadline and runs its driver open, and
+> the replaced stream's close, on a helper bounded by it; the pass waits at most
+> **20 s per endpoint**, cancels a probe that has not committed, and always
+> joins the probe thread. A probe that won its `beginInstall()` gate is joined
+> and finishes the commit, so no detached worker can mutate routing after a
+> timeout. Last references to retired streams are destroyed on a helper too, so
+> the join never runs a destructor that closes a stream. The strip is marked and
+> reported against its endpoint. Toolbar shows elapsed time; Settings lists
+> per-endpoint outcomes. Hardware verification on the AMD HDMI endpoint is still
+> pending.
+> See [`../../snapshot-open-items.md`](../../snapshot-open-items.md).
 
 **Observed once.** Loading the same scene showed "Loading…" for 35+ s with no
 device reopen, ~13 % CPU, no child process. The identical load completed when

@@ -392,7 +392,7 @@ vendor, from the command line.
 
 | Symptom | What to do |
 |---|---|
-| Toolbar says `Starting audio...` for a long time | Wait for the endpoint probe; the window is usable and the text names the endpoint. A USB device can take ~16 s. Each endpoint is tried once, so it ends as soon as that probe returns. |
+| Toolbar says `Starting audio...` for a long time | Wait for the endpoint probe; the window is usable and the text names the endpoint with how long it has taken. A USB device can take ~16 s. Each endpoint is tried once, so it ends as soon as that probe returns; a probe still stuck at **20 s** is marked `Timed out` and the rest of the rig opens without it. |
 | A device is silent or disappeared | Open Settings, tick that device, and press **Reload All Audio Devices**. With **Auto-reload checked devices on error** on, checked devices are reopened (one attempt each). |
 | New buffer size is rejected | That device keeps its previous stream and the alert shows the driver's reason. |
 | Exclusive mode is refused or slower | Turn **Prefer exclusive mode** off and Apply. Shared WASAPI is the default. |
@@ -547,7 +547,7 @@ On the development machine two USB endpoints take about **16 seconds each** in
 that probe; other devices take well under a second. Independent outputs and
 captures are opened concurrently, so startup is bounded by roughly the slowest
 single endpoint rather than the sum of all probes. The toolbar names the
-endpoint being probed (`Starting audio... 2/3  input "Ch 1" - USB Audio`), so a
+endpoint being probed with its elapsed time (`Starting audio... 2/3  input "Ch 1" - USB Audio (4.2 s)`), so a
 slow driver is visible instead of looking like a hang.
 
 Each endpoint is attempted **exactly once**. There is no device-type fallback

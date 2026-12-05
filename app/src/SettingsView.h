@@ -152,6 +152,8 @@ private:
     // Replaces the old manual "reload selected" button: when a watched device
     // reports an error it is reopened on its own, up to a few rounds apart.
     juce::ToggleButton autoReloadToggle { "Auto-reload checked devices on error" };
+    // Last pass's per-endpoint result: opened, failed, or timed out.
+    WrappedLabel lastOpenLabel;
     // Per watched strip: last automatic attempt (ms) and how many rounds it
     // has had, so a permanently broken device cannot spin forever.
     std::map<std::pair<bool, std::uint32_t>, std::pair<std::uint32_t, int>> autoReloadState_;

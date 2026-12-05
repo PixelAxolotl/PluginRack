@@ -1581,6 +1581,7 @@ juce::String AudioEngine::removeChannel(std::uint32_t channelId) {
     // structural change until it is done instead of invalidating it.
     if (isOpeningDevices()) return "Audio devices are still starting up. Try again in a moment.";
     std::unique_ptr<Channel> removed;
+    std::vector<std::shared_ptr<InputCapture>> retiredCaptures;
     {
         const juce::ScopedLock lock(stateLock);
         const auto it = std::find_if(channels.begin(), channels.end(),
@@ -1601,7 +1602,7 @@ juce::String AudioEngine::removeChannel(std::uint32_t channelId) {
                                       [channelId](const auto& send) { return send->channelId == channelId; }),
                        busSends.end());
         clearSideChainRefsLocked(pluginrack::SideChainSource::Channel, channelId);
-        pruneUnusedCaptures();
+        pruneUnusedCaptures(retiredCaptures);
         refreshLatencyAlignmentLocked();
     }
     // Released the lock first: render() can no longer reach the strip, and

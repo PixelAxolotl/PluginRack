@@ -30,6 +30,7 @@
 #include <pluginrack/FeedbackSuppressorEffect.h>
 
 #include "PluginHost.h"
+#include "DeviceOpenGate.h"
 #include "DeviceStream.h"
 
 class AudioEngine : private juce::Timer, private juce::AsyncUpdater {
@@ -551,6 +552,18 @@ public:
     // than one name: a single "current" string only ever showed the last
     // worker to start, which read as if devices were opened one at a time.
     juce::String getDeviceOpenStatus() const;
+    // One endpoint's result from the last open pass, for Settings. A timed-out
+    // open is reported after its probe has joined; the driver call itself runs
+    // on a helper bounded by the same deadline, so a stuck driver cannot hold
+    // the pass open and cannot commit routing afterwards.
+    struct DeviceOpenResult {
+        juce::String label;
+        juce::String endpoint;
+        juce::String outcome;
+        int elapsedMs = 0;
+        bool timedOut = false;
+    };
+    std::vector<DeviceOpenResult> getLastDeviceOpenResults() const;
     // True exactly once after a background open finishes.
     bool consumeDeviceOpenFinished() {
         return deviceOpenFinished_.exchange(false, std::memory_order_acq_rel);
@@ -1304,18 +1317,58 @@ private:
     // Requires stateLock; called from removeChannel, removeOutput, removeBus.
     void clearSideChainRefsLocked(pluginrack::SideChainSource source, std::uint32_t id);
     static float decibelsToGain(float gainDb);
+    // A driver open that never returns must not hold the pass (and the scene
+    // restore behind it) open forever. Covers the ~16 s USB enumeration with
+    // margin; a timed-out endpoint is left to Reload All / auto-reload.
+    static constexpr int kDeviceOpenTimeoutMs = 20000;
+    // Shared with the thread doing one open. The probe wins beginInstall()
+    // before its first destructive step; once it has, the supervisor cannot
+    // cancel and must join it. The driver call itself is bounded inside the
+    // probe (see runBoundedOpen), so a driver that never returns cannot make
+    // the join unbounded. cancel() and beginInstall() are mutually exclusive,
+    // so a cancelled probe never reaches a routing mutation.
+    class DeviceOpenDeadline {
+    public:
+        bool cancel() { return gate_.cancel(); }
+
+        // Wins the right to tear down, open and publish. From here on the
+        // supervisor has to wait for the probe instead of cancelling it.
+        bool beginInstall() { return gate_.beginInstall(); }
+
+        void finish() { gate_.finish(); }
+        void fail() { gate_.fail(); }
+        // The probe's own bounded driver call gave up: report a timeout even
+        // though the supervisor still joined it normally.
+        void markTimedOut() { gate_.markTimedOut(); }
+        bool timedOut() const { return gate_.timedOut(); }
+        // Milliseconds left before the supervisor's absolute deadline. A probe
+        // that won beginInstall() hands this to the helper running the driver
+        // open, so it always returns before the supervisor stops waiting.
+        int remainingMs() const {
+            const auto elapsed = (juce::uint32) (juce::Time::getMillisecondCounter() - startedMs);
+            if (elapsed >= (juce::uint32) kDeviceOpenTimeoutMs) return 0;
+            return kDeviceOpenTimeoutMs - (int) elapsed;
+        }
+
+    private:
+        pluginrack::DeviceOpenGate gate_;
+        const juce::uint32 startedMs = juce::Time::getMillisecondCounter();
+    };
     // Implementation of the public device setters without the "starting up"
     // check: the background opener calls these directly from its worker.
-    juce::String setChannelInputDeviceImpl(std::uint32_t channelId, const juce::String& deviceName,
-                                           bool forceReopen = false,
-                                           double engineRate = 0.0);
+    juce::String setChannelInputDeviceImpl(
+        std::uint32_t channelId, const juce::String& deviceName,
+        bool forceReopen = false, double engineRate = 0.0,
+        const std::shared_ptr<DeviceOpenDeadline>& deadline = {});
     // engineRate lets the startup opener open every output against one
     // snapshot of the clock rate instead of racing the clock's own open.
     // forceReopen skips the already-open fast path: an explicit Reload or a
     // buffer-size change must probe the driver again even when the device and
     // format look unchanged.
-    juce::String setOutputDeviceImpl(std::uint32_t outputId, const juce::String& deviceName,
-                                     double engineRate, bool forceReopen = false);
+    juce::String setOutputDeviceImpl(
+        std::uint32_t outputId, const juce::String& deviceName, double engineRate,
+        bool forceReopen = false,
+        const std::shared_ptr<DeviceOpenDeadline>& deadline = {});
     void prepareToPlayImpl(int maxBlockFrames, bool openInputs);
     // One full open pass over every output and input; returns the errors
     // without publishing them, so the caller can retry with previous settings.
@@ -1348,9 +1401,12 @@ private:
                                std::int32_t outputFill) const;
     // Rebuilds the lock-free playback snapshot. Requires stateLock.
     void publishRenderOutputsLocked();
-    // Drops captures no channel references anymore (closes their device).
+    // Drops captures no channel references anymore. Their device is closed by
+    // destroying the returned captures, so the caller must do that after
+    // releasing stateLock: InputCapture::close() waits on the message thread,
+    // and the message thread can be waiting for stateLock at the same moment.
     // Requires stateLock.
-    void pruneUnusedCaptures();
+    void pruneUnusedCaptures(std::vector<std::shared_ptr<InputCapture>>& retired);
     // Scene-restore stream carry-over (see commitSceneRestore): moves the
     // playbacks/captures the new scene still names at the same open format
     // into the fresh strips instead of closing and reopening them. Requires
@@ -1494,9 +1550,16 @@ private:
     juce::String deviceOpenErrors_;
     // Endpoints mid-open. Each open runs on its own thread with its own COM
     // apartment, so several are in flight at once; this lock guards the small
-    // label list the UI renders.
+    // label list the UI renders. The start time drives the elapsed readout.
+    struct ActiveDeviceOpen {
+        juce::String label;
+        juce::uint32 startedMs = 0;
+    };
     mutable juce::CriticalSection deviceOpenActiveLock_;
-    std::vector<juce::String> deviceOpenActive_;
+    std::vector<ActiveDeviceOpen> deviceOpenActive_;
+    // Last pass's per-endpoint outcome, shown in Settings.
+    mutable juce::CriticalSection deviceOpenResultsLock_;
+    std::vector<DeviceOpenResult> lastDeviceOpenResults_;
 
     // v5 graduation: a fresh session starts with the two bounded low-latency
     // switches on. Both self-correct (a starvation grows the read delay / the

@@ -29,7 +29,7 @@ cmake --build build/audit --parallel
 .\build\audit\tests\pluginrack_tests.exe
 ```
 
-Last verified 2026-12-01: **567 test cases, 1151675 assertions, all passing**
+Last verified 2026-12-02: **570 test cases, 1151721 assertions, all passing**
 (MSVC x64), plus one JUCE-linked app test (`pluginrack_app_tests`). The
 `core-linux` CI job keeps the core building with GCC/Clang.
 
@@ -37,7 +37,8 @@ Last verified 2026-12-01: **567 test cases, 1151675 assertions, all passing**
 
 Statuses refer to the audit's sections. The next session's plan is
 [`plans/2026-12-01-hang-investigation.md`](plans/2026-12-01-hang-investigation.md):
-it covers the two hangs below and the measurement that is still missing.
+the exit report is resolved there (close-to-tray, not a defect); the
+staged-load stall is now bounded, and the AMD HDMI hardware check remains.
 
 | Item | State |
 | --- | --- |
@@ -54,8 +55,29 @@ it covers the two hangs below and the measurement that is still missing.
 | §2.4 CI SDK cloning | **Done** — cached on the pinned commits, with the revision still verified. |
 | §2.5 Checked-in debug PNGs | **Done** — removed. The thumbnail map was already bounded (focused insert only, pruned per chain), so no cap was added. |
 | §2.7 `AudioEngine.cpp` size | **Done** — split into four units plus the shared internal helper unit. See "The engine's file layout" below. |
-| Exit hang | **Open, highest priority.** The window closes and the process stays alive; `last.json` is never rewritten. See `docs/snapshot-open-items.md`. |
-| Staged-load stall | **Open, once.** Stalled on the AMD HDMI clock, completed on Realtek. |
+| Exit hang | **Resolved 2026-12-01 - not a defect.** It was close-to-tray (on by default): the window hides, the process is meant to stay alive, and no exit save is due. A real quit reaches `shutdown()`, captures every insert and rewrites `last.json` in 0.26 s. Do not bound the capture or move it off the message thread. See `docs/snapshot-open-items.md`. No 30-run soak was added: the reported hang never asked to exit, so the soak would only re-confirm close-to-tray. |
+| Staged-load stall | **Bounded 2026-12-02; hardened 2026-12-06.** `openAllDevicesPass` joined one thread per endpoint with no deadline, so a driver open that never returned held the pass - and the scene restore waiting on `isOpeningDevices()` - open indefinitely. Each probe now has a shared deadline and runs its driver open, and the replaced stream's close, on a helper bounded by it; the pass waits at most **20 s per endpoint**, cancels a probe that has not committed, and always joins the probe thread. A probe that won its `beginInstall()` gate is joined and finishes the commit, so no detached worker can mutate routing after a timeout. The strip is marked with `Timed out after 20 s opening "<endpoint>".`. The toolbar appends elapsed seconds; Settings lists the last pass's per-endpoint outcome. Healthy-rig recall passed
+on 2026-12-02 (7.3 s wall, no timeout line); the AMD HDMI endpoint itself is
+still unverified on hardware. |
+| Input-device change deadlock | **Fixed 2026-12-03.** A live session hung right after an M-Audio input opened. The message thread waited for `stateLock` in `refreshDeviceAvailability`; a device worker held it and erased the last `InputCapture`, whose destructor calls `close()`, which posts to the message thread and waits. `pruneUnusedCaptures` now returns retired captures in a caller-owned vector, destroyed after the lock; the duplex output erase and `retargetInputsToClockDevice` use the same pattern. Full suite passed (571 cases, 1,151,729 assertions); nine headless recalls passed, including the 8-channel save. The exact live interleaving still needs a real device change on the rig. See `docs/snapshot-open-items.md`. |
+
+## Hardware verification (2026-12-02)
+
+- Healthy rig: **passed.** A headless `--recall-probe` recall of scene 1 in
+  `Staged recall test` completed in 7.3 s wall (1125.2 ms measured recall),
+  one clock output and one input opened, no `device: open timeout` line,
+  render p99 0.26 ms, zero render misses and zero underruns. `--list-devices`
+  enumerated the AMD endpoint (`1 - LS32D39xG (AMD High Definition Audio
+  Device)`) and both ASIO drivers.
+- AMD HDMI clock endpoint: **still pending.** The live rig's clock was
+  `System Default`; scene restore deliberately carries the live device
+  selection, so the saved AMD strip was not opened. To exercise it, assign the
+  AMD output as the clock in the live rig, then load the scene and confirm the
+  pass ends within ~20 s and the toolbar/Settings name the endpoint.
+- One disconnected USB endpoint: **pending**, needs the hardware unplugged.
+- Exit soak was not rerun. The report was close-to-tray, and a real quit's
+  save -> marker -> `TerminateProcess` order is already pinned by tests; a
+  30-run soak would only re-confirm that closing hides the window.
 
 ## The engine's file layout
 

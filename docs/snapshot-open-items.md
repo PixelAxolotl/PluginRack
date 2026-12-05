@@ -58,13 +58,28 @@ the present all-or-nothing commit keeps cancel semantics simple (F12).
 
 ## Observed hangs (2026-12-01, live session)
 
-Recorded while trying to measure a recall on a real session. Not diagnosed.
+Recorded while trying to measure a recall on a real session.
 
-- **Exit.** Closing the window left the process alive for over 50 s with 65
-  threads and 69 MB, and `scenes/last.json` was never rewritten, so the
-  exit-time save had not run. The process had to be terminated. This is the
-  limit described under "Autosave and exit state capture" above, seen live
-  rather than inferred.
+- **Exit — resolved 2026-12-01: not a defect.** Closing the window left the
+  process alive for over 50 s with ~65 threads, and `scenes/last.json` was
+  never rewritten. That is **close-to-tray**, which is on by default
+  (`closeToTray` in `PluginRack.settings`; `MainWindow::closeButtonPressed`
+  hides the window and returns instead of quitting). No exit was ever
+  requested, so nothing hung and no exit save was due. The process was killed
+  because it was sitting in the tray, which is also what produced the
+  "closed unexpectedly" prompt on the next launch.
+
+  Verified on 2026-12-01 with close-to-tray turned off: a real `WM_CLOSE` to
+  the main window reaches `shutdown()`, captures every insert and rewrites
+  `last.json` in **0.26 s** (the capture itself ~42 ms, seven in-process
+  VST3s). The exit path is sound. **Do not** bound the capture or move it off
+  the message thread: `getStateInformation` returns only on the message
+  thread, and a worker-thread capture blocked in every plugin (all seven
+  stalled inside the call, keeping their last saved state) - it trades a
+  working exit for total state loss. The requested 5 s exit watchdog was
+  therefore not added: before the save it would discard exactly the state the
+  save exists to keep, and after the save `TerminateProcess` is the next
+  statement, so it would never fire.
 - **Staged load.** Loading a saved scene then showed "Loading..." for more than
   35 s with no completion, no device reopen (the toolbar still named the old
   device) and no child process. CPU sat at about 13% of a core, so a timer was
@@ -98,6 +113,93 @@ Context that is *not* the cause: the session's configured outputs (USB PnP
 device (`1 - LS32D39xG (AMD High Definition Audio Device)`, 48 kHz / 480 smp)
 audio ran normally: render p99 1.67 ms, 16.7% of a block, with the session's
 glitches all on the input side (92 input underruns, zero render misses).
+
+## Staged-load stall: cause and bound (2026-12-02)
+
+The stall was the device pass, not plugin instantiation. `AudioEngineScene.cpp`
+keeps `restoreActive_` set while `audioEngine.isOpeningDevices()` is true, so a
+device pass that never returns also stops the scene commit: the toolbar stays on
+"Loading scene..." and the old stream keeps naming the old device.
+
+`openAllDevicesPass` launched one thread per endpoint and then joined every one
+with no deadline. A WASAPI `open()` that never returns wedged the join, and the
+pass never cleared `openingDevices_`. The AMD HDMI clock is the observed case.
+
+The pass now gives every probe a shared `DeviceOpenDeadline` and an absolute
+**20 s** deadline per endpoint. The driver call itself runs on a helper bounded
+by the remaining deadline (`runBoundedOpen`), and the replaced stream's
+`close()` runs on that same helper, so the supervisor's join never waits on the
+message thread. The probe hands the last reference to any retired stream to a
+helper that waits for the bounded open to stop, so a stream destructor never
+runs on the joined probe thread either. The probe waits on the helper up to the
+deadline and then leaves it behind, so a driver that never returns cannot hold
+the pass open. If the
+deadline passes first, the supervisor cancels a probe
+that has not committed and always joins the probe thread itself. `setOutputDeviceImpl` /
+`setChannelInputDeviceImpl` take an
+irrevocable `beginInstall()` CAS inside `stateLock` immediately before the first
+destructive teardown; `cancel()` settles the same state, so a cancelled probe
+returns at the gate without touching strips or streams, and a probe that won the
+gate is joined and finishes its commit. A timed-out endpoint is not retried in
+the same pass; Reload All / auto-reload remains the retry path.
+
+The strip shows `Timed out after 20 s opening "<endpoint>".`; clock failover
+then promotes a live output or the internal clock. The toolbar appends elapsed
+seconds to each in-flight label, and Settings lists the last pass's per-endpoint
+result (opened, refused, or timed out) with the elapsed time.
+
+Limit: a single-client ASIO stream must be released before the new client opens,
+so the previous stream cannot be kept alive through a timed-out reload. On
+timeout the strip is marked failed and clock failover takes over. The WASAPI
+paths could defer the close, but that is a separate driver-behaviour change.
+
+Still needs hardware: the AMD HDMI endpoint was not available to reproduce
+against this change. Verify it on the rig, plus a healthy setup and one
+disconnected USB endpoint.
+
+## Input-device change deadlock (2026-12-03)
+
+A live session stopped responding after a successful M-Audio input open. The
+process stayed at 0% CPU with the window alive, and the log ended on:
+
+```
+7540634.3 ms  device: open endpoint="Line 1/2 (3- M-Audio M-Track Solo and Duo)" role=input cached=0 probe_ms=1079 err=none
+```
+
+A cdb attach showed a lock inversion, not a driver stall. The message thread
+was in `AudioEngine::refreshDeviceAvailability` waiting for `stateLock`:
+
+```
+RtlpWaitOnCriticalSection -> juce::GenericScopedLock<juce::CriticalSection>::{ctor}
+  -> PluginRack!AudioEngine::refreshDeviceAvailability+0x43
+  -> PluginRack!MainComponent::timerCallback+0x5b1
+```
+
+A device worker held that lock in `setChannelInputDeviceImpl` and was inside
+`pruneUnusedCaptures` -> `std::_Tree::erase` -> `InputCapture::~InputCapture` ->
+`InputCapture::close`. `close()` posts the device teardown to the message thread
+and waits, and the message thread could not run it because it was waiting for
+the same lock.
+
+`pruneUnusedCaptures` now moves the last capture reference into a caller-owned
+`retired` vector before erasing the map entry. Every caller destroys that vector
+after releasing `stateLock`, so the close runs outside the lock. The direct
+duplex erase in `setOutputDeviceImpl` uses the same pattern, and
+`retargetInputsToClockDevice` now takes the lock for the prune and retires
+outside it. `removeChannel` and the scene restore already deferred their
+captures; their paths are unchanged.
+
+Pinned by `tests/test_underrun_paths.cpp` ("capture pruning never closes a
+device under the state lock"). Full suite after the fix: **571 test cases,
+1,151,729 assertions, all passed**. Nine headless `--recall-probe` runs,
+including the 8-channel `recall-8ch-test` save, completed with exit 0, zero
+render misses and zero input/output underruns. The `Staged recall test` runs
+took 7.7-11.3 s wall.
+
+Limit: the deadlock needs a live input change while the availability timer
+runs, so the headless recall cannot reproduce that exact interleaving. The fix
+is a lock-scope change and the regression is pinned at the source level; the
+next live device change on the rig is the end-to-end check.
 
 ## Per-strip recall: crash found, fixed and measured (2026-12-01)
 

@@ -21,14 +21,18 @@
 #include <pluginrack/SceneLimits.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <thread>
+#include <tuple>
 
 #if JUCE_WINDOWS
  #include <objbase.h>
@@ -68,6 +72,70 @@ constexpr std::uint64_t kClockStallGraceMs = 2000;
 constexpr std::uint32_t kReclaimRetryMs = 5000;
 constexpr int kReclaimMaxAttempts = 3;
 
+// A driver open that never returns cannot be interrupted from the outside.
+// Run it on a helper thread and stop waiting at the deadline. The helper owns
+// everything it is opening (passed in through the callable), so this thread
+// never touches an object it may still be mutating. A helper left behind only
+// owns the stream it is opening: the probe thread itself returns, and no
+// routing is published from here after a timeout.
+bool runBoundedOpen(int timeoutMs, std::function<void()> work,
+                    std::shared_ptr<std::atomic<bool>>* doneOut = nullptr) {
+    if (!work) return true;
+
+    auto done = std::make_shared<std::atomic<bool>>(false);
+    std::thread helper([work = std::move(work), done]() mutable {
+       #if JUCE_WINDOWS
+        // The probe thread initialized COM for itself; a helper thread needs
+        // its own apartment before the Wasapi types run.
+        const auto comResult = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+       #endif
+        work();
+        done->store(true, std::memory_order_release);
+       #if JUCE_WINDOWS
+        if (SUCCEEDED(comResult)) CoUninitialize();
+       #endif
+    });
+
+    const auto start = juce::Time::getMillisecondCounter();
+    // A probe with no budget left still hands its work to a helper: the helper
+    // may own the last reference to a stream, and destroying that here would run
+    // close() on this thread.
+    const auto budget = juce::jmax(1, timeoutMs);
+    while (!done->load(std::memory_order_acquire)) {
+        if ((juce::Time::getMillisecondCounter() - start) >= (juce::uint32) budget)
+            break;
+        juce::Thread::sleep(10);
+    }
+    if (!done->load(std::memory_order_acquire)) {
+        if (doneOut != nullptr) *doneOut = done;
+        helper.detach();
+        return false;
+    }
+    helper.join();
+    return true;
+}
+
+// A stream's close() waits on the message thread. A probe thread the supervisor
+// joins must never run one, so the last references to retired streams are
+// dropped on a helper that only releases them and never publishes routing.
+template <typename... Ts>
+void releaseOffProbeThread(Ts&&... values) {
+    auto held = std::make_tuple(std::forward<Ts>(values)...);
+    std::thread([held = std::move(held)] {}).detach();
+}
+
+// Same, but wait for the bounded open to stop touching the object first: the
+// helper owns a copy until it returns, and dropping the last reference while it
+// is still inside open() would be a use-after-free.
+template <typename... Ts>
+void releaseOffProbeThreadAfter(const std::shared_ptr<std::atomic<bool>>& done, Ts&&... values) {
+    auto held = std::make_tuple(std::forward<Ts>(values)...);
+    std::thread([done, held = std::move(held)] {
+        while (done != nullptr && !done->load(std::memory_order_acquire))
+            juce::Thread::sleep(10);
+    }).detach();
+}
+
 } // namespace
 
 juce::String AudioEngine::reassignChannelInputDevice(std::uint32_t channelId,
@@ -100,50 +168,72 @@ void AudioEngine::assignChannelInputDevice(std::uint32_t channelId, const juce::
 }
 
 juce::String AudioEngine::setChannelInputDeviceImpl(std::uint32_t channelId, const juce::String& deviceName,
-                                                     bool forceReopen, double engineRate) {
+                                                     bool forceReopen, double engineRate,
+                                                     const std::shared_ptr<DeviceOpenDeadline>& deadline) {
+    const auto timedOut = "Timed out after " + juce::String(kDeviceOpenTimeoutMs / 1000)
+                        + " s opening \"" + deviceName + "\".";
     auto* channel = findChannel(channelId);
     if (channel == nullptr) {
+        if (deadline) deadline->finish();
         return "The channel no longer exists.";
     }
 
     if (isSilentDeviceName(deviceName)) {
-        const juce::ScopedLock sl(stateLock);
-        channel->input.reset();
-        channel->duplexInput = false;
-        channel->duplexInputChannels = 0;
-        channel->inputDeviceName = silentDeviceName();
-        channel->sourceDeviceId.clear();
-        channel->inputError.clear();
-        pruneUnusedCaptures();
+        // Closing a capture waits on the message thread, so destroy it after
+        // stateLock is released. Declared first so the lock destructs first.
+        std::vector<std::shared_ptr<InputCapture>> retiredCaptures;
+        {
+            const juce::ScopedLock sl(stateLock);
+            if (deadline && !deadline->beginInstall()) return timedOut;
+            channel->input.reset();
+            channel->duplexInput = false;
+            channel->duplexInputChannels = 0;
+            channel->inputDeviceName = silentDeviceName();
+            channel->sourceDeviceId.clear();
+            channel->inputError.clear();
+            pruneUnusedCaptures(retiredCaptures);
+            if (deadline) deadline->finish();
+        }
+        if (!retiredCaptures.empty()) releaseOffProbeThread(std::move(retiredCaptures));
         return {};
     }
 
     {
         // The clock's duplex callback already owns this endpoint for capture.
-        // Opening a second client on it is exactly what ASIO refuses, so the
-        // channel is fed from that callback instead of a capture ring.
-        const juce::ScopedLock sl(stateLock);
-        if (duplexActive_.load(std::memory_order_acquire) && deviceName == duplexDeviceName_) {
-            int available = 0;
-            for (const auto& o : outputs) {
-                if (o->id == clockOutputId && o->output != nullptr) {
-                    available = o->output->getDuplexInputChannels();
+        std::vector<std::shared_ptr<InputCapture>> retiredCaptures;
+        bool duplexCommitted = false;
+        {
+            // Opening a second client on it is exactly what ASIO refuses, so the
+            // channel is fed from that callback instead of a capture ring.
+            const juce::ScopedLock sl(stateLock);
+            if (duplexActive_.load(std::memory_order_acquire) && deviceName == duplexDeviceName_) {
+                // Win the commit under the lock so a cancelled probe never mutates
+                // routing after the supervisor has given up.
+                if (deadline && !deadline->beginInstall()) return timedOut;
+                int available = 0;
+                for (const auto& o : outputs) {
+                    if (o->id == clockOutputId && o->output != nullptr) {
+                        available = o->output->getDuplexInputChannels();
+                    }
                 }
+                for (auto& c : channels) {
+                    if (c->inputDeviceName != deviceName) continue;
+                    c->input.reset();
+                    c->duplexInput = true;
+                    c->duplexInputChannels = available;
+                }
+                channel->inputDeviceName = deviceName;
+                channel->sourceDeviceId = deviceName.toStdString();
+                channel->inputError.clear();
+                pruneUnusedCaptures(retiredCaptures);
+                if (deadline) deadline->finish();
+                duplexCommitted = true;
             }
-            for (auto& c : channels) {
-                if (c->inputDeviceName != deviceName) continue;
-                c->input.reset();
-                c->duplexInput = true;
-                c->duplexInputChannels = available;
-            }
-            channel->inputDeviceName = deviceName;
-            channel->sourceDeviceId = deviceName.toStdString();
-            channel->inputError.clear();
-            pruneUnusedCaptures();
+        }
+        if (duplexCommitted) {
+            if (!retiredCaptures.empty()) releaseOffProbeThread(std::move(retiredCaptures));
             return {};
         }
-        channel->duplexInput = false;
-        channel->duplexInputChannels = 0;
     }
 
     // The shared capture for this device must cover the highest physical index
@@ -186,24 +276,35 @@ juce::String AudioEngine::setChannelInputDeviceImpl(std::uint32_t channelId, con
     }
 
     if (reuse != nullptr) {
-        // One device stays open for every logical channel mapped into it.
-        const juce::ScopedLock sl(stateLock);
-        channel->input = reuse;
-        channel->inputDeviceName = deviceName;
-        channel->sourceDeviceId = deviceName.toStdString();
-        // The capture may have been opened for a wider mapping on this device
-        // (or refused inputs it does not have). Report the error for this
-        // strip's own mapping, so narrowing it back clears the message.
-        const int availableInputs = juce::jmax(1, reuse->availableInputCount());
-        juce::StringArray missing;
-        for (int index : channel->inputChannels) {
-            if (index >= availableInputs) missing.add(juce::String(index + 1));
+        std::vector<std::shared_ptr<InputCapture>> retiredCaptures;
+        {
+            // One device stays open for every logical channel mapped into it.
+            const juce::ScopedLock sl(stateLock);
+            // Gate immediately before the routing mutation, under the lock.
+            if (deadline && !deadline->beginInstall()) return timedOut;
+            channel->input = reuse;
+            channel->inputDeviceName = deviceName;
+            channel->sourceDeviceId = deviceName.toStdString();
+            channel->duplexInput = false;
+            channel->duplexInputChannels = 0;
+            // The capture may have been opened for a wider mapping on this device
+            // (or refused inputs it does not have). Report the error for this
+            // strip's own mapping, so narrowing it back clears the message.
+            const int availableInputs = juce::jmax(1, reuse->availableInputCount());
+            juce::StringArray missing;
+            for (int index : channel->inputChannels) {
+                if (index >= availableInputs) missing.add(juce::String(index + 1));
+            }
+            channel->inputError = missing.isEmpty()
+                ? juce::String()
+                : "Missing input" + (missing.size() > 1 ? juce::String("s ") : juce::String(" "))
+                      + missing.joinIntoString(", ");
+            pruneUnusedCaptures(retiredCaptures);
+            // The commit has landed; mark installation complete so the supervisor
+            // stops waiting even if capture teardown below stalls.
+            if (deadline) deadline->finish();
         }
-        channel->inputError = missing.isEmpty()
-            ? juce::String()
-            : "Missing input" + (missing.size() > 1 ? juce::String("s ") : juce::String(" "))
-                  + missing.joinIntoString(", ");
-        pruneUnusedCaptures();
+        if (!retiredCaptures.empty()) releaseOffProbeThread(std::move(retiredCaptures));
         return {};
     }
 
@@ -215,22 +316,22 @@ juce::String AudioEngine::setChannelInputDeviceImpl(std::uint32_t channelId, con
     // endpoint out once, so opening the replacement while the old stream still
     // runs fails and leaves the user with an error next to working audio. The
     // cost is one device-open of silence on an explicit reload.
+    std::shared_ptr<InputCapture> previousCapture;
     {
-        std::shared_ptr<InputCapture> previous;
-        {
-            const juce::ScopedLock sl(stateLock);
-            const auto it = inputCaptures_.find(deviceName);
-            if (it != inputCaptures_.end()) previous = it->second.capture;
-        }
-        if (previous != nullptr) {
-            {
-                const juce::ScopedLock sl(stateLock);
-                inputCaptures_.erase(deviceName);
-                for (auto& c : channels) {
-                    if (c->input == previous) c->input.reset();
-                }
+        const juce::ScopedLock sl(stateLock);
+        const auto it = inputCaptures_.find(deviceName);
+        if (it != inputCaptures_.end()) previousCapture = it->second.capture;
+        // Win the install under stateLock, immediately before the first
+        // destructive step. A cancelled probe fails here and leaves the
+        // live capture untouched; from here the supervisor joins instead
+        // of cancelling. The close itself runs on the bounded helper below,
+        // so the join never waits on the message thread.
+        if (deadline && !deadline->beginInstall()) return timedOut;
+        if (previousCapture != nullptr) {
+            inputCaptures_.erase(deviceName);
+            for (auto& c : channels) {
+                if (c->input == previousCapture) c->input.reset();
             }
-            previous->close();
         }
     }
 
@@ -264,38 +365,79 @@ juce::String AudioEngine::setChannelInputDeviceImpl(std::uint32_t channelId, con
             bufferRequest = cachedCap->negotiatedBuffer;
         }
     }
-    const auto openStartMs = juce::Time::getMillisecondCounterHiRes();
-    auto openErr = capture->open(isSystemDefaultName(deviceName) ? juce::String() : deviceName,
-                                 requestedRate, needed, err, bufferRequest,
-                                 renderBlockFrames,
-                                 useLowLatencyInput ? 1 : 2,
-                                 inputPreferExclusive,
-                                 capacityReserveFrames);
-    if (openErr.isNotEmpty() && requestedInputBufferSize_.load() == 0 && bufferRequest > 0) {
-        // This device will not follow the engine's period. Its own default is
-        // still valid, just less predictable; better than a silent strip.
-        openErr = capture->open(isSystemDefaultName(deviceName) ? juce::String() : deviceName,
-                                requestedRate, needed, err, 0,
-                                renderBlockFrames,
-                                useLowLatencyInput ? 1 : 2,
-                                inputPreferExclusive,
-                                capacityReserveFrames);
+    // The driver call cannot be interrupted, so it runs on a helper thread
+    // bounded by the supervisor's deadline. The helper also closes the replaced
+    // capture: close() waits on the message thread, and the probe's join must
+    // stay bounded even when that wait does not return. The helper owns
+    // everything it touches; a hung driver leaves that helper behind, but this
+    // probe thread still returns and can never publish routing afterwards.
+    struct InputOpenResult {
+        juce::String error;
+        int probeMs = 0;
+    };
+    auto openResult = std::make_shared<InputOpenResult>();
+    const auto openName = isSystemDefaultName(deviceName) ? juce::String() : deviceName;
+    const bool autoBuffer = requestedInputBufferSize_.load() == 0;
+    const int openBudget = deadline ? deadline->remainingMs() : kDeviceOpenTimeoutMs;
+    std::shared_ptr<std::atomic<bool>> openDone;
+    const bool openFinished = runBoundedOpen(
+        openBudget,
+        [capture, previousCapture = std::move(previousCapture), openResult, openName, requestedRate,
+         needed, bufferRequest, renderBlockFrames, useLowLatencyInput, inputPreferExclusive,
+         capacityReserveFrames, autoBuffer]() mutable {
+            // Release the endpoint before opening it again: a single-client
+            // driver refuses the second open while the old stream runs.
+            if (previousCapture != nullptr) {
+                previousCapture->close();
+                // Drop the last reference here, on the helper: closing from
+                // the probe thread would wait on the message thread.
+                previousCapture.reset();
+            }
+            const auto openStartMs = juce::Time::getMillisecondCounterHiRes();
+            juce::String err;
+            auto openErr = capture->open(openName, requestedRate, needed, err, bufferRequest,
+                                         renderBlockFrames, useLowLatencyInput ? 1 : 2,
+                                         inputPreferExclusive, capacityReserveFrames);
+            if (openErr.isNotEmpty() && autoBuffer && bufferRequest > 0) {
+                // This device will not follow the engine's period. Its own
+                // default is still valid, just less predictable; better than
+                // a silent strip.
+                err.clear();
+                openErr = capture->open(openName, requestedRate, needed, err, 0,
+                                        renderBlockFrames, useLowLatencyInput ? 1 : 2,
+                                        inputPreferExclusive, capacityReserveFrames);
+            }
+            openResult->error = openErr;
+            openResult->probeMs = static_cast<int>(std::lround(
+                juce::Time::getMillisecondCounterHiRes() - openStartMs));
+        },
+        &openDone);
+    if (!openFinished) {
+        // The helper owns the capture; release this reference only after it
+        // stops touching it, and on a helper thread (a failed open may have a
+        // stream to close).
+        releaseOffProbeThreadAfter(openDone, std::move(capture));
     }
-    const int probeMs = static_cast<int>(std::lround(
-        juce::Time::getMillisecondCounterHiRes() - openStartMs));
+    if (!openFinished && deadline) deadline->markTimedOut();
+    const juce::String openErr = openFinished ? openResult->error : timedOut;
+    const int probeMs = openFinished ? openResult->probeMs : 0;
     juce::Logger::writeToLog("device: open endpoint=\"" + deviceName
         + "\" role=input cached=" + juce::String(cachedCap.has_value() ? 1 : 0)
         + " probe_ms=" + juce::String(probeMs)
         + " err=" + (openErr.isEmpty() ? juce::String("none") : openErr));
     if (openErr.isNotEmpty()) {
+        // A refusal is terminal: the supervisor joins and reports this error.
+        if (deadline) deadline->fail();
         if (!forceReopen) {
             const juce::ScopedLock sl(stateLock);
             channel->inputError = openErr;
         }
+        if (capture != nullptr) releaseOffProbeThread(std::move(capture));
         return openErr;
     }
 
     std::shared_ptr<InputCapture> retired;
+    std::vector<std::shared_ptr<InputCapture>> retiredCaptures;
     int settledBlockFrames = 0;
     {
         const juce::ScopedLock sl(stateLock);
@@ -308,12 +450,14 @@ juce::String AudioEngine::setChannelInputDeviceImpl(std::uint32_t channelId, con
                 c->inputDeviceName = deviceName;
                 c->sourceDeviceId = deviceName.toStdString();
                 c->inputError = capture->getInputError();
+                c->duplexInput = false;
+                c->duplexInputChannels = 0;
             }
         }
         inputCaptures_[deviceName] = SharedInputCapture{capture, needed,
                                                         requestedInputBufferSize_.load(),
                                                         capacityReserveFrames};
-        pruneUnusedCaptures();
+        pruneUnusedCaptures(retiredCaptures);
         // Configure before releasing stateLock. The channels above already
         // point at this capture, and render() may be pulling it the moment the
         // lock opens; the delay target and health window are not atomics.
@@ -324,11 +468,17 @@ juce::String AudioEngine::setChannelInputDeviceImpl(std::uint32_t channelId, con
         // delay.
         capture->applyRenderBlockFrames(settledBlockFrames);
     }
+    // The install is committed: a supervisor that could not cancel may now
+    // stop waiting. The capture is closed on this thread below.
+    if (deadline) deadline->finish();
     recordDeviceCapabilities(deviceName, true, capture->availableInputCount(), 0,
                              capture->getSampleRate(), capture->getDeviceBufferSize(),
                              probeMs, audioengine_detail::deviceModeName(capture->getActiveDeviceType()));
-    // The old capture closes here, outside stateLock, only after every channel
+    // Retired captures close on a helper, outside stateLock, once every channel
     // has moved to the new one. On failure the old one was never detached.
+    if (retired != nullptr || !retiredCaptures.empty()) {
+        releaseOffProbeThread(std::move(retired), std::move(retiredCaptures));
+    }
     return {};
 }
 
@@ -350,11 +500,16 @@ void AudioEngine::prepareInputs() {
     }
 }
 
-void AudioEngine::pruneUnusedCaptures() {
+void AudioEngine::pruneUnusedCaptures(
+    std::vector<std::shared_ptr<InputCapture>>& retired) {
     for (auto it = inputCaptures_.begin(); it != inputCaptures_.end();) {
         // Only the map itself holds the capture: no channel uses it anymore.
         if (it->second.capture == nullptr || it->second.capture.use_count() == 1) {
-            it = inputCaptures_.erase(it);  // destructor closes the device
+            // Hand the last reference to the caller. Destroying it here would
+            // close the device while stateLock is held, and close() waits on
+            // the message thread, which may be waiting for stateLock.
+            retired.push_back(std::move(it->second.capture));
+            it = inputCaptures_.erase(it);
         } else {
             ++it;
         }
@@ -448,14 +603,23 @@ int AudioEngine::retargetInputsToClockDevice(
         }
     }
     if (retargeted > 0) {
-        pruneUnusedCaptures();
+        // Header requires stateLock for prune; the close waits on the message
+        // thread, so the captures retire after the lock is released.
+        std::vector<std::shared_ptr<InputCapture>> retiredCaptures;
+        {
+            const juce::ScopedLock lock(stateLock);
+            pruneUnusedCaptures(retiredCaptures);
+        }
         bumpStructureRevision();
     }
     return retargeted;
 }
 
 juce::String AudioEngine::setOutputDeviceImpl(std::uint32_t outputId, const juce::String& deviceName,
-                                              double engineRate, bool forceReopen) {
+                                              double engineRate, bool forceReopen,
+                                              const std::shared_ptr<DeviceOpenDeadline>& deadline) {
+    const auto timedOut = "Timed out after " + juce::String(kDeviceOpenTimeoutMs / 1000)
+                        + " s opening \"" + deviceName + "\".";
     AudioEngine::Output* out = findOutput(outputId);
     // findOutput also resolves buses; only a physical output can take a device.
     // The physical-existence scan reads `outputs`, which moveOutput reorders on
@@ -532,6 +696,7 @@ juce::String AudioEngine::setOutputDeviceImpl(std::uint32_t outputId, const juce
         // Close outside stateLock: removing the callback can wait for an
         // in-flight callback that itself takes stateLock.
         if (retiredPlayback != nullptr) retiredPlayback->close();
+        if (deadline) deadline->finish();
         return {};
     }
 
@@ -558,6 +723,7 @@ juce::String AudioEngine::setOutputDeviceImpl(std::uint32_t outputId, const juce
             && out->output->getNumDeviceOutputChannels()
                    >= (out->layout == pluginrack::ChannelLayout::Mono ? 1 : 2)
             && out->output->getFirstChannel() == pairOffset) {
+            if (deadline) deadline->finish();
             return {};
         }
     }
@@ -566,6 +732,10 @@ juce::String AudioEngine::setOutputDeviceImpl(std::uint32_t outputId, const juce
         // out->output while holding it, so handing it off outside the lock
         // races the audio thread.
         const juce::ScopedLock sl(stateLock);
+        // Gate under stateLock, immediately before the destructive detach. A
+        // cancelled probe leaves the live playback in place; once the gate is
+        // won the supervisor joins instead of cancelling.
+        if (deadline && !deadline->beginInstall()) return timedOut;
         prevOutput = std::move(out->output);
     }
     // Keep the old clock rendering while the new device opens: stopping it
@@ -573,7 +743,12 @@ juce::String AudioEngine::setOutputDeviceImpl(std::uint32_t outputId, const juce
     // open() (plus prepareToPlay) window. It is stopped at the hand-off
     // below, inside stateLock, so a second render hook never runs.
 
-    auto newPlayback = std::make_unique<OutputPlayback>();
+    // The helper running the driver open may outlive a hung call, so the
+    // playback lives in a shared holder: this thread moves the unique_ptr out
+    // on commit, and the helper destroys it if the open never returns.
+    auto playbackHolder =
+        std::make_shared<std::unique_ptr<OutputPlayback>>(std::make_unique<OutputPlayback>());
+    auto* newPlayback = playbackHolder->get();
     // Every stream gets the same hook before open() starts its callback. Only
     // the stream holding the clock role is active, so a non-clock callback
     // just drains its FIFO. Keeping the hook immutable means the audio thread
@@ -583,7 +758,6 @@ juce::String AudioEngine::setOutputDeviceImpl(std::uint32_t outputId, const juce
     newPlayback->setRenderActive(false);
     newPlayback->setFirstChannel(pairOffset);
 
-    juce::String err;
     const auto openName = isSystemDefaultName(deviceName) ? juce::String() : deviceName;
     // The endpoint's last successful open is advisory: the mode below can skip
     // a probe this endpoint already refused, and the buffer hint below starts
@@ -633,6 +807,7 @@ juce::String AudioEngine::setOutputDeviceImpl(std::uint32_t outputId, const juce
     // second client on the same interface, and for any driver this removes the
     // capture ring and the clock FIFO from the path.
     int duplexInputs = 0;
+    std::vector<std::shared_ptr<InputCapture>> duplexRetiredCaptures;
     if (isClock && fullDuplexInput_.load(std::memory_order_relaxed)) {
         const juce::ScopedLock sl(stateLock);
         for (const auto& c : channels) {
@@ -643,6 +818,8 @@ juce::String AudioEngine::setOutputDeviceImpl(std::uint32_t outputId, const juce
             }
         }
         if (duplexInputs > 0) {
+            // The probe already won its install gate above, so the supervisor
+            // cannot be waiting to cancel it.
             // A separate capture that already holds this endpoint would make
             // the duplex open fail on any single-client driver (ASIO), and the
             // fallback would silently keep the input on its own clock. Release
@@ -651,18 +828,20 @@ juce::String AudioEngine::setOutputDeviceImpl(std::uint32_t outputId, const juce
                 if (c->inputDeviceName == deviceName) c->input.reset();
             }
             const auto it = inputCaptures_.find(deviceName);
-            if (it != inputCaptures_.end()) inputCaptures_.erase(it);
+            if (it != inputCaptures_.end()) {
+                // Keep it alive until stateLock is released; close() waits on
+                // the message thread, which may be waiting for this lock.
+                duplexRetiredCaptures.push_back(std::move(it->second.capture));
+                inputCaptures_.erase(it);
+            }
         }
     }
 
-    // ASIO is single-client: reopening the same endpoint while the prior
-    // playback still holds it makes the driver refuse the second open
-    // ("No such device" / "(the previous stream is still running)"). Release
-    // it first. In duplex mode nothing is queued, so closing costs no drain;
-    // otherwise the push-silence fallback keeps other outputs fed.
-    if (prevOutput != nullptr) {
-        prevOutput->close();
-    }
+    // The replaced playback and the retired duplex captures are closed on the
+    // bounded helper below, not here: close() waits on the message thread, and
+    // the probe's join must stay bounded even when that wait does not return.
+    auto prevHolder =
+        std::make_shared<std::unique_ptr<OutputPlayback>>(std::move(prevOutput));
     // Cache-first hint: reuse the buffer this endpoint negotiated last time
     // when the user left the size on Auto. A refusal falls through to the live
     // probe, so the cache remains advisory.
@@ -672,31 +851,80 @@ juce::String AudioEngine::setOutputDeviceImpl(std::uint32_t outputId, const juce
             outputBufferRequest = cachedCap->negotiatedBuffer;
         }
     }
-    const auto openStartMs = juce::Time::getMillisecondCounterHiRes();
-    auto openErr = newPlayback->open(openName, engineRate, err, outputBufferRequest,
-                                     targetBlocks, primeBlocks, preferExclusive,
-                                     renderBlockFrames,
-                                     isClock ? pluginrack::StreamRole::Clock
-                                             : pluginrack::StreamRole::Output,
-                                     duplexInputs);
-    if (openErr.isNotEmpty() && duplexInputs > 0) {
-        // This endpoint has no usable input side, or another client holds it.
-        // Falling back keeps the clock alive; the split path still works.
-        openErr = newPlayback->open(openName, engineRate, err, outputBufferRequest,
-                                     targetBlocks, primeBlocks, preferExclusive,
-                                     renderBlockFrames,
-                                     isClock ? pluginrack::StreamRole::Clock
-                                            : pluginrack::StreamRole::Output,
-                                     0);
-        duplexInputs = 0;
-    }
-    const int probeMs = static_cast<int>(std::lround(
-        juce::Time::getMillisecondCounterHiRes() - openStartMs));
+    // The driver call cannot be interrupted, so it runs on a helper bounded by
+    // the supervisor's deadline. The helper also releases the old streams
+    // before opening: a single-client driver refuses the second client while
+    // they run, and close() waits on the message thread. The helper owns
+    // everything it touches; a hung driver leaves that helper behind, but this
+    // probe thread still returns and can never publish routing afterwards.
+    struct OutputOpenResult {
+        juce::String error;
+        int duplexInputs = 0;
+        int probeMs = 0;
+    };
+    auto openResult = std::make_shared<OutputOpenResult>();
+    const auto role = isClock ? pluginrack::StreamRole::Clock
+                              : pluginrack::StreamRole::Output;
+    const int openBudget = deadline ? deadline->remainingMs() : kDeviceOpenTimeoutMs;
+    std::shared_ptr<std::atomic<bool>> openDone;
+    const bool openFinished = runBoundedOpen(
+        openBudget,
+        [playbackHolder, prevHolder, retired = std::move(duplexRetiredCaptures), openResult,
+         openName, engineRate, outputBufferRequest,
+         targetBlocks, primeBlocks, preferExclusive, renderBlockFrames, role,
+         duplexInputs]() mutable {
+            // Release the retired captures before the duplex open so a
+            // single-client driver does not see the old stream still holding
+            // the endpoint.
+            retired.clear();
+            // In duplex mode nothing is queued, so closing costs no drain;
+            // otherwise the push-silence fallback keeps other outputs fed.
+            if (*prevHolder != nullptr) (*prevHolder)->close();
+            auto& playback = **playbackHolder;
+            juce::String err;
+            const auto openStartMs = juce::Time::getMillisecondCounterHiRes();
+            auto openErr = playback.open(openName, engineRate, err, outputBufferRequest,
+                                         targetBlocks, primeBlocks, preferExclusive,
+                                         renderBlockFrames, role, duplexInputs);
+            int usedDuplex = duplexInputs;
+            if (openErr.isNotEmpty() && usedDuplex > 0) {
+                // This endpoint has no usable input side, or another client
+                // holds it. Falling back keeps the clock alive; the split path
+                // still works.
+                err.clear();
+                openErr = playback.open(openName, engineRate, err, outputBufferRequest,
+                                        targetBlocks, primeBlocks, preferExclusive,
+                                        renderBlockFrames, role, 0);
+                usedDuplex = 0;
+            }
+            openResult->error = openErr;
+            openResult->duplexInputs = usedDuplex;
+            openResult->probeMs = static_cast<int>(std::lround(
+                juce::Time::getMillisecondCounterHiRes() - openStartMs));
+        },
+        &openDone);
+    if (!openFinished && deadline) deadline->markTimedOut();
+    // Never read the helper's result after a timeout: it may still be writing.
+    juce::String openErr = openFinished ? openResult->error : timedOut;
+    if (openFinished)
+        duplexInputs = openResult->duplexInputs;
+    const int probeMs = openFinished ? openResult->probeMs : 0;
     juce::Logger::writeToLog("device: open endpoint=\"" + deviceName
         + "\" role=" + juce::String(isClock ? "clock" : "output")
         + " cached=" + juce::String(cachedCap.has_value() ? 1 : 0)
         + " probe_ms=" + juce::String(probeMs)
         + " err=" + (openErr.isEmpty() ? juce::String("none") : openErr));
+
+    if (!openFinished) {
+        // Timed out: the helper still owns the old and new streams and may
+        // still be closing them. Publish nothing; the supervisor reports the
+        // timeout and the strip stays silent. The probe's references go to a
+        // helper that waits for the open to stop, so this thread never runs a
+        // stream destructor.
+        if (deadline) deadline->fail();
+        releaseOffProbeThreadAfter(openDone, std::move(prevHolder), std::move(playbackHolder));
+        return openErr;
+    }
 
     // Publish the duplex decision before the inputs are prepared below: that
     // pass decides whether a channel opens its own capture or is fed by this
@@ -710,9 +938,12 @@ juce::String AudioEngine::setOutputDeviceImpl(std::uint32_t outputId, const juce
         }
         duplexActive_.store(duplexInputs > 0, std::memory_order_release);
     }
+    juce::String failureMessage;
     if (openErr.isNotEmpty()) {
         const juce::ScopedLock sl(stateLock);
-        out->output = std::move(prevOutput);
+        // The helper has finished, so the holder is ours again. Restore the
+        // (closed) prior playback; it keeps the strip's assigned name.
+        out->output = std::move(*prevHolder);
         // A clock that failed to open cannot feed its duplex inputs; leaving
         // the flag set would make those channels wait forever for a callback
         // that no longer exists.
@@ -731,9 +962,17 @@ juce::String AudioEngine::setOutputDeviceImpl(std::uint32_t outputId, const juce
         // The prior playback was closed above, so its name no longer applies;
         // openErr itself is the reason (and a reopened candidate may already
         // have failed above for a different endpoint).
-        auto message = openErr;
-        out->outputError = message;
-        return message;
+        failureMessage = openErr;
+        out->outputError = failureMessage;
+        // Same as the input path: this is a refusal, not a commit, so the
+        // supervisor must wait for `done` and report this error.
+        if (deadline) deadline->fail();
+    }
+    if (failureMessage.isNotEmpty()) {
+        // The failed playback may still hold a stream; a destructor here would
+        // run close() on this thread and wait on the message thread.
+        if (*playbackHolder != nullptr) releaseOffProbeThread(std::move(*playbackHolder));
+        return failureMessage;
     }
 
     if (isClock) {
@@ -787,21 +1026,19 @@ juce::String AudioEngine::setOutputDeviceImpl(std::uint32_t outputId, const juce
             audioengine_detail::deviceModeName(newPlayback->getActiveDeviceType()));
     }
 
-    OutputPlayback* retiredPlayback = nullptr;
     {
         const juce::ScopedLock sl(stateLock);
         // render() holds stateLock for its whole body, so acquiring it here
-        // excludes any in-flight render from prevOutput's thread; the flag
-        // stops its next callback. Deactivate before activating the new
-        // clock so exactly one hook feeds the outputs.
-        if (isClock && prevOutput != nullptr) {
-            prevOutput->setRenderActive(false);
+        // excludes any in-flight render from the old stream's thread; the flag
+        // stops its next callback. The helper already closed the old stream, so
+        // it is only retired here, not closed again.
+        if (isClock && *prevHolder != nullptr) {
+            (*prevHolder)->setRenderActive(false);
         }
-        if (prevOutput != nullptr) {
-            retiredPlayback = prevOutput.get();
-            retiredOutputs_.push_back(std::move(prevOutput));
+        if (*prevHolder != nullptr) {
+            retiredOutputs_.push_back(std::move(*prevHolder));
         }
-        out->output = std::move(newPlayback);
+        out->output = std::move(*playbackHolder);
         if (isClock) {
             // Duplex: the callback now owns both directions, so hand render()
             // the capture pointers as they arrive.
@@ -825,12 +1062,8 @@ juce::String AudioEngine::setOutputDeviceImpl(std::uint32_t outputId, const juce
         out->outputError.clear();
         publishRenderOutputsLocked();
     }
-    if (retiredPlayback != nullptr) {
-        // Close outside stateLock: removing the callback and closing the
-        // device can wait for an in-flight callback. The object itself stays
-        // in retiredOutputs_ so a concurrent silence push is still safe.
-        retiredPlayback->close();
-    }
+    // The install is committed; the supervisor may stop waiting here.
+    if (deadline) deadline->finish();
     return {};
 }
 
@@ -1545,12 +1778,15 @@ juce::String AudioEngine::takeDeviceOpenErrors() {
 
 void AudioEngine::beginDeviceOpen(const juce::String& label) {
     const juce::ScopedLock lock(deviceOpenActiveLock_);
-    deviceOpenActive_.push_back(label);
+    deviceOpenActive_.push_back({label, juce::Time::getMillisecondCounter()});
 }
 
 void AudioEngine::endDeviceOpen(const juce::String& label) {
     const juce::ScopedLock lock(deviceOpenActiveLock_);
-    const auto it = std::find(deviceOpenActive_.begin(), deviceOpenActive_.end(), label);
+    const auto it = std::find_if(deviceOpenActive_.begin(), deviceOpenActive_.end(),
+                                 [&label](const ActiveDeviceOpen& open) {
+                                     return open.label == label;
+                                 });
     if (it != deviceOpenActive_.end()) deviceOpenActive_.erase(it);
 }
 
@@ -1562,14 +1798,28 @@ void AudioEngine::clearDeviceOpens() {
 juce::String AudioEngine::getDeviceOpenStatus() const {
     const juce::ScopedLock lock(deviceOpenActiveLock_);
     if (deviceOpenActive_.empty()) return {};
-    if (deviceOpenActive_.size() == 1) return "opening " + deviceOpenActive_.front();
+
+    // The toolbar polls at 4 Hz: the elapsed time makes a slow endpoint
+    // visible instead of leaving the same label on screen.
+    auto describe = [](const ActiveDeviceOpen& open) {
+        const auto elapsed = (juce::uint32) (juce::Time::getMillisecondCounter()
+                                             - open.startedMs);
+        return open.label + " (" + juce::String(elapsed / 1000.0, 1) + " s)";
+    };
+
+    if (deviceOpenActive_.size() == 1) return "opening " + describe(deviceOpenActive_.front());
 
     // The clock and every strip start together; say so instead of showing one.
     const auto count = (int) deviceOpenActive_.size();
     juce::String text = "opening " + juce::String(count) + " endpoints in parallel: "
-                      + deviceOpenActive_[0] + ", " + deviceOpenActive_[1];
+                      + describe(deviceOpenActive_[0]) + ", " + describe(deviceOpenActive_[1]);
     if (count > 2) text << " (+" + juce::String(count - 2) + " more)";
     return text;
+}
+
+std::vector<AudioEngine::DeviceOpenResult> AudioEngine::getLastDeviceOpenResults() const {
+    const juce::ScopedLock lock(deviceOpenResultsLock_);
+    return lastDeviceOpenResults_;
 }
 
 juce::String AudioEngine::getClockOutputDeviceName() const {
@@ -1983,25 +2233,107 @@ juce::String AudioEngine::openAllDevicesPass(const std::function<bool()>& should
         serializeForClock = anyAsioOutput || defaultMayBeAsio || inputSharesClock;
     }
 
-    // Device probes are the expensive part of startup. Keep each probe on its
-    // own COM thread and let output and input probes overlap. Every stream is
-    // attempted exactly once: a refusal is reported against its strip and the
-    // device stays closed and silent, never retried.
-    auto launchOutputs = [this, &shouldExit, &outputsWanted](double rate,
-                                                             std::vector<juce::String>& results,
-                                                             std::vector<std::thread>& helpers) {
-        for (std::size_t i = 0; i < outputsWanted.size(); ++i) {
-            const auto request = outputsWanted[i];
-            helpers.emplace_back([this, &shouldExit, &results, request, rate, i] {
-                if (shouldExit()) return;
+    // One probe per endpoint. The supervisor waits until the absolute deadline
+    // and then cancels a probe that has not committed; a probe that did commit
+    // is joined, not detached, and its driver open is bounded inside the probe.
+    struct Probe {
+        std::shared_ptr<DeviceOpenDeadline> deadline = std::make_shared<DeviceOpenDeadline>();
+        std::atomic<bool> done{false};
+        std::atomic<bool> progressCounted{false};
+        juce::String status, result, endpoint, label;
+        std::uint32_t stripId = 0;
+        juce::uint32 startedMs = 0;
+        int elapsedMs = 0;
+        bool isInput = false;
+        std::thread thread;
+    };
+
+    std::vector<DeviceOpenResult> summary;
+
+    auto settleProbes = [this](std::vector<std::shared_ptr<Probe>>& probes,
+                               std::vector<juce::String>& results,
+                               std::vector<DeviceOpenResult>& outcomes) {
+        for (std::size_t i = 0; i < probes.size(); ++i) {
+            auto& probe = *probes[i];
+            while (!probe.done.load(std::memory_order_acquire)) {
+                const auto elapsed = (juce::uint32) (juce::Time::getMillisecondCounter()
+                                                     - probe.startedMs);
+                if (elapsed >= (juce::uint32) kDeviceOpenTimeoutMs) break;
+                juce::Thread::sleep(juce::jmin<juce::uint32>(
+                    20, (juce::uint32) kDeviceOpenTimeoutMs - elapsed));
+            }
+
+            if (!probe.done.load(std::memory_order_acquire)) {
+                // Cancel only a probe that has not committed to an install.
+                // One that has is bounded inside its own driver open, so the
+                // join below cannot outlive the pass.
+                probe.deadline->cancel();
+            }
+            // Always join. Detaching could leave a worker that still commits
+            // routing after this pass reported a timeout. A cancelled probe
+            // returns at its install gate; a committed one runs its driver
+            // open on a helper bounded by the same deadline.
+            probe.thread.join();
+            results[i] = probe.result;
+            const bool timedOut = probe.deadline->timedOut()
+                                  && results[i].isNotEmpty();
+            if (timedOut) {
+                juce::Logger::writeToLog(
+                    "device: open timeout endpoint=\"" + probe.endpoint + "\" role="
+                    + (probe.isInput ? "input" : "output") + " after_ms="
+                    + juce::String(kDeviceOpenTimeoutMs));
+                // Tell the strip why it is silent. A probe cancelled before
+                // its install returns at the gate without writing engine state.
+                const juce::ScopedLock sl(stateLock);
+                if (probe.isInput) {
+                    if (auto* channel = findChannel(probe.stripId))
+                        channel->inputError = results[i];
+                } else if (auto* output = findOutput(probe.stripId)) {
+                    output->outputError = results[i];
+                }
+            }
+            if (!probe.progressCounted.exchange(true))
+                deviceOpenProgress_.fetch_add(1);
+
+            DeviceOpenResult row;
+            row.label = probe.label;
+            row.endpoint = probe.endpoint;
+            row.outcome = timedOut ? results[i]
+                                   : (results[i].isEmpty()
+                                          ? juce::String("opened")
+                                          : "failed: " + results[i]);
+            row.elapsedMs = timedOut ? kDeviceOpenTimeoutMs : probe.elapsedMs;
+            row.timedOut = timedOut;
+            outcomes.push_back(row);
+        }
+    };
+
+    auto launchOutputs = [this, shouldExit, &outputsWanted](
+                             double rate, std::vector<std::shared_ptr<Probe>>& probes) {
+        for (const auto& request : outputsWanted) {
+            auto probe = std::make_shared<Probe>();
+            probe->endpoint = request.name;
+            probe->label = request.label;
+            probe->stripId = request.id;
+            probe->status = "output \"" + request.label + "\" - " + request.name;
+            probe->startedMs = juce::Time::getMillisecondCounter();
+            probes.push_back(probe);
+            probe->thread = std::thread([this, shouldExit, probe, request, rate] {
+                if (shouldExit()) {
+                    probe->done.store(true, std::memory_order_release);
+                    return;
+                }
                #if JUCE_WINDOWS
                 const auto comResult = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
                #endif
-                const auto status = "output \"" + request.label + "\" - " + request.name;
-                beginDeviceOpen(status);
-                results[i] = setOutputDeviceImpl(request.id, request.name, rate);
-                endDeviceOpen(status);
-                deviceOpenProgress_.fetch_add(1);
+                beginDeviceOpen(probe->status);
+                probe->result = setOutputDeviceImpl(request.id, request.name, rate, false,
+                                                    probe->deadline);
+                probe->elapsedMs = (int) (juce::Time::getMillisecondCounter() - probe->startedMs);
+                endDeviceOpen(probe->status);
+                if (!probe->progressCounted.exchange(true))
+                    deviceOpenProgress_.fetch_add(1);
+                probe->done.store(true, std::memory_order_release);
                #if JUCE_WINDOWS
                 if (SUCCEEDED(comResult)) CoUninitialize();
                #endif
@@ -2009,22 +2341,34 @@ juce::String AudioEngine::openAllDevicesPass(const std::function<bool()>& should
         }
     };
 
-    auto launchInputs = [this, &shouldExit, &inputsWanted](double rate,
-                                                           bool force,
-                                                           std::vector<juce::String>& results,
-                                                           std::vector<std::thread>& helpers) {
-        for (std::size_t i = 0; i < inputsWanted.size(); ++i) {
-            const auto request = inputsWanted[i];
-            helpers.emplace_back([this, &shouldExit, &results, request, rate, force, i] {
-                if (shouldExit()) return;
+    auto launchInputs = [this, shouldExit, &inputsWanted](
+                            double rate, bool force,
+                            std::vector<std::shared_ptr<Probe>>& probes) {
+        for (const auto& request : inputsWanted) {
+            auto probe = std::make_shared<Probe>();
+            probe->endpoint = request.name;
+            probe->label = request.label;
+            probe->stripId = request.id;
+            probe->isInput = true;
+            probe->status = "input \"" + request.label + "\" - " + request.name;
+            probe->startedMs = juce::Time::getMillisecondCounter();
+            probes.push_back(probe);
+            probe->thread = std::thread([this, shouldExit, probe, request, rate, force] {
+                if (shouldExit()) {
+                    probe->done.store(true, std::memory_order_release);
+                    return;
+                }
                #if JUCE_WINDOWS
                 const auto comResult = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
                #endif
-                const auto status = "input \"" + request.label + "\" - " + request.name;
-                beginDeviceOpen(status);
-                results[i] = setChannelInputDeviceImpl(request.id, request.name, force, rate);
-                endDeviceOpen(status);
-                deviceOpenProgress_.fetch_add(1);
+                beginDeviceOpen(probe->status);
+                probe->result = setChannelInputDeviceImpl(request.id, request.name, force, rate,
+                                                          probe->deadline);
+                probe->elapsedMs = (int) (juce::Time::getMillisecondCounter() - probe->startedMs);
+                endDeviceOpen(probe->status);
+                if (!probe->progressCounted.exchange(true))
+                    deviceOpenProgress_.fetch_add(1);
+                probe->done.store(true, std::memory_order_release);
                #if JUCE_WINDOWS
                 if (SUCCEEDED(comResult)) CoUninitialize();
                #endif
@@ -2034,24 +2378,22 @@ juce::String AudioEngine::openAllDevicesPass(const std::function<bool()>& should
 
     std::vector<juce::String> outputResults(outputsWanted.size());
     std::vector<juce::String> inputResults(inputsWanted.size());
-    std::vector<std::thread> outputHelpers;
-    std::vector<std::thread> inputHelpers;
-    outputHelpers.reserve(outputsWanted.size());
-    inputHelpers.reserve(inputsWanted.size());
+    std::vector<std::shared_ptr<Probe>> outputProbes;
+    std::vector<std::shared_ptr<Probe>> inputProbes;
 
     // Outputs start first. On WASAPI the inputs join them immediately; only a
     // single-client ASIO output, or an input capturing from the clock endpoint,
     // waits for the outputs to finish — the old always-serial order kept for
     // that single-client race.
     if (!shouldExit()) {
-        launchOutputs(openRate, outputResults, outputHelpers);
+        launchOutputs(openRate, outputProbes);
         if (!serializeForClock) {
             // WASAPI: inputs do not depend on the clock open, so they probe
             // while the outputs are still negotiating.
-            launchInputs(openRate, forceInputs, inputResults, inputHelpers);
+            launchInputs(openRate, forceInputs, inputProbes);
         }
     }
-    for (auto& helper : outputHelpers) helper.join();
+    settleProbes(outputProbes, outputResults, summary);
 
     // retryClockOpen: a single-client ASIO driver (M-Audio M-Track) keeps
     // refusing CoCreateInstance for a moment after the previous stream is
@@ -2133,9 +2475,14 @@ juce::String AudioEngine::openAllDevicesPass(const std::function<bool()>& should
             const juce::ScopedLock sl(stateLock);
             openRate = currentSampleRate;
         }
-        launchInputs(openRate, forceInputs, inputResults, inputHelpers);
+        launchInputs(openRate, forceInputs, inputProbes);
     }
-    for (auto& helper : inputHelpers) helper.join();
+    settleProbes(inputProbes, inputResults, summary);
+
+    {
+        const juce::ScopedLock lock(deviceOpenResultsLock_);
+        lastDeviceOpenResults_ = std::move(summary);
+    }
 
     // The saved clock endpoint can be gone (unplugged or disabled since the
     // scene was saved). Its refusal must not silence every other output:
