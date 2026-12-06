@@ -506,9 +506,9 @@ MainComponent::MainComponent()
     const auto args = juce::JUCEApplication::getCommandLineParameterArray();
     // Render-fault containment is the default: an insert whose audio callback
     // faults or wedges in its child plays dry instead of ending the session.
-    // Loading, editors and state capture still run in-process, and inserts with
-    // an external side-chain stay in-process because the IPC does not carry the
-    // key. --in-process-dsp keeps the old whole-app rendering for comparison.
+    // Loading, editors and state capture still run in-process, but an external
+    // side-chain no longer keeps a slot in-process: the child carries the key
+    // with the block. --in-process-dsp keeps the old whole-app rendering for comparison.
     const bool inProcessDsp = args.contains("--in-process-dsp");
     audioEngine.setChildProcessDsp(!inProcessDsp);
     juce::Logger::writeToLog(inProcessDsp

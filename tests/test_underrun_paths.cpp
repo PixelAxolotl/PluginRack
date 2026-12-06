@@ -2434,4 +2434,7 @@ TEST_CASE("side-chained inserts stay on the child renderer") {
 
     const auto scene = readSource("app/src/AudioEngineScene.cpp");
     CHECK_FALSE(contains(scene, "external side-chain is not sent to a child host"));
+
+    CHECK_FALSE(contains(engine, "cannot receive the external key"));
+    CHECK_FALSE(contains(engine, "external side-chain is not sent to a child host"));
 }

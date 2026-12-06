@@ -2483,14 +2483,6 @@ bool AudioEngine::reloadInsert(std::uint32_t channelId, std::uint32_t insertId) 
         insert = findInsert(channelId, insertId);
         if (insert == nullptr) insert = findOutputInsert(channelId, insertId);
         if (insert == nullptr) return false;
-        if (insert->sideChainSource != pluginrack::SideChainSource::None) {
-            // A child cannot receive the external key; keep the working
-            // in-process renderer instead of reloading into a keyless child.
-            juce::Logger::writeToLog(
-                "plugin: " + insert->pluginName
-                + " stays in-process (external side-chain is not sent to a child host)");
-            return false;
-        }
         pluginFile = juce::File(insert->pluginPath);
         pluginUniqueId = insert->pluginUniqueId;
         sampleRate = currentSampleRate;
