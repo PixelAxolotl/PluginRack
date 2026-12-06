@@ -160,9 +160,9 @@ void IoView::paint(juce::Graphics& g) {
     g.setColour(theme::dim());
     g.setFont(theme::ui::captionFont());
     g.drawFittedText(
-        "System loopback (WASAPI) is capture-only and never owns the clock; it has not "
-        "been verified against real hardware. Restoring a rewritten endpoint format is "
-        "unit-tested only.",
+        "System loopback (WASAPI) is capture-only and never owns the clock. It captures "
+        "the Windows default multimedia output, so playback sent to another endpoint can "
+        "read silence. Restoring a rewritten endpoint format is unit-tested only.",
         noteBounds, juce::Justification::centredLeft, 2);
 }
 

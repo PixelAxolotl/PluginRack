@@ -1052,7 +1052,9 @@ TEST_CASE("adding a VST scans in a child process and creates on the message thre
     CHECK(contains(add, "MessageManager::callAsync"));
     // Creating the instance stays on the message thread: JUCE creates plugins
     // there, and loading the DLL on one thread and using it on another faults
-    // inside some VST3s (Native Instruments' Raum and Replika).
+    // inside some VST3s (Native Instruments' Raum and Replika). Calling
+    // createPluginInstance from a worker does not help: JUCE posts the work back
+    // to the message thread and waits, so the UI still freezes.
     CHECK(contains(add, "PluginHost::instantiate"));
     CHECK_FALSE(contains(add, "PluginHost::loadFromFile"));
     const auto post = add.find("juce::MessageManager::callAsync");
