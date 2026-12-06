@@ -522,7 +522,7 @@ git commit -m "feat(ui): dock the isolated editor in the rack bay"
 
 **Interfaces:**
 - Produces: `ControlOp::getParameters = 6`.
-- Produces: `struct PluginHost::ParameterInfo { int index; juce::String name; float defaultValue; int numSteps; }`. Values are normalised 0..1.
+- Produces: `struct PluginHost::ParameterInfo { int index; juce::String name; float defaultValue; int numSteps; juce::String minText; juce::String maxText; juce::String unit; }`. Values are normalised 0..1; the text fields are display strings.
 - Produces: `bool PluginHost::requestParameterInfo(int timeoutMs, juce::String& error)`.
 
 - [ ] **Step 1: Add the failing diagnostic**
@@ -553,8 +553,11 @@ case pluginHostIpc::ControlOp::getParameters: {
         auto* item = new juce::DynamicObject();
         item->setProperty("index", i);
         item->setProperty("name", p->getName(128));
+        item->setProperty("min", p->getText(0.0f, 32));
+        item->setProperty("max", p->getText(1.0f, 32));
         item->setProperty("default", p->getDefaultValue());
         item->setProperty("steps", p->getNumSteps());
+        item->setProperty("unit", p->getLabel());
         list.add(juce::var(item));
     }
     reply = juce::JSON::toString(juce::var(list), true);
