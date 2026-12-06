@@ -335,7 +335,8 @@ int PluginProcessHost::latencySamples(int timeoutMs) {
 }
 
 bool PluginProcessHost::submitBlock(const juce::AudioBuffer<float>& input, int numSamples,
-                                    double sampleRate, int blockSize) {
+                                    double sampleRate, int blockSize, const float* keyL,
+                                    const float* keyR, int keySamples) {
     if (audioSection.data() == nullptr || !isAlive()) return false;
 
     auto* block = static_cast<pluginHostIpc::SharedAudioBlock*>(audioSection.data());
@@ -353,6 +354,14 @@ bool PluginProcessHost::submitBlock(const juce::AudioBuffer<float>& input, int n
     for (int i = 0; i < frames; ++i) {
         block->interleave[i * 2] = left[i];
         block->interleave[i * 2 + 1] = right[i];
+    }
+    const bool hasKey = keyL != nullptr && keyR != nullptr && keySamples >= numSamples;
+    block->keyChannels = hasKey ? 2u : 0u;
+    if (hasKey) {
+        for (int i = 0; i < frames; ++i) {
+            block->key[i * 2] = keyL[i];
+            block->key[i * 2 + 1] = keyR[i];
+        }
     }
     block->blockSequence = block->blockSequence + 1; // even: committed
     const auto next = previous + 1;

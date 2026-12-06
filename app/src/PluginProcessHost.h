@@ -90,7 +90,8 @@ public:
     // to kMaxBlockFrames and is usually larger than the callback's block.
     // Neither mutates the caller's buffer on failure.
     bool submitBlock(const juce::AudioBuffer<float>& input, int numSamples, double sampleRate,
-                     int blockSize);
+                     int blockSize, const float* keyL = nullptr, const float* keyR = nullptr,
+                     int keySamples = 0);
     bool fetchBlock(juce::AudioBuffer<float>& output, int deadlineMs);
 
     // Message thread. Pushes one parameter edit at the child. The two facts

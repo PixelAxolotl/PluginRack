@@ -164,3 +164,14 @@ TEST_CASE("the plugin host audio loop is woken by events, not a timer tick",
     CHECK(contains(names, "controlRequestEventNameFor("));
     CHECK(contains(names, "controlResponseEventNameFor("));
 }
+
+TEST_CASE("child submit copies the key bus when present") {
+    const auto source = readSource("app/src/PluginProcessHost.cpp");
+    const auto body = functionBody(source, "bool PluginProcessHost::submitBlock");
+    CHECK(contains(body, "keyChannels"));
+    CHECK(contains(body, "block->key"));
+    CHECK(contains(body, "keyL"));
+    CHECK(contains(body, "keyR"));
+    CHECK(contains(body, "keySamples >= numSamples"));
+    CHECK(contains(body, "i < frames"));
+}
