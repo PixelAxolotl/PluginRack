@@ -48,6 +48,14 @@ if(PLUGINRACK_BUILD_APP AND PLUGINRACK_PATCH_JUCE_WASAPI_PROBE)
                 "-DJUCE_DIR=${JUCE_DIR}"
                 "-DPATCH_FILE=${CMAKE_CURRENT_SOURCE_DIR}/tools/juce-patches/0001-wasapi-probe-cap.patch"
                 -P "${CMAKE_CURRENT_SOURCE_DIR}/tools/juce-patches/apply-wasapi-probe-cap.cmake")
+    # The VST3 manifest helper hard-codes JUCE's bundled SDK path. With an
+    # external VST3_SDK_DIR that compiles both header trees into one TU and
+    # every VST3 target fails, so resolve the SDK through the include path.
+    execute_process(
+        COMMAND "${CMAKE_COMMAND}"
+                "-DJUCE_DIR=${JUCE_DIR}"
+                "-DPATCH_FILE=${CMAKE_CURRENT_SOURCE_DIR}/tools/juce-patches/0002-vst3-manifest-custom-sdk.patch"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/tools/juce-patches/apply-wasapi-probe-cap.cmake")
 endif()
 
 if(PLUGINRACK_BUILD_APP)

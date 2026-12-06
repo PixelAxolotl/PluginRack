@@ -94,6 +94,9 @@ if (Test-Path $cacheFile) {
         & $cmake "-DJUCE_DIR=$juceDir" `
                  "-DPATCH_FILE=$repoRoot\tools\juce-patches\0001-wasapi-probe-cap.patch" `
                  -P "$repoRoot\tools\juce-patches\apply-wasapi-probe-cap.cmake"
+        & $cmake "-DJUCE_DIR=$juceDir" `
+                 "-DPATCH_FILE=$repoRoot\tools\juce-patches\0002-vst3-manifest-custom-sdk.patch" `
+                 -P "$repoRoot\tools\juce-patches\apply-wasapi-probe-cap.cmake"
     }
 }
 

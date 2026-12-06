@@ -1,0 +1,34 @@
+diff --git a/modules/juce_audio_plugin_client/VST3/juce_VST3ManifestHelper.cpp b/modules/juce_audio_plugin_client/VST3/juce_VST3ManifestHelper.cpp
+index 8616b05..1df721f 100644
+--- a/modules/juce_audio_plugin_client/VST3/juce_VST3ManifestHelper.cpp
++++ b/modules/juce_audio_plugin_client/VST3/juce_VST3ManifestHelper.cpp
+@@ -94,16 +94,19 @@ JUCE_BEGIN_IGNORE_WARNINGS_MSVC (4100 6031 6387)
+  #define NOMINMAX
+ #endif
+ 
+-#include <juce_audio_processors_headless/format_types/VST3_SDK/pluginterfaces/base/coreiids.cpp>
+-#include <juce_audio_processors_headless/format_types/VST3_SDK/pluginterfaces/base/funknown.cpp>
+-#include <juce_audio_processors_headless/format_types/VST3_SDK/public.sdk/source/common/commonstringconvert.cpp>
+-#include <juce_audio_processors_headless/format_types/VST3_SDK/public.sdk/source/common/memorystream.cpp>
+-#include <juce_audio_processors_headless/format_types/VST3_SDK/public.sdk/source/common/readfile.cpp>
+-#include <juce_audio_processors_headless/format_types/VST3_SDK/public.sdk/source/vst/hosting/module.cpp>
+-#include <juce_audio_processors_headless/format_types/VST3_SDK/public.sdk/source/vst/moduleinfo/moduleinfocreator.cpp>
+-#include <juce_audio_processors_headless/format_types/VST3_SDK/public.sdk/source/vst/moduleinfo/moduleinfoparser.cpp>
+-#include <juce_audio_processors_headless/format_types/VST3_SDK/public.sdk/source/vst/utility/stringconvert.cpp>
+-#include <juce_audio_processors_headless/format_types/VST3_SDK/public.sdk/source/vst/vstinitiids.cpp>
++// PluginRack: resolve the SDK through the include path so an external
++// VST3_SDK_DIR is used consistently. The hard-coded path pulled JUCE's
++// bundled headers in a second time next to the custom SDK.
++#include <pluginterfaces/base/coreiids.cpp>
++#include <pluginterfaces/base/funknown.cpp>
++#include <public.sdk/source/common/commonstringconvert.cpp>
++#include <public.sdk/source/common/memorystream.cpp>
++#include <public.sdk/source/common/readfile.cpp>
++#include <public.sdk/source/vst/hosting/module.cpp>
++#include <public.sdk/source/vst/moduleinfo/moduleinfocreator.cpp>
++#include <public.sdk/source/vst/moduleinfo/moduleinfoparser.cpp>
++#include <public.sdk/source/vst/utility/stringconvert.cpp>
++#include <public.sdk/source/vst/vstinitiids.cpp>
+ 
+ JUCE_END_IGNORE_WARNINGS_MSVC
+ JUCE_END_IGNORE_WARNINGS_GCC_LIKE
