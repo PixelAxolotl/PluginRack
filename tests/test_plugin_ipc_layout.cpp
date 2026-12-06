@@ -375,3 +375,12 @@ TEST_CASE("control op names match the wire vocabulary") {
     CHECK(std::string(controlOpName(ControlOp::ping)) == "ping");
     CHECK(std::string(controlOpName(ControlOp::none)) == "none");
 }
+
+TEST_CASE("ui host section exposes distinct command values") {
+    CHECK(static_cast<std::uint32_t>(UiOp::show) != static_cast<std::uint32_t>(UiOp::close));
+    CHECK(static_cast<std::uint32_t>(UiOp::setState) != static_cast<std::uint32_t>(UiOp::hide));
+    auto section = std::make_unique<UiSection>();
+    CHECK(section->hostReady.load() == 0);
+    CHECK(section->editorHwnd.load() == 0);
+    CHECK(section->payload[0] == '\0');
+}

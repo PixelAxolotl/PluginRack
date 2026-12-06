@@ -77,6 +77,7 @@ inline juce::String controlSectionNameFor(const juce::String& channelName) {
 // positions, so the layout lives here rather than in either side's code.
 inline constexpr const char* kHostSwitch = "--plugin-host";
 inline constexpr const char* kScanSwitch = "--scan-plugin";
+inline constexpr const char* kUiHostSwitch = "--plugin-ui-host";
 
 struct HostLaunch {
     juce::File pluginFile;
@@ -118,6 +119,53 @@ struct HostLaunch {
         if (rate > 0.0) launch.sampleRate = rate;
         const int block = at(index + 6).getIntValue();
         if (block > 0) launch.blockSize = block;
+        return launch;
+    }
+
+    bool isValid() const { return pluginFile.getFullPathName().isNotEmpty(); }
+};
+
+// Launch arguments for the out-of-process editor host. Order: file, unique
+// id, channel name, parent HWND. The channel name is never empty, so the UI
+// host always finds its sections; the parent HWND travels as a decimal
+// integer ("-" when null, mirroring the empty-string convention above).
+struct UiLaunch {
+    juce::File pluginFile;
+    int uniqueId = 0;
+    juce::String channelName;
+    void* parentHwnd = nullptr;
+
+    juce::StringArray toArguments(const juce::String& executablePath) const {
+        const auto hwndText = parentHwnd == nullptr
+                                  ? juce::String("-")
+                                  : juce::String(static_cast<juce::int64>(
+                                        reinterpret_cast<std::uintptr_t>(parentHwnd)));
+        return {executablePath,
+                kUiHostSwitch,
+                pluginFile.getFullPathName(),
+                juce::String(uniqueId),
+                channelName.isEmpty() ? juce::String("-") : channelName,
+                hwndText};
+    }
+
+    static UiLaunch parse(const juce::StringArray& args) {
+        UiLaunch launch;
+        const int index = args.indexOf(kUiHostSwitch);
+        if (index < 0) return launch;
+
+        const auto at = [&args](int i) {
+            return i < args.size() ? args[i].unquoted() : juce::String{};
+        };
+        launch.pluginFile = juce::File(at(index + 1));
+        launch.uniqueId = at(index + 2).getIntValue();
+        launch.channelName = at(index + 3);
+        if (launch.channelName == "-") launch.channelName = {};
+        const juce::String hwndText = at(index + 4);
+        if (hwndText.isNotEmpty() && hwndText != "-") {
+            const auto bits =
+                static_cast<std::uintptr_t>(static_cast<std::uint64_t>(hwndText.getLargeIntValue()));
+            launch.parentHwnd = reinterpret_cast<void*>(bits);
+        }
         return launch;
     }
 

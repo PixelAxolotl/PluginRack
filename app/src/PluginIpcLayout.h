@@ -252,4 +252,47 @@ inline const char* controlOpName(ControlOp op) {
     return "none";
 }
 
+// --- UI host channel --------------------------------------------------------
+
+// One editor window per slot, hosted out-of-process so a crashing editor
+// cannot take the app window with it. Same single-command discipline as the
+// control channel: the app writes op/payload, the UI host answers with
+// status/error. Parameter edits travel over UiParamSection's rings.
+enum class UiOp : std::uint32_t { none = 0, show = 1, hide = 2, setState = 3, close = 4, ping = 5, getState = 6 };
+
+// Handshake states for UiSection::hostReady. Zero is the zeroed mapping
+// (still starting), mirroring kHostReadyLoaded/kHostReadyFailed.
+constexpr std::uint32_t kUiReadyLoaded = 1;
+constexpr std::uint32_t kUiReadyFailed = 2;
+
+struct UiSection {
+    // The UI host records its own process id here before it publishes
+    // kUiReadyLoaded, so the app can name the process in a fault record.
+    std::atomic<std::uint32_t> hostPid{0};
+    // 0 = starting, 1 = editor created and every channel wired, 2 = failed.
+    std::atomic<std::uint32_t> hostReady{0};
+    std::atomic<std::uint64_t> requestSeq{0};
+    std::atomic<std::uint64_t> responseSeq{0};
+    // Win32 HWND of the editor window, carried as an integer: the app embeds
+    // it once hostReady reports loaded.
+    std::atomic<std::uint64_t> editorHwnd{0};
+    std::atomic<std::int32_t> editorWidth{0};
+    std::atomic<std::int32_t> editorHeight{0};
+    // Win32 HWND of the app-side parent window the editor is embedded into.
+    std::atomic<std::uint64_t> parentHwnd{0};
+    std::atomic<std::int32_t> x{0};
+    std::atomic<std::int32_t> y{0};
+    std::atomic<std::int32_t> width{0};
+    std::atomic<std::int32_t> height{0};
+    std::atomic<std::uint32_t> op{0};
+    std::atomic<std::uint32_t> status{0};
+    char payload[kControlPayloadBytes] = {};
+    char error[512] = {};
+};
+
+struct UiParamSection {
+    ParamRing toApp; // editor → app (knob moved in the embedded editor)
+    ParamRing toHost; // app → editor (automation, program change)
+};
+
 } // namespace pluginHostIpc
