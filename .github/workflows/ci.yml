@@ -28,7 +28,8 @@ jobs:
           scan-type: fs
           ignore-unfixed: true
           severity: HIGH,CRITICAL
-        continue-on-error: true
+        # Blocking: a HIGH/CRITICAL advisory with a fix must be resolved or
+        # documented as an exception before it can reach a release tag.
       - name: SBOM
         uses: anchore/sbom-action@v0
         with:
@@ -55,6 +56,34 @@ jobs:
         run: cmake --build build/ci-linux --parallel 4
       - name: Run tests
         run: ctest --test-dir build/ci-linux --output-on-failure
+
+  # Memory and UB checks on the portable core. MSVC has no TSan, and the app
+  # links JUCE, so the cheapest useful run is clang on Linux over the core
+  # suite. Leak detection is off: shutdown deliberately leaves plugin DLLs in
+  # the process, and the tests are not written to prove leak-freedom.
+  core-sanitizers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install clang and ninja
+        run: sudo apt-get update && sudo apt-get install -y clang ninja-build
+      - name: Configure with ASan and UBSan
+        env:
+          CC: clang
+          CXX: clang++
+        run: >
+          cmake -B build/sanitizers -G Ninja
+          -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          -DPLUGINRACK_BUILD_APP=OFF
+          -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all"
+          -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+      - name: Build core and tests
+        run: cmake --build build/sanitizers --parallel 4
+      - name: Run tests under sanitizers
+        env:
+          ASAN_OPTIONS: detect_leaks=0:abort_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: ctest --test-dir build/sanitizers --output-on-failure
 
   app:
     runs-on: windows-2022
@@ -117,3 +146,7 @@ jobs:
         run: cmake --build build/app --parallel 4
       - name: Run app tests
         run: ctest --test-dir build/app --output-on-failure -R pluginrack_app_tests
+      # Executed crash/wedge containment against the in-repo fault VST3: the
+      # insert must go dry, stay dry, and return blocks inside the IPC deadline.
+      - name: Run child fault-containment tests
+        run: ctest --test-dir build/app --output-on-failure -R pluginrack_child_fault
