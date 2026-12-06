@@ -73,6 +73,24 @@ inline juce::String controlSectionNameFor(const juce::String& channelName) {
     return channelName + "-ctl";
 }
 
+// UI host channel names. Same discipline as the control helpers above: the
+// diagnostic (and later the UI client) creates them, the UI host opens them.
+inline juce::String uiSectionNameFor(const juce::String& channelName) {
+    return channelName + "-ui";
+}
+
+inline juce::String uiParamSectionNameFor(const juce::String& channelName) {
+    return channelName + "-ui-param";
+}
+
+inline juce::String uiRequestEventNameFor(const juce::String& channelName) {
+    return channelName + "-ui-req";
+}
+
+inline juce::String uiResponseEventNameFor(const juce::String& channelName) {
+    return channelName + "-ui-rsp";
+}
+
 // Command-line protocol. The app builds these arguments (PluginProcessHost),
 // the host process parses them (Main), and both need the same switches and
 // positions, so the layout lives here rather than in either side's code.

@@ -107,8 +107,10 @@ public:
         applyGain(buffer);
     }
 
-    juce::AudioProcessorEditor* createEditor() override { return nullptr; }
-    bool hasEditor() const override { return false; }
+    juce::AudioProcessorEditor* createEditor() override {
+        return new juce::GenericAudioProcessorEditor(*this);
+    }
+    bool hasEditor() const override { return true; }
 
     const juce::String getName() const override { return "PluginRack Fault"; }
     bool acceptsMidi() const override { return false; }

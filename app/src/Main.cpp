@@ -6,9 +6,12 @@
 #include "CrashContext.h"
 #include "DeviceStream.h"
 #include "MainComponent.h"
+#include "NamedEvent.h"
+#include "NamedSection.h"
 #include "PluginHost.h"
 #include "PluginHostIpc.h"
 #include "PluginLibrary.h"
+#include "PluginUiHost.h"
 #include "RestrictedHost.h"
 #include "SceneBridge.h"
 #include "SliderTouch.h"
@@ -16,6 +19,7 @@
 #include <cmath>
 #include <algorithm>
 #include <cstdarg>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -292,6 +296,7 @@ public:
         static constexpr const char* headlessSwitches[] = {
             pluginHostIpc::kHostSwitch,
             pluginHostIpc::kScanSwitch,
+            pluginHostIpc::kUiHostSwitch,
             "--clear-blocked-plugins",
             "--list-plugins",
             "--list-devices",
@@ -303,6 +308,7 @@ public:
             "--test-child-host",
             "--test-child-fault",
             "--test-child-sidechain",
+            "--test-ui-host-embed",
             "--test-plugin",
             "--recall-probe",
         };
@@ -355,6 +361,15 @@ public:
             return;
         }
 
+        // Out-of-process editor host: the plugin's editor runs here, embedded
+        // in the app's window. Launched only by the UI client, which owns the
+        // argument layout (UiLaunch).
+        const auto uiLaunch = pluginHostIpc::UiLaunch::parse(args);
+        if (uiLaunch.isValid()) {
+            ::exit(PluginUiHost::run(uiLaunch));
+            return;
+        }
+
         // Child-process scan: reads the plugin's descriptions in a throwaway
         // process so the main window never loads a plugin binary while it is
         // starting up (see PluginHost::scanFile). No window, no audio, and no
@@ -398,6 +413,7 @@ public:
                 "--test-add",        "--test-load-save", "--test-crash-report",
                 "--test-child-null", "--test-child-host", "--test-child-fault",
                 "--test-child-sidechain",
+                "--test-ui-host-embed",
                 "--test-plugin",
             };
             for (const auto* flag : gated) {
@@ -542,34 +558,48 @@ public:
             return;
         }
 
-        lookAndFeel = std::make_unique<ConsoleLookAndFeel>();
-        juce::LookAndFeel::setDefaultLookAndFeel(lookAndFeel.get());
-        tooltipWindow = std::make_unique<juce::TooltipWindow>(nullptr, 100);
-        // Right-click value entry for dials that have no value box of their own,
-        // and last-touched tracking for the rack's touch-and-slide strip.
-        slider_touch::installRightClickEditor();
-        // A previous run can have changed a Windows endpoint's default format
-        // and died before shutdown. Restore it only here, in the process that is
-        // about to open the devices and owns them: child hosts and scanners run
-        // this executable too and must not rewrite machine-wide endpoint state.
-        DeviceStream::restoreOriginalEndpointFormats();
-        juce::PropertiesFile::Options storageOptions;
-        storageOptions.applicationName = "PluginRack";
-        storageOptions.filenameSuffix = ".settings";
-        storageOptions.folderName = "PluginRack";
-        storageOptions.osxLibrarySubFolder = "Application Support";
-        properties.setStorageParameters(storageOptions);
-        const bool closeToTray = properties.getUserSettings()->getBoolValue("closeToTray", true);
-        mainWindow = std::make_unique<MainWindow>(closeToTray, [this](bool enabled) {
-            properties.getUserSettings()->setValue("closeToTray", enabled);
-            properties.getUserSettings()->saveIfNeeded();
-        });
+        // The diagnostics below that render through the child host, the UI host
+        // or an in-process plugin need no window and no audio. Building the
+        // window for them would open every endpoint a second time beside the
+        // running GUI (which is what can wake a driver bug) and would let the
+        // test exit path rewrite the shared scene. Only the Add-VST and
+        // load-save probes exercise the real app and need the GUI.
+        const bool headlessDiagnostic =
+            args.contains("--test-crash-report") || args.contains("--test-child-null")
+            || args.contains("--test-child-host") || args.contains("--test-child-fault")
+            || args.contains("--test-child-sidechain")
+            || args.contains("--test-ui-host-embed") || args.contains("--test-plugin");
+        if (!headlessDiagnostic) {
+            lookAndFeel = std::make_unique<ConsoleLookAndFeel>();
+            juce::LookAndFeel::setDefaultLookAndFeel(lookAndFeel.get());
+            tooltipWindow = std::make_unique<juce::TooltipWindow>(nullptr, 100);
+            // Right-click value entry for dials that have no value box of their own,
+            // and last-touched tracking for the rack's touch-and-slide strip.
+            slider_touch::installRightClickEditor();
+            // A previous run can have changed a Windows endpoint's default format
+            // and died before shutdown. Restore it only here, in the process that is
+            // about to open the devices and owns them: child hosts and scanners run
+            // this executable too and must not rewrite machine-wide endpoint state.
+            DeviceStream::restoreOriginalEndpointFormats();
+            juce::PropertiesFile::Options storageOptions;
+            storageOptions.applicationName = "PluginRack";
+            storageOptions.filenameSuffix = ".settings";
+            storageOptions.folderName = "PluginRack";
+            storageOptions.osxLibrarySubFolder = "Application Support";
+            properties.setStorageParameters(storageOptions);
+            const bool closeToTray =
+                properties.getUserSettings()->getBoolValue("closeToTray", true);
+            mainWindow = std::make_unique<MainWindow>(closeToTray, [this](bool enabled) {
+                properties.getUserSettings()->setValue("closeToTray", enabled);
+                properties.getUserSettings()->saveIfNeeded();
+            });
+        }
 
         // Diagnostic: drives the real Add-VST path (the same call the rack's
         // picker makes) once the window and audio are up, then reports whether
         // the message thread came back.
         const int addStart = args.indexOf("--test-add");
-        if (addStart >= 0 && addStart + 1 < args.size()) {
+        if (mainWindow != nullptr && addStart >= 0 && addStart + 1 < args.size()) {
             const juce::File addFile(args[addStart + 1].unquoted());
             juce::Timer::callAfterDelay(8000, [this, addFile] {
                 juce::Logger::writeToLog("test-add: inserting " + addFile.getFileName());
@@ -594,7 +624,7 @@ public:
         // audio are up, then reports whether the message thread survives the
         // swap. Reproduces the editor-after-processor crash without the UI.
         const int loadStart = args.indexOf("--test-load-save");
-        if (loadStart >= 0 && loadStart + 1 < args.size()) {
+        if (mainWindow != nullptr && loadStart >= 0 && loadStart + 1 < args.size()) {
             const auto saveName = args[loadStart + 1].unquoted();
             juce::Timer::callAfterDelay(8000, [this, saveName] {
                 juce::Logger::writeToLog("test-load-save: loading " + saveName);
@@ -884,6 +914,196 @@ public:
                     + " right=" + juce::String(right);
                 finish(std::abs(left - 0.75f) < 0.01f && std::abs(right + 0.25f) < 0.01f, line);
             });
+            return;
+        }
+
+        // UI host embed diagnostic: launches --plugin-ui-host for one bundle,
+        // waits for it to publish its editor window, and checks the editor is
+        // parented to a hidden test window. Also round-trips UiLaunch through
+        // its argument form (path with spaces, null and non-null parent) and
+        // rejects missing/extra/non-numeric fields. No devices, no audio: only
+        // hidden windows and the shared UI channel.
+        const int uiEmbedTestIndex = args.indexOf("--test-ui-host-embed");
+        if (uiEmbedTestIndex >= 0 && uiEmbedTestIndex + 1 < args.size()) {
+            const juce::File uiEmbedTestFile(args[uiEmbedTestIndex + 1].unquoted());
+            juce::Thread::launch([uiEmbedTestFile] {
+                const auto finish = [](bool passed, const juce::String& result) {
+                    juce::Logger::writeToLog("test-ui-host-embed: " + result);
+                    std::cout << result.toStdString() << "\n";
+                    std::cout.flush();
+                    ::exit(passed ? 0 : 1);
+                };
+                const auto check = [&](bool ok, const juce::String& what) {
+                    if (!ok) finish(false, juce::String("FAIL - ") + what);
+                };
+
+                // UiLaunch argument round trip, including a path with spaces
+                // and a null parent; the parser must reject a missing field,
+                // an extra field and non-numeric id/HWND text.
+                {
+                    const pluginHostIpc::UiLaunch probe{
+                        juce::File("C:\\plug dir\\probe.vst3"), 4242, "probe-channel", nullptr
+                    };
+                    const auto roundTripped =
+                        pluginHostIpc::UiLaunch::parse(probe.toArguments("PluginRack.exe"));
+                    check(roundTripped.isValid(), "UiLaunch round trip is not valid");
+                    check(roundTripped.pluginFile.getFullPathName()
+                              == probe.pluginFile.getFullPathName(),
+                          "UiLaunch round trip lost the file path");
+                    check(roundTripped.uniqueId == 4242,
+                          "UiLaunch round trip lost the unique id");
+                    check(roundTripped.channelName == "probe-channel",
+                          "UiLaunch round trip lost the channel name");
+                    check(roundTripped.parentHwnd == nullptr,
+                          "UiLaunch round trip lost the null parent");
+
+                    void* const fakeParent = reinterpret_cast<void*>(
+                        static_cast<std::uintptr_t>(0x00012340));
+                    const pluginHostIpc::UiLaunch withParent{ probe.pluginFile, 4242,
+                                                              "probe-channel", fakeParent };
+                    const auto parentTripped = pluginHostIpc::UiLaunch::parse(
+                        withParent.toArguments("PluginRack.exe"));
+                    check(parentTripped.parentHwnd == fakeParent,
+                          "UiLaunch round trip lost the parent HWND");
+
+                    const auto full = withParent.toArguments("PluginRack.exe");
+                    juce::StringArray missing = full;
+                    missing.remove(missing.size() - 1);
+                    check(!pluginHostIpc::UiLaunch::parse(missing).isValid(),
+                          "UiLaunch parse accepted a missing field");
+                    juce::StringArray extra = full;
+                    extra.add("junk");
+                    check(!pluginHostIpc::UiLaunch::parse(extra).isValid(),
+                          "UiLaunch parse accepted an extra field");
+                    // [exe, switch, file, id, channel, hwnd]: the id is at 3.
+                    juce::StringArray badId = full;
+                    badId.set(3, "12ab");
+                    check(!pluginHostIpc::UiLaunch::parse(badId).isValid(),
+                          "UiLaunch parse accepted a non-numeric id");
+                    juce::StringArray badHwnd = full;
+                    badHwnd.set(5, "12ab");
+                    check(!pluginHostIpc::UiLaunch::parse(badHwnd).isValid(),
+                          "UiLaunch parse accepted a non-numeric HWND");
+                }
+
+                // Live embed: the diagnostic owns the channel (creates the UI
+                // section, the UI parameter section and both events), then the
+                // UI host opens them.
+                const auto channel =
+                    pluginHostIpc::sharedNameFor(uiEmbedTestFile.getFullPathName())
+                    + "-ui-test";
+                pluginHostIpc::NamedSection uiSection;
+                const auto uiName = pluginHostIpc::uiSectionNameFor(channel);
+                check(uiSection.create(uiName.toWideCharPointer(),
+                                       sizeof(pluginHostIpc::UiSection)),
+                      "could not create the UI section");
+                pluginHostIpc::NamedSection uiParamSection;
+                const auto uiParamName = pluginHostIpc::uiParamSectionNameFor(channel);
+                check(uiParamSection.create(uiParamName.toWideCharPointer(),
+                                            sizeof(pluginHostIpc::UiParamSection)),
+                      "could not create the UI parameter section");
+                pluginHostIpc::NamedEvent uiRequestEvent;
+                pluginHostIpc::NamedEvent uiResponseEvent;
+                const auto uiReqName = pluginHostIpc::uiRequestEventNameFor(channel);
+                const auto uiRspName = pluginHostIpc::uiResponseEventNameFor(channel);
+                check(uiRequestEvent.create(uiReqName.toWideCharPointer())
+                          && uiResponseEvent.create(uiRspName.toWideCharPointer()),
+                      "could not create the UI events");
+                auto* ui = static_cast<pluginHostIpc::UiSection*>(uiSection.data());
+
+                const HWND parent = ::CreateWindowExW(
+                    0, L"STATIC", L"ui-embed-test", WS_POPUP, 0, 0, 64, 64, nullptr,
+                    nullptr, ::GetModuleHandleW(nullptr), nullptr);
+                check(parent != nullptr, "could not create the parent window");
+
+                const pluginHostIpc::UiLaunch launch{ uiEmbedTestFile, 0, channel, parent };
+                const auto executable = juce::File::getSpecialLocation(
+                                            juce::File::currentExecutableFile)
+                                            .getFullPathName();
+                juce::ChildProcess child;
+                check(child.start(launch.toArguments(executable),
+                                  juce::ChildProcess::wantStdOut),
+                      "the UI host process could not start");
+
+                const auto childOutput = [&child] {
+                    if (child.isRunning()) {
+                        child.kill();
+                        child.waitForProcessToFinish(3000);
+                    }
+                    return child.readAllProcessOutput().trim();
+                };
+
+                const auto readyDeadline =
+                    juce::Time::getMillisecondCounterHiRes() + 20000.0;
+                bool loaded = false;
+                bool failed = false;
+                for (;;) {
+                    const auto state = ui->hostReady.load(std::memory_order_acquire);
+                    if (state == pluginHostIpc::kUiReadyLoaded) {
+                        loaded = true;
+                        break;
+                    }
+                    if (state == pluginHostIpc::kUiReadyFailed) {
+                        failed = true;
+                        break;
+                    }
+                    if (!child.isRunning()) break;
+                    if (juce::Time::getMillisecondCounterHiRes() >= readyDeadline) break;
+                    juce::Thread::sleep(20);
+                }
+                if (!loaded) {
+                    const juce::String why =
+                        failed ? "the UI host reported failure"
+                               : (!child.isRunning()
+                                      ? "the UI host exited before it was ready"
+                                      : "the UI host did not load within 20 s");
+                    finish(false, "FAIL - " + why + ": " + childOutput());
+                    return;
+                }
+
+                const auto editorHwnd = ui->editorHwnd.load(std::memory_order_acquire);
+                check(editorHwnd != 0, "the UI host published no editor window");
+                const HWND actualParent = ::GetParent(static_cast<HWND>(
+                    reinterpret_cast<void*>(static_cast<std::uintptr_t>(editorHwnd))));
+                check(actualParent == parent,
+                      "the editor is not parented to the test window (editor "
+                          + juce::String(static_cast<juce::int64>(editorHwnd)) + ", parent "
+                          + juce::String(static_cast<juce::int64>(
+                              reinterpret_cast<std::uintptr_t>(parent)))
+                          + ", actual "
+                          + juce::String(static_cast<juce::int64>(
+                              reinterpret_cast<std::uintptr_t>(actualParent)))
+                          + ")");
+
+                ui->op.store(static_cast<std::uint32_t>(pluginHostIpc::UiOp::close),
+                             std::memory_order_release);
+                const auto want = ui->responseSeq.load(std::memory_order_acquire) + 1;
+                ui->requestSeq.store(want, std::memory_order_release);
+                uiRequestEvent.signal();
+                const auto responseDeadline =
+                    juce::Time::getMillisecondCounterHiRes() + 5000.0;
+                bool answered = false;
+                while (juce::Time::getMillisecondCounterHiRes() < responseDeadline) {
+                    if (ui->responseSeq.load(std::memory_order_acquire) == want) {
+                        answered = true;
+                        break;
+                    }
+                    if (!child.isRunning()) break;
+                    juce::Thread::sleep(10);
+                }
+                if (!answered)
+                    finish(false, "FAIL - the UI host did not answer close: " + childOutput());
+                if (!child.waitForProcessToFinish(5000))
+                    finish(false,
+                            "FAIL - the UI host did not exit after close: " + childOutput());
+                check(child.getExitCode() == 0,
+                      "the UI host exited with code "
+                          + juce::String(child.getExitCode()));
+                ::DestroyWindow(parent);
+                finish(true, "PASS - editor parented to the test window, close ok");
+            });
+            // No window, no devices: this diagnostic only exercises the UI host
+            // through its shared channel, so it must not open the audio rig.
             return;
         }
 

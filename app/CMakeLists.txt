@@ -76,6 +76,8 @@ target_sources(pluginrack_app PRIVATE
     src/PluginProcessHost.h
     src/RestrictedHost.cpp
     src/RestrictedHost.h
+    src/PluginUiHost.cpp
+    src/PluginUiHost.h
     src/PluginLibrary.cpp
     src/PluginLibrary.h
     src/PluginMenu.cpp
@@ -273,6 +275,16 @@ if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
                      --test-child-sidechain "${fault_plugin_bundle}")
     set_tests_properties(pluginrack_child_sidechain
                          PROPERTIES TIMEOUT 120 LABELS "fault-containment")
+    # UI host embed diagnostic: the fault plugin gains a generic editor so the
+    # out-of-process host has a real window to embed; the app checks
+    # GetParent(editorHwnd) against a hidden test window.
+    add_test(NAME pluginrack_ui_host_embed
+             COMMAND ${CMAKE_COMMAND} -E env
+                     PLUGINRACK_ENABLE_DIAGNOSTICS=1
+                     $<TARGET_FILE:pluginrack_app>
+                     --test-ui-host-embed "${fault_plugin_bundle}")
+    set_tests_properties(pluginrack_ui_host_embed
+                         PROPERTIES TIMEOUT 60 LABELS "fault-containment")
 elseif(PLUGINRACK_BUILD_APP_TESTS)
     message(WARNING "PLUGINRACK_BUILD_APP_TESTS ignored: Catch2 is not available")
 endif()
