@@ -927,10 +927,23 @@ public:
         if (uiEmbedTestIndex >= 0 && uiEmbedTestIndex + 1 < args.size()) {
             const juce::File uiEmbedTestFile(args[uiEmbedTestIndex + 1].unquoted());
             juce::Thread::launch([uiEmbedTestFile] {
-                const auto finish = [](bool passed, const juce::String& result) {
+                juce::ChildProcess child;
+                HWND parent = nullptr;
+                // Owns both handles: a failed assertion anywhere below must not
+                // leak a running host or its test window, so every path kills
+                // and waits for the child and destroys the window before exit.
+                const auto finish = [&](bool passed, const juce::String& result) {
                     juce::Logger::writeToLog("test-ui-host-embed: " + result);
                     std::cout << result.toStdString() << "\n";
                     std::cout.flush();
+                    if (child.isRunning()) {
+                        child.kill();
+                        child.waitForProcessToFinish(3000);
+                    }
+                    if (parent != nullptr) {
+                        ::DestroyWindow(parent);
+                        parent = nullptr;
+                    }
                     ::exit(passed ? 0 : 1);
                 };
                 const auto check = [&](bool ok, const juce::String& what) {
@@ -1012,7 +1025,7 @@ public:
                       "could not create the UI events");
                 auto* ui = static_cast<pluginHostIpc::UiSection*>(uiSection.data());
 
-                const HWND parent = ::CreateWindowExW(
+                parent = ::CreateWindowExW(
                     0, L"STATIC", L"ui-embed-test", WS_POPUP, 0, 0, 64, 64, nullptr,
                     nullptr, ::GetModuleHandleW(nullptr), nullptr);
                 check(parent != nullptr, "could not create the parent window");
@@ -1021,7 +1034,6 @@ public:
                 const auto executable = juce::File::getSpecialLocation(
                                             juce::File::currentExecutableFile)
                                             .getFullPathName();
-                juce::ChildProcess child;
                 check(child.start(launch.toArguments(executable),
                                   juce::ChildProcess::wantStdOut),
                       "the UI host process could not start");
@@ -1117,7 +1129,6 @@ public:
                 check(child.getExitCode() == 0,
                       "the UI host exited with code "
                           + juce::String(child.getExitCode()));
-                ::DestroyWindow(parent);
                 finish(true, "PASS - editor parented to the test window (" + parentVerdict
                                  + ", host note '" + hostNote + "'), close ok");
             });

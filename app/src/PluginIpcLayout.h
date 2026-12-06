@@ -271,6 +271,11 @@ struct UiSection {
     std::atomic<std::uint32_t> hostPid{0};
     // 0 = starting, 1 = editor created and every channel wired, 2 = failed.
     std::atomic<std::uint32_t> hostReady{0};
+    // Single-command discipline, same as the control channel: the client must
+    // wait for responseSeq to catch up before publishing the next command. A
+    // request that arrives more than one ahead of the last answer means an op
+    // was overwritten mid-slot, so the host refuses it (never runs it) and
+    // the client must resend.
     std::atomic<std::uint64_t> requestSeq{0};
     std::atomic<std::uint64_t> responseSeq{0};
     // Win32 HWND of the editor window, carried as an integer: the app embeds

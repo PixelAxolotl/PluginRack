@@ -224,8 +224,9 @@ struct UiLaunch {
                                : static_cast<std::uint64_t>(std::numeric_limits<int>::max());
         for (; *s != '\0'; ++s) {
             if (*s < '0' || *s > '9') return false;
-            magnitude = magnitude * 10u + static_cast<std::uint64_t>(*s - '0');
-            if (magnitude > limit) return false;
+            const auto digit = static_cast<std::uint64_t>(*s - '0');
+            if (magnitude > (limit - digit) / 10u) return false;
+            magnitude = magnitude * 10u + digit;
         }
         if (negative && magnitude == limit) {
             out = std::numeric_limits<int>::min();

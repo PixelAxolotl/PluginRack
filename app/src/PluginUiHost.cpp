@@ -26,6 +26,19 @@ void setUiError(pluginHostIpc::UiSection& ui, const juce::String& text) {
     strncpy_s(ui.error, clipped.toRawUTF8(), _TRUNCATE);
 }
 
+juce::String hwndText(HWND h) {
+    return juce::String(static_cast<juce::int64>(reinterpret_cast<std::uintptr_t>(h)));
+}
+
+// Detaches the editor peer from the app's window before it is destroyed.
+// Tearing down a child window notifies its parent, which lives in another
+// process on a thread that never pumps — staying parented would wedge this
+// thread inside DestroyWindow. Detaching first makes destruction local.
+void detachEditor(HWND editorHwnd) {
+    if (editorHwnd != nullptr && ::GetParent(editorHwnd) != nullptr)
+        ::SetParent(editorHwnd, nullptr);
+}
+
 // Reparents a top-level editor window into the app's window. The style change
 // must land before SetParent, and SetWindowPos with SWP_FRAMECHANGED applies
 // it; without that flag the old frame sticks around a child window. Returns
@@ -82,8 +95,19 @@ void serviceUiCommand(UiHostState& state) {
             if (w <= 0) w = state.editor->getWidth();
             if (h <= 0) h = state.editor->getHeight();
             DWORD setError = 0;
-            embedEditor(state.editorHwnd, parent, ui->x.load(std::memory_order_acquire),
-                        ui->y.load(std::memory_order_acquire), w, h, setError);
+            const BOOL setOk = embedEditor(state.editorHwnd, parent,
+                                           ui->x.load(std::memory_order_acquire),
+                                           ui->y.load(std::memory_order_acquire), w, h, setError);
+            const HWND gotParent = ::GetAncestor(state.editorHwnd, GA_PARENT);
+            if (!setOk || gotParent != parent) {
+                status = pluginHostIpc::ControlStatus::failed;
+                setUiError(*ui, "show could not embed: setParent="
+                                    + juce::String(static_cast<int>(setOk)) + " err="
+                                    + juce::String(static_cast<int>(setError))
+                                    + " want=" + hwndText(parent)
+                                    + " got=" + hwndText(gotParent));
+                break;
+            }
             break;
         }
         case pluginHostIpc::UiOp::hide: {
@@ -156,6 +180,13 @@ public:
 
     void timerCallback() override {
         auto* ui = state_.ui;
+        // The app owns the parent window. When it is gone the host has no
+        // reason to live: stop the loop (run() then detaches and exits 0).
+        // Never re-embed into a dead parent.
+        if (state_.requestedParent != nullptr && !::IsWindow(state_.requestedParent)) {
+            if (auto* mm = juce::MessageManager::getInstance()) mm->stopDispatchLoop();
+            return;
+        }
         // One-shot steady check on the first tick after ready: if the peer
         // recreated or unparented the window behind the startup embed, put it
         // back once and say so in ui->error for the diagnostic. Never spams:
@@ -175,7 +206,19 @@ public:
             }
         }
         const auto request = ui->requestSeq.load(std::memory_order_acquire);
-        if (request == ui->responseSeq.load(std::memory_order_acquire)) return;
+        const auto responded = ui->responseSeq.load(std::memory_order_acquire);
+        if (request == responded) return;
+        if (request - responded > 1) {
+            // More than one command outstanding: the client published without
+            // waiting (see UiSection::requestSeq), so one op was overwritten.
+            // Refuse instead of running whatever happens to be in the slot.
+            setUiError(*ui, "one command at a time");
+            ui->status.store(static_cast<std::uint32_t>(pluginHostIpc::ControlStatus::refused),
+                             std::memory_order_release);
+            ui->responseSeq.store(request, std::memory_order_release);
+            state_.responseEvent->signal();
+            return;
+        }
         serviceUiCommand(state_);
         ui->responseSeq.store(request, std::memory_order_release);
         state_.responseEvent->signal();
@@ -320,10 +363,7 @@ int PluginUiHost::run(const pluginHostIpc::UiLaunch& launch) {
                                        editor->getHeight(), setError);
         const HWND gotParent = ::GetParent(editorHwnd);
         if (gotParent != wantParent) {
-            const auto hwndText = [](HWND h) {
-                return juce::String(
-                    static_cast<juce::int64>(reinterpret_cast<std::uintptr_t>(h)));
-            };
+            detachEditor(editorHwnd);
             hostFail("embed verify failed: setParent=" + juce::String(static_cast<int>(setOk))
                      + " err=" + juce::String(static_cast<int>(setError)) + " editor="
                      + hwndText(editorHwnd) + " want=" + hwndText(wantParent)
@@ -351,12 +391,10 @@ int PluginUiHost::run(const pluginHostIpc::UiLaunch& launch) {
     std::cout.flush();
     timer.stopTimer();
 
-    // Detach from the app's window before destroying the peer: tearing down a
-    // child window notifies its parent, which lives in another process on a
-    // thread that never pumps — staying parented would wedge this thread
-    // inside DestroyWindow.
-    if (editorHwnd != nullptr && ::GetParent(editorHwnd) != nullptr)
-        ::SetParent(editorHwnd, nullptr);
+    // Every exit path after the editor exists runs through here detached:
+    // see detachEditor — staying parented would wedge this thread inside
+    // DestroyWindow against a foreign thread that never pumps.
+    detachEditor(editorHwnd);
     editor->removeFromDesktop();
     editor.reset();
     return 0;
