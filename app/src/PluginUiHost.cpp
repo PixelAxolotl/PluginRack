@@ -370,11 +370,13 @@ int PluginUiHost::run(const pluginHostIpc::UiLaunch& launch) {
                      + " got=" + hwndText(gotParent));
             return 1;
         }
-        // The startup embed used SWP_SHOWWINDOW, so the editor can flash over
-        // the app origin before the first show positions it. Hide it here;
-        // the first show re-embeds with SWP_SHOWWINDOW and reveals it.
-        ::ShowWindow(editorHwnd, SW_HIDE);
     }
+
+    // The startup embed used SWP_SHOWWINDOW, so the editor can flash over the
+    // app origin before the first show positions it. Hide it on every path,
+    // including a null launch parent; the first show re-embeds with
+    // SWP_SHOWWINDOW and reveals it.
+    ::ShowWindow(editorHwnd, SW_HIDE);
 
     ui->hostReady.store(pluginHostIpc::kUiReadyLoaded, std::memory_order_release);
     std::cout << "HOSTREADY " << launch.pluginFile.getFullPathName().toStdString() << "\n";

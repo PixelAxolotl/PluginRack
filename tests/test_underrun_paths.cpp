@@ -2502,7 +2502,13 @@ TEST_CASE("a wedged UI host command retires the client process") {
     CHECK(contains(rack, "getPlatformScaleFactor"));
 
     // The startup embed hides the editor before publishing ready: the first
-    // show (SWP_SHOWWINDOW) is what reveals it, not the (0,0) embed.
+    // show (SWP_SHOWWINDOW) is what reveals it, not the (0,0) embed. Check
+    // offsets inside run() so a comment elsewhere in the file cannot pass.
     const auto uiHost = readSource("app/src/PluginUiHost.cpp");
-    CHECK(contains(uiHost, "ShowWindow(editorHwnd, SW_HIDE)"));
+    const auto run = functionBody(uiHost, "int PluginUiHost::run");
+    const auto hidePos = run.find("::ShowWindow(editorHwnd, SW_HIDE)");
+    const auto readyPos = run.find("kUiReadyLoaded");
+    REQUIRE(hidePos != std::string::npos);
+    REQUIRE(readyPos != std::string::npos);
+    CHECK(hidePos < readyPos);
 }
