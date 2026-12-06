@@ -9,6 +9,8 @@ CMakeUserPresets.json
 graphify-out/
 
 # AI agent artifacts and working files
+.codegraph/
+.impeccable/
 .opencode/
 AGENTS.md
 .cloud-attachments/
