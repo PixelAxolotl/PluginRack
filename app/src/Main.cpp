@@ -281,15 +281,32 @@ public:
     const juce::String getApplicationName() override { return "PluginRack"; }
     const juce::String getApplicationVersion() override { return "0.1.0"; }
 
-    // One session per machine, with one deliberate exception: the plugin scanner,
-    // the plugin host and the reporting switches run this same executable as
-    // short-lived child processes. Blocking those would break scanning (and
-    // silently turn the plugin host into a second launch that quits) the moment
-    // the app is open, so any '--' mode stays outside the single-instance lock
-    // and only the GUI takes it.
+    // One GUI session per machine. Only the short-lived helper modes (plugin
+    // scanner, restricted plugin host, reporting/list switches) stay outside
+    // the lock, because the running GUI launches them as child processes.
+    // A GUI launch is identified by the absence of a helper switch: unknown
+    // flags no longer become a second session that opens the same devices and
+    // rewrites the same scene files.
     bool moreThanOneInstanceAllowed() override {
-        for (const auto& arg : juce::JUCEApplicationBase::getCommandLineParameterArray()) {
-            if (arg.startsWith("--")) return true;
+        static constexpr const char* headlessSwitches[] = {
+            pluginHostIpc::kHostSwitch,
+            pluginHostIpc::kScanSwitch,
+            "--clear-blocked-plugins",
+            "--list-plugins",
+            "--list-devices",
+            "--screenshot",
+            "--test-add",
+            "--test-load-save",
+            "--test-crash-report",
+            "--test-child-null",
+            "--test-child-host",
+            "--test-child-fault",
+            "--test-plugin",
+            "--recall-probe",
+        };
+        const auto args = juce::JUCEApplicationBase::getCommandLineParameterArray();
+        for (const auto* flag : headlessSwitches) {
+            if (args.contains(flag)) return true;
         }
         return false;
     }
@@ -310,8 +327,9 @@ public:
         juce::SystemStats::setApplicationCrashHandler(&writeCrashReport);
 
         // A previous run can have changed a Windows endpoint's default format
-        // and died before shutdown. Restore it before this run opens any device.
-        DeviceStream::restoreOriginalEndpointFormats();
+        // and died before shutdown. The restore itself opens no device, but it
+        // is machine-wide state: only the primary GUI process may run it (see
+        // the move below), never a scanner or plugin-host child.
 
         // Resolve the crash-report directory before any plugin or device code
         // runs, so the handler never has to build a path after a fault.
@@ -367,6 +385,28 @@ public:
         juce::Logger::writeToLog("warning: VST3 plugins run with your user rights; "
                                  "only load plugins from publishers you trust");
 
+        // Fault-injection and plugin-loading diagnostics are development tools.
+        // Keep them in the binary for field triage, but require an explicit
+        // opt-in so a mistyped or copied switch cannot fault the process or
+        // load a plugin in a release session.
+        const bool diagnostics = juce::SystemStats::getEnvironmentVariable(
+                                     "PLUGINRACK_ENABLE_DIAGNOSTICS", {}) == "1";
+        if (!diagnostics) {
+            static constexpr const char* gated[] = {
+                "--test-add",        "--test-load-save", "--test-crash-report",
+                "--test-child-null", "--test-child-host", "--test-child-fault",
+                "--test-plugin",
+            };
+            for (const auto* flag : gated) {
+                if (!args.contains(flag)) continue;
+                std::cerr << flag << " requires PLUGINRACK_ENABLE_DIAGNOSTICS=1\n";
+                std::cerr.flush();
+                setApplicationReturnValue(2);
+                quit();
+                return;
+            }
+        }
+
         if (args.contains("--clear-blocked-plugins")) {
             const auto cleared = PluginLoadGuard::clearBlocked();
             std::cout << "Cleared " << cleared << " blocked plugin(s) from "
@@ -408,6 +448,9 @@ public:
             std::cout << "Output devices:\n";
             for (const auto& n : outNames) std::cout << "  " << n.toStdString() << "\n";
             if (outNames.isEmpty()) std::cout << "  (none)\n";
+            // The process ends through TerminateProcess, which never flushes
+            // stdio, so a redirected list would otherwise arrive empty.
+            std::cout.flush();
 
             quit();
             return;
@@ -502,6 +545,11 @@ public:
         // Right-click value entry for dials that have no value box of their own,
         // and last-touched tracking for the rack's touch-and-slide strip.
         slider_touch::installRightClickEditor();
+        // A previous run can have changed a Windows endpoint's default format
+        // and died before shutdown. Restore it only here, in the process that is
+        // about to open the devices and owns them: child hosts and scanners run
+        // this executable too and must not rewrite machine-wide endpoint state.
+        DeviceStream::restoreOriginalEndpointFormats();
         juce::PropertiesFile::Options storageOptions;
         storageOptions.applicationName = "PluginRack";
         storageOptions.filenameSuffix = ".settings";
@@ -526,6 +574,12 @@ public:
                         dynamic_cast<MainComponent*>(mainWindow->getContentComponent())) {
                     component->rack().insertPlugin(addFile);
                 }
+                // Probe for load stalls: compare this line's timestamp with the
+                // insertion line. A multi-second gap means creation held the
+                // message thread, which JUCE's synchronous VST3 creation does.
+                juce::Timer::callAfterDelay(5000, [] {
+                    juce::Logger::writeToLog("test-add: message-thread probe");
+                });
                 juce::Timer::callAfterDelay(15000, [] {
                     juce::Logger::writeToLog("test-add: still alive after 15 s, quitting");
                     if (auto* app = juce::JUCEApplication::getInstance()) app->quit();
@@ -891,6 +945,94 @@ public:
             });
             // No window, no devices: this diagnostic only exercises the child
             // through PluginProcessHost, so it must not open the audio rig.
+            return;
+        }
+
+        // Child fault injection: the plugin in PLUGINRACK_TEST_FAULT mode
+        // ("crash" or "hang") destroys its audio callback at block
+        // PLUGINRACK_TEST_FAULT_AT. The insert must turn dry, stay dry, and the
+        // parent must return every block inside the IPC deadline. This runs the
+        // real child path headlessly; no devices, no window.
+        const int faultTestIndex = args.indexOf("--test-child-fault");
+        if (faultTestIndex >= 0 && faultTestIndex + 1 < args.size()) {
+            const juce::File faultTestFile(args[faultTestIndex + 1].unquoted());
+            juce::Thread::launch([faultTestFile] {
+                const auto finish = [](bool passed, const juce::String& result) {
+                    juce::Logger::writeToLog("test-child-fault: " + result);
+                    std::cout << "test-child-fault: " << result.toStdString() << "\n";
+                    std::cout.flush();
+                    ::exit(passed ? 0 : 1);
+                };
+
+                constexpr double rate = 48000.0;
+                constexpr int blockSize = 256;
+                constexpr int blocksToRender = 120;
+                PluginHost host;
+                host.prepareToPlay(rate, blockSize);
+
+                juce::String error;
+                if (!host.loadChildHost(faultTestFile, 0, {}, rate, blockSize, 20000, error)) {
+                    finish(false, "failed - " + error);
+                    return;
+                }
+
+                const double step = 2.0 * juce::MathConstants<double>::pi * 220.0 / rate;
+                double phase = 0.0;
+                int wetBlocks = 0;
+                int dryRun = 0;
+                int longestDryRun = 0;
+                bool nonFinite = false;
+                double maxBlockMs = 0.0;
+
+                for (int i = 0; i < blocksToRender; ++i) {
+                    juce::AudioBuffer<float> block(2, blockSize);
+                    for (int s = 0; s < blockSize; ++s) {
+                        const auto sample = static_cast<float>(0.25 * std::sin(phase));
+                        block.setSample(0, s, sample);
+                        block.setSample(1, s, sample);
+                        phase += step;
+                    }
+                    const juce::AudioBuffer<float> input(block);
+
+                    const auto started = juce::Time::getMillisecondCounterHiRes();
+                    host.processBlock(block);
+                    maxBlockMs = juce::jmax(maxBlockMs,
+                                            juce::Time::getMillisecondCounterHiRes() - started);
+
+                    bool wet = true;
+                    bool dry = true;
+                    for (int channel = 0; channel < 2; ++channel) {
+                        for (int s = 0; s < blockSize; ++s) {
+                            const float want = input.getSample(channel, s);
+                            const float got = block.getSample(channel, s);
+                            if (!std::isfinite(got)) nonFinite = true;
+                            if (std::abs(got - want * 0.5f) > 1e-4f) wet = false;
+                            if (std::abs(got - want) > 1e-6f) dry = false;
+                        }
+                    }
+                    if (wet) ++wetBlocks;
+                    if (dry) {
+                        longestDryRun = juce::jmax(longestDryRun, ++dryRun);
+                    } else {
+                        dryRun = 0;
+                    }
+                }
+
+                // A healthy half-gain plugin proves the wet path ran; a long dry
+                // run after a wet one proves the fault was contained. The time
+                // bound proves a wedged callback returns control to the parent
+                // instead of stalling the block.
+                const bool passed = !nonFinite && wetBlocks >= 5 && longestDryRun >= 10
+                                    && maxBlockMs < 100.0;
+                const auto status = host.childHostStatus();
+                finish(passed,
+                       juce::String(passed ? "PASS" : "FAIL") + " - wet="
+                           + juce::String(wetBlocks) + " longestDry="
+                           + juce::String(longestDryRun) + " maxBlock="
+                           + juce::String(maxBlockMs, 2) + "ms status="
+                           + (status.failed ? "failed" : "ok") + " exit=0x"
+                           + juce::String::toHexString(status.exitCode).toUpperCase());
+            });
             return;
         }
 
