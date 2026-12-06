@@ -377,8 +377,17 @@ TEST_CASE("control op names match the wire vocabulary") {
 }
 
 TEST_CASE("ui host section exposes distinct command values") {
-    CHECK(static_cast<std::uint32_t>(UiOp::show) != static_cast<std::uint32_t>(UiOp::close));
-    CHECK(static_cast<std::uint32_t>(UiOp::setState) != static_cast<std::uint32_t>(UiOp::hide));
+    const std::uint32_t ops[] = {
+        static_cast<std::uint32_t>(UiOp::none),   static_cast<std::uint32_t>(UiOp::show),
+        static_cast<std::uint32_t>(UiOp::hide),   static_cast<std::uint32_t>(UiOp::setState),
+        static_cast<std::uint32_t>(UiOp::close),  static_cast<std::uint32_t>(UiOp::ping),
+        static_cast<std::uint32_t>(UiOp::getState)};
+    // Every command shares one op field, so no two values may collide.
+    for (std::size_t i = 0; i < sizeof(ops) / sizeof(ops[0]); ++i) {
+        for (std::size_t j = i + 1; j < sizeof(ops) / sizeof(ops[0]); ++j) {
+            CHECK(ops[i] != ops[j]);
+        }
+    }
     auto section = std::make_unique<UiSection>();
     CHECK(section->hostReady.load() == 0);
     CHECK(section->editorHwnd.load() == 0);

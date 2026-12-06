@@ -26,6 +26,7 @@
 #include <JuceHeader.h>
 
 #include <cstdint>
+#include <limits>
 
 #include "PluginIpcLayout.h"
 
@@ -151,25 +152,87 @@ struct UiLaunch {
     static UiLaunch parse(const juce::StringArray& args) {
         UiLaunch launch;
         const int index = args.indexOf(kUiHostSwitch);
-        if (index < 0) return launch;
+        // Exact shape only: `switch file id channel hwnd`, with or without the
+        // executable as args[0]. A switch anywhere else, or any missing or
+        // extra field, is not a UI host launch: every field keeps its default
+        // so isValid() fails instead of the host running with half a line.
+        if (! ((index == 0 && args.size() == 5) || (index == 1 && args.size() == 6)))
+            return launch;
 
-        const auto at = [&args](int i) {
-            return i < args.size() ? args[i].unquoted() : juce::String{};
-        };
-        launch.pluginFile = juce::File(at(index + 1));
-        launch.uniqueId = at(index + 2).getIntValue();
-        launch.channelName = at(index + 3);
-        if (launch.channelName == "-") launch.channelName = {};
+        const auto at = [&args](int i) { return args[i].unquoted(); };
+        const juce::String fileText = at(index + 1);
+        const juce::String idText = at(index + 2);
+        juce::String channelText = at(index + 3);
         const juce::String hwndText = at(index + 4);
-        if (hwndText.isNotEmpty() && hwndText != "-") {
-            const auto bits =
-                static_cast<std::uintptr_t>(static_cast<std::uint64_t>(hwndText.getLargeIntValue()));
-            launch.parentHwnd = reinterpret_cast<void*>(bits);
+        if (channelText == "-") channelText = {};
+
+        int uniqueId = 0;
+        if (fileText.isEmpty()) return launch;
+        // getIntValue() would silently read "12abc" as 12 and hide a corrupt
+        // line, so both numbers are validated digit by digit first.
+        if (! parseStrictInt32(idText, uniqueId)) return launch;
+        if (channelText.isEmpty()) return launch;
+        void* parentHwnd = nullptr;
+        if (hwndText != "-") {
+            std::uint64_t bits = 0;
+            if (! parseStrictUint64(hwndText, bits)) return launch;
+            parentHwnd = reinterpret_cast<void*>(static_cast<std::uintptr_t>(bits));
         }
+
+        launch.pluginFile = juce::File(fileText);
+        launch.uniqueId = uniqueId;
+        launch.channelName = channelText;
+        launch.parentHwnd = parentHwnd;
         return launch;
     }
 
-    bool isValid() const { return pluginFile.getFullPathName().isNotEmpty(); }
+    bool isValid() const {
+        return pluginFile.getFullPathName().isNotEmpty() && channelName.isNotEmpty();
+    }
+
+    // Strict decimal: optional leading "-", then digits only, within int range.
+    static bool parseStrictInt32(const juce::String& text, int& out) {
+        if (text.isEmpty()) return false;
+        const char* s = text.toRawUTF8();
+        bool negative = false;
+        if (*s == '-') {
+            negative = true;
+            ++s;
+        }
+        if (*s == '\0') return false;
+        std::uint64_t magnitude = 0;
+        const auto limit = negative
+                               ? static_cast<std::uint64_t>(std::numeric_limits<int>::max()) + 1u
+                               : static_cast<std::uint64_t>(std::numeric_limits<int>::max());
+        for (; *s != '\0'; ++s) {
+            if (*s < '0' || *s > '9') return false;
+            magnitude = magnitude * 10u + static_cast<std::uint64_t>(*s - '0');
+            if (magnitude > limit) return false;
+        }
+        if (negative && magnitude == limit) {
+            out = std::numeric_limits<int>::min();
+        } else if (negative) {
+            out = -static_cast<int>(magnitude);
+        } else {
+            out = static_cast<int>(magnitude);
+        }
+        return true;
+    }
+
+    // Strict decimal: digits only, fits uint64. No sign, no whitespace.
+    static bool parseStrictUint64(const juce::String& text, std::uint64_t& out) {
+        if (text.isEmpty()) return false;
+        const char* s = text.toRawUTF8();
+        std::uint64_t value = 0;
+        for (; *s != '\0'; ++s) {
+            if (*s < '0' || *s > '9') return false;
+            const auto digit = static_cast<std::uint64_t>(*s - '0');
+            if (value > (std::numeric_limits<std::uint64_t>::max() - digit) / 10u) return false;
+            value = value * 10u + digit;
+        }
+        out = value;
+        return true;
+    }
 };
 
 } // namespace pluginHostIpc
