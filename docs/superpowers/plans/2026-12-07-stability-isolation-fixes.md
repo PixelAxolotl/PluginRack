@@ -409,7 +409,7 @@ git commit -m "feat(ipc): define the plugin UI host channel"
 
 - [ ] **Step 1: Add the failing diagnostic**
 
-In `Main.cpp`, create a hidden Win32 parent window, start the UI host with `juce::ChildProcess`, wait for `hostReady`, read `editorHwnd`, then check `::GetParent((HWND)editorHwnd) == parent`. Also round-trip `UiLaunch::toArguments` and `parse` and check the file path, unique id and channel name survive, including a path with spaces and a null parent; assert `parse` rejects a missing field, an extra field and non-numeric id/HWND text. Send `UiOp::close`, wait for exit, and return 0 only when every check held.
+In `Main.cpp`, create a hidden Win32 parent window. Create the UI section, UI parameter section and both events with the shared name helpers before launching, then start the UI host with `juce::ChildProcess`, wait for `hostReady`, read `editorHwnd`, then check `::GetParent((HWND)editorHwnd) == parent`. Also round-trip `UiLaunch::toArguments` and `parse` and check the file path, unique id and channel name survive, including a path with spaces and a null parent; assert `parse` rejects a missing field, an extra field and non-numeric id/HWND text. Send `UiOp::close`, wait for exit, and return 0 only when every check held.
 
 Register `pluginrack_ui_host_embed` in `app/CMakeLists.txt` with the fault bundle, `PLUGINRACK_ENABLE_DIAGNOSTICS=1`, and `TIMEOUT 60`.
 
