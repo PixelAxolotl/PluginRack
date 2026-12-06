@@ -636,7 +636,9 @@ git commit -m "feat(plugin): report parameter metadata from the child"
 - Produces: `PluginHost::retryPendingUiHostParameters()` backed by `pendingUiHostParams_` (`std::map<int, float>`), cleared in `stopUiHost` and on every new plugin load.
 - Produces: `PluginHost::parameterInfoLoaded_` metadata cache in `requestParameterInfo`.
 - Produces: `struct PluginKnobWatcher::RemoteParameter { int index; juce::String name; float defaultValue; int numSteps; }`.
-- Produces: `PluginKnobWatcher::setRemote(std::vector<RemoteParameter>, std::function<void(int, float)>)` and `setRemoteValue(int, float, bool gestureStart, bool gestureEnd = false)`.
+- Produces: `PluginKnobWatcher::setRemote(std::vector<RemoteParameter>, std::function<void(int, float)>)`, `setRemoteValue(int, float, bool gestureStart, bool gestureEnd = false)`, and `resetRemoteGesture()`.
+- Produces: `PluginHost::setRemoteGestureResetObserver(std::function<void()>)`; the timer calls it on a UI gap before `scheduleParamResync()`.
+- Recovery rules: `editorStateAsBase64` prefers the live UI host state and falls back to the in-process instance; `pushParameterToHost` erases the pending entry on a successful push; `timerCallback` keeps the timer armed while the UI host is alive even when the DSP child is dead; `UiParamListener` serialises pushes with a `pushLock`; `requestParameterInfo` is generation-guarded (`parameterInfoGeneration_`, `invalidateParameterInfoCache()`), refusing to publish a fetch that raced a reload.
 
 - [ ] **Step 1: Add the failing round-trip diagnostic**
 
@@ -658,7 +660,9 @@ In `PluginHost::timerCallback`, drain `client.drainParameterEdits` before the de
 
 `PluginKnobWatcher` gains a remote mode. `setRemote` fills `parameters` with descriptors and uses a `setValue` callback instead of `AudioProcessorParameter*`. `bind` reads name, default, and step count from the descriptor. The rack builds the descriptors from `PluginHost::requestParameterInfo` (cached after the first successful fetch per loaded plugin, so dock refreshes cost no child round trip) and sends user edits to `PluginHost::setChildParameter` and `pushParameterToHost`.
 
-`PluginUiHostClient::stateAsBase64` asks the UI host for `UiOp::getState`, and `PluginHost::editorStateAsBase64` uses it when no in-process instance exists. Without that, a child-only slot with a missed parameter edit has no state source to resync from.
+`PluginUiHostClient::stateAsBase64` asks the UI host for `UiOp::getState`, and `PluginHost::editorStateAsBase64` prefers that live UI-host state whenever the UI host is alive (remote edits land only there), falling back to the in-process instance when the UI host is absent or returns empty. The UI-host listener serialises its ring pushes with a `pushLock`, since the plugin may deliver callbacks on more than one thread.
+
+A UI gap may itself be the lost gesture end, so on a gap the timer calls the gesture-reset observer (wired by the rack to `PluginKnobWatcher::resetRemoteGesture()`, cleared wherever the remote parameter observer is cleared) before `scheduleParamResync()`. `pushParameterToHost` erases the pending entry on a successful push so the timer cannot replay an older value. The timer no longer stops when only the DSP child is dead: while the UI host is alive it keeps draining editor edits and retrying pending rack edits. `requestParameterInfo` serves the cache under `pluginLock`, captures the cache generation before a fetch, and refuses to publish when a reload bumped the generation mid-fetch (all load/stop/detach paths invalidate through `invalidateParameterInfoCache()`).
 
 - [ ] **Step 4: Run it and verify it passes**
 
