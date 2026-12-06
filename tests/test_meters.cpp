@@ -209,6 +209,24 @@ TEST_CASE("realtime observe returns the stored peak") {
     REQUIRE(meters.observeBusRealtime(997, 1.0f) == 0.0f);
 }
 
+TEST_CASE("meter overflow counts dropped registrations") {
+    pluginrack::MeterBank meters;
+    const std::uint32_t before = meters.droppedRegistrations();
+    // Fill the table past capacity through the public path: the extra id
+    // stays at zero and the drop is counted, never logged (audio thread).
+    std::uint32_t droppedId = 0;
+    for (std::uint32_t id = 1; id <= 512; ++id) {
+        meters.observeChannel(id, 0.5f);
+        if (meters.droppedRegistrations() != before) {
+            droppedId = id;
+            break;
+        }
+    }
+    REQUIRE(droppedId != 0);
+    REQUIRE(meters.channelPeak(droppedId) == 0.0f);
+    REQUIRE(meters.droppedRegistrations() > before);
+}
+
 TEST_CASE("retargeting while the audio thread updates stays memory safe") {
     pluginrack::MeterBank meters;
     std::atomic<bool> stop{false};

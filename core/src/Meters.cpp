@@ -31,6 +31,10 @@ MeterBank::MeterBank(MeterBank&& other) noexcept {
     transfer(channelPeaks_, other.channelPeaks_);
     transfer(outputPeaks_, other.outputPeaks_);
     transfer(busPeaks_, other.busPeaks_);
+    // Tables move destructively, so the count moves the same way.
+    droppedRegistrations_.store(
+        other.droppedRegistrations_.exchange(0, std::memory_order_relaxed),
+        std::memory_order_relaxed);
 }
 
 MeterBank& MeterBank::operator=(MeterBank&& other) noexcept {
@@ -38,20 +42,29 @@ MeterBank& MeterBank::operator=(MeterBank&& other) noexcept {
         transfer(channelPeaks_, other.channelPeaks_);
         transfer(outputPeaks_, other.outputPeaks_);
         transfer(busPeaks_, other.busPeaks_);
+        droppedRegistrations_.store(
+            other.droppedRegistrations_.exchange(0, std::memory_order_relaxed),
+            std::memory_order_relaxed);
     }
     return *this;
 }
 
 void MeterBank::observeChannel(std::uint32_t id, float peak) noexcept {
-    observe(channelPeaks_, id, peak);
+    if (!observe(channelPeaks_, id, peak)) {
+        droppedRegistrations_.fetch_add(1, std::memory_order_relaxed);
+    }
 }
 
 void MeterBank::observeOutput(std::uint32_t id, float peak) noexcept {
-    observe(outputPeaks_, id, peak);
+    if (!observe(outputPeaks_, id, peak)) {
+        droppedRegistrations_.fetch_add(1, std::memory_order_relaxed);
+    }
 }
 
 void MeterBank::observeBus(std::uint32_t id, float peak) noexcept {
-    observe(busPeaks_, id, peak);
+    if (!observe(busPeaks_, id, peak)) {
+        droppedRegistrations_.fetch_add(1, std::memory_order_relaxed);
+    }
 }
 
 float MeterBank::observeChannelRealtime(std::uint32_t id, float peak) noexcept {
@@ -95,6 +108,10 @@ float MeterBank::busPeak(std::uint32_t id) const noexcept {
     return peakOf(busPeaks_, id);
 }
 
+std::uint32_t MeterBank::droppedRegistrations() const noexcept {
+    return droppedRegistrations_.load(std::memory_order_relaxed);
+}
+
 void MeterBank::setTargets(const std::uint32_t* channelIds, std::size_t channelCount,
                            const std::uint32_t* outputIds, std::size_t outputCount,
                            const std::uint32_t* busIds, std::size_t busCount) noexcept {
@@ -102,13 +119,13 @@ void MeterBank::setTargets(const std::uint32_t* channelIds, std::size_t channelC
     clear(outputPeaks_);
     clear(busPeaks_);
     for (std::size_t i = 0; i < channelCount; ++i) {
-        observe(channelPeaks_, channelIds[i], 0.0f);
+        observeChannel(channelIds[i], 0.0f);
     }
     for (std::size_t i = 0; i < outputCount; ++i) {
-        observe(outputPeaks_, outputIds[i], 0.0f);
+        observeOutput(outputIds[i], 0.0f);
     }
     for (std::size_t i = 0; i < busCount; ++i) {
-        observe(busPeaks_, busIds[i], 0.0f);
+        observeBus(busIds[i], 0.0f);
     }
 }
 
@@ -146,11 +163,11 @@ const MeterBank::Slot* MeterBank::findSlot(const Table& table, std::uint32_t id)
     return nullptr;
 }
 
-void MeterBank::observe(Table& table, std::uint32_t id, float peak) noexcept {
+bool MeterBank::observe(Table& table, std::uint32_t id, float peak) noexcept {
     const float clamped = clampPeak(peak);
     if (auto* slot = findSlot(table, id)) {
         raise(slot->peak, clamped);
-        return;
+        return true;
     }
     for (auto& slot : table) {
         if (slot.active.load(std::memory_order_relaxed)) {
@@ -160,8 +177,9 @@ void MeterBank::observe(Table& table, std::uint32_t id, float peak) noexcept {
         slot.id.store(id, std::memory_order_relaxed);
         // Published last: a reader that sees active also sees the id and peak.
         slot.active.store(true, std::memory_order_release);
-        return;
+        return true;
     }
+    return false; // table full: the caller counts the drop, never logs here.
 }
 
 float MeterBank::observeRealtime(Table& table, std::uint32_t id, float peak) noexcept {
