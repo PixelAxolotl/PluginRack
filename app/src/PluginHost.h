@@ -106,6 +106,11 @@ public:
     // Message thread. Returns false with `error` when the state cannot be
     // decoded or the child does not answer.
     bool applyState(const juce::String& stateBase64, int timeoutMs, juce::String& error);
+    // One shared wall-clock budget for every child insert in the current render
+    // block. render() calls this once per block, so N child slots cannot each
+    // spend half a block and overrun it N times. Without a call, each slot keeps
+    // its own per-block deadline.
+    static void beginChildBlockBudget(double sampleRate, int frames) noexcept;
     void prepareToPlay(double sampleRate, int samplesPerBlock);
     void releaseResources();
     // Renders the instance that owns the editor and the parameters the rack
@@ -158,6 +163,12 @@ public:
     // longer reach this host: killAndReap() closes the Win32 events and unmaps
     // the shared views submitBlock/fetchBlock use. A caller that has not
     // unlinked the slot first must use detachChildHost().
+    // Switches a live slot back to its in-process instance. Only used for a
+    // deliberate routing change the child IPC cannot carry (an external
+    // side-chain key): the in-process instance has the right 4-input bus layout
+    // and current parameters, but its DSP state is stale until it runs again.
+    // Returns the old host for the caller to reap after leaving stateLock.
+    std::shared_ptr<PluginProcessHost> demoteToInProcess();
     void stopChildHost();
     // Unpublishes the child without reaping it and returns the old pointer, so
     // the caller decides *when* the killAndReap() is safe. The audio thread

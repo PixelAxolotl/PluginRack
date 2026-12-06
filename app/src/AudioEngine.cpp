@@ -811,6 +811,9 @@ void AudioEngine::render(int frames) {
     // instead of surrendering the whole driver callback.
     const bool slicingEnabled = slicedRender_.load(std::memory_order_relaxed);
     const bool scrubEnabled = nonFiniteScrub_.load(std::memory_order_relaxed);
+    // One child-IPC deadline for the whole block: each insert sees what is left,
+    // so the sum of child waits is bounded by half a block, not N half-blocks.
+    PluginHost::beginChildBlockBudget(currentSampleRate, frames);
     const pluginrack::SliceLayout slices =
         pluginrack::planSlices(frames, slicingEnabled ? 4 : 1);
     const double budgetMs = slicingEnabled
@@ -2211,19 +2214,35 @@ void AudioEngine::setPluginBypassed(std::uint32_t channelId, std::uint32_t inser
 void AudioEngine::setPluginSideChain(std::uint32_t channelId, std::uint32_t insertId,
                                      pluginrack::SideChainSource source, std::uint32_t sourceId,
                                      pluginrack::SideChainTap tap, float gainDb) {
-    const juce::ScopedLock lock(stateLock);
-    if (auto* insert = findInsert(channelId, insertId)) {
-        insert->sideChainSource = source;
-        insert->sideChainSourceId = source == pluginrack::SideChainSource::None ? 0 : sourceId;
-        insert->sideChainTap = tap;
-        insert->sideChainGainDb = juce::jlimit(-60.0f, 12.0f, gainDb);
-        // Re-resolve now: render() reads the cached source without searching.
-        bool mono = false;
-        insert->sideChainSourceBuffer = resolveSideChainSource(*insert, mono);
-        insert->sideChainSourceMono = mono;
-        // Side-chain routing is persisted with the insert (schema 8).
-        bumpStructureRevision();
+    std::shared_ptr<PluginProcessHost> retired;
+    {
+        const juce::ScopedLock lock(stateLock);
+        if (auto* insert = findInsert(channelId, insertId)) {
+            insert->sideChainSource = source;
+            insert->sideChainSourceId = source == pluginrack::SideChainSource::None ? 0 : sourceId;
+            insert->sideChainTap = tap;
+            insert->sideChainGainDb = juce::jlimit(-60.0f, 12.0f, gainDb);
+            // Re-resolve now: render() reads the cached source without searching.
+            bool mono = false;
+            insert->sideChainSourceBuffer = resolveSideChainSource(*insert, mono);
+            insert->sideChainSourceMono = mono;
+            // The child IPC carries the main stereo block only. An external key
+            // cannot reach a child-rendered plugin, so switching the key on
+            // moves this slot back to its in-process instance rather than
+            // rendering it silently keyless.
+            if (source != pluginrack::SideChainSource::None) {
+                retired = insert->pluginHost.demoteToInProcess();
+                if (retired != nullptr) {
+                    juce::Logger::writeToLog(
+                        "plugin: " + insert->pluginName
+                        + " now renders in-process (external side-chain is not sent to a child host)");
+                }
+            }
+            // Side-chain routing is persisted with the insert (schema 8).
+            bumpStructureRevision();
+        }
     }
+    if (retired != nullptr) retired->killAndReap();
 }
 
 std::uint32_t AudioEngine::addBus(const juce::String& name) {
@@ -2476,6 +2495,14 @@ bool AudioEngine::reloadInsert(std::uint32_t channelId, std::uint32_t insertId) 
         insert = findInsert(channelId, insertId);
         if (insert == nullptr) insert = findOutputInsert(channelId, insertId);
         if (insert == nullptr) return false;
+        if (insert->sideChainSource != pluginrack::SideChainSource::None) {
+            // A child cannot receive the external key; keep the working
+            // in-process renderer instead of reloading into a keyless child.
+            juce::Logger::writeToLog(
+                "plugin: " + insert->pluginName
+                + " stays in-process (external side-chain is not sent to a child host)");
+            return false;
+        }
         pluginFile = juce::File(insert->pluginPath);
         pluginUniqueId = insert->pluginUniqueId;
         sampleRate = currentSampleRate;
@@ -2689,18 +2716,30 @@ void AudioEngine::setOutputPluginBypassed(std::uint32_t outputId, std::uint32_t 
 void AudioEngine::setOutputPluginSideChain(std::uint32_t outputId, std::uint32_t insertId,
                                            pluginrack::SideChainSource source, std::uint32_t sourceId,
                                            pluginrack::SideChainTap tap, float gainDb) {
-    const juce::ScopedLock lock(stateLock);
-    if (auto* insert = findOutputInsert(outputId, insertId)) {
-        insert->sideChainSource = source;
-        insert->sideChainSourceId = source == pluginrack::SideChainSource::None ? 0 : sourceId;
-        insert->sideChainTap = tap;
-        insert->sideChainGainDb = juce::jlimit(-60.0f, 12.0f, gainDb);
-        bool mono = false;
-        insert->sideChainSourceBuffer = resolveSideChainSource(*insert, mono);
-        insert->sideChainSourceMono = mono;
-        // Side-chain routing is persisted with the insert (schema 8).
-        bumpStructureRevision();
+    std::shared_ptr<PluginProcessHost> retired;
+    {
+        const juce::ScopedLock lock(stateLock);
+        if (auto* insert = findOutputInsert(outputId, insertId)) {
+            insert->sideChainSource = source;
+            insert->sideChainSourceId = source == pluginrack::SideChainSource::None ? 0 : sourceId;
+            insert->sideChainTap = tap;
+            insert->sideChainGainDb = juce::jlimit(-60.0f, 12.0f, gainDb);
+            bool mono = false;
+            insert->sideChainSourceBuffer = resolveSideChainSource(*insert, mono);
+            insert->sideChainSourceMono = mono;
+            if (source != pluginrack::SideChainSource::None) {
+                retired = insert->pluginHost.demoteToInProcess();
+                if (retired != nullptr) {
+                    juce::Logger::writeToLog(
+                        "plugin: " + insert->pluginName
+                        + " now renders in-process (external side-chain is not sent to a child host)");
+                }
+            }
+            // Side-chain routing is persisted with the insert (schema 8).
+            bumpStructureRevision();
+        }
     }
+    if (retired != nullptr) retired->killAndReap();
 }
 
 void AudioEngine::setChannelGain(std::uint32_t channelId, float gainDb) {

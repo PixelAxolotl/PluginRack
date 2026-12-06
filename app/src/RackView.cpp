@@ -3472,7 +3472,9 @@ juce::String RackView::insertPlugin(const juce::File& file, int pluginUniqueId) 
     // The load runs on the message thread because that is the only thread these
     // plugins tolerate, and some of them spend seconds initialising (Native
     // Instruments' Raum needs ~3.5 s). Show a wait cursor now so the window
-    // explains the stall instead of just freezing.
+    // explains the stall instead of just freezing. JUCE posts creation back to
+    // the message thread even when the call starts on a worker, so a worker
+    // cannot keep the UI responsive.
     juce::Component::SafePointer<RackView> safe(this);
     juce::MouseCursor::showWaitCursor();
     auto finish = [safe](juce::String error) {

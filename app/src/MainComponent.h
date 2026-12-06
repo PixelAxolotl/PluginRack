@@ -322,6 +322,9 @@ private:
     juce::String recallProbeSave_;
     int recallProbeScene_ = -1;
     bool recallProbePending_ = false;
+    // Any --recall-probe run is headless: there is nobody to dismiss an alert,
+    // so showError logs instead of stopping on a modal that would wedge it.
+    bool headlessProbe_ = false;
     int recallProbePass_ = 0;
     double recallProbeStartMs_ = 0.0;
     // One warning per session when autosave cannot write: a failing validator

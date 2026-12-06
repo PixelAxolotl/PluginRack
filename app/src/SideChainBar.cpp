@@ -178,6 +178,9 @@ void SideChainBar::rebuildSourceIds() {
     if (source == pluginrack::SideChainSource::Channel) {
         for (const auto& channel : audioEngine.getChannels()) {
             if (channel == nullptr || channel->id == 0) continue;
+            // The validator refuses an insert keyed from its own strip; do not
+            // offer a choice that would make the scene unsaveable.
+            if (ownerKind == OwnerKind::Channel && channel->id == ownerId) continue;
             sourceIdCombo.addItem(channelName(*channel), static_cast<int>(channel->id));
         }
     } else if (source == pluginrack::SideChainSource::Output) {
@@ -188,6 +191,7 @@ void SideChainBar::rebuildSourceIds() {
     } else if (source == pluginrack::SideChainSource::Bus) {
         for (const auto& bus : audioEngine.getBuses()) {
             if (bus == nullptr || bus->id == 0) continue;
+            if (ownerKind == OwnerKind::Bus && bus->id == ownerId) continue;
             sourceIdCombo.addItem(bus->name.isNotEmpty() ? bus->name
                                                          : "Bus " + juce::String(bus->id),
                                   static_cast<int>(bus->id));
@@ -227,22 +231,21 @@ void SideChainBar::refreshValues() {
     }
     tapCombo.setSelectedId(tapToItem(target->sideChainTap), juce::dontSendNotification);
     gainSlider.setValue(target->sideChainGainDb.get(), juce::dontSendNotification);
-    // F09: the child DSP contract carries main audio only, so a key routed
-    // there would still look armed while the child never receives it. Grey the
-    // routing controls and say why instead of implying the key is live.
+    // The child DSP contract carries main audio only, so an external key keeps
+    // the insert in-process (setPluginSideChain demotes a live child). The
+    // controls stay usable; the note says what the routing costs.
     const bool childDsp = audioEngine.getChildProcessDsp();
-    sourceCombo.setEnabled(!childDsp);
-    sourceIdCombo.setEnabled(!childDsp
-        && target->sideChainSource != pluginrack::SideChainSource::None);
-    tapCombo.setEnabled(!childDsp);
-    gainSlider.setEnabled(!childDsp);
-    sourceCombo.setTooltip(childDsp
-        ? "External side-chain is not forwarded to the child DSP (--child-dsp)"
+    const bool keyArmed = target->sideChainSource != pluginrack::SideChainSource::None;
+    const juce::String inProcessNote =
+        childDsp && keyArmed
+            ? "Rendered in-process: the child DSP does not carry an external key"
+            : juce::String();
+    sourceCombo.setTooltip(childDsp && !keyArmed
+        ? "Choosing a key renders this insert in-process (the child DSP carries the main bus only)"
         : "Where this insert's side-chain signal comes from");
-    caption.setColour(juce::Label::textColourId, childDsp ? theme::amber() : theme::dim());
-    caption.setTooltip(childDsp
-        ? "External side-chain is not forwarded to the child DSP (--child-dsp)"
-        : juce::String());
+    caption.setColour(juce::Label::textColourId,
+                      childDsp && keyArmed ? theme::amber() : theme::dim());
+    caption.setTooltip(inProcessNote);
     updating = false;
 }
 

@@ -37,6 +37,17 @@ using audioengine_detail::kProbeRenderBlockFrames;
 
 namespace {
 
+// A full meter table is a setup error, not an audio fault: report it once per
+// change from the message thread that rebuilds the scene, never from observe().
+void logDroppedMeters(const pluginrack::MeterBank& meters) {
+    static std::uint32_t lastLogged = 0;
+    const auto dropped = meters.droppedRegistrations();
+    if (dropped == lastLogged) return;
+    lastLogged = dropped;
+    juce::Logger::writeToLog("meters: " + juce::String(dropped)
+                             + " registration(s) dropped because the meter table is full");
+}
+
 // The live strip and the saved strip keep the same names for everything they
 // share, but the live one guards the audio-thread fields with atomics. Copying
 // the strip's own half in one place keeps a new field from being forgotten on
@@ -538,7 +549,13 @@ bool AudioEngine::loadNextPendingInsert() {
         load.insert->savedPluginState.clear();
     }
     load.insert->latencySamples.store(load.insert->pluginHost.getLatencySamples());
-    if (getChildProcessDsp()) {
+    const bool sideChainSlot =
+        load.insert->sideChainSource != pluginrack::SideChainSource::None;
+    if (getChildProcessDsp() && sideChainSlot) {
+        juce::Logger::writeToLog(
+            "plugin: " + load.insert->pluginName
+            + " renders in-process (external side-chain is not sent to a child host)");
+    } else if (getChildProcessDsp()) {
         juce::String childError;
         const bool ok = load.insert->pluginHost.loadChildHost(
             juce::File(load.insert->pluginPath), load.pluginUniqueId, load.pluginState,
@@ -904,6 +921,7 @@ juce::String AudioEngine::commitSceneRestoreWholeRig() {
         meters.setTargets(job.channelIds.data(), job.channelIds.size(),
                           job.outputIds.data(), job.outputIds.size(),
                           job.busIds.data(), job.busIds.size());
+        logDroppedMeters(meters);
         // Carry over every stream the new scene still names at the same open
         // format; only genuinely retired streams land in oldPlaybacks for the
         // close below. A carried playback keeps its device, FIFO and render
@@ -1081,6 +1099,7 @@ juce::String AudioEngine::commitSceneRestorePerStrip() {
         meters.setTargets(job.channelIds.data(), job.channelIds.size(),
                           job.outputIds.data(), job.outputIds.size(),
                           job.busIds.data(), job.busIds.size());
+        logDroppedMeters(meters);
         // No channel is retired here, so the capture sweep finds nothing; it is
         // still the one place that retires output playbacks.
         retiredCaptures.clear();

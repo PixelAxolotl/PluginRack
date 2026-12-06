@@ -212,6 +212,55 @@ if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
     # A single ctest entry: one command that runs every app behaviour test, so
     # CI does not depend on how the console-app artefact path is spelled.
     add_test(NAME pluginrack_app_tests COMMAND pluginrack_app_tests)
+
+    # Deliberately faulty VST3 for the child-DSP containment diagnostic. It is
+    # built only with the app tests: the shipped app never links it, and the
+    # test needs a plugin whose audio callback can fault or wedge on demand.
+    juce_add_plugin(pluginrack_fault_plugin
+        PRODUCT_NAME "PluginRackFault"
+        COMPANY_NAME "PluginRack"
+        BUNDLE_ID com.pluginrack.faultplugin
+        PLUGIN_MANUFACTURER_CODE Prkt
+        PLUGIN_CODE Prft
+        FORMATS VST3
+        IS_SYNTH FALSE
+        NEEDS_MIDI_INPUT FALSE
+        NEEDS_MIDI_OUTPUT FALSE
+        IS_MIDI_EFFECT FALSE
+        EDITOR_WANTS_KEYBOARD_FOCUS FALSE
+        COPY_PLUGIN_AFTER_BUILD FALSE
+        VST3_CATEGORIES "Fx")
+    juce_generate_juce_header(pluginrack_fault_plugin)
+    target_sources(pluginrack_fault_plugin PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../tests/fault_plugin/FaultPlugin.cpp)
+    target_compile_features(pluginrack_fault_plugin PRIVATE cxx_std_20)
+    # VST3-only test plugin: no VST2 release to stay parameter-compatible with.
+    target_compile_definitions(pluginrack_fault_plugin PRIVATE
+        JUCE_VST3_CAN_REPLACE_VST2=0)
+    target_link_libraries(pluginrack_fault_plugin PRIVATE
+        juce::juce_audio_utils
+        juce::juce_audio_processors
+        juce::juce_recommended_config_flags)
+
+    # CI builds `all`; the app-test target carries the dependency so the VST3
+    # exists before the containment test runs. The plugin stays out of the app.
+    add_dependencies(pluginrack_app_tests pluginrack_fault_plugin_VST3)
+
+    # Executed containment tests: crash and wedge inside the plugin's audio
+    # callback. Each must leave the insert dry, the parent alive, and every
+    # block inside the IPC deadline. Exit code 1 on regression.
+    set(fault_plugin_bundle
+        "${CMAKE_BINARY_DIR}/app/pluginrack_fault_plugin_artefacts/$<CONFIG>/VST3/PluginRackFault.vst3")
+    foreach(fault_mode crash hang)
+        add_test(NAME pluginrack_child_fault_${fault_mode}
+                 COMMAND ${CMAKE_COMMAND} -E env
+                         PLUGINRACK_ENABLE_DIAGNOSTICS=1
+                         "PLUGINRACK_TEST_FAULT=${fault_mode}"
+                         $<TARGET_FILE:pluginrack_app>
+                         --test-child-fault "${fault_plugin_bundle}")
+        set_tests_properties(pluginrack_child_fault_${fault_mode}
+                             PROPERTIES TIMEOUT 120 LABELS "fault-containment")
+    endforeach()
 elseif(PLUGINRACK_BUILD_APP_TESTS)
     message(WARNING "PLUGINRACK_BUILD_APP_TESTS ignored: Catch2 is not available")
 endif()

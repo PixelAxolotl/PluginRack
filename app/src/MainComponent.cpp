@@ -504,16 +504,23 @@ void ViewRouter::resized() {
 MainComponent::MainComponent()
     : mixer(audioEngine), router(audioEngine, mixer) {
     const auto args = juce::JUCEApplication::getCommandLineParameterArray();
-    if (args.contains("--child-dsp")) {
-        audioEngine.setChildProcessDsp(true);
-        juce::Logger::writeToLog("plugin: child DSP enabled via --child-dsp (beta)");
-    }
+    // Render-fault containment is the default: an insert whose audio callback
+    // faults or wedges in its child plays dry instead of ending the session.
+    // Loading, editors and state capture still run in-process, and inserts with
+    // an external side-chain stay in-process because the IPC does not carry the
+    // key. --in-process-dsp keeps the old whole-app rendering for comparison.
+    const bool inProcessDsp = args.contains("--in-process-dsp");
+    audioEngine.setChildProcessDsp(!inProcessDsp);
+    juce::Logger::writeToLog(inProcessDsp
+                                 ? "plugin: in-process DSP requested via --in-process-dsp"
+                                 : "plugin: child DSP enabled (default)");
     if (args.contains("--staged-recall")) {
         audioEngine.setStagedRecall(true);
         juce::Logger::writeToLog("scene: per-strip recall enabled via --staged-recall (debug)");
     }
     // --recall-probe "<save>" <sceneIndex>: measure one recall headlessly.
     const int probeIndex = args.indexOf("--recall-probe");
+    headlessProbe_ = probeIndex >= 0;
     if (probeIndex >= 0 && probeIndex + 2 < args.size()) {
         recallProbeSave_ = args[probeIndex + 1];
         recallProbeScene_ = args[probeIndex + 2].getIntValue();
@@ -1824,7 +1831,12 @@ void MainComponent::startRecallProbeIfRequested() {
     if (!recallProbePending_ || recallProbeScene_ < 0) return;
     // Wait until the app has finished its own startup restore and opened the
     // devices, or the probe would measure a rig that is still being built.
-    if (audioEngine.isOpeningDevices() || audioEngine.isSceneRestoreActive()) return;
+    // sceneLoading_ goes true before the engine reports a restore as active
+    // (the load snapshots the outgoing rig first), so the engine flags alone
+    // let the probe start inside that window and fail with "A scene is already
+    // loading."
+    if (sceneLoading_ || audioEngine.isOpeningDevices() || audioEngine.isSceneRestoreActive())
+        return;
 
     recallProbePending_ = false;
     // A headless run must never stop on a modal. The live rig at startup is the
@@ -2595,5 +2607,11 @@ void MainComponent::refreshViews() {
 }
 
 void MainComponent::showError(const juce::String& message) {
+    // A headless probe has nobody to dismiss an alert, so a modal does not
+    // report the problem — it wedges the run with the process still alive.
+    if (headlessProbe_) {
+        juce::Logger::writeToLog("headless probe: " + message);
+        return;
+    }
     juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon, "PluginRack", message);
 }

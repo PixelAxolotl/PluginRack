@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <climits>
+#include <cmath>
 #include <cstring>
 #include <functional>
 
@@ -187,15 +188,27 @@ juce::File faultsFile() {
 
 bool record(const juce::String& path, int exitCode, std::uint32_t insertId) {
     if (path.isEmpty()) return false;
+    // Serialises the read-modify-write below: two fault reports must not
+    // interleave. The only caller (AudioEngine::drainChildFaults, message
+    // thread) never holds this lock, so nothing can invert against it.
+    const juce::ScopedLock lock(loadGuardLock());
     auto file = faultsFile();
     file.getParentDirectory().createDirectory();
 
     juce::var root;
     if (file.existsAsFile()) {
         root = juce::JSON::parse(file.loadFileAsString());
-    }
-    if (auto* obj = root.getDynamicObject()) {
-        // ok
+        const bool usable = root.getDynamicObject() != nullptr
+            && root.getDynamicObject()->getProperty("faults").getArray() != nullptr;
+        if (!usable) {
+            // Keep the evidence instead of silently replacing it.
+            juce::File bad(file.getFullPathName() + ".bad");
+            (void) bad.deleteFile();
+            (void) file.copyFileTo(bad);
+            auto* o = new juce::DynamicObject();
+            o->setProperty("faults", juce::var(juce::Array<juce::var>{}));
+            root = juce::var(o);
+        }
     } else {
         auto* o = new juce::DynamicObject();
         o->setProperty("faults", juce::var(juce::Array<juce::var>{}));
@@ -660,6 +673,19 @@ std::shared_ptr<PluginProcessHost> PluginHost::detachChildHost() {
     // (AudioEngine::reloadInsert does it after leaving stateLock).
     stopChildParamForwarding();
     return childHost_.exchange(nullptr, std::memory_order_acq_rel);
+}
+
+std::shared_ptr<PluginProcessHost> PluginHost::demoteToInProcess() {
+    // Publish the in-process renderer first: the child pointer can still be
+    // non-null for a block, but processBlock no longer takes that branch.
+    rendererMode_.store(0, std::memory_order_release);
+    stopChildParamForwarding();
+    auto host = childHost_.exchange(nullptr, std::memory_order_acq_rel);
+    childFailed_.store(false, std::memory_order_relaxed);
+    childConsecutiveMisses_.store(0, std::memory_order_relaxed);
+    childMissRunMs_.store(0, std::memory_order_relaxed);
+    childRetryCountdown_.store(0, std::memory_order_relaxed);
+    return host;
 }
 
 void PluginHost::stopChildHost() {
@@ -1169,6 +1195,31 @@ void PluginHost::adopt(const LoadedPlugin& loaded, const juce::String& stateBase
                              + " ms (in-process)");
 }
 
+// One deadline per render block for all child inserts on the audio thread.
+// Thread-local because rendering runs on one thread and the budget must not
+// leak between the live device thread and an offline render.
+thread_local bool childBudgetActive = false;
+thread_local std::int64_t childBudgetDeadlineTicks = 0;
+
+int remainingChildBudgetMs() noexcept {
+    if (!childBudgetActive) return -1; // no block budget: keep the per-slot one
+    const auto now = juce::Time::getHighResolutionTicks();
+    if (now >= childBudgetDeadlineTicks) return 0;
+    const auto seconds =
+        juce::Time::highResolutionTicksToSeconds(childBudgetDeadlineTicks - now);
+    return juce::jmax(1, static_cast<int>(std::ceil(seconds * 1000.0)));
+}
+
+void PluginHost::beginChildBlockBudget(double sampleRate, int frames) noexcept {
+    childBudgetActive = sampleRate > 0.0 && frames > 0;
+    if (!childBudgetActive) return;
+    const double blockMs = 1000.0 * static_cast<double>(frames) / sampleRate;
+    const double totalMs = juce::jlimit(1.0, 20.0, blockMs * 0.5);
+    childBudgetDeadlineTicks =
+        juce::Time::getHighResolutionTicks()
+        + juce::Time::secondsToHighResolutionTicks(totalMs / 1000.0);
+}
+
 void PluginHost::prepareToPlay(double sampleRate, int samplesPerBlock) {
     // Audio-thread-visible format, plus the per-block IPC deadline from the
     // fault containment spec (IPC-3): half a block, clamped to 1..20 ms. A
@@ -1275,7 +1326,16 @@ void PluginHost::processBlock(juce::AudioBuffer<float>& buffer, bool bypassed,
         }
 
         juce::AudioBuffer<float> view(childScratch_.getArrayOfWritePointers(), 2, 0, frames);
-        if (!host->fetchBlock(view, childBlockDeadlineMs_.load(std::memory_order_relaxed))) {
+        int waitMs = childBlockDeadlineMs_.load(std::memory_order_relaxed);
+        if (const int remaining = remainingChildBudgetMs(); remaining >= 0)
+            waitMs = juce::jmin(waitMs, remaining);
+        if (waitMs <= 0) {
+            // The block's shared budget is spent: play this slot dry instead of
+            // making the callback wait past the block for another child.
+            noteChildMiss();
+            return;
+        }
+        if (!host->fetchBlock(view, waitMs)) {
             noteChildMiss();
             return; // dry
         }
