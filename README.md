@@ -12,17 +12,21 @@ built-in effects.
 > can still change.
 
 > **Plugin trust warning:** plugin *scanning* happens in a separate process,
-> and plugins are hosted in-process for rendering by default. A plugin crash
-> can take the app down. The `--child-dsp` mode is experimental and
-> not the default. Treat every plugin as untrusted: never open an untrusted
-> VST3 from the internet or an email, and only load plugins from publishers
-> you trust.
+> and plugin *rendering* runs in a restricted child process by default, so an
+> insert whose audio callback faults or wedges plays dry instead of ending the
+> session. Loading, editors and state capture still run inside the app, so a
+> fault there can still take it down. Inserts with an external side-chain stay
+> in-process because the child audio path carries the main stereo bus only.
+> `--in-process-dsp` keeps the old whole-app rendering for comparison. Treat
+> every plugin as untrusted: never open an untrusted VST3 from the internet or
+> an email, and only load plugins from publishers you trust.
 
 ## What you can do with it
 
 - **Channel strips** with trim, gain, pan, mute/solo, peak metering, and mono or
   stereo layout (mono is upmixed for processing).
-- **VST3 inserts** — multiple host slots per channel and per output, hosted in-process,
+- **VST3 inserts** — multiple host slots per channel and per output, rendered in a
+  restricted child process (side-chained inserts stay in-process),
   with bypass and plugin editors docked in the Rack view. Each insert can take a
   **side-chain** key from any channel, output or dedicated aux bus, tapped
   pre-insert or post-fader, with its own gain and a live key-level meter.
@@ -55,11 +59,16 @@ Launch `PluginRack.exe`. Audio devices open on a background thread, so the windo
 is usable immediately; the toolbar shows `Starting audio...` with progress while
 the driver is probed.
 
-Only one session runs at a time. Launching the app again does not start a second
-copy — it brings the running window to the front, restoring it from the tray or
-from a minimised state. The headless switches (`--screenshot`, `--list-devices`,
-`--list-plugins`, `--scan-plugin`, …) and the out-of-process plugin scanner are
-exempt: they are short-lived children of the running app and keep working.
+Only one session runs at a time. Launching the GUI again, with or without
+flags, does not start a second copy — it brings the running window to the front,
+restoring it from the tray or from a minimised state. The short-lived helper
+modes (`--screenshot`, `--list-devices`, `--list-plugins`, `--scan-plugin`,
+`--plugin-host`, the `--test-*` diagnostics and `--recall-probe`) run as
+separate processes because the running app launches them.
+
+By default the window's close button hides PluginRack to the notification area
+and audio keeps running; nothing is saved. Use **Quit** in the tray menu, or turn
+off *Close to tray* in Settings, to run the exit autosave and end the process.
 
 ### Views
 
@@ -345,6 +354,12 @@ trim, pan, mute, solo, channel layout, EQ, built-in effects and plugin state.
 Device fields are never written into a scene. If a save is opened without its
 default scene, the stored default scene is loaded first.
 
+Scene files are schema-versioned. The current writer emits **schema 18**, and
+loaders accept every published generation from **1 to 18**, migrating old
+fields on load while saving at the current version. A file newer than the
+running build is rejected with the expected range instead of being guessed at,
+so a downgrade cannot silently drop fields it does not know.
+
 Recall skips a full rebuild when only values changed, so plugin instances and
 their tails stay alive. A structural recall reuses strips that already match the
 target exactly and rebuilds the rest in one staged pass. That path keeps the
@@ -504,17 +519,23 @@ cmake --build build/core --parallel
 build/core/tests/pluginrack_tests.exe
 ```
 
-Last verified on 2026-12-01 (MSVC x64, Release): **567 test cases, 1151675
-assertions, all passing**.
+Last verified on 2026-12-07 (MSVC x64, Release): **579 core test cases,
+799158 assertions, all passing**, plus the JUCE-linked app test and two
+fault-containment tests against the in-repo fault VST3 (582 ctest entries in
+total). CI also runs the core suite under AddressSanitizer and UBSan with clang
+on Linux (`core-sanitizers` job).
 
-Those tests never run app code: they read app sources as text to pin the audio
-path. One JUCE-linked target covers that gap. It is off by default because it
-adds a second JUCE application to configure:
+Most of those tests never run app code: they read app sources as text to pin the
+audio path. The app-level targets cover that gap: `pluginrack_app_tests` (meter)
+and `pluginrack_child_fault_crash` / `pluginrack_child_fault_hang`, which load
+the in-repo fault VST3 through the real child host and require the insert to go
+dry and the parent to stay alive. They are off by default because they add a
+second JUCE application and a VST3 target to configure:
 
 ```powershell
 cmake -B build/dev -DPLUGINRACK_BUILD_APP_TESTS=ON ...
 cmake --build build/dev --target pluginrack_app_tests
-ctest --test-dir build/dev -R pluginrack_app_tests --output-on-failure
+ctest --test-dir build/dev -R "pluginrack_app_tests|pluginrack_child_fault" --output-on-failure
 ```
 
 The first CMake configure is slow because Catch2 is fetched from GitHub; JUCE
@@ -572,6 +593,11 @@ default; the cap trims probing above it, never below it. The toggle writes
 configure/build time; reverse it with
 `git -C "$JUCE_DIR" apply -R tools/juce-patches/0001-wasapi-probe-cap.patch`.
 
+The app-test build also needs `tools/juce-patches/0002-vst3-manifest-custom-sdk.patch`:
+without it JUCE's VST3 manifest helper compiles its bundled SDK headers next to
+the external `VST3_SDK_DIR`, and every VST3 target fails on redefinitions. Both
+patches apply idempotently at configure time.
+
 ### Development notes
 
 - The audio thread must not allocate or block. Meter/analyzer paths read from
@@ -595,6 +621,14 @@ configure/build time; reverse it with
 - Scenes are schema-versioned. Bump `kSchemaVersion` and read new fields with
   defaults; the audio tuning block is `std::optional` so older saves keep the
   live settings.
+- Fault-injection and plugin-loading diagnostics (`--test-crash-report`,
+  `--test-plugin`, `--test-add`, `--test-load-save`, `--test-child-null`,
+  `--test-child-host`, `--test-child-fault`) are gated behind
+  `PLUGINRACK_ENABLE_DIAGNOSTICS=1`; without it the app prints the requirement
+  and exits with code 2. The reporting switches (`--list-devices`,
+  `--list-plugins`, `--screenshot`, `--recall-probe`) stay ungated.
+- Endpoint-format restore is a machine-wide write. It runs only in the primary
+  GUI process, at startup and shutdown, never in a scanner or plugin-host child.
 - `makeScene()` must not hold `stateLock` across plugin code. It copies the
   strip state under the lock, then asks each insert for its `getStateAsBase64()`
   afterwards: `render()` only yields a few times for that lock before it pushes
@@ -618,7 +652,16 @@ configure/build time; reverse it with
 
 ## License
 
-This repository is proprietary. All rights are reserved by the repository owner;
-no licence is granted for use, copying, modification, or distribution, and no
-license file is provided. Public distribution, if it ever happens, requires a
-licence that is deliberately not in place today.
+PluginRack is free software: you can redistribute it and/or modify it under
+the terms of the **GNU Affero General Public License, version 3** (AGPL-3.0),
+as published by the Free Software Foundation. See [LICENSE](LICENSE) for the
+full text. There is no warranty.
+
+If you distribute a binary, the AGPL requires you to offer the corresponding
+source to its recipients, including any modifications you make. The public
+repository at the release tag is that source offer.
+
+Third-party components and their licences are listed in [NOTICE](NOTICE).
+JUCE is used under its AGPL-3.0 option; this project does not hold a
+commercial JUCE licence. VST is a trademark of Steinberg Media Technologies
+GmbH.

@@ -1,0 +1,30 @@
+PluginRack
+Copyright (C) 2026 the PluginRack authors
+
+PluginRack is licensed under the GNU Affero General Public License, version 3.
+See LICENSE for the full text.
+
+Third-party components
+----------------------
+
+JUCE
+  Copyright (c) Raw Material Software Limited / JUCE Ltd.
+  Used under the GNU Affero General Public License, version 3.
+  A commercial JUCE licence is not held for this project.
+
+VST3 SDK
+  Copyright (c) Steinberg Media Technologies GmbH.
+  Used under the GNU General Public License, version 3 branch of the SDK's
+  dual licence. VST is a trademark of Steinberg Media Technologies GmbH.
+
+nlohmann/json
+  Copyright (c) 2013-2022 Niels Lohmann.
+  MIT License.
+
+Catch2
+  Copyright (c) Catch2 Authors.
+  Boost Software License 1.0. Test builds only.
+
+The CycloneDX SBOM produced by CI lists the resolved dependencies for each
+build. Other vendored or platform libraries keep their own notices; consult
+the SBOM and the corresponding source bundles before redistribution.

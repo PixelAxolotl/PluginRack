@@ -40,13 +40,43 @@ per message-loop turn.
 
 ## Child DSP mode
 
-`--child-dsp` remains experimental. Its audio IPC carries the main stereo bus
-only, so an external side-chain selection is not delivered to the child; the
-side-chain bar greys its routing controls and says so while the mode is on.
-Each child insert blocks its render callback for up to half a block (clamped to
-1-20 ms) waiting for the child, so several child inserts can exceed a small
-buffer. A nonblocking pipelined IPC path is required before the mode can claim
-hard real-time safety (F09/F10).
+Child-process rendering is the default since 2026-12-06. The isolation covers
+the plugin's **audio callback**: if a child dies or stops answering, its insert
+plays dry until it is reloaded, and the rest of the session keeps running.
+Loading, editors and state capture still execute in-process, so a fault in those
+paths can still end the app. Instance creation is included: JUCE posts
+`createPluginInstance` to the message thread and waits for it, so a hung loader
+freezes the UI even when the call starts on a worker (stack taken 2026-12-07).
+
+Its audio IPC carries the main stereo bus only, so an insert with an external
+side-chain stays in-process. The side-chain bar says so, and enabling a key on a
+live child demotes that insert back to its in-process instance instead of
+rendering it keyless. `--in-process-dsp` restores the old whole-app rendering.
+
+All child inserts in a block share one deadline of half a block (clamped to
+1-20 ms), so the number of child inserts no longer multiplies the wait. A child
+that misses the deadline returns dry for that block. A nonblocking pipelined IPC
+path is still required before the mode can claim hard real-time safety (F09/F10).
+
+Soak evidence (2026-12-06): `tools/soak-child-dsp.ps1 -Runs 30 -SoakSeconds 20`
+launched the restored live scene (7 VST3 inserts, 48 kHz, 480-frame buffers,
+USB PnP + YA USB outputs) and closed it with a real quit each run. Result:
+**30/30 ok, 0 crashes, exit code 0 every run**, window ready in ~6.07 s. The
+scene was saved with child rendering forced for every insert, so it also covers
+the child path's add, render and teardown; the side-chain in-process path is
+covered separately by a recall with the default build.
+
+A default-build check of the same scene (2026-12-06) adopted six inserts as
+child hosts and logged `Waveform Compressor renders in-process (external
+side-chain is not sent to a child host)` for the bus-keyed insert, then opened
+the devices and exited with code 0.
+
+Executed containment evidence (2026-12-07): `ctest -R pluginrack_child_fault`
+runs the in-repo `PluginRackFault` VST3 through the real child host. In `crash`
+mode it raises `0xC0000005` inside `processBlock`; in `hang` mode it blocks the
+callback for 10 s. Both cases passed: 19 wet blocks before the trigger, 101
+consecutive dry blocks after it, longest block 3.23 ms, parent alive. The test
+also guards against the insert silently replaying stale wet audio.
 
 ## Structural recall staging
 
@@ -153,9 +183,10 @@ so the previous stream cannot be kept alive through a timed-out reload. On
 timeout the strip is marked failed and clock failover takes over. The WASAPI
 paths could defer the close, but that is a separate driver-behaviour change.
 
-Still needs hardware: the AMD HDMI endpoint was not available to reproduce
-against this change. Verify it on the rig, plus a healthy setup and one
-disconnected USB endpoint.
+Hardware status: the AMD HDMI stall is closed as an endpoint/driver fault, not
+an app defect (2026-12-07). A live USB unplug passed on 2026-12-07: clock
+promoted to the second output, the endpoint reopened after 11.9 s, the clock was
+reclaimed, and the session kept running.
 
 ## Input-device change deadlock (2026-12-03)
 
@@ -198,8 +229,11 @@ took 7.7-11.3 s wall.
 
 Limit: the deadlock needs a live input change while the availability timer
 runs, so the headless recall cannot reproduce that exact interleaving. The fix
-is a lock-scope change and the regression is pinned at the source level; the
-next live device change on the rig is the end-to-end check.
+is a lock-scope change and the regression is pinned at the source level.
+**Live check passed 2026-12-07:** switching a channel's input four times
+between `Line 1/2 (M-Audio M-Track Solo and Duo)` and `Microphone (USB PnP Audio
+Device)` opened each endpoint with `err=none`, left the window responding, and
+logged no wait or timeout.
 
 ## Per-strip recall: crash found, fixed and measured (2026-12-01)
 
