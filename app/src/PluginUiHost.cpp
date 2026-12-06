@@ -28,21 +28,27 @@ void setUiError(pluginHostIpc::UiSection& ui, const juce::String& text) {
 
 // Reparents a top-level editor window into the app's window. The style change
 // must land before SetParent, and SetWindowPos with SWP_FRAMECHANGED applies
-// it; without that flag the old frame sticks around a child window.
-void embedEditor(HWND editorHwnd, HWND parent, int x, int y, int w, int h) {
+// it; without that flag the old frame sticks around a child window. Returns
+// the SetParent result and its error for the caller to report.
+BOOL embedEditor(HWND editorHwnd, HWND parent, int x, int y, int w, int h,
+                 DWORD& setError) {
     auto style = ::GetWindowLongPtrW(editorHwnd, GWL_STYLE);
     style &= ~static_cast<LONG_PTR>(WS_POPUP);
     style |= WS_CHILD;
     ::SetWindowLongPtrW(editorHwnd, GWL_STYLE, style);
-    ::SetParent(editorHwnd, parent);
+    const BOOL ok = ::SetParent(editorHwnd, parent);
+    setError = ::GetLastError();
     ::SetWindowPos(editorHwnd, nullptr, x, y, w, h,
                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+    return ok;
 }
 
 struct UiHostState {
     juce::AudioPluginInstance* plugin = nullptr;
     juce::AudioProcessorEditor* editor = nullptr;
     HWND editorHwnd = nullptr;
+    HWND requestedParent = nullptr;
+    bool steadyChecked = false;
     pluginHostIpc::UiSection* ui = nullptr;
     pluginHostIpc::NamedEvent* responseEvent = nullptr;
     bool closeRequested = false;
@@ -71,8 +77,9 @@ void serviceUiCommand(UiHostState& state) {
             int h = ui->height.load(std::memory_order_acquire);
             if (w <= 0) w = state.editor->getWidth();
             if (h <= 0) h = state.editor->getHeight();
+            DWORD setError = 0;
             embedEditor(state.editorHwnd, parent, ui->x.load(std::memory_order_acquire),
-                        ui->y.load(std::memory_order_acquire), w, h);
+                        ui->y.load(std::memory_order_acquire), w, h, setError);
             break;
         }
         case pluginHostIpc::UiOp::hide: {
@@ -145,6 +152,23 @@ public:
 
     void timerCallback() override {
         auto* ui = state_.ui;
+        // One-shot steady check on the first tick after ready: if the peer
+        // recreated or unparented the window behind the startup embed, put it
+        // back once and say so in ui->error for the diagnostic. Never spams:
+        // steadyChecked flips on the first tick whatever the outcome.
+        if (!state_.steadyChecked) {
+            state_.steadyChecked = true;
+            if (state_.requestedParent != nullptr && state_.editorHwnd != nullptr
+                && state_.editor != nullptr) {
+                if (::GetAncestor(state_.editorHwnd, GA_PARENT) != state_.requestedParent) {
+                    embedEditor(state_.editorHwnd, state_.requestedParent, 0, 0,
+                                state_.editor->getWidth(), state_.editor->getHeight());
+                    setUiError(*ui, "re-embedded after peer change");
+                } else {
+                    setUiError(*ui, "parent steady after first tick");
+                }
+            }
+        }
         const auto request = ui->requestSeq.load(std::memory_order_acquire);
         if (request == ui->responseSeq.load(std::memory_order_acquire)) return;
         serviceUiCommand(state_);
@@ -207,9 +231,12 @@ int PluginUiHost::run(const pluginHostIpc::UiLaunch& launch) {
         return 1;
     }
 
-    // Failures after this point also publish the ready flag: the app polls the
-    // flag, never the stdout pipe (which blocks while it has no data).
+    // Failures after this point also publish the ready flag and the reason in
+    // the section itself: the app polls the flag, never the stdout pipe (which
+    // blocks while it has no data), and the pipe has proven lossy for a dead
+    // child, so the section copy is the reliable record.
     const auto hostFail = [&](const juce::String& reason) {
+        setUiError(*ui, reason);
         ui->hostReady.store(pluginHostIpc::kUiReadyFailed, std::memory_order_release);
         std::cout << "HOSTERROR " << reason.toStdString() << "\n";
         std::cout.flush();
@@ -282,11 +309,20 @@ int PluginUiHost::run(const pluginHostIpc::UiLaunch& launch) {
         ui->parentHwnd.store(
             static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(launch.parentHwnd)),
             std::memory_order_release);
-        embedEditor(editorHwnd, static_cast<HWND>(launch.parentHwnd), 0, 0, editor->getWidth(),
-                    editor->getHeight());
-        if (::GetParent(editorHwnd) != static_cast<HWND>(launch.parentHwnd)) {
-            hostFail("The editor could not be embedded (err "
-                     + juce::String(static_cast<int>(::GetLastError())) + ").");
+        const HWND wantParent = static_cast<HWND>(launch.parentHwnd);
+        DWORD setError = 0;
+        const BOOL setOk = embedEditor(editorHwnd, wantParent, 0, 0, editor->getWidth(),
+                                       editor->getHeight(), setError);
+        const HWND gotParent = ::GetParent(editorHwnd);
+        if (gotParent != wantParent) {
+            const auto hwndText = [](HWND h) {
+                return juce::String(
+                    static_cast<juce::int64>(reinterpret_cast<std::uintptr_t>(h)));
+            };
+            hostFail("embed verify failed: setParent=" + juce::String(static_cast<int>(setOk))
+                     + " err=" + juce::String(static_cast<int>(setError)) + " editor="
+                     + hwndText(editorHwnd) + " want=" + hwndText(wantParent)
+                     + " got=" + hwndText(gotParent));
             return 1;
         }
     }
@@ -299,6 +335,8 @@ int PluginUiHost::run(const pluginHostIpc::UiLaunch& launch) {
     state.plugin = loaded.instance.get();
     state.editor = editor.get();
     state.editorHwnd = editorHwnd;
+    state.requestedParent =
+        launch.parentHwnd != nullptr ? static_cast<HWND>(launch.parentHwnd) : nullptr;
     state.ui = ui;
     state.responseEvent = &responseEvent;
     UiCommandTimer timer(state);

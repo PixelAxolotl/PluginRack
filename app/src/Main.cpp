@@ -1063,17 +1063,32 @@ public:
 
                 const auto editorHwnd = ui->editorHwnd.load(std::memory_order_acquire);
                 check(editorHwnd != 0, "the UI host published no editor window");
-                const HWND actualParent = ::GetParent(static_cast<HWND>(
-                    reinterpret_cast<void*>(static_cast<std::uintptr_t>(editorHwnd))));
-                check(actualParent == parent,
-                      "the editor is not parented to the test window (editor "
-                          + juce::String(static_cast<juce::int64>(editorHwnd)) + ", parent "
-                          + juce::String(static_cast<juce::int64>(
-                              reinterpret_cast<std::uintptr_t>(parent)))
-                          + ", actual "
-                          + juce::String(static_cast<juce::int64>(
-                              reinterpret_cast<std::uintptr_t>(actualParent)))
-                          + ")");
+                const HWND editorNative = static_cast<HWND>(
+                    reinterpret_cast<void*>(static_cast<std::uintptr_t>(editorHwnd)));
+                // Three views of the same question: GetParent is the direct
+                // slot, GetAncestor(GA_PARENT) walks it, IsChild tests it.
+                // Cross-process parenting disagreements show up as splits here.
+                const HWND actualParent = ::GetParent(editorNative);
+                const HWND actualAncestor = ::GetAncestor(editorNative, GA_PARENT);
+                const BOOL childFlag = ::IsChild(parent, editorNative);
+                const juce::String hostNote = juce::String::fromUTF8(ui->error);
+                const auto values = " (editor "
+                    + juce::String(static_cast<juce::int64>(editorHwnd)) + ", parent "
+                    + juce::String(static_cast<juce::int64>(
+                        reinterpret_cast<std::uintptr_t>(parent)))
+                    + ", GetParent "
+                    + juce::String(static_cast<juce::int64>(
+                        reinterpret_cast<std::uintptr_t>(actualParent)))
+                    + ", GetAncestor "
+                    + juce::String(static_cast<juce::int64>(
+                        reinterpret_cast<std::uintptr_t>(actualAncestor)))
+                    + ", IsChild " + juce::String(static_cast<int>(childFlag))
+                    + ", host note '" + hostNote + "')";
+                if (actualAncestor != parent || childFlag == FALSE)
+                    finish(false, "FAIL - the editor is not parented to the test window"
+                                     + values);
+                const juce::String parentVerdict =
+                    actualParent == parent ? "GetParent ok" : "GetParent disagrees";
 
                 ui->op.store(static_cast<std::uint32_t>(pluginHostIpc::UiOp::close),
                              std::memory_order_release);
@@ -1100,7 +1115,8 @@ public:
                       "the UI host exited with code "
                           + juce::String(child.getExitCode()));
                 ::DestroyWindow(parent);
-                finish(true, "PASS - editor parented to the test window, close ok");
+                finish(true, "PASS - editor parented to the test window (" + parentVerdict
+                                 + ", host note '" + hostNote + "'), close ok");
             });
             // No window, no devices: this diagnostic only exercises the UI host
             // through its shared channel, so it must not open the audio rig.
