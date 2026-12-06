@@ -109,6 +109,8 @@ bool PluginProcessHost::openChannel(const juce::File& file) {
     block->bufferSize = 0;
     block->sampleRate = 0.0;
     block->latencySamples = 0;
+    block->formatVersion = pluginHostIpc::kSharedAudioFormatVersion;
+    block->keyChannels = 0;
 
     const auto requestName = pluginHostIpc::requestEventNameFor(sharedName);
     const auto responseName = pluginHostIpc::responseEventNameFor(sharedName);

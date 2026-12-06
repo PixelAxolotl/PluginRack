@@ -3,6 +3,8 @@
 #include "PluginIpcLayout.h"
 #include "PluginParamMirror.h"
 
+#include <cstddef>
+
 #include <cmath>
 #include <cstdint>
 #include <memory>
@@ -11,6 +13,27 @@
 #include <vector>
 
 using namespace pluginHostIpc;
+
+TEST_CASE("shared audio block v2 has a stereo key bus") {
+    SharedAudioBlock block;
+    CHECK(block.formatVersion == kSharedAudioFormatVersion);
+    CHECK(block.keyChannels == 0);
+    CHECK(sizeof(block.key) == sizeof(block.interleave));
+    CHECK(offsetof(SharedAudioBlock, sequence) < offsetof(SharedAudioBlock, responseSequence));
+    CHECK(offsetof(SharedAudioBlock, responseSequence) < offsetof(SharedAudioBlock, blockSequence));
+    CHECK(offsetof(SharedAudioBlock, blockSequence) < offsetof(SharedAudioBlock, numFrames));
+    CHECK(offsetof(SharedAudioBlock, numFrames) < offsetof(SharedAudioBlock, bufferSize));
+    CHECK(offsetof(SharedAudioBlock, bufferSize) < offsetof(SharedAudioBlock, sampleRate));
+    CHECK(offsetof(SharedAudioBlock, sampleRate) < offsetof(SharedAudioBlock, latencySamples));
+    CHECK(offsetof(SharedAudioBlock, latencySamples) < offsetof(SharedAudioBlock, formatVersion));
+    CHECK(offsetof(SharedAudioBlock, formatVersion) < offsetof(SharedAudioBlock, keyChannels));
+    CHECK(offsetof(SharedAudioBlock, keyChannels) < offsetof(SharedAudioBlock, interleave));
+    CHECK(offsetof(SharedAudioBlock, interleave) < offsetof(SharedAudioBlock, key));
+}
+
+TEST_CASE("shared audio block version rejects the old layout") {
+    CHECK(kSharedAudioFormatVersion == 2);
+}
 
 TEST_CASE("param ring round-trips a message") {
     ParamRing ring;

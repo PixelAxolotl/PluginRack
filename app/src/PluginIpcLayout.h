@@ -18,7 +18,7 @@
 //
 // On x64 the atomic<unsigned long long> members are lock-free and a zeroed
 // mapping is a valid initial state, which is what the app relies on when it
-// creates the section. SharedAudioBlock in PluginHostIpc.h is the exception
+// creates the section. SharedAudioBlock is the exception
 // to the std::atomic rule: its sequence, responseSequence and blockSequence
 // are plain volatile std::uint64_t. Each has at most one writer at a time
 // (blockSequence alternates: the app writes it while publishing a block, the
@@ -33,6 +33,23 @@
 #include <cstring>
 
 namespace pluginHostIpc {
+
+constexpr int kMaxBlockFrames = 8192;
+inline constexpr std::uint32_t kSharedAudioFormatVersion = 2;
+
+struct SharedAudioBlock {
+    volatile std::uint64_t sequence = 0;
+    volatile std::uint64_t responseSequence = 0;
+    volatile std::uint64_t blockSequence = 0;
+    int numFrames = 0;
+    int bufferSize = 0;
+    double sampleRate = 0.0;
+    std::int32_t latencySamples = 0;
+    std::uint32_t formatVersion = kSharedAudioFormatVersion;
+    std::uint32_t keyChannels = 0;
+    float interleave[kMaxBlockFrames * 2] = {};
+    float key[kMaxBlockFrames * 2] = {};
+};
 
 // --- Parameter ring -------------------------------------------------------
 

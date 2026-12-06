@@ -96,6 +96,13 @@ int RestrictedHost::runHost(const juce::File& file, int pluginUniqueId,
         return 1;
     }
     auto* block = static_cast<pluginHostIpc::SharedAudioBlock*>(audioSection.data());
+    if (block->formatVersion != pluginHostIpc::kSharedAudioFormatVersion) {
+        std::cout << "HOSTERROR audio channel '" << mappingName.toStdString()
+                  << "' version mismatch (got " << block->formatVersion << ", want "
+                  << pluginHostIpc::kSharedAudioFormatVersion << ")\n";
+        std::cout.flush();
+        return 1;
+    }
 
     pluginHostIpc::NamedSection paramSection;
     if (!paramSection.open(pluginHostIpc::paramSectionNameFor(mappingName).toWideCharPointer(),

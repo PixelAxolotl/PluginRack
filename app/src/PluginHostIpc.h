@@ -31,21 +31,6 @@
 
 namespace pluginHostIpc {
 
-constexpr int kMaxBlockFrames = 8192;
-
-struct SharedAudioBlock {
-    volatile std::uint64_t sequence = 0;         // app request counter
-    volatile std::uint64_t responseSequence = 0; // host ack == sequence it answered
-    volatile std::uint64_t blockSequence = 0;    // even=stable, odd=writer active
-    int numFrames = 0;
-    int bufferSize = 0;
-    double sampleRate = 0.0;
-    // Written by the host before it bumps responseSequence, so a value read
-    // after a matching ack belongs to the block that was just processed.
-    std::int32_t latencySamples = 0;
-    float interleave[kMaxBlockFrames * 2] = {};
-};
-
 inline juce::String sharedNameFor(const juce::String& pluginPath) {
     // A short base name: lower-case hex of a simple hash, no filesystem
     // characters, so it is safe as a Win32 shared-memory name. Callers must
