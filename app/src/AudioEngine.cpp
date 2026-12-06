@@ -2214,7 +2214,6 @@ void AudioEngine::setPluginBypassed(std::uint32_t channelId, std::uint32_t inser
 void AudioEngine::setPluginSideChain(std::uint32_t channelId, std::uint32_t insertId,
                                      pluginrack::SideChainSource source, std::uint32_t sourceId,
                                      pluginrack::SideChainTap tap, float gainDb) {
-    std::shared_ptr<PluginProcessHost> retired;
     {
         const juce::ScopedLock lock(stateLock);
         if (auto* insert = findInsert(channelId, insertId)) {
@@ -2226,23 +2225,12 @@ void AudioEngine::setPluginSideChain(std::uint32_t channelId, std::uint32_t inse
             bool mono = false;
             insert->sideChainSourceBuffer = resolveSideChainSource(*insert, mono);
             insert->sideChainSourceMono = mono;
-            // The child IPC carries the main stereo block only. An external key
-            // cannot reach a child-rendered plugin, so switching the key on
-            // moves this slot back to its in-process instance rather than
-            // rendering it silently keyless.
-            if (source != pluginrack::SideChainSource::None) {
-                retired = insert->pluginHost.demoteToInProcess();
-                if (retired != nullptr) {
-                    juce::Logger::writeToLog(
-                        "plugin: " + insert->pluginName
-                        + " now renders in-process (external side-chain is not sent to a child host)");
-                }
-            }
+            // The child IPC carries the key bus with the main block, so a
+            // keyed slot keeps its child renderer.
             // Side-chain routing is persisted with the insert (schema 8).
             bumpStructureRevision();
         }
     }
-    if (retired != nullptr) retired->killAndReap();
 }
 
 std::uint32_t AudioEngine::addBus(const juce::String& name) {
@@ -2716,7 +2704,6 @@ void AudioEngine::setOutputPluginBypassed(std::uint32_t outputId, std::uint32_t 
 void AudioEngine::setOutputPluginSideChain(std::uint32_t outputId, std::uint32_t insertId,
                                            pluginrack::SideChainSource source, std::uint32_t sourceId,
                                            pluginrack::SideChainTap tap, float gainDb) {
-    std::shared_ptr<PluginProcessHost> retired;
     {
         const juce::ScopedLock lock(stateLock);
         if (auto* insert = findOutputInsert(outputId, insertId)) {
@@ -2727,19 +2714,12 @@ void AudioEngine::setOutputPluginSideChain(std::uint32_t outputId, std::uint32_t
             bool mono = false;
             insert->sideChainSourceBuffer = resolveSideChainSource(*insert, mono);
             insert->sideChainSourceMono = mono;
-            if (source != pluginrack::SideChainSource::None) {
-                retired = insert->pluginHost.demoteToInProcess();
-                if (retired != nullptr) {
-                    juce::Logger::writeToLog(
-                        "plugin: " + insert->pluginName
-                        + " now renders in-process (external side-chain is not sent to a child host)");
-                }
-            }
+            // The child IPC carries the key bus with the main block, so a
+            // keyed slot keeps its child renderer.
             // Side-chain routing is persisted with the insert (schema 8).
             bumpStructureRevision();
         }
     }
-    if (retired != nullptr) retired->killAndReap();
 }
 
 void AudioEngine::setChannelGain(std::uint32_t channelId, float gainDb) {

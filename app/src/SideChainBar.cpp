@@ -231,21 +231,13 @@ void SideChainBar::refreshValues() {
     }
     tapCombo.setSelectedId(tapToItem(target->sideChainTap), juce::dontSendNotification);
     gainSlider.setValue(target->sideChainGainDb.get(), juce::dontSendNotification);
-    // The child DSP contract carries main audio only, so an external key keeps
-    // the insert in-process (setPluginSideChain demotes a live child). The
-    // controls stay usable; the note says what the routing costs.
-    const bool childDsp = audioEngine.getChildProcessDsp();
+    // The child IPC carries the key bus with the main block, so a keyed
+    // slot keeps its child renderer. The note only names the routing and
+    // promises nothing when the --in-process-dsp fallback is active.
     const bool keyArmed = target->sideChainSource != pluginrack::SideChainSource::None;
-    const juce::String inProcessNote =
-        childDsp && keyArmed
-            ? "Rendered in-process: the child DSP does not carry an external key"
-            : juce::String();
-    sourceCombo.setTooltip(childDsp && !keyArmed
-        ? "Choosing a key renders this insert in-process (the child DSP carries the main bus only)"
-        : "Where this insert's side-chain signal comes from");
-    caption.setColour(juce::Label::textColourId,
-                      childDsp && keyArmed ? theme::amber() : theme::dim());
-    caption.setTooltip(inProcessNote);
+    sourceCombo.setTooltip("Where this insert's side-chain signal comes from");
+    caption.setColour(juce::Label::textColourId, theme::dim());
+    caption.setTooltip(keyArmed ? "Side-chain key follows this insert" : juce::String());
     updating = false;
 }
 

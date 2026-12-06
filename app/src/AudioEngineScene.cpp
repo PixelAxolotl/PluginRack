@@ -549,13 +549,9 @@ bool AudioEngine::loadNextPendingInsert() {
         load.insert->savedPluginState.clear();
     }
     load.insert->latencySamples.store(load.insert->pluginHost.getLatencySamples());
-    const bool sideChainSlot =
-        load.insert->sideChainSource != pluginrack::SideChainSource::None;
-    if (getChildProcessDsp() && sideChainSlot) {
-        juce::Logger::writeToLog(
-            "plugin: " + load.insert->pluginName
-            + " renders in-process (external side-chain is not sent to a child host)");
-    } else if (getChildProcessDsp()) {
+    // A keyed slot keeps its child too: the child IPC carries the key bus
+    // with the main block.
+    if (getChildProcessDsp()) {
         juce::String childError;
         const bool ok = load.insert->pluginHost.loadChildHost(
             juce::File(load.insert->pluginPath), load.pluginUniqueId, load.pluginState,

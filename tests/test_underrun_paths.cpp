@@ -2426,3 +2426,12 @@ TEST_CASE("strips share one meter clock instead of a timer each", "[underrun]") 
     CHECK(contains(mixer, "new OutputStrip(meterTicker, *out, audioEngine)"));
     CHECK(contains(mixer, "new OutputStrip(meterTicker, *bus, audioEngine, true)"));
 }
+
+TEST_CASE("side-chained inserts stay on the child renderer") {
+    const auto engine = readSource("app/src/AudioEngine.cpp");
+    const auto setSideChain = functionBody(engine, "void AudioEngine::setPluginSideChain");
+    CHECK_FALSE(contains(setSideChain, "demoteToInProcess"));
+
+    const auto scene = readSource("app/src/AudioEngineScene.cpp");
+    CHECK_FALSE(contains(scene, "external side-chain is not sent to a child host"));
+}
