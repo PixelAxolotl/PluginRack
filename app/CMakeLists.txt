@@ -261,6 +261,18 @@ if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
         set_tests_properties(pluginrack_child_fault_${fault_mode}
                              PROPERTIES TIMEOUT 120 LABELS "fault-containment")
     endforeach()
+    # Side-chain key containment test: the fault plugin's "sidechain" mode
+    # copies the key bus to its outputs, proving the child renders the key.
+    # PLUGINRACK_ENABLE_DIAGNOSTICS=1 is required by the diagnostics gate in
+    # Main.cpp; PLUGINRACK_TEST_FAULT=sidechain selects the mode in the child.
+    add_test(NAME pluginrack_child_sidechain
+             COMMAND ${CMAKE_COMMAND} -E env
+                     PLUGINRACK_ENABLE_DIAGNOSTICS=1
+                     "PLUGINRACK_TEST_FAULT=sidechain"
+                     $<TARGET_FILE:pluginrack_app>
+                     --test-child-sidechain "${fault_plugin_bundle}")
+    set_tests_properties(pluginrack_child_sidechain
+                         PROPERTIES TIMEOUT 120 LABELS "fault-containment")
 elseif(PLUGINRACK_BUILD_APP_TESTS)
     message(WARNING "PLUGINRACK_BUILD_APP_TESTS ignored: Catch2 is not available")
 endif()

@@ -201,7 +201,7 @@ int RestrictedHost::runHost(const juce::File& file, int pluginUniqueId,
 
     auto* plugin = loaded.instance.get();
     juce::MidiBuffer midi;
-    juce::AudioBuffer<float> scratch(2, pluginHostIpc::kMaxBlockFrames);
+    juce::AudioBuffer<float> scratch(4, pluginHostIpc::kMaxBlockFrames);
     std::uint64_t lastSequence = 0;
     // Highest parameter sequence number this host has applied. A delivered
     // message skipping a number means the parent dropped an edit (ring full),
@@ -386,13 +386,32 @@ int RestrictedHost::runHost(const juce::File& file, int pluginUniqueId,
                 scratch.getWritePointer(0)[i] = block->interleave[i * 2];
                 scratch.getWritePointer(1)[i] = block->interleave[i * 2 + 1];
             }
+            // The key bus rides alongside the main block: copy it into
+            // channels 2 and 3 when present, clear them otherwise so a stale
+            // key can never leak into this block. Only numFrames samples are
+            // ever read from block->key.
+            if (block->keyChannels == 2) {
+                for (int i = 0; i < frames; ++i) {
+                    scratch.getWritePointer(2)[i] = block->key[i * 2];
+                    scratch.getWritePointer(3)[i] = block->key[i * 2 + 1];
+                }
+            } else {
+                scratch.clear(2, 0, frames);
+                scratch.clear(3, 0, frames);
+            }
             const auto after = block->blockSequence;
             if (before != after || (before % 2) == 1) {
                 // Torn: ack anyway (below), otherwise the app, which only
                 // submits after an ack, would stop feeding this host forever.
                 // The app's own torn guard rejects the payload and plays dry.
             } else {
-                juce::AudioBuffer<float> view(scratch.getArrayOfWritePointers(), 2, 0, frames);
+                // A plugin with no auxiliary bus reports two inputs and
+                // ignores the key; one with a stereo side-chain gets all four
+                // channels straight from the scratch above.
+                const int inputChannels =
+                    juce::jlimit(2, 4, plugin->getTotalNumInputChannels());
+                juce::AudioBuffer<float> view(scratch.getArrayOfWritePointers(),
+                                              inputChannels, 0, frames);
                 applyParams();
                 midi.clear();
                 plugin->processBlock(view, midi);

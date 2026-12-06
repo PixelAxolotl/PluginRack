@@ -1319,8 +1319,14 @@ void PluginHost::processBlock(juce::AudioBuffer<float>& buffer, bool bypassed,
             childScratch_.copyFrom(channel, 0, buffer, source, 0, frames);
         }
 
+        // Forward the side-chain key when it covers this block; otherwise
+        // pass nothing so the child renders main-only (keyChannels = 0).
+        const bool hasKey = sideChainL != nullptr && sideChainR != nullptr
+            && sideChainFrames >= frames;
         if (!host->submitBlock(childScratch_, frames, playSampleRate_.load(std::memory_order_relaxed),
-                               playBufferSize_.load(std::memory_order_relaxed))) {
+                               playBufferSize_.load(std::memory_order_relaxed),
+                               hasKey ? sideChainL : nullptr, hasKey ? sideChainR : nullptr,
+                               hasKey ? sideChainFrames : 0)) {
             noteChildMiss();
             return; // dry
         }

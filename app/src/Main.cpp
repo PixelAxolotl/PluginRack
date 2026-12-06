@@ -14,6 +14,7 @@
 #include "SliderTouch.h"
 
 #include <cmath>
+#include <algorithm>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -301,6 +302,7 @@ public:
             "--test-child-null",
             "--test-child-host",
             "--test-child-fault",
+            "--test-child-sidechain",
             "--test-plugin",
             "--recall-probe",
         };
@@ -395,6 +397,7 @@ public:
             static constexpr const char* gated[] = {
                 "--test-add",        "--test-load-save", "--test-crash-report",
                 "--test-child-null", "--test-child-host", "--test-child-fault",
+                "--test-child-sidechain",
                 "--test-plugin",
             };
             for (const auto* flag : gated) {
@@ -839,6 +842,47 @@ public:
                 std::cout << result.toStdString() << "\n";
                 std::cout.flush();
                 ::exit(identical || withinTolerance ? 0 : 1);
+            });
+            return;
+        }
+
+        // Child-host side-chain key test: renders a silent main block with a
+        // constant key through the child and requires the key on the output.
+        // The fault plugin's "sidechain" mode copies inputs 2/3 to outputs 0/1,
+        // proving the key crossed the shared mapping into the child's DSP.
+        // No window, no devices: like the fault test above, this diagnostic
+        // only exercises the child through PluginProcessHost.
+        const int sidechainTestIndex = args.indexOf("--test-child-sidechain");
+        if (sidechainTestIndex >= 0 && sidechainTestIndex + 1 < args.size()) {
+            const juce::File sidechainTestFile(args[sidechainTestIndex + 1].unquoted());
+            juce::Thread::launch([sidechainTestFile] {
+                const auto finish = [](bool passed, const juce::String& result) {
+                    juce::Logger::writeToLog("test-child-sidechain: " + result);
+                    std::cout << result.toStdString() << "\n";
+                    std::cout.flush();
+                    ::exit(passed ? 0 : 1);
+                };
+
+                PluginHost host;
+                host.prepareToPlay(48000.0, 256);
+
+                juce::String error;
+                if (!host.loadChildHost(sidechainTestFile, 0, {}, 48000.0, 256, 20000, error)) {
+                    finish(false, juce::String("SIDECHAIN child load failed: ") + error);
+                    return;
+                }
+
+                juce::AudioBuffer<float> block(2, 256);
+                block.clear();
+                float keyL[256], keyR[256];
+                std::fill(std::begin(keyL), std::end(keyL), 0.75f);
+                std::fill(std::begin(keyR), std::end(keyR), -0.25f);
+                host.processBlock(block, false, keyL, keyR, 256);
+                const float left = block.getSample(0, 0);
+                const float right = block.getSample(1, 0);
+                const auto line = juce::String("SIDECHAIN left=") + juce::String(left)
+                    + " right=" + juce::String(right);
+                finish(std::abs(left - 0.75f) < 0.01f && std::abs(right + 0.25f) < 0.01f, line);
             });
             return;
         }

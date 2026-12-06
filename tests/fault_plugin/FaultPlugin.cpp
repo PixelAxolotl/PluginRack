@@ -45,6 +45,7 @@ public:
     FaultPlugin()
         : juce::AudioProcessor(BusesProperties()
                                    .withInput("Input", juce::AudioChannelSet::stereo(), true)
+                                   .withInput("Sidechain", juce::AudioChannelSet::stereo(), false)
                                    .withOutput("Output", juce::AudioChannelSet::stereo(), true)),
           mode(faultMode()),
           triggerAt(triggerBlock()) {
@@ -58,11 +59,33 @@ public:
     void releaseResources() override {}
 
     bool isBusesLayoutSupported(const BusesLayout& layouts) const override {
-        return layouts.getMainInputChannelSet() == juce::AudioChannelSet::stereo()
-               && layouts.getMainOutputChannelSet() == juce::AudioChannelSet::stereo();
+        if (layouts.getMainInputChannelSet() != juce::AudioChannelSet::stereo()
+            || layouts.getMainOutputChannelSet() != juce::AudioChannelSet::stereo())
+            return false;
+        // The auxiliary side-chain input is either disabled or stereo; any
+        // other width is refused so the host never hands the DSP a layout it
+        // did not agree to.
+        for (int bus = 1; bus < layouts.inputBuses.size(); ++bus) {
+            const auto set = layouts.getChannelSet(true, bus);
+            if (!set.isDisabled() && set != juce::AudioChannelSet::stereo()) return false;
+        }
+        return true;
     }
 
     void processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&) override {
+        // Side-chain key probe: copy the key bus straight to the outputs so
+        // the parent can check the key crossed the process boundary. Runs
+        // before the trigger counter and never faults.
+        if (mode == "sidechain") {
+            const int frames = buffer.getNumSamples();
+            if (buffer.getNumChannels() >= 4) {
+                for (int i = 0; i < frames; ++i) {
+                    buffer.setSample(0, i, buffer.getSample(2, i));
+                    buffer.setSample(1, i, buffer.getSample(3, i));
+                }
+            }
+            return;
+        }
         if (fired) return;
 
         if (++blocks < triggerAt) {
