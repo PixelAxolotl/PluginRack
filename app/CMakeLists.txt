@@ -68,6 +68,8 @@ target_sources(pluginrack_app PRIVATE
     src/MixerComponent.h
     src/NativeThumbnail.cpp
     src/NativeThumbnail.h
+    src/ParameterMetadata.cpp
+    src/ParameterMetadata.h
     src/PluginHost.cpp
     src/PluginHost.h
     src/PluginHostIpc.h
@@ -191,8 +193,10 @@ if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
 
     target_sources(pluginrack_app_tests PRIVATE
         tests/test_level_meter.cpp
+        tests/test_parameter_metadata.cpp
         src/LevelMeter.cpp
-        src/MeterTicker.cpp)
+        src/MeterTicker.cpp
+        src/ParameterMetadata.cpp)
 
     target_compile_features(pluginrack_app_tests PRIVATE cxx_std_20)
     target_include_directories(pluginrack_app_tests PRIVATE src)
@@ -289,6 +293,16 @@ if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
                      --test-child-parameters "${fault_plugin_bundle}")
     set_tests_properties(pluginrack_child_parameters
                          PROPERTIES TIMEOUT 60 LABELS "fault-containment")
+    # Chunked metadata: 2,048 long-named parameters cannot fit one 1 MiB
+    # payload, so the parent must request and assemble multiple chunks.
+    add_test(NAME pluginrack_child_parameters_many
+             COMMAND ${CMAKE_COMMAND} -E env
+                     PLUGINRACK_ENABLE_DIAGNOSTICS=1
+                     PLUGINRACK_TEST_MANY_PARAMS=1
+                     $<TARGET_FILE:pluginrack_app>
+                     --test-child-parameters-many "${fault_plugin_bundle}")
+    set_tests_properties(pluginrack_child_parameters_many
+                         PROPERTIES TIMEOUT 120 LABELS "fault-containment")
     # UI host embed diagnostic: the fault plugin gains a generic editor so the
     # out-of-process host has a real window to embed; the app checks
     # GetParent(editorHwnd) against a hidden test window.

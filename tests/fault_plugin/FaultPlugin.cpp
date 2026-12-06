@@ -53,6 +53,16 @@ public:
         // the audio output and fault modes are unchanged by its value.
         gainParam = new juce::AudioParameterFloat ("gain", "Gain", 0.0f, 1.0f, 0.5f);
         addParameter (gainParam);
+        // Bulk metadata probe: enough long-named parameters that the child's
+        // parameter reply exceeds one 1 MiB control payload and must be
+        // chunked. Off for every other fault mode.
+        if (juce::SystemStats::getEnvironmentVariable("PLUGINRACK_TEST_MANY_PARAMS", {}) == "1") {
+            const auto glyph = juce::String::fromUTF8("\xF0\x9F\x8E\x9B");
+            const auto longName = juce::String::repeatedString(glyph, 128);
+            for (int i = 1; i < 2040; ++i)
+                addParameter(new juce::AudioParameterFloat("bulk" + juce::String(i),
+                                                           longName, 0.0f, 1.0f, 0.5f));
+        }
         // hang-load: a plugin that scans cleanly (enumeration does not create an
         // instance) but stalls when the Add path creates one. The Add path must
         // keep the message thread free meanwhile.

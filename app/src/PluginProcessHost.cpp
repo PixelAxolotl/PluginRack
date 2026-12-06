@@ -1,5 +1,7 @@
 #include "PluginProcessHost.h"
 
+#include "ParameterMetadata.h"
+
 #include <windows.h>
 
 namespace {
@@ -336,9 +338,62 @@ int PluginProcessHost::latencySamples(int timeoutMs) {
 
 bool PluginProcessHost::getParameters(int timeoutMs, juce::String& json, juce::String& error) {
     json.clear();
-    if (!controlCall(pluginHostIpc::ControlOp::getParameters, "{}", timeoutMs, json, error)) {
-        return false;
+    juce::Array<juce::var> all;
+    int offset = 0;
+    for (;;) {
+        const auto request = "{\"offset\":" + juce::String(offset) + "}";
+        juce::String response;
+        if (!controlCall(pluginHostIpc::ControlOp::getParameters, request,
+                         timeoutMs, response, error)) {
+            return false;
+        }
+        const auto parsed = juce::JSON::parse(response);
+        auto* object = parsed.getDynamicObject();
+        if (object == nullptr) {
+            error = "The plugin host sent malformed parameter metadata.";
+            return false;
+        }
+        const auto totalValue = object->getProperty("total");
+        if (!totalValue.isInt() && !totalValue.isInt64()) {
+            error = "The plugin host sent an invalid parameter count.";
+            return false;
+        }
+        const auto totalWide = static_cast<juce::int64>(totalValue);
+        if (totalWide < 0 || totalWide > pluginrack::kMaxParameterMetadataEntries) {
+            error = "The plugin host reported an invalid parameter count.";
+            return false;
+        }
+        const auto total = static_cast<int>(totalWide);
+        const auto items = object->getProperty("items");
+        if (!items.isArray()) {
+            error = "The plugin host sent malformed parameter metadata.";
+            return false;
+        }
+        const auto nextValue = object->getProperty("nextOffset");
+        if (!nextValue.isInt() && !nextValue.isInt64()) {
+            error = "The plugin host sent an invalid parameter offset.";
+            return false;
+        }
+        const auto nextWide = static_cast<juce::int64>(nextValue);
+        if (nextWide < 0 || nextWide > total) {
+            error = "The plugin host sent an invalid parameter offset.";
+            return false;
+        }
+        const auto nextOffset = static_cast<int>(nextWide);
+        if (nextOffset < offset) {
+            error = "The plugin host sent an invalid parameter offset.";
+            return false;
+        }
+        const auto* chunk = items.getArray();
+        if (nextOffset == offset && !chunk->isEmpty()) {
+            error = "The plugin host did not advance the parameter offset.";
+            return false;
+        }
+        for (const auto& item : *chunk) all.add(item);
+        if (nextOffset >= total || chunk->isEmpty()) break;
+        offset = nextOffset;
     }
+    json = juce::JSON::toString(juce::var(all), false);
     return true;
 }
 

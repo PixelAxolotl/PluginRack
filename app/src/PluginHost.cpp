@@ -425,24 +425,7 @@ bool PluginHost::requestParameterInfo(int timeoutMs, juce::String& error) {
         }
         juce::String json;
         if (!host->getParameters(timeoutMs, json, error)) return false;
-        const auto parsed = juce::JSON::parse(json);
-        if (!parsed.isArray()) {
-            error = "The plugin host sent malformed parameter metadata.";
-            return false;
-        }
-        for (const auto& item : *parsed.getArray()) {
-            if (auto* object = item.getDynamicObject()) {
-                ParameterInfo entry;
-                entry.index = static_cast<int>(object->getProperty("index"));
-                entry.name = object->getProperty("name").toString();
-                entry.minText = object->getProperty("min").toString();
-                entry.maxText = object->getProperty("max").toString();
-                entry.defaultValue = static_cast<float>(object->getProperty("default"));
-                entry.numSteps = static_cast<int>(object->getProperty("steps"));
-                entry.unit = object->getProperty("unit").toString();
-                info.push_back(entry);
-            }
-        }
+        if (!pluginrack::parseParameterMetadataJson(json, info, error)) return false;
     } else {
         const juce::ScopedLock lock(pluginLock);
         if (plugin == nullptr) {

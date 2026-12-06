@@ -309,6 +309,7 @@ public:
             "--test-child-fault",
             "--test-child-sidechain",
             "--test-child-parameters",
+            "--test-child-parameters-many",
             "--test-ui-host-embed",
             "--test-plugin",
             "--recall-probe",
@@ -415,6 +416,7 @@ public:
                 "--test-child-null", "--test-child-host", "--test-child-fault",
                 "--test-child-sidechain",
                 "--test-child-parameters",
+                "--test-child-parameters-many",
                 "--test-ui-host-embed",
                 "--test-plugin",
             };
@@ -571,6 +573,7 @@ public:
             || args.contains("--test-child-host") || args.contains("--test-child-fault")
             || args.contains("--test-child-sidechain")
             || args.contains("--test-child-parameters")
+            || args.contains("--test-child-parameters-many")
             || args.contains("--test-ui-host-embed") || args.contains("--test-plugin");
         if (!headlessDiagnostic) {
             lookAndFeel = std::make_unique<ConsoleLookAndFeel>();
@@ -920,6 +923,52 @@ public:
             return;
         }
 
+        // Bulk metadata diagnostic: the fault plugin adds 2,047 long-named
+        // parameters when PLUGINRACK_TEST_MANY_PARAMS=1. The reply cannot fit
+        // one control payload, so the parent must assemble it from chunks.
+        const int manyParamTestIndex = args.indexOf("--test-child-parameters-many");
+        if (manyParamTestIndex >= 0 && manyParamTestIndex + 1 < args.size()) {
+            const juce::File paramTestFile(args[manyParamTestIndex + 1].unquoted());
+            juce::Thread::launch([paramTestFile] {
+                PluginHost host;
+                const auto finish = [&host](bool passed, const juce::String& result) {
+                    host.stopChildHost();
+                    juce::Logger::writeToLog("test-child-parameters-many: " + result);
+                    std::cout << result.toStdString() << "\n";
+                    std::cout.flush();
+                    ::exit(passed ? 0 : 1);
+                };
+
+                host.prepareToPlay(48000.0, 256);
+                juce::String error;
+                if (!host.loadChildHost(paramTestFile, 0, {}, 48000.0, 256, 20000, error)) {
+                    finish(false, juce::String("PARAMETERS-MANY child load failed: ") + error);
+                    return;
+                }
+                if (!host.requestParameterInfo(20000, error)) {
+                    finish(false, juce::String("PARAMETERS-MANY request failed: ") + error);
+                    return;
+                }
+                const auto info = host.parameterInfo();
+                // 2,040 explicit parameters plus the VST3 wrapper's bypass.
+                bool ok = info.size() == 2041;
+                if (ok) {
+                    for (int i = 0; i < static_cast<int>(info.size()); ++i) {
+                        if (info[static_cast<std::size_t>(i)].index != i
+                            || info[static_cast<std::size_t>(i)].name.isEmpty()) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                finish(ok, (ok ? juce::String("PASS - ")
+                               : juce::String("FAIL - "))
+                                + juce::String(static_cast<int>(info.size()))
+                                + " parameter(s)");
+            });
+            return;
+        }
+
         // Child parameter-metadata diagnostic: loads one bundle in the child
         // process only, asks it for its parameter list, and requires at least
         // one parameter with a non-empty name and a normalised default. No
@@ -928,14 +977,18 @@ public:
         if (paramTestIndex >= 0 && paramTestIndex + 1 < args.size()) {
             const juce::File paramTestFile(args[paramTestIndex + 1].unquoted());
             juce::Thread::launch([paramTestFile] {
-                const auto finish = [](bool passed, const juce::String& result) {
+                PluginHost host;
+                const auto finish = [&host](bool passed, const juce::String& result) {
+                    // Reap the child before leaving; ::exit alone would skip
+                    // PluginHost's destructor and leave the child to its
+                    // parent watcher.
+                    host.stopChildHost();
                     juce::Logger::writeToLog("test-child-parameters: " + result);
                     std::cout << result.toStdString() << "\n";
                     std::cout.flush();
                     ::exit(passed ? 0 : 1);
                 };
 
-                PluginHost host;
                 host.prepareToPlay(48000.0, 256);
 
                 juce::String error;

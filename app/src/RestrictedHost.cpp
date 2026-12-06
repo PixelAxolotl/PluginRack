@@ -347,9 +347,24 @@ int RestrictedHost::runHost(const juce::File& file, int pluginUniqueId,
                     reply = okReply();
                     break;
                 case pluginHostIpc::ControlOp::getParameters: {
-                    juce::Array<juce::var> list;
                     const auto& parameters = plugin->getParameters();
-                    for (int i = 0; i < parameters.size(); ++i) {
+                    if (parameters.size() > pluginrack::kMaxParameterMetadataEntries) {
+                        status = pluginHostIpc::ControlStatus::refused;
+                        reply = errorReply("the parameter list exceeds 2048 entries");
+                        break;
+                    }
+                    const auto offset = juce::jlimit(0, parameters.size(),
+                                                     getInt("offset", 0));
+                    // One chunk that fits the payload with room for the
+                    // wrapper. The parent asks for the next offset until it
+                    // has every entry. Each item is serialised once and its
+                    // exact compact byte count is added to the budget.
+                    constexpr int kReplyReserve = 512;
+                    const int budget = pluginHostIpc::kControlPayloadBytes - kReplyReserve;
+                    juce::Array<juce::var> items;
+                    int used = 0;
+                    int nextOffset = offset;
+                    for (int i = offset; i < parameters.size(); ++i) {
                         auto* p = parameters[i];
                         if (p == nullptr) continue;
                         auto* item = new juce::DynamicObject();
@@ -359,10 +374,21 @@ int RestrictedHost::runHost(const juce::File& file, int pluginUniqueId,
                         item->setProperty("max", p->getText(1.0f, 32));
                         item->setProperty("default", p->getDefaultValue());
                         item->setProperty("steps", p->getNumSteps());
-                        item->setProperty("unit", p->getLabel());
-                        list.add(juce::var(item));
+                        item->setProperty("unit", p->getLabel().substring(0, 64));
+                        juce::var entry(item);
+                        const auto encoded = juce::JSON::toString(entry, false);
+                        const auto itemBytes =
+                            static_cast<int>(encoded.getNumBytesAsUTF8()) + 1;
+                        if (used + itemBytes > budget && !items.isEmpty()) break;
+                        items.add(entry);
+                        used += itemBytes;
+                        nextOffset = i + 1;
                     }
-                    reply = juce::JSON::toString(juce::var(list), true);
+                    auto* object = new juce::DynamicObject();
+                    object->setProperty("total", parameters.size());
+                    object->setProperty("nextOffset", nextOffset);
+                    object->setProperty("items", juce::var(items));
+                    reply = juce::JSON::toString(juce::var(object), false);
                     break;
                 }
             }

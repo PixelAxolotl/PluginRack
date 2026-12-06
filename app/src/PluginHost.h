@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "ParameterMetadata.h"
 #include "PluginProcessHost.h"
 #include "PluginParamMirror.h"
 #include "PluginUiHostClient.h"
@@ -213,15 +214,7 @@ public:
     // 0..1 (the domain AudioProcessorParameter reports); the text fields are
     // display strings. Message/worker thread only: it allocates and, for a
     // child slot, waits on the control channel.
-    struct ParameterInfo {
-        int index = 0;
-        juce::String name;
-        float defaultValue = 0.0f;
-        int numSteps = 0;
-        juce::String minText;
-        juce::String maxText;
-        juce::String unit;
-    };
+    using ParameterInfo = pluginrack::ParameterMetadata;
     // Asks the child for its parameter list (a child slot) or builds the
     // same list from the in-process instance. Stores the result for
     // parameterInfo(). Returns false with `error` when the child does not
