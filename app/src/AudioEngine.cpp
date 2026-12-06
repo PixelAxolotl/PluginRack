@@ -2490,13 +2490,22 @@ bool AudioEngine::reloadInsert(std::uint32_t channelId, std::uint32_t insertId) 
         oldHost = insert->pluginHost.detachChildHost();
     }
 
-    // Outside the lock, before reaping: the blob has to come from the in-process
-    // instance (detachChildHost left no child to ask, exactly as the old
-    // stopChildHost did) and capturing state runs plugin code, which must not
-    // stall the audio thread behind stateLock. reloadInsert runs on the message
-    // thread, the only thread that removes inserts, so `insert` stays valid.
-    const auto stateBase64 = insert->pluginHost.getStateAsBase64();
-    if (oldHost != nullptr) oldHost->killAndReap();
+    // Outside the lock, before reaping: the blob has to come from the detached
+    // child when one existed (detachChildHost left no child to ask), and
+    // capturing state runs plugin code, which must not stall the audio thread
+    // behind stateLock. reloadInsert runs on the message thread, the only
+    // thread that removes inserts, so `insert` stays valid. Never read the
+    // in-process instance when a child existed: its DSP state is stale.
+    constexpr int kChildStateFetchTimeoutMs = 500;
+    juce::String stateBase64;
+    if (oldHost != nullptr) {
+        juce::String childError;
+        stateBase64 = oldHost->getState(kChildStateFetchTimeoutMs, childError);
+        if (stateBase64.isEmpty()) stateBase64 = oldHost->lastKnownState();
+        oldHost->killAndReap();
+    } else {
+        stateBase64 = insert->pluginHost.getStateAsBase64();
+    }
 
     // The relaunch waits for a child process to load a plugin, so it stays
     // outside the lock too; the new child is published atomically by

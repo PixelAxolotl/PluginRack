@@ -163,12 +163,6 @@ public:
     // longer reach this host: killAndReap() closes the Win32 events and unmaps
     // the shared views submitBlock/fetchBlock use. A caller that has not
     // unlinked the slot first must use detachChildHost().
-    // Switches a live slot back to its in-process instance. Only used for a
-    // deliberate routing change the child IPC cannot carry (an external
-    // side-chain key): the in-process instance has the right 4-input bus layout
-    // and current parameters, but its DSP state is stale until it runs again.
-    // Returns the old host for the caller to reap after leaving stateLock.
-    std::shared_ptr<PluginProcessHost> demoteToInProcess();
     void stopChildHost();
     // Unpublishes the child without reaping it and returns the old pointer, so
     // the caller decides *when* the killAndReap() is safe. The audio thread

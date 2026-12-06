@@ -48,10 +48,10 @@ paths can still end the app. Instance creation is included: JUCE posts
 `createPluginInstance` to the message thread and waits for it, so a hung loader
 freezes the UI even when the call starts on a worker (stack taken 2026-12-07).
 
-Its audio IPC carries the main stereo bus only, so an insert with an external
-side-chain stays in-process. The side-chain bar says so, and enabling a key on a
-live child demotes that insert back to its in-process instance instead of
-rendering it keyless. `--in-process-dsp` restores the old whole-app rendering.
+Its audio IPC carries the main stereo bus plus the side-chain key, so a keyed
+insert stays on its child renderer. The side-chain bar no longer warns about
+in-process fallback, and reloading a keyed slot relaunches the child from the
+detached child's state. `--in-process-dsp` restores the old whole-app rendering.
 
 All child inserts in a block share one deadline of half a block (clamped to
 1-20 ms), so the number of child inserts no longer multiplies the wait. A child
@@ -66,10 +66,12 @@ scene was saved with child rendering forced for every insert, so it also covers
 the child path's add, render and teardown; the side-chain in-process path is
 covered separately by a recall with the default build.
 
-A default-build check of the same scene (2026-12-06) adopted six inserts as
+A default-build check of the same scene (2026-12-06, superseded by the keyed-child
+change below) adopted six inserts as
 child hosts and logged `Waveform Compressor renders in-process (external
 side-chain is not sent to a child host)` for the bus-keyed insert, then opened
-the devices and exited with code 0.
+the devices and exited with code 0. Keyed inserts now stay on the child, so that
+log line no longer occurs.
 
 Executed containment evidence (2026-12-07): `ctest -R pluginrack_child_fault`
 runs the in-repo `PluginRackFault` VST3 through the real child host. In `crash`

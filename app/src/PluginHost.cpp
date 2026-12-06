@@ -675,19 +675,6 @@ std::shared_ptr<PluginProcessHost> PluginHost::detachChildHost() {
     return childHost_.exchange(nullptr, std::memory_order_acq_rel);
 }
 
-std::shared_ptr<PluginProcessHost> PluginHost::demoteToInProcess() {
-    // Publish the in-process renderer first: the child pointer can still be
-    // non-null for a block, but processBlock no longer takes that branch.
-    rendererMode_.store(0, std::memory_order_release);
-    stopChildParamForwarding();
-    auto host = childHost_.exchange(nullptr, std::memory_order_acq_rel);
-    childFailed_.store(false, std::memory_order_relaxed);
-    childConsecutiveMisses_.store(0, std::memory_order_relaxed);
-    childMissRunMs_.store(0, std::memory_order_relaxed);
-    childRetryCountdown_.store(0, std::memory_order_relaxed);
-    return host;
-}
-
 void PluginHost::stopChildHost() {
     stopChildParamForwarding();
     auto host = childHost_.exchange(nullptr, std::memory_order_acq_rel);

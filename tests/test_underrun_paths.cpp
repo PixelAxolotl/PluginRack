@@ -2431,10 +2431,24 @@ TEST_CASE("side-chained inserts stay on the child renderer") {
     const auto engine = readSource("app/src/AudioEngine.cpp");
     const auto setSideChain = functionBody(engine, "void AudioEngine::setPluginSideChain");
     CHECK_FALSE(contains(setSideChain, "demoteToInProcess"));
+    const auto setOutputSideChain =
+        functionBody(engine, "void AudioEngine::setOutputPluginSideChain");
+    CHECK_FALSE(contains(setOutputSideChain, "demoteToInProcess"));
 
     const auto scene = readSource("app/src/AudioEngineScene.cpp");
     CHECK_FALSE(contains(scene, "external side-chain is not sent to a child host"));
 
     CHECK_FALSE(contains(engine, "cannot receive the external key"));
     CHECK_FALSE(contains(engine, "external side-chain is not sent to a child host"));
+
+    // reloadInsert must relaunch keyed slots from the detached child's state,
+    // never from the stale in-process instance, and only reap after fetching.
+    const auto reload = functionBody(engine, "bool AudioEngine::reloadInsert");
+    CHECK(contains(reload, "oldHost->getState"));
+    const auto getPos = reload.find("oldHost->getState");
+    const auto killPos = reload.find("killAndReap", getPos);
+    REQUIRE(getPos != std::string::npos);
+    REQUIRE(killPos != std::string::npos);
+    CHECK(getPos < killPos);
+    CHECK_FALSE(contains(reload, "sideChainSource !="));
 }
