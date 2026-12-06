@@ -409,7 +409,7 @@ git commit -m "feat(ipc): define the plugin UI host channel"
 
 - [ ] **Step 1: Add the failing diagnostic**
 
-In `Main.cpp`, create a hidden Win32 parent window, start the UI host with `juce::ChildProcess`, wait for `hostReady`, read `editorHwnd`, then check `::GetParent((HWND)editorHwnd) == parent`. Also round-trip `UiLaunch::toArguments` and `parse` and check the file path, unique id and channel name survive. Send `UiOp::close`, wait for exit, and return 0 only when every check held.
+In `Main.cpp`, create a hidden Win32 parent window, start the UI host with `juce::ChildProcess`, wait for `hostReady`, read `editorHwnd`, then check `::GetParent((HWND)editorHwnd) == parent`. Also round-trip `UiLaunch::toArguments` and `parse` and check the file path, unique id and channel name survive, including a path with spaces and a null parent; assert `parse` rejects a missing field, an extra field and non-numeric id/HWND text. Send `UiOp::close`, wait for exit, and return 0 only when every check held.
 
 Register `pluginrack_ui_host_embed` in `app/CMakeLists.txt` with the fault bundle, `PLUGINRACK_ENABLE_DIAGNOSTICS=1`, and `TIMEOUT 60`.
 
@@ -421,9 +421,12 @@ Expected: FAIL because `--plugin-ui-host` is not handled.
 
 - [ ] **Step 3: Implement the host mode**
 
+Add the shared name helpers to `PluginHostIpc.h` next to the control helpers, so the host and the client can never drift:
+`uiSectionNameFor(name) = name + "-ui"`, `uiParamSectionNameFor(name) = name + "-ui-param"`, `uiRequestEventNameFor(name) = name + "-ui-req"`, `uiResponseEventNameFor(name) = name + "-ui-rsp"`.
+
 `PluginUiHost::run`:
 
-- Open the UI section and both events, following the `RestrictedHost` open/error pattern.
+- Open the UI section, the UI parameter section, and both events, following the `RestrictedHost` open/error pattern.
 - Give `FaultPlugin` a minimal editor: return `new juce::GenericAudioProcessorEditor(*this)` from `createEditor` and `hasEditor()` true. The UI host needs a real editor window to embed.
 - Scan and instantiate the plugin on the message thread.
 - Call `plugin->createEditorIfNeeded()`. If null, set `hostReady = kUiReadyFailed`.
