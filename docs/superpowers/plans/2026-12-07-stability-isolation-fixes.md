@@ -20,7 +20,7 @@
 - Scene JSON changes are additive and bump `kSchemaVersion` to 19. Old scenes load with `pluginStateStale == false`.
 - One UI host process per insert slot. It stops when the editor closes or the slot is removed.
 - Every task ends with a commit. Do not squash task commits before review.
-- Build and test on Windows from the repo root. Use `build/app` for app work and `build/ci` for core work.
+- Build and test on Windows from the repo root. Use `build/dev` for app work and `build/ci` for core work.
 
 ## Review Focus
 
@@ -411,11 +411,11 @@ git commit -m "feat(ipc): define the plugin UI host channel"
 
 In `Main.cpp`, create a hidden Win32 parent window, start the UI host with `juce::ChildProcess`, wait for `hostReady`, read `editorHwnd`, then check `::GetParent((HWND)editorHwnd) == parent`. Also round-trip `UiLaunch::toArguments` and `parse` and check the file path, unique id and channel name survive. Send `UiOp::close`, wait for exit, and return 0 only when every check held.
 
-Register `pluginrack_ui_host_embed` in `app/CMakeLists.txt` with the fault bundle and `TIMEOUT 60`.
+Register `pluginrack_ui_host_embed` in `app/CMakeLists.txt` with the fault bundle, `PLUGINRACK_ENABLE_DIAGNOSTICS=1`, and `TIMEOUT 60`.
 
 - [ ] **Step 2: Run it and verify it fails**
 
-Run: `ctest --test-dir build/app -R pluginrack_ui_host_embed --output-on-failure`
+Run: `ctest --test-dir build/dev -R pluginrack_ui_host_embed --output-on-failure`
 
 Expected: FAIL because `--plugin-ui-host` is not handled.
 
@@ -429,7 +429,7 @@ Expected: FAIL because `--plugin-ui-host` is not handled.
 - Call `plugin->createEditorIfNeeded()`. If null, set `hostReady = kUiReadyFailed`.
 - `editor->addToDesktop(0)` to get a native peer, then record `editor->getPeer()->getNativeHandle()` in `editorHwnd`.
 - Publish `hostReady = kUiReadyLoaded`, then run the JUCE dispatch loop.
-- A worker or timer services commands: `show` reparents with `SetParent(editorHwnd, parent)`, sets `WS_CHILD`, and moves the window; `hide` calls `ShowWindow(SW_HIDE)`; `setState` decodes and applies; `getState` serializes the editor's state into `payload`; `close` stops the dispatch loop.
+- A timer on the message thread services commands: `show` clears `WS_POPUP`, sets `WS_CHILD` before `SetParent(editorHwnd, parent)`, then moves the window with `SetWindowPos`; `hide` calls `ShowWindow(SW_HIDE)`; `setState` decodes and applies; `getState` serializes the editor's state into `payload`; `close` stops the dispatch loop. Keep every Win32 window call and every plugin call on the message thread; do not service commands from a worker thread.
 - On exit, destroy the editor before the instance.
 
 In `Main.cpp`, branch to `PluginUiHost::run` before the scanner branch. Add `kUiHostSwitch` to `moreThanOneInstanceAllowed`.
@@ -438,9 +438,9 @@ The `show` path is the embedding spike. If `SetParent` fails focus, DPI or paint
 
 - [ ] **Step 4: Run it and verify it passes**
 
-Run: `cmake --build build/app --target pluginrack_app pluginrack_fault_plugin_VST3 && ctest --test-dir build/app -R pluginrack_ui_host_embed --output-on-failure`
+Run: `cmake --build build/dev --target pluginrack_app pluginrack_fault_plugin_VST3 && ctest --test-dir build/dev -R pluginrack_ui_host_embed --output-on-failure`
 
-Expected: PASS. Also run the app, open an editor on the fault plugin at 100% and 150% scaling, type into it, and close it. Record the manual result in the task notes.
+Expected: PASS. Also run the app, open an editor on the fault plugin at 100% and 150% scaling, type into it, and close it. Record the manual result in the task notes. If the agent has no interactive desktop, say so in the report; the diagnostic is the acceptance gate.
 
 - [ ] **Step 5: Commit**
 
@@ -484,7 +484,7 @@ Expected: FAIL.
 
 `PluginUiHostClient` starts the same executable with `UiLaunch::toArguments`, waits for `hostReady` with the 5 s start deadline, and exposes the commands above. It allocates nothing on the audio thread and never blocks the audio thread.
 
-`PluginHost` owns one client per slot. `startUiHost` sends the current child state. `showEditorInBay` calls `client.show(parent, x, y, w, h)`; the client converts the screen rectangle with `ScreenToClient(parent, ...)` before moving the editor. `stopUiHost` closes and reaps the process after the slot is unreachable.
+`PluginHost` owns one client per slot. `hasRemoteEditor()` returns true for every child-hosted slot, not only an already-started client. `showEditorInBay` starts the UI host on demand when none is running: capture the current state with `getStateAsBase64()`, call `startUiHost` with the 5 s deadline, then show. `startUiHost` sends the current child state. `showEditorInBay` calls `client.show(parent, x, y, w, h)`; the client converts the screen rectangle with `ScreenToClient(parent, ...)` before moving the editor. `stopUiHost` closes and reaps the process after the slot is unreachable.
 
 In `RackView::updateDockedEditor` (around the `dockedHost->createEditorForDock()` call at `app/src/RackView.cpp:1553`), branch:
 
@@ -504,7 +504,7 @@ The early return keeps the later `dockedEditor->getBounds()` call at `app/src/Ra
 
 - [ ] **Step 4: Run the test and verify it passes**
 
-Run: `cmake --build build/ci --target pluginrack_tests && ctest --test-dir build/ci -R "remote editor path"` and `ctest --test-dir build/app -R pluginrack_ui_host_embed --output-on-failure`
+Run: `cmake --build build/ci --target pluginrack_tests && ctest --test-dir build/ci -R "remote editor path"` and `ctest --test-dir build/dev -R pluginrack_ui_host_embed --output-on-failure`
 
 Expected: PASS. Manual: add the fault plugin, click its card, confirm the editor appears in the bay, resize the window, close it, and reopen it.
 
@@ -542,7 +542,7 @@ Register `pluginrack_child_parameters` in `app/CMakeLists.txt` with `TIMEOUT 60`
 
 - [ ] **Step 2: Run it and verify it fails**
 
-Run: `ctest --test-dir build/app -R pluginrack_child_parameters --output-on-failure`
+Run: `ctest --test-dir build/dev -R pluginrack_child_parameters --output-on-failure`
 
 Expected: FAIL because the op and method do not exist.
 
@@ -578,7 +578,7 @@ Parse the JSON in `PluginHost::requestParameterInfo` into `std::vector<Parameter
 
 - [ ] **Step 4: Run it and verify it passes**
 
-Run: `cmake --build build/app --target pluginrack_app pluginrack_fault_plugin_VST3 && ctest --test-dir build/app -R pluginrack_child_parameters --output-on-failure`
+Run: `cmake --build build/dev --target pluginrack_app pluginrack_fault_plugin_VST3 && ctest --test-dir build/dev -R pluginrack_child_parameters --output-on-failure`
 
 Expected: PASS.
 
@@ -618,7 +618,7 @@ Register `pluginrack_ui_host_param` with `TIMEOUT 60`.
 
 - [ ] **Step 2: Run it and verify it fails**
 
-Run: `ctest --test-dir build/app -R pluginrack_ui_host_param --output-on-failure`
+Run: `ctest --test-dir build/dev -R pluginrack_ui_host_param --output-on-failure`
 
 Expected: FAIL because the rings and client methods do not exist.
 
@@ -632,7 +632,7 @@ In `PluginHost::timerCallback`, after the existing child mirror drain, drain `cl
 
 - [ ] **Step 4: Run it and verify it passes**
 
-Run: `cmake --build build/app --target pluginrack_app pluginrack_fault_plugin_VST3 && ctest --test-dir build/app -R "pluginrack_ui_host_param|pluginrack_child_sidechain" --output-on-failure`
+Run: `cmake --build build/dev --target pluginrack_app pluginrack_fault_plugin_VST3 && ctest --test-dir build/dev -R "pluginrack_ui_host_param|pluginrack_child_sidechain" --output-on-failure`
 
 Expected: PASS. Manual: turn a knob in the fault plugin editor and confirm the touch strip follows it.
 
@@ -689,7 +689,7 @@ TEST_CASE("removing an insert stops its UI host") {
 
 - [ ] **Step 2: Run them and verify they fail**
 
-Run: `ctest --test-dir build/app -R pluginrack_ui_host_fault --output-on-failure` and `ctest --test-dir build/ci -R "removing an insert stops"`
+Run: `ctest --test-dir build/dev -R pluginrack_ui_host_fault --output-on-failure` and `ctest --test-dir build/ci -R "removing an insert stops"`
 
 Expected: FAIL.
 
@@ -705,7 +705,7 @@ The rack's editor bay closes when `hasRemoteEditor()` turns false and shows "Edi
 
 - [ ] **Step 4: Run them and verify they pass**
 
-Run: `cmake --build build/app --target pluginrack_app pluginrack_fault_plugin_VST3 && ctest --test-dir build/app -R "pluginrack_ui_host_fault|pluginrack_child_fault" --output-on-failure` and `ctest --test-dir build/ci -R "removing an insert stops"`
+Run: `cmake --build build/dev --target pluginrack_app pluginrack_fault_plugin_VST3 && ctest --test-dir build/dev -R "pluginrack_ui_host_fault|pluginrack_child_fault" --output-on-failure` and `ctest --test-dir build/ci -R "removing an insert stops"`
 
 Expected: PASS. Manual: remove a slot while its editor is opening; no orphan `PluginRack.exe` remains in Task Manager. Also kill the DSP child for an open editor and confirm the editor closes, audio passes dry, and the app stays alive.
 
@@ -758,7 +758,7 @@ Keep the `--in-process-dsp` branch unchanged, including `PluginHost::instantiate
 
 - [ ] **Step 4: Run it and verify it passes**
 
-Run: `cmake --build build/ci --target pluginrack_tests && ctest --test-dir build/ci -R "new inserts start on the child"` and `ctest --test-dir build/app -R pluginrack_child_sidechain --output-on-failure`
+Run: `cmake --build build/ci --target pluginrack_tests && ctest --test-dir build/ci -R "new inserts start on the child"` and `ctest --test-dir build/dev -R pluginrack_child_sidechain --output-on-failure`
 
 Expected: PASS.
 
@@ -806,7 +806,7 @@ The `--in-process-dsp` branch keeps the synchronous `loadPlugin` path.
 
 - [ ] **Step 4: Run it and verify it passes**
 
-Run: `cmake --build build/ci --target pluginrack_tests && ctest --test-dir build/ci -R "scene restore starts"` and `ctest --test-dir build/app -R "pluginrack_child_fault" --output-on-failure`
+Run: `cmake --build build/ci --target pluginrack_tests && ctest --test-dir build/ci -R "scene restore starts"` and `ctest --test-dir build/dev -R "pluginrack_child_fault" --output-on-failure`
 
 Expected: PASS.
 
@@ -964,7 +964,7 @@ Update `docs/snapshot-open-items.md` items for Add-VST freeze, side-chain demoti
 
 - [ ] **Step 4: Run it and verify it passes**
 
-Run: `cmake --build build/ci --target pluginrack_tests && ctest --test-dir build/ci -R "default editor path is remote"` and `ctest --test-dir build/app -R "pluginrack_ui_host|pluginrack_child" --output-on-failure`
+Run: `cmake --build build/ci --target pluginrack_tests && ctest --test-dir build/ci -R "default editor path is remote"` and `ctest --test-dir build/dev -R "pluginrack_ui_host|pluginrack_child" --output-on-failure`
 
 Expected: PASS.
 
@@ -1066,7 +1066,7 @@ In the app job, after the existing `pluginrack_child_fault` step:
 ```yaml
       - name: Isolated editor and side-chain containment
         run: >
-          ctest --test-dir build/app --output-on-failure
+          ctest --test-dir build/dev --output-on-failure
           -R "pluginrack_ui_host|pluginrack_child_sidechain|pluginrack_child_parameters"
 ```
 
@@ -1080,7 +1080,7 @@ Document the new diagnostics, `--require-signal`, and the three soak tests under
 
 - [ ] **Step 4: Run the full CI command locally**
 
-Run: `ctest --test-dir build/app --output-on-failure -R "pluginrack_ui_host|pluginrack_child"` and `ctest --test-dir build/ci --output-on-failure`
+Run: `ctest --test-dir build/dev --output-on-failure -R "pluginrack_ui_host|pluginrack_child"` and `ctest --test-dir build/ci --output-on-failure`
 
 Expected: PASS.
 
@@ -1143,7 +1143,7 @@ git commit -m "perf(meters): index meter slots when the profile justifies it"
 Before declaring the work done:
 
 - `ctest --test-dir build/ci --output-on-failure` passes.
-- `ctest --test-dir build/app --output-on-failure` passes, including UI host, side-chain and child fault tests.
+- `ctest --test-dir build/dev --output-on-failure` passes, including UI host, side-chain and child fault tests.
 - A manual run with the fault plugin covers: add, editor open, editor crash, editor hang, side-chain key, scene save during a wedged child, and slot removal during editor start.
 - `--in-process-dsp` still builds and runs, with the warning visible.
 - No `PluginHost::instantiate` call remains in the default add or restore path.
