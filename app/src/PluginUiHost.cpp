@@ -67,8 +67,54 @@ struct UiHostState {
     HWND requestedParent = nullptr;
     bool steadyChecked = false;
     pluginHostIpc::UiSection* ui = nullptr;
+    pluginHostIpc::UiParamSection* params = nullptr;
     pluginHostIpc::NamedEvent* responseEvent = nullptr;
     bool closeRequested = false;
+};
+
+// Forwards every editor-side parameter edit to the app. The listener may fire
+// on the plugin's audio or UI thread; the ring is the single-producer handoff
+// the app drains on its message thread. A message dropped because the ring is
+// full still consumes a sequence number, so the app sees the gap and repairs
+// it with a full state push.
+//
+// No echo guard here: the drain below applies app-side edits with
+// setValueNotifyingHost, which fires this listener, and that echo is the
+// acknowledgement the app waits for. It cannot loop: the app drain never
+// pushes back into toHost (see PluginHost::timerCallback).
+struct UiParamListener final : public juce::AudioProcessorParameter::Listener {
+    UiParamListener(pluginHostIpc::UiParamSection* target, juce::AudioPluginInstance* instance)
+        : params(target), plugin(instance) {}
+
+    void parameterValueChanged(int parameterIndex, float newValue) override {
+        push(parameterIndex, newValue, 0);
+    }
+
+    void parameterGestureChanged(int parameterIndex, bool gestureIsStarting) override {
+        push(parameterIndex, currentValue(parameterIndex),
+             gestureIsStarting ? pluginHostIpc::kParamFlagGestureActive : 0);
+    }
+
+private:
+    void push(int parameterIndex, float value, std::uint32_t flags) {
+        if (params == nullptr || parameterIndex < 0) return;
+        pluginHostIpc::ParamMsg msg;
+        msg.id = static_cast<std::uint32_t>(parameterIndex);
+        msg.value = juce::jlimit(0.0f, 1.0f, value);
+        msg.flags = flags;
+        pluginHostIpc::paramRingPush(params->toApp, msg);
+    }
+
+    float currentValue(int parameterIndex) const {
+        if (plugin == nullptr) return 0.0f;
+        const auto& parameters = plugin->getParameters();
+        if (parameterIndex < 0 || parameterIndex >= parameters.size()) return 0.0f;
+        const auto* parameter = parameters[parameterIndex];
+        return parameter != nullptr ? parameter->getValue() : 0.0f;
+    }
+
+    pluginHostIpc::UiParamSection* params = nullptr; // owned by the shared mapping
+    juce::AudioPluginInstance* plugin = nullptr; // owned by run()
 };
 
 void serviceUiCommand(UiHostState& state) {
@@ -171,6 +217,23 @@ void serviceUiCommand(UiHostState& state) {
     ui->status.store(static_cast<std::uint32_t>(status), std::memory_order_release);
 }
 
+// Applies every app-side edit queued in toHost to the instance. Runs on the
+// message thread with every other plugin call in this process. Applying with
+// setValueNotifyingHost fires the listener above, and that echo is the
+// acknowledgement the app waits for (see PluginHost::timerCallback).
+void drainHostParameters(UiHostState& state) {
+    if (state.params == nullptr || state.plugin == nullptr) return;
+    pluginHostIpc::ParamMsg msg;
+    while (pluginHostIpc::paramRingPop(state.params->toHost, msg)) {
+        const auto& parameters = state.plugin->getParameters();
+        const auto index = static_cast<int>(msg.id);
+        if (index < 0 || index >= parameters.size()) continue;
+        if (auto* parameter = parameters[index]) {
+            parameter->setValueNotifyingHost(juce::jlimit(0.0f, 1.0f, msg.value));
+        }
+    }
+}
+
 // Message-thread timer: services at most one command per tick. Every Win32
 // window call and every plugin call stays on the message thread; no worker
 // ever touches the editor.
@@ -207,6 +270,9 @@ public:
         }
         const auto request = ui->requestSeq.load(std::memory_order_acquire);
         const auto responded = ui->responseSeq.load(std::memory_order_acquire);
+        // App-side edits ride the toHost ring, not the command slot: drain
+        // them every tick, including ticks with no command outstanding.
+        drainHostParameters(state_);
         if (request == responded) return;
         if (request - responded > 1) {
             // More than one command outstanding: the client published without
@@ -389,13 +455,26 @@ int PluginUiHost::run(const pluginHostIpc::UiLaunch& launch) {
     state.requestedParent =
         launch.parentHwnd != nullptr ? static_cast<HWND>(launch.parentHwnd) : nullptr;
     state.ui = ui;
+    state.params = static_cast<pluginHostIpc::UiParamSection*>(paramSection.data());
     state.responseEvent = &responseEvent;
+
+    // From here every knob the user turns in the embedded editor travels to
+    // the app over the toApp ring (see UiParamListener).
+    UiParamListener paramListener(state.params, state.plugin);
+    for (auto* parameter : state.plugin->getParameters())
+        if (parameter != nullptr) parameter->addListener(&paramListener);
+
     UiCommandTimer timer(state);
     timer.startTimer(30);
     if (auto* mm = juce::MessageManager::getInstance()) mm->runDispatchLoop();
     std::cout << "UILOOP exited dispatch loop\n";
     std::cout.flush();
     timer.stopTimer();
+
+    // The instance dies below: a stale listener firing into this stack frame
+    // would fault the host on its way out.
+    for (auto* parameter : state.plugin->getParameters())
+        if (parameter != nullptr) parameter->removeListener(&paramListener);
 
     // Every exit path after the editor exists runs through here detached:
     // see detachEditor — staying parented would wedge this thread inside

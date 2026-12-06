@@ -1549,8 +1549,10 @@ void RackView::refreshEditor() {
     };
 
     auto* nextHost = &focus->pluginHost;
-    if (previousHost != nullptr && previousHost != nextHost && previousHost->hasRemoteEditor())
+    if (previousHost != nullptr && previousHost != nextHost && previousHost->hasRemoteEditor()) {
+        previousHost->setRemoteParameterObserver(nullptr);
         previousHost->stopUiHost();
+    }
     dockedHost = nextHost;
     dockedHost->closeFloatingEditor();
     if (dockedHost->hasRemoteEditor()) {
@@ -1568,6 +1570,7 @@ void RackView::refreshEditor() {
             lastRemoteBayBounds = bounds;
             noEditorLabel.setVisible(false);
             noEditorBypass.setVisible(false);
+            armRemoteKnobWatcher(dockedHost);
         } else {
             lastRemoteBayBounds = {};
             noEditorLabel.setText("Editor unavailable: " + dockedHost->remoteEditorError(),
@@ -2207,6 +2210,7 @@ void RackView::closeDockedEditor() {
     if (dockedHost != nullptr && dockedHost->hasRemoteEditor()) {
         // The bay owns no component for a remote editor: stop the UI host so
         // the process is reaped when the bay closes, then drop the pointers.
+        dockedHost->setRemoteParameterObserver(nullptr);
         dockedHost->stopUiHost();
         dockedEditor = nullptr;
         dockedHost = nullptr;
@@ -2267,6 +2271,37 @@ juce::Rectangle<int> RackView::remoteBayClientRect(const juce::Rectangle<int>& s
     return { juce::roundToInt(local.getX() * scale), juce::roundToInt(local.getY() * scale),
              juce::roundToInt(local.getWidth() * scale),
              juce::roundToInt(local.getHeight() * scale) };
+}
+
+void RackView::armRemoteKnobWatcher(PluginHost* host) {
+    if (host == nullptr || !host->hasRemoteEditor()) return;
+    // The touch strip follows the isolated editor. There is no in-process
+    // instance, so the dials come from the child's parameter metadata and
+    // strip moves leave through setValue to both the DSP child and the UI
+    // host. Editor-side edits arrive through the host's observer below.
+    juce::String error;
+    std::vector<PluginKnobWatcher::RemoteParameter> descriptors;
+    if (host->requestParameterInfo(5000, error)) {
+        for (const auto& info : host->parameterInfo()) {
+            PluginKnobWatcher::RemoteParameter entry;
+            entry.index = info.index;
+            entry.name = info.name;
+            entry.defaultValue = info.defaultValue;
+            entry.numSteps = info.numSteps;
+            descriptors.push_back(entry);
+        }
+    } else {
+        juce::Logger::writeToLog("rack: remote parameter metadata unavailable (" + error
+                                 + "); the touch strip stays empty");
+    }
+    knobWatcher.setRemote(std::move(descriptors), [host](int index, float value) {
+        host->setChildParameter(index, value);
+        juce::String ignored;
+        host->pushParameterToHost(index, value);
+    });
+    host->setRemoteParameterObserver([this](int index, float value) {
+        knobWatcher.setRemoteValue(index, value, false);
+    });
 }
 
 // Brings the insert editor back once no panel owns the bay any more.

@@ -544,6 +544,18 @@ void PluginHost::stopChildParamForwarding() {
 }
 
 void PluginHost::timerCallback() {
+    // Isolated-editor edits ride the UI host's toApp ring, not the child
+    // parameter mirror: drain them first, while the UI host is alive, even
+    // when the DSP child is already gone. setChildParameter tolerates a
+    // missing child, and the rack knob still follows the editor. The sink
+    // must never call pushParameterToHost: that would echo the editor's own
+    // change back into it.
+    if (uiClient_ != nullptr) {
+        uiClient_->drainParameterEdits([this](int parameterIndex, float normalisedValue) {
+            setChildParameter(parameterIndex, normalisedValue);
+            if (remoteParamObserver_) remoteParamObserver_(parameterIndex, normalisedValue);
+        });
+    }
     auto host = childHost_.load(std::memory_order_acquire);
     if (host == nullptr || !host->isAlive()) {
         // Nothing to push to: a dead child is repaired by the load path, not by
@@ -700,16 +712,37 @@ void PluginHost::startParamResyncRound() {
     });
 }
 
-juce::String PluginHost::editorStateAsBase64() const {
+bool PluginHost::pushParameterToHost(int parameterIndex, float normalisedValue) {
+    if (uiClient_ == nullptr) return false;
+    return uiClient_->pushParameterToHost(parameterIndex, normalisedValue);
+}
+
+void PluginHost::setRemoteParameterObserver(std::function<void(int, float)> observer) {
+    remoteParamObserver_ = std::move(observer);
+}
+
+juce::String PluginHost::editorStateAsBase64() {
     // The in-process instance owns the editor and the rack's knobs, so its
     // state is the truth a child with missed edits must be returned to.
     // Deliberately not getStateAsBase64(): that asks the child first, and the
     // child is exactly the side holding the stale parameters.
-    const juce::ScopedLock lock(pluginLock);
-    if (plugin == nullptr) return {};
-    juce::MemoryBlock state;
-    plugin->getStateInformation(state);
-    return state.getSize() > 0 ? state.toBase64Encoding() : juce::String{};
+    {
+        const juce::ScopedLock lock(pluginLock);
+        if (plugin != nullptr) {
+            juce::MemoryBlock state;
+            plugin->getStateInformation(state);
+            if (state.getSize() > 0) return state.toBase64Encoding();
+            return {};
+        }
+    }
+    // Child-only slot: no in-process instance exists, so the isolated editor
+    // is the only other state source. Without it a missed parameter edit has
+    // nothing to resync from.
+    if (uiClient_ != nullptr && uiClient_->isAlive()) {
+        juce::String error;
+        return uiClient_->stateAsBase64(500, error);
+    }
+    return {};
 }
 
 std::shared_ptr<PluginProcessHost> PluginHost::detachChildHost() {

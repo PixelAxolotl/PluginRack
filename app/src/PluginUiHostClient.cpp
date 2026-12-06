@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstring>
+#include <functional>
 
 namespace {
 
@@ -48,7 +49,7 @@ bool PluginUiHostClient::start(const juce::File& file, int uniqueId,
         error = "The plugin UI host process is missing.";
         return false;
     }
-    if (!file.existsAsFile()) {
+    if (!file.exists()) {
         error = "The plugin file no longer exists.";
         return false;
     }
@@ -178,6 +179,40 @@ bool PluginUiHostClient::hide(juce::String& error) {
         return false;
     }
     return uiCall(pluginHostIpc::UiOp::hide, kCommandTimeoutMs, error);
+}
+
+bool PluginUiHostClient::pushParameterToHost(int parameterIndex, float normalisedValue) {
+    if (parameterIndex < 0 || uiParamSection.data() == nullptr) return false;
+    if (!isAlive()) return false;
+    auto* params = static_cast<pluginHostIpc::UiParamSection*>(uiParamSection.data());
+    pluginHostIpc::ParamMsg msg;
+    msg.id = static_cast<std::uint32_t>(parameterIndex);
+    msg.value = juce::jlimit(0.0f, 1.0f, normalisedValue);
+    msg.flags = 0;
+    // A full ring drops the edit and the gap counter asks for a state resync;
+    // the caller (the rack knob) retries on its next move.
+    return pluginHostIpc::paramRingPush(params->toHost, msg);
+}
+
+void PluginUiHostClient::drainParameterEdits(const std::function<void(int, float)>& sink) {
+    if (sink == nullptr || uiParamSection.data() == nullptr) return;
+    auto* params = static_cast<pluginHostIpc::UiParamSection*>(uiParamSection.data());
+    pluginHostIpc::ParamMsg msg;
+    while (pluginHostIpc::paramRingPop(params->toApp, msg)) {
+        sink(static_cast<int>(msg.id), msg.value);
+    }
+}
+
+juce::String PluginUiHostClient::stateAsBase64(int timeoutMs, juce::String& error) {
+    error.clear();
+    if (!isAlive() || uiSection.data() == nullptr) {
+        error = "The plugin editor is not running.";
+        return {};
+    }
+    if (!uiCall(pluginHostIpc::UiOp::getState, timeoutMs, error)) return {};
+    auto* ui = static_cast<pluginHostIpc::UiSection*>(uiSection.data());
+    ui->payload[sizeof(ui->payload) - 1] = '\0'; // clamp a torn writer
+    return juce::String::fromUTF8(ui->payload);
 }
 
 bool PluginUiHostClient::uiCall(pluginHostIpc::UiOp op, int timeoutMs, juce::String& error) {

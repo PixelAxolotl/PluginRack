@@ -313,6 +313,15 @@ if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
                      --test-ui-host-embed "${fault_plugin_bundle}")
     set_tests_properties(pluginrack_ui_host_embed
                          PROPERTIES TIMEOUT 60 LABELS "fault-containment")
+    # Isolated editor parameter relay: the UI host applies a pushed edit to
+    # its instance and its listener echoes it back over the toApp ring.
+    add_test(NAME pluginrack_ui_host_param
+             COMMAND ${CMAKE_COMMAND} -E env
+                     PLUGINRACK_ENABLE_DIAGNOSTICS=1
+                     $<TARGET_FILE:pluginrack_app>
+                     --test-ui-host-param "${fault_plugin_bundle}")
+    set_tests_properties(pluginrack_ui_host_param
+                         PROPERTIES TIMEOUT 60 LABELS "fault-containment")
 elseif(PLUGINRACK_BUILD_APP_TESTS)
     message(WARNING "PLUGINRACK_BUILD_APP_TESTS ignored: Catch2 is not available")
 endif()

@@ -152,6 +152,11 @@ private:
     // Logical screen bay to physical client pixels for the remote editor:
     // peer->globalToLocal, then scaled. SetParent parents in client pixels.
     juce::Rectangle<int> remoteBayClientRect(const juce::Rectangle<int>& screenBounds);
+    // Arms the touch strip for an isolated editor: builds the watcher's remote
+    // dials from the child's parameter metadata and routes strip moves to the
+    // DSP child and the UI host. Editor edits flow back through the host's
+    // remote-parameter observer into PluginKnobWatcher::setRemoteValue.
+    void armRemoteKnobWatcher(PluginHost* host);
     void jumpToMixer();
 
     void rebuildChannelCombo();

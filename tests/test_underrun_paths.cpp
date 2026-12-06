@@ -2512,3 +2512,41 @@ TEST_CASE("a wedged UI host command retires the client process") {
     REQUIRE(readyPos != std::string::npos);
     CHECK(hidePos < readyPos);
 }
+
+TEST_CASE("the app relays isolated editor parameter edits") {
+    // The UI host side: a parameter listener pushes editor edits into the
+    // toApp ring, and the message-thread timer drains toHost edits into the
+    // instance. The drain must stay on the message thread with every other
+    // plugin call.
+    const auto uiHost = readSource("app/src/PluginUiHost.cpp");
+    CHECK(contains(uiHost, "AudioProcessorParameter::Listener"));
+    CHECK(contains(uiHost, "toApp"));
+    CHECK(contains(uiHost, "toHost"));
+    CHECK(contains(uiHost, "setValueNotifyingHost"));
+
+    // The app client side: push one way, drain the other, and ask for state.
+    const auto client = readSource("app/src/PluginUiHostClient.cpp");
+    CHECK(contains(client, "PluginUiHostClient::drainParameterEdits"));
+    CHECK(contains(client, "PluginUiHostClient::pushParameterToHost"));
+    CHECK(contains(client, "PluginUiHostClient::stateAsBase64"));
+    CHECK(contains(client, "UiOp::getState"));
+
+    // The DSP side: the message-thread timer drains the UI host edits before
+    // the dead-child early return (setChildParameter tolerates a missing
+    // child). The sink feeds the child and the rack knob, but it must never
+    // echo the editor's own change back with pushParameterToHost.
+    const auto host = readSource("app/src/PluginHost.cpp");
+    const auto timer = functionBody(host, "void PluginHost::timerCallback");
+    CHECK(contains(timer, "drainParameterEdits"));
+    CHECK(contains(timer, "setChildParameter"));
+    CHECK_FALSE(contains(timer, "pushParameterToHost("));
+
+    // The rack side: remote slots build their touch-strip dials from the
+    // child's parameter metadata, not from an in-process instance.
+    const auto watcher = readSource("app/src/PluginKnobWatcher.cpp");
+    CHECK(contains(watcher, "PluginKnobWatcher::setRemote"));
+    CHECK(contains(watcher, "PluginKnobWatcher::setRemoteValue"));
+    const auto rack = readSource("app/src/RackView.cpp");
+    CHECK(contains(rack, "setRemote"));
+    CHECK(contains(rack, "requestParameterInfo"));
+}

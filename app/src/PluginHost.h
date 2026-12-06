@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 #include "ParameterMetadata.h"
@@ -162,6 +163,18 @@ public:
     // pushes - it may run on the plugin's audio thread and the ring is
     // single-producer - so the audio thread only pays one atomic store per edit.
     bool setChildParameter(int parameterIndex, float normalisedValue);
+    // Forwards a rack-side edit to the isolated editor's instance (automation,
+    // program change). The UI host applies it on its own message thread and
+    // its listener echoes it back over the toApp ring, so the timer drain
+    // below must never feed that echo back here. Message thread. Returns
+    // false when no UI host is running or its ring is full.
+    bool pushParameterToHost(int parameterIndex, float normalisedValue);
+    // Observes edits the isolated editor made (knobs turned in the embedded
+    // window). The timer drain calls it once per edit, after pushing the edit
+    // to the DSP child. The rack sets it to PluginKnobWatcher::setRemoteValue
+    // so the touch strip follows the editor; it must never call back into
+    // pushParameterToHost. Message thread. Empty by default.
+    void setRemoteParameterObserver(std::function<void(int, float)> observer);
     // Unpublishes the child and kills it. Only safe once the audio thread can no
     // longer reach this host: killAndReap() closes the Win32 events and unmaps
     // the shared views submitBlock/fetchBlock use. A caller that has not
@@ -371,7 +384,7 @@ private:
     // to the worker. Called by scheduleParamResync and by the rearm, which is
     // why it re-reads the generation instead of taking one from its caller.
     void startParamResyncRound();
-    juce::String editorStateAsBase64() const;
+    juce::String editorStateAsBase64();
     std::shared_ptr<ResyncState> paramResyncState_{std::make_shared<ResyncState>()};
     std::shared_ptr<std::atomic<bool>> paramResyncAlive_{
         std::make_shared<std::atomic<bool>>(true)};
@@ -385,6 +398,10 @@ private:
     int uiPluginUniqueId_ = 0;
     std::unique_ptr<PluginUiHostClient> uiClient_;
     juce::String remoteEditorError_;
+    // Sees isolated-editor edits after the timer drain pushed them to the
+    // child (see timerCallback). Set by the rack to the knob watcher; never
+    // calls pushParameterToHost.
+    std::function<void(int, float)> remoteParamObserver_;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(PluginHost)
 };

@@ -6,6 +6,8 @@
 #include "NamedSection.h"
 #include "PluginHostIpc.h"
 
+#include <functional>
+
 // App-side owner of one out-of-process plugin editor (stability isolation,
 // UI side). The UI host process owns the plugin instance and its editor
 // window; this class starts it, forwards show/hide/close/state commands and
@@ -36,6 +38,18 @@ public:
               juce::String& error);
     // Hides the editor window; the host process stays alive. Message thread.
     bool hide(juce::String& error);
+    // Pushes an automation/program edit into the UI host's instance. The host
+    // applies it on its message thread and its parameter listener echoes it
+    // back over the toApp ring, so the app must never feed that echo back
+    // here. Lock-free; message thread.
+    bool pushParameterToHost(int parameterIndex, float normalisedValue);
+    // Drains every editor-side edit the UI host pushed into the toApp ring,
+    // calling sink(index, normalisedValue) once per edit. Lock-free; the only
+    // consumer must be the app message thread (PluginHost::timerCallback).
+    void drainParameterEdits(const std::function<void(int, float)>& sink);
+    // Asks the UI host for UiOp::getState and returns the base64 blob, or
+    // empty with error set. Message thread (bounded wait).
+    juce::String stateAsBase64(int timeoutMs, juce::String& error);
     // Asks the host to exit, waits briefly, kills and reaps it. Idempotent.
     // Message thread only (bounded wait).
     void close();

@@ -12,6 +12,7 @@
 #include "PluginHostIpc.h"
 #include "PluginLibrary.h"
 #include "PluginUiHost.h"
+#include "PluginUiHostClient.h"
 #include "RestrictedHost.h"
 #include "SceneBridge.h"
 #include "SliderTouch.h"
@@ -311,6 +312,7 @@ public:
             "--test-child-parameters",
             "--test-child-parameters-many",
             "--test-ui-host-embed",
+            "--test-ui-host-param",
             "--test-plugin",
             "--recall-probe",
         };
@@ -417,7 +419,7 @@ public:
                 "--test-child-sidechain",
                 "--test-child-parameters",
                 "--test-child-parameters-many",
-                "--test-ui-host-embed",
+                "--test-ui-host-embed", "--test-ui-host-param",
                 "--test-plugin",
             };
             for (const auto* flag : gated) {
@@ -574,7 +576,8 @@ public:
             || args.contains("--test-child-sidechain")
             || args.contains("--test-child-parameters")
             || args.contains("--test-child-parameters-many")
-            || args.contains("--test-ui-host-embed") || args.contains("--test-plugin");
+            || args.contains("--test-ui-host-embed") || args.contains("--test-ui-host-param")
+            || args.contains("--test-plugin");
         if (!headlessDiagnostic) {
             lookAndFeel = std::make_unique<ConsoleLookAndFeel>();
             juce::LookAndFeel::setDefaultLookAndFeel(lookAndFeel.get());
@@ -1232,6 +1235,52 @@ public:
                           + juce::String(child.getExitCode()));
                 finish(true, "PASS - editor parented to the test window (" + parentVerdict
                                  + ", host note '" + hostNote + "'), close ok");
+            });
+            // No window, no devices: this diagnostic only exercises the UI host
+            // through its shared channel, so it must not open the audio rig.
+            return;
+        }
+
+        // UI host parameter relay diagnostic: pushes parameter 0 = 0.25 through
+        // pushParameterToHost, then requires drainParameterEdits to report it
+        // back within 500 ms (the UI host applies it to its instance and its
+        // parameter listener echoes it over the toApp ring). Reaps the host
+        // before exit. No window, no devices.
+        const int uiParamTestIndex = args.indexOf("--test-ui-host-param");
+        if (uiParamTestIndex >= 0 && uiParamTestIndex + 1 < args.size()) {
+            const juce::File uiParamTestFile(args[uiParamTestIndex + 1].unquoted());
+            juce::Thread::launch([uiParamTestFile] {
+                PluginUiHostClient client;
+                const auto finish = [&client](bool passed, const juce::String& result) {
+                    // Reap the UI host before exit; ::exit alone would skip the
+                    // client's destructor and orphan it.
+                    client.close();
+                    juce::Logger::writeToLog("test-ui-host-param: " + result);
+                    std::cout << result.toStdString() << "\n";
+                    std::cout.flush();
+                    ::exit(passed ? 0 : 1);
+                };
+
+                juce::String error;
+                if (!client.start(uiParamTestFile, 0, {}, {}, nullptr, 20000, error)) {
+                    finish(false, juce::String("FAIL - start: ") + error);
+                    return;
+                }
+                if (!client.pushParameterToHost(0, 0.25f)) {
+                    finish(false, "FAIL - pushParameterToHost refused");
+                    return;
+                }
+                const auto deadline = juce::Time::getMillisecondCounterHiRes() + 500.0;
+                bool matched = false;
+                while (juce::Time::getMillisecondCounterHiRes() < deadline && !matched) {
+                    client.drainParameterEdits([&matched](int index, float value) {
+                        if (index == 0 && std::abs(value - 0.25f) < 0.01f) matched = true;
+                    });
+                    if (!matched) juce::Thread::sleep(10);
+                }
+                finish(matched,
+                       matched ? "PASS - parameter 0 echoed 0.25"
+                               : "FAIL - no echo of parameter 0 = 0.25 within 500 ms");
             });
             // No window, no devices: this diagnostic only exercises the UI host
             // through its shared channel, so it must not open the audio rig.

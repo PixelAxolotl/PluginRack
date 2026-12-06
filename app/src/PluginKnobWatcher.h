@@ -21,6 +21,23 @@ public:
 
     // The instance is not owned here: call clear() before it is destroyed.
     void setPlugin(juce::AudioPluginInstance* instance);
+    // Remote mode for an isolated editor: there is no in-process instance, so
+    // the descriptors come from PluginHost::requestParameterInfo and user
+    // edits leave through setValue instead of an AudioProcessorParameter*.
+    // Replaces any in-process binding; clear() drops both modes.
+    struct RemoteParameter {
+        int index = 0;
+        juce::String name;
+        float defaultValue = 0.5f;
+        int numSteps = 0;
+    };
+    void setRemote(std::vector<RemoteParameter> parameters,
+                   std::function<void(int, float)> setValue);
+    // Applies an edit the isolated editor made without firing the setValue
+    // callback (that would echo the editor's own change back into it). The
+    // touch strip polls the stored value, so it follows the editor. With
+    // gestureStart the parameter also becomes the strip's target, like a grab.
+    void setRemoteValue(int parameterIndex, float newValue, bool gestureStart = false);
     void clear();
 
 private:
@@ -38,6 +55,14 @@ private:
 
     juce::AudioPluginInstance* instance = nullptr; // never owned
     std::vector<juce::AudioProcessorParameter*> parameters;
+    // Remote mode: descriptors for the isolated editor's parameters, the last
+    // values the editor reported, and where user edits go. Empty setValue
+    // means the in-process path above is active.
+    std::vector<RemoteParameter> remoteParameters;
+    std::vector<float> remoteValues;
+    std::function<void(int, float)> remoteSetValue;
+    int remoteIndexFor(int parameterIndex) const;
+    void bindRemote(int parameterIndex);
     int gestureIndex = -1; // >= 0 while a knob is held in the plugin's own UI
     std::shared_ptr<Shared> shared = std::make_shared<Shared>();
 

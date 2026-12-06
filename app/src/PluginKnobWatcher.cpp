@@ -7,7 +7,7 @@ PluginKnobWatcher::~PluginKnobWatcher() {
 }
 
 void PluginKnobWatcher::setPlugin(juce::AudioPluginInstance* newInstance) {
-    if (newInstance == instance) return;
+    if (newInstance == instance && remoteSetValue == nullptr) return;
     clear();
     instance = newInstance;
     if (instance == nullptr) return;
@@ -18,6 +18,92 @@ void PluginKnobWatcher::setPlugin(juce::AudioPluginInstance* newInstance) {
     }
 }
 
+void PluginKnobWatcher::setRemote(std::vector<RemoteParameter> descriptors,
+                                   std::function<void(int, float)> setValue) {
+    clear();
+    remoteParameters = std::move(descriptors);
+    remoteValues.assign(remoteParameters.size(), 0.0f);
+    for (std::size_t i = 0; i < remoteParameters.size(); ++i)
+        remoteValues[i] =
+            juce::jlimit(0.0f, 1.0f, remoteParameters[i].defaultValue);
+    remoteSetValue = std::move(setValue);
+}
+
+void PluginKnobWatcher::setRemoteValue(int parameterIndex, float newValue, bool gestureStart) {
+    post([parameterIndex, newValue, gestureStart](PluginKnobWatcher& watcher) {
+        const int slot = watcher.remoteIndexFor(parameterIndex);
+        if (slot < 0) return;
+        watcher.remoteValues[static_cast<std::size_t>(slot)] =
+            juce::jlimit(0.0f, 1.0f, newValue);
+        // Our own strip moves must not be mistaken for knob grabs; an incoming
+        // editor edit is not ours, but the same window keeps the in-process
+        // value fallback below from stealing the target back.
+        watcher.shared->suppressUntilMs = juce::Time::getMillisecondCounter() + 300;
+        if (!gestureStart) return;
+        // Another knob is already held: this gesture belongs to a parameter
+        // the plugin linked to it, not to a knob the user grabbed.
+        if (watcher.gestureIndex >= 0) return;
+        if (slider_touch::isDriving()) return;
+        watcher.gestureIndex = parameterIndex;
+        watcher.bindRemote(parameterIndex);
+    });
+}
+
+int PluginKnobWatcher::remoteIndexFor(int parameterIndex) const {
+    for (std::size_t i = 0; i < remoteParameters.size(); ++i)
+        if (remoteParameters[i].index == parameterIndex) return static_cast<int>(i);
+    return -1;
+}
+
+void PluginKnobWatcher::bindRemote(int parameterIndex) {
+    const int slot = remoteIndexFor(parameterIndex);
+    if (slot < 0 || remoteSetValue == nullptr) return;
+
+    auto state = shared;
+    // The dial closures read this watcher's vectors through the alive token:
+    // clear() flips it and drops the vectors, so a stale dial goes inert
+    // instead of indexing a moved-from vector.
+    slider_touch::Dial dial;
+    const auto& descriptor = remoteParameters[static_cast<std::size_t>(slot)];
+    dial.name = descriptor.name.trim();
+    if (dial.name.isEmpty()) dial.name = "Plugin Knob";
+    dial.getProportion = [state, this, slot] {
+        if (!state->alive) return 0.0;
+        if (slot < 0 || static_cast<std::size_t>(slot) >= remoteValues.size()) return 0.0;
+        return juce::jlimit(0.0, 1.0, static_cast<double>(remoteValues[static_cast<std::size_t>(slot)]));
+    };
+    dial.setProportion = [state, this, parameterIndex](double proportion) {
+        if (!state->alive) return;
+        if (remoteSetValue == nullptr) return;
+        // Our own move: keep it from being mistaken for a knob grab.
+        state->suppressUntilMs = juce::Time::getMillisecondCounter() + 300;
+        remoteSetValue(parameterIndex, static_cast<float>(juce::jlimit(0.0, 1.0, proportion)));
+    };
+    dial.getText = [state, this, slot] {
+        if (!state->alive) return juce::String("--");
+        if (slot < 0 || static_cast<std::size_t>(slot) >= remoteValues.size())
+            return juce::String("--");
+        return juce::String(remoteValues[static_cast<std::size_t>(slot)], 2);
+    };
+    dial.defaultProportion =
+        juce::jlimit(0.0, 1.0, static_cast<double>(descriptor.defaultValue));
+
+    int steps = descriptor.numSteps;
+    if (steps < 2 || steps >= 1000000) steps = 0;
+    dial.numSteps = steps;
+    dial.steps = steps;
+    dial.numStates = steps;
+    dial.stateCount = steps;
+    dial.states = steps;
+    dial.interval = (steps > 1) ? (1.0 / static_cast<double>(steps - 1)) : 0.0;
+    dial.getNumSteps = [state, steps] {
+        if (!state->alive) return 0;
+        return steps;
+    };
+
+    slider_touch::recordDial(std::move(dial));
+}
+
 void PluginKnobWatcher::clear() {
     // Detach first: the parameters belong to the processor, so this listener
     // relationship must not outlive it.
@@ -25,6 +111,9 @@ void PluginKnobWatcher::clear() {
         if (parameter != nullptr) parameter->removeListener(this);
     parameters.clear();
     instance = nullptr;
+    remoteParameters.clear();
+    remoteValues.clear();
+    remoteSetValue = nullptr;
 
     shared->alive = false; // any dial still pointing at a parameter goes inert
     shared = std::make_shared<Shared>();
