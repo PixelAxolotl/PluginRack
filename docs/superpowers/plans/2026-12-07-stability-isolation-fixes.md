@@ -464,16 +464,20 @@ git commit -m "feat(ui): run plugin editors in a separate UI host process"
 - Test: `tests/test_underrun_paths.cpp` plus `--test-ui-host-embed`
 
 **Interfaces:**
-- Produces: `PluginUiHostClient::start(file, uniqueId, channelName, stateBase64, timeoutMs, error)`, `show(parentHwnd, x, y, w, h, error)`, `hide(error)`, `close()`, `isAlive()`, `editorHwnd()`, `processId()`.
-- Produces: `PluginHost::showEditorInBay(void* parentHwnd, int screenX, int screenY, int width, int height)`, `hideEditorInBay()`, `hasRemoteEditor()`, `startUiHost(const juce::String& stateBase64, int timeoutMs, juce::String& error)`, `stopUiHost()`.
+- Produces: `bool PluginUiHostClient::start(const juce::File& file, int uniqueId, const juce::String& channelName, const juce::String& stateBase64, void* parentHwnd, int timeoutMs, juce::String& error)`, `bool show(void* parentHwnd, int screenX, int screenY, int width, int height, juce::String& error)`, `bool hide(juce::String& error)`, `void close()`, `bool isAlive() const`, `void* editorHwnd() const`, `int editorWidth() const`, `int editorHeight() const`, `int processId() const`.
+- Produces: `bool PluginHost::showEditorInBay(void* parentHwnd, int screenX, int screenY, int width, int height)`, `void hideEditorInBay()`, `bool hasRemoteEditor() const`, `bool startUiHost(const juce::String& stateBase64, void* parentHwnd, int timeoutMs, juce::String& error)`, `void stopUiHost()`, `juce::String remoteEditorError() const`, `int remoteEditorWidth() const`, `int remoteEditorHeight() const`.
 
 - [ ] **Step 1: Write the failing source test**
 
 ```cpp
 TEST_CASE("the rack uses the remote editor path") {
     const auto rack = readSource("app/src/RackView.cpp");
+    const auto host = readSource("app/src/PluginHost.cpp");
     CHECK(contains(rack, "showEditorInBay"));
     CHECK(contains(rack, "hasRemoteEditor"));
+    CHECK(contains(rack, "hideEditorInBay"));
+    CHECK(contains(rack, "stopUiHost"));
+    CHECK(contains(host, "PluginUiHostClient"));
 }
 ```
 
@@ -485,29 +489,45 @@ Expected: FAIL.
 
 - [ ] **Step 3: Implement the client and branch RackView**
 
-`PluginUiHostClient` starts the same executable with `UiLaunch::toArguments`, waits for `hostReady` with the 5 s start deadline, and exposes the commands above. It allocates nothing on the audio thread and never blocks the audio thread.
+`PluginUiHostClient` starts the same executable with `UiLaunch::toArguments`, passing the app parent HWND so the host embeds the editor during startup. It waits for `hostReady` with the 5 s start deadline, and every command waits for `responseSeq` to catch up before publishing the next one (the host refuses more than one outstanding command). The client converts the screen rectangle with `ScreenToClient(parent, ...)` before `show`. It allocates nothing on the audio thread and never blocks the audio thread.
 
-`PluginHost` owns one client per slot. `hasRemoteEditor()` returns true for every child-hosted slot, not only an already-started client. `showEditorInBay` starts the UI host on demand when none is running: capture the current state with `getStateAsBase64()`, call `startUiHost` with the 5 s deadline, then show. `startUiHost` sends the current child state. `showEditorInBay` calls `client.show(parent, x, y, w, h)`; the client converts the screen rectangle with `ScreenToClient(parent, ...)` before moving the editor. `stopUiHost` closes and reaps the process after the slot is unreachable.
+`PluginHost` owns one client per slot. `hasRemoteEditor()` returns true for every child-hosted slot, not only an already-started client. `showEditorInBay` starts the UI host on demand when none is running: use `getStateAsBase64()` (fall back to `lastKnownState()` when empty), call `startUiHost` with the parent and the 5 s deadline, then show. `startUiHost` sends the current child state. On failure it stores the error in `remoteEditorError()` and returns false; there is no in-process fallback outside `--in-process-dsp`. `stopUiHost` closes and reaps the process after the slot is unreachable.
 
 In `RackView::updateDockedEditor` (around the `dockedHost->createEditorForDock()` call at `app/src/RackView.cpp:1553`), branch:
 
 ```cpp
 if (dockedHost->hasRemoteEditor()) {
-    const auto bounds = editorHolder.getScreenBounds();
-    dockedHost->showEditorInBay(
-        getPeer() != nullptr ? getPeer()->getNativeHandle() : nullptr,
-        bounds.getX(), bounds.getY(), bounds.getWidth(), bounds.getHeight());
     dockedEditor = nullptr;
+    const auto bounds = editorHolder.getScreenBounds();
+    const auto* parent = getPeer() != nullptr ? getPeer()->getNativeHandle() : nullptr;
+    if (dockedHost->showEditorInBay(parent, bounds.getX(), bounds.getY(),
+                                    bounds.getWidth(), bounds.getHeight())) {
+        dockedEditorNaturalSize = { dockedHost->remoteEditorWidth(),
+                                    dockedHost->remoteEditorHeight() };
+        noEditorLabel.setVisible(false);
+        noEditorBypass.setVisible(false);
+    } else {
+        noEditorLabel.setText("Editor unavailable: " + dockedHost->remoteEditorError(),
+                              juce::dontSendNotification);
+        noEditorLabel.setVisible(true);
+    }
+    resized();
     return;
 }
 dockedEditor = dockedHost->createEditorForDock();
 ```
 
-The early return keeps the later `dockedEditor->getBounds()` call at `app/src/RackView.cpp:1572` from dereferencing null. When leaving the strip, call `hideEditorInBay()` instead of destroying a JUCE component. The editor bay shows a placeholder if the host is not ready. Keep the in-process path for `--in-process-dsp`.
+The early return keeps the later `dockedEditor->getBounds()` call at `app/src/RackView.cpp:1572` from dereferencing null. Add remote branches to the other three dock helpers:
+- `hideDockedEditor` (`app/src/RackView.cpp:2209`) calls `dockedHost->hideEditorInBay()` and keeps the process alive.
+- `showDockedEditor` (`app/src/RackView.cpp:2216`) returns early only when there is no remote host; otherwise calls `showEditorInBay` with the current bay bounds.
+- `closeDockedEditor` (`app/src/RackView.cpp:2169`) calls `dockedHost->stopUiHost()` before clearing `dockedHost`, so the process is reaped when the bay closes.
+- `resized` (`app/src/RackView.cpp:3331`) handles the remote case before the `dockedEditor != nullptr` condition: keep `editorHolder` at the visible size, re-send `show` only when the bay bounds changed, and keep the placeholder label sized to the bay.
+
+Keep the in-process path for `--in-process-dsp`.
 
 - [ ] **Step 4: Run the test and verify it passes**
 
-Run: `cmake --build build/ci --target pluginrack_tests && ctest --test-dir build/ci -R "remote editor path"` and `ctest --test-dir build/dev -R pluginrack_ui_host_embed --output-on-failure`
+Run: `cmake --build build/ci --target pluginrack_tests && ctest --test-dir build/ci -R "remote editor path"`, then `cmake --build build/dev --target pluginrack_app --config Debug && cmake --build build/dev --target pluginrack_app_tests --config Debug` and `ctest --test-dir build/dev -R pluginrack_ui_host_embed --output-on-failure`.
 
 Expected: PASS. Manual: add the fault plugin, click its card, confirm the editor appears in the bay, resize the window, close it, and reopen it.
 
