@@ -195,7 +195,7 @@ bool PluginUiHostClient::pushParameterToHost(int parameterIndex, float normalise
 }
 
 bool PluginUiHostClient::drainParameterEdits(
-    const std::function<void(int, float, bool gestureStart)>& sink) {
+    const std::function<void(int, float, bool gestureStart, bool gestureEnd)>& sink) {
     if (uiParamSection.data() == nullptr) return false;
     auto* params = static_cast<pluginHostIpc::UiParamSection*>(uiParamSection.data());
     bool loss = false;
@@ -210,7 +210,8 @@ bool PluginUiHostClient::drainParameterEdits(
             }
             lastToAppSeq_ = msg.seq;
             sink(static_cast<int>(msg.id), msg.value,
-                 (msg.flags & pluginHostIpc::kParamFlagGestureActive) != 0);
+                 (msg.flags & pluginHostIpc::kParamFlagGestureActive) != 0,
+                 (msg.flags & pluginHostIpc::kParamFlagGestureEnd) != 0);
         }
     }
     // A drop with no later message leaves produced ahead of consumed with
@@ -229,8 +230,8 @@ bool PluginUiHostClient::drainParameterEdits(
 
 void PluginUiHostClient::drainParameterEdits(const std::function<void(int, float)>& sink) {
     if (sink == nullptr) return;
-    drainParameterEdits(std::function<void(int, float, bool gestureStart)>(
-        [&sink](int index, float value, bool) { sink(index, value); }));
+    drainParameterEdits(std::function<void(int, float, bool gestureStart, bool gestureEnd)>(
+        [&sink](int index, float value, bool, bool) { sink(index, value); }));
 }
 
 juce::String PluginUiHostClient::stateAsBase64(int timeoutMs, juce::String& error) {

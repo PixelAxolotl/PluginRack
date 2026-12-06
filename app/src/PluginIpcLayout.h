@@ -54,6 +54,7 @@ struct SharedAudioBlock {
 // --- Parameter ring -------------------------------------------------------
 
 constexpr std::uint32_t kParamFlagGestureActive = 1u << 0; // live edit in progress
+constexpr std::uint32_t kParamFlagGestureEnd = 1u << 1; // gesture released
 
 struct ParamMsg {
     std::uint32_t id = 0;

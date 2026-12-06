@@ -29,8 +29,9 @@ void PluginKnobWatcher::setRemote(std::vector<RemoteParameter> descriptors,
     remoteSetValue = std::move(setValue);
 }
 
-void PluginKnobWatcher::setRemoteValue(int parameterIndex, float newValue, bool gestureStart) {
-    post([parameterIndex, newValue, gestureStart](PluginKnobWatcher& watcher) {
+void PluginKnobWatcher::setRemoteValue(int parameterIndex, float newValue, bool gestureStart,
+                                         bool gestureEnd) {
+    post([parameterIndex, newValue, gestureStart, gestureEnd](PluginKnobWatcher& watcher) {
         const int slot = watcher.remoteIndexFor(parameterIndex);
         if (slot < 0) return;
         watcher.remoteValues[static_cast<std::size_t>(slot)] =
@@ -39,6 +40,13 @@ void PluginKnobWatcher::setRemoteValue(int parameterIndex, float newValue, bool 
         // editor edit is not ours, but the same window keeps the in-process
         // value fallback below from stealing the target back.
         watcher.shared->suppressUntilMs = juce::Time::getMillisecondCounter() + 300;
+        // A gesture release clears the held knob so the next grab can bind a
+        // new parameter. Plain value changes never clear it: mid-gesture
+        // automation must not steal the strip.
+        if (gestureEnd && watcher.gestureIndex == parameterIndex) {
+            watcher.gestureIndex = -1;
+            return;
+        }
         if (!gestureStart) return;
         // Another knob is already held: this gesture belongs to a parameter
         // the plugin linked to it, not to a knob the user grabbed.

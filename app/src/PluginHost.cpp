@@ -562,10 +562,12 @@ void PluginHost::timerCallback() {
     // the editor's own change back into it.
     if (uiClient_ != nullptr) {
         const bool uiParamGap = uiClient_->drainParameterEdits(
-            [this](int parameterIndex, float normalisedValue, bool gestureStart) {
+            [this](int parameterIndex, float normalisedValue, bool gestureStart,
+                   bool gestureEnd) {
                 setChildParameter(parameterIndex, normalisedValue);
                 if (remoteParamObserver_)
-                    remoteParamObserver_(parameterIndex, normalisedValue, gestureStart);
+                    remoteParamObserver_(parameterIndex, normalisedValue, gestureStart,
+                                         gestureEnd);
             });
         if (uiParamGap) scheduleParamResync();
         retryPendingUiHostParameters();
@@ -752,7 +754,7 @@ void PluginHost::retryPendingUiHostParameters() {
 }
 
 void PluginHost::setRemoteParameterObserver(
-    std::function<void(int, float, bool gestureStart)> observer) {
+    std::function<void(int, float, bool gestureStart, bool gestureEnd)> observer) {
     remoteParamObserver_ = std::move(observer);
 }
 

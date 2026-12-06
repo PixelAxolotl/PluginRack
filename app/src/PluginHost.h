@@ -180,7 +180,7 @@ public:
     // touch strip follows the editor; it must never call back into
     // pushParameterToHost. Message thread. Empty by default.
     void setRemoteParameterObserver(
-        std::function<void(int, float, bool gestureStart)> observer);
+        std::function<void(int, float, bool gestureStart, bool gestureEnd)> observer);
     // Unpublishes the child and kills it. Only safe once the audio thread can no
     // longer reach this host: killAndReap() closes the Win32 events and unmaps
     // the shared views submitBlock/fetchBlock use. A caller that has not
@@ -418,7 +418,7 @@ private:
     // Sees isolated-editor edits after the timer drain pushed them to the
     // child (see timerCallback). Set by the rack to the knob watcher; never
     // calls pushParameterToHost.
-    std::function<void(int, float, bool gestureStart)> remoteParamObserver_;
+    std::function<void(int, float, bool gestureStart, bool gestureEnd)> remoteParamObserver_;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(PluginHost)
 };

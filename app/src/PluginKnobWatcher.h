@@ -36,8 +36,10 @@ public:
     // Applies an edit the isolated editor made without firing the setValue
     // callback (that would echo the editor's own change back into it). The
     // touch strip polls the stored value, so it follows the editor. With
-    // gestureStart the parameter also becomes the strip's target, like a grab.
-    void setRemoteValue(int parameterIndex, float newValue, bool gestureStart = false);
+    // gestureStart the parameter also becomes the strip's target, like a grab;
+    // gestureEnd releases it so a later grab can bind a new parameter.
+    void setRemoteValue(int parameterIndex, float newValue, bool gestureStart = false,
+                        bool gestureEnd = false);
     void clear();
 
 private:

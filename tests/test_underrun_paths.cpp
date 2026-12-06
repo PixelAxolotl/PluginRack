@@ -2550,18 +2550,26 @@ TEST_CASE("the app relays isolated editor parameter edits") {
     CHECK(contains(rack, "setRemote"));
     CHECK(contains(rack, "requestParameterInfo"));
 
-    // Gesture binding: the 3-arg drain forwards kParamFlagGestureActive, the
-    // observer carries it, and the rack binds the strip on grab.
+    // Gesture binding: the 4-arg drain forwards kParamFlagGestureActive and
+    // kParamFlagGestureEnd, the observer carries both, and the rack binds the
+    // strip on grab and releases it on gesture end.
     CHECK(contains(client, "bool PluginUiHostClient::drainParameterEdits"));
-    CHECK(contains(client, "bool gestureStart"));
+    CHECK(contains(client, "bool gestureStart, bool gestureEnd"));
     CHECK(contains(client, "kParamFlagGestureActive"));
+    CHECK(contains(client, "kParamFlagGestureEnd"));
     CHECK(contains(client, "paramSeqGapped"));
     CHECK(contains(client, "paramRingLostMessages"));
     CHECK(contains(client, "paramGapCount.fetch_add"));
     CHECK(contains(host, "void PluginHost::setRemoteParameterObserver"));
-    CHECK(contains(host, "std::function<void(int, float, bool gestureStart)>"));
+    CHECK(contains(host, "std::function<void(int, float, bool gestureStart, bool gestureEnd)>"));
     CHECK(contains(rack, "gestureStart"));
-    CHECK(contains(rack, "setRemoteValue(index, value, gestureStart)"));
+    CHECK(contains(rack, "gestureEnd"));
+    CHECK(contains(rack, "setRemoteValue(index, value, gestureStart, gestureEnd)"));
+    // Release path: a gesture end clears the held knob in the watcher so the
+    // next editor grab can bind a new parameter; ordinary value changes do
+    // not clear it.
+    CHECK(contains(watcher, "gestureEnd"));
+    CHECK(contains(watcher, "gestureIndex = -1"));
 
     // UI-side loss repair: the timer resyncs on a toApp gap (not only a DSP
     // gap) and retries refused rack edits while the UI host is alive.

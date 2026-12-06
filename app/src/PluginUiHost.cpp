@@ -92,7 +92,8 @@ struct UiParamListener final : public juce::AudioProcessorParameter::Listener {
 
     void parameterGestureChanged(int parameterIndex, bool gestureIsStarting) override {
         push(parameterIndex, currentValue(parameterIndex),
-             gestureIsStarting ? pluginHostIpc::kParamFlagGestureActive : 0);
+             gestureIsStarting ? pluginHostIpc::kParamFlagGestureActive
+                               : pluginHostIpc::kParamFlagGestureEnd);
     }
 
 private:

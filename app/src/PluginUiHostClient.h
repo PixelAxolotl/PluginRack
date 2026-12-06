@@ -45,8 +45,9 @@ public:
     // here. Lock-free; message thread.
     bool pushParameterToHost(int parameterIndex, float normalisedValue);
     // Drains every editor-side edit the UI host pushed into the toApp ring,
-    // calling sink(index, normalisedValue, gestureStart) once per edit, where
-    // gestureStart mirrors kParamFlagGestureActive on the message. Returns
+    // calling sink(index, normalisedValue, gestureStart, gestureEnd) once per
+    // edit, where gestureStart mirrors kParamFlagGestureActive and gestureEnd
+    // mirrors kParamFlagGestureEnd on the message. Returns
     // true when it observed a new loss: a sequence gap between two delivered
     // edits, or a pending drop with no later message
     // (paramRingLostMessages(toApp)). Each detected loss bumps the ring's
@@ -55,9 +56,9 @@ public:
     // baseline resets when the count returns to 0. Lock-free; the only
     // consumer must be the app message thread (PluginHost::timerCallback).
     bool drainParameterEdits(
-        const std::function<void(int, float, bool gestureStart)>& sink);
+        const std::function<void(int, float, bool gestureStart, bool gestureEnd)>& sink);
     // 2-arg wrapper for callers that ignore gestures (diagnostics). Drops the
-    // flag and the loss report.
+    // flags and the loss report.
     void drainParameterEdits(const std::function<void(int, float)>& sink);
     // Asks the UI host for UiOp::getState and returns the base64 blob, or
     // empty with error set. Message thread (bounded wait).
