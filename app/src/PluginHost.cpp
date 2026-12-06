@@ -881,6 +881,10 @@ bool PluginHost::startUiHost(const juce::String& stateBase64, void* parentHwnd, 
     }
     uiClient_ = std::move(client);
     remoteEditorError_.clear();
+    // Rack edits made while no UI host ran wait in pendingUiHostParams_:
+    // flush them now that the client is alive. The running child timer covers
+    // the retry from here, so never start one just for this.
+    if (isTimerRunning()) retryPendingUiHostParameters();
     return true;
 }
 

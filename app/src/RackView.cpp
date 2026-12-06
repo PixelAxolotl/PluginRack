@@ -2279,8 +2279,13 @@ void RackView::armRemoteKnobWatcher(PluginHost* host) {
     if (host == nullptr || !host->hasRemoteEditor()) return;
     // The touch strip follows the isolated editor. There is no in-process
     // instance, so the dials come from the child's parameter metadata and
-    // strip moves leave through setValue to both the DSP child and the UI
-    // host. Editor-side edits arrive through the host's observer below.
+    // strip moves leave through the UI host only: it applies them to its
+    // instance and its listener echoes them back over toApp, and the app
+    // drain is the only child writer. Writing straight to the child here would
+    // make two writers again, so a UI-host state blob could miss an edit that
+    // only reached the child ring. If the UI ring is full the edit waits in
+    // pendingUiHostParams_ and the echo arrives later.
+    // Editor-side edits arrive through the host's observer below.
     juce::String error;
     std::vector<PluginKnobWatcher::RemoteParameter> descriptors;
     if (host->requestParameterInfo(5000, error)) {
@@ -2297,8 +2302,6 @@ void RackView::armRemoteKnobWatcher(PluginHost* host) {
                                  + "); the touch strip stays empty");
     }
     knobWatcher.setRemote(std::move(descriptors), [host](int index, float value) {
-        host->setChildParameter(index, value);
-        juce::String ignored;
         host->pushParameterToHost(index, value);
     });
     host->setRemoteParameterObserver([this](int index, float value, bool gestureStart,

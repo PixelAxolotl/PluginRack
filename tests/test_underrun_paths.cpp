@@ -2598,6 +2598,16 @@ TEST_CASE("the app relays isolated editor parameter edits") {
     CHECK(contains(retry, "pushParameterToHost"));
     CHECK(contains(push, "pendingUiHostParams_"));
 
+    // Single entry point for remote rack edits: the strip callback reaches the
+    // child only through the UI host, so the app drain stays the only child
+    // writer and a resync blob cannot disagree with the child ring. A fresh
+    // host flushes edits parked while it was down.
+    const auto arm = functionBody(rack, "void RackView::armRemoteKnobWatcher");
+    CHECK(contains(arm, "pushParameterToHost(index, value)"));
+    CHECK_FALSE(contains(arm, "setChildParameter"));
+    const auto starter = functionBody(host, "bool PluginHost::startUiHost");
+    CHECK(contains(starter, "retryPendingUiHostParameters"));
+
     // Metadata is fetched once per plugin, not once per dock refresh. The
     // cache is generation-guarded: a reload that lands mid-fetch refuses to
     // publish stale metadata.
