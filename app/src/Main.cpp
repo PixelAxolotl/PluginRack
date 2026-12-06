@@ -988,10 +988,11 @@ public:
 
                 // Live embed: the diagnostic owns the channel (creates the UI
                 // section, the UI parameter section and both events), then the
-                // UI host opens them.
+                // UI host opens them. The PID suffix keeps this run off stale
+                // mappings orphaned by an earlier killed run.
                 const auto channel =
-                    pluginHostIpc::sharedNameFor(uiEmbedTestFile.getFullPathName())
-                    + "-ui-test";
+                    pluginHostIpc::sharedNameFor(uiEmbedTestFile.getFullPathName()) + "-ui-test-"
+                    + juce::String(static_cast<int>(::GetCurrentProcessId()));
                 pluginHostIpc::NamedSection uiSection;
                 const auto uiName = pluginHostIpc::uiSectionNameFor(channel);
                 check(uiSection.create(uiName.toWideCharPointer(),
@@ -1057,7 +1058,9 @@ public:
                                : (!child.isRunning()
                                       ? "the UI host exited before it was ready"
                                       : "the UI host did not load within 20 s");
-                    finish(false, "FAIL - " + why + ": " + childOutput());
+                    const juce::String sectionNote = juce::String::fromUTF8(ui->error);
+                    finish(false, "FAIL - " + why + ": " + childOutput() + " [section: '"
+                                     + sectionNote + "']");
                     return;
                 }
 

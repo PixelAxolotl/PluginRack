@@ -36,11 +36,15 @@ BOOL embedEditor(HWND editorHwnd, HWND parent, int x, int y, int w, int h,
     style &= ~static_cast<LONG_PTR>(WS_POPUP);
     style |= WS_CHILD;
     ::SetWindowLongPtrW(editorHwnd, GWL_STYLE, style);
-    const BOOL ok = ::SetParent(editorHwnd, parent);
+    // SetParent returns the previous parent, which is NULL both when the
+    // window was top-level and when the call fails: preset the error so the
+    // two cases stay apart.
+    ::SetLastError(0);
+    const HWND previous = ::SetParent(editorHwnd, parent);
     setError = ::GetLastError();
     ::SetWindowPos(editorHwnd, nullptr, x, y, w, h,
                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
-    return ok;
+    return previous != nullptr || setError == 0;
 }
 
 struct UiHostState {
@@ -161,8 +165,9 @@ public:
             if (state_.requestedParent != nullptr && state_.editorHwnd != nullptr
                 && state_.editor != nullptr) {
                 if (::GetAncestor(state_.editorHwnd, GA_PARENT) != state_.requestedParent) {
+                    DWORD setError = 0;
                     embedEditor(state_.editorHwnd, state_.requestedParent, 0, 0,
-                                state_.editor->getWidth(), state_.editor->getHeight());
+                                state_.editor->getWidth(), state_.editor->getHeight(), setError);
                     setUiError(*ui, "re-embedded after peer change");
                 } else {
                     setUiError(*ui, "parent steady after first tick");
@@ -346,7 +351,12 @@ int PluginUiHost::run(const pluginHostIpc::UiLaunch& launch) {
     std::cout.flush();
     timer.stopTimer();
 
-    // Destroy the editor before the instance that owns the DSP side.
+    // Detach from the app's window before destroying the peer: tearing down a
+    // child window notifies its parent, which lives in another process on a
+    // thread that never pumps — staying parented would wedge this thread
+    // inside DestroyWindow.
+    if (editorHwnd != nullptr && ::GetParent(editorHwnd) != nullptr)
+        ::SetParent(editorHwnd, nullptr);
     editor->removeFromDesktop();
     editor.reset();
     return 0;
