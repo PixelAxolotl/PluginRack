@@ -1551,6 +1551,7 @@ void RackView::refreshEditor() {
     auto* nextHost = &focus->pluginHost;
     if (previousHost != nullptr && previousHost != nextHost && previousHost->hasRemoteEditor()) {
         previousHost->setRemoteParameterObserver(nullptr);
+        previousHost->setRemoteGestureResetObserver(nullptr);
         previousHost->stopUiHost();
     }
     dockedHost = nextHost;
@@ -2211,6 +2212,7 @@ void RackView::closeDockedEditor() {
         // The bay owns no component for a remote editor: stop the UI host so
         // the process is reaped when the bay closes, then drop the pointers.
         dockedHost->setRemoteParameterObserver(nullptr);
+        dockedHost->setRemoteGestureResetObserver(nullptr);
         dockedHost->stopUiHost();
         dockedEditor = nullptr;
         dockedHost = nullptr;
@@ -2303,6 +2305,7 @@ void RackView::armRemoteKnobWatcher(PluginHost* host) {
                                                 bool gestureEnd) {
         knobWatcher.setRemoteValue(index, value, gestureStart, gestureEnd);
     });
+    host->setRemoteGestureResetObserver([this] { knobWatcher.resetRemoteGesture(); });
 }
 
 // Brings the insert editor back once no panel owns the bay any more.

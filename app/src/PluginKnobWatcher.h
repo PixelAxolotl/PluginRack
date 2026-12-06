@@ -40,6 +40,11 @@ public:
     // gestureEnd releases it so a later grab can bind a new parameter.
     void setRemoteValue(int parameterIndex, float newValue, bool gestureStart = false,
                         bool gestureEnd = false);
+    // Releases a held remote gesture without touching the stored values. The
+    // host calls it through the gesture-reset observer when a UI gap proves an
+    // edit was lost: the lost message may be the gesture end itself, and
+    // without this the strip would stay bound to a released knob forever.
+    void resetRemoteGesture();
     void clear();
 
 private:

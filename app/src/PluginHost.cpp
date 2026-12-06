@@ -419,8 +419,15 @@ bool PluginHost::requestParameterInfo(int timeoutMs, juce::String& error) {
     error.clear();
     // Metadata never changes for a loaded instance, and the rack refreshes on
     // every dock: serve the stored list after the first success instead of
-    // parking the message thread on another child round trip.
-    if (parameterInfoLoaded_) return true;
+    // parking the message thread on another child round trip. The generation
+    // pins the fetch to this load: a reload that lands mid-fetch bumps it, so
+    // the stale reply below is dropped instead of published.
+    std::uint64_t fetchGeneration = 0;
+    {
+        const juce::ScopedLock lock(pluginLock);
+        if (parameterInfoLoaded_) return true;
+        fetchGeneration = parameterInfoGeneration_.load(std::memory_order_relaxed);
+    }
     std::vector<ParameterInfo> info;
     if (auto host = childHost_.load(std::memory_order_acquire)) {
         if (!host->isAlive()) {
@@ -452,9 +459,23 @@ bool PluginHost::requestParameterInfo(int timeoutMs, juce::String& error) {
         }
     }
     const juce::ScopedLock lock(pluginLock);
+    if (parameterInfoGeneration_.load(std::memory_order_relaxed) != fetchGeneration) {
+        // A reload landed while the fetch was in flight: this metadata
+        // describes the old plugin.
+        error = "The plugin was reloaded while its parameters were listed.";
+        return false;
+    }
     parameterInfo_ = info;
     parameterInfoLoaded_ = true;
     return true;
+}
+
+void PluginHost::invalidateParameterInfoCache() {
+    // Takes pluginLock so a concurrent requestParameterInfo either served the
+    // old cache before this ran or fails its generation check after it.
+    const juce::ScopedLock lock(pluginLock);
+    parameterInfoGeneration_.fetch_add(1, std::memory_order_relaxed);
+    parameterInfoLoaded_ = false;
 }
 
 bool PluginHost::loadChildHost(const juce::File& file, int pluginUniqueId,
@@ -462,7 +483,7 @@ bool PluginHost::loadChildHost(const juce::File& file, int pluginUniqueId,
                                int bufferSize, int readyTimeoutMs, juce::String& error) {
     stopChildHost();
     stopUiHost();
-    parameterInfoLoaded_ = false;
+    invalidateParameterInfoCache();
     pendingUiHostParams_.clear();
     uiPluginFile_ = file;
     uiPluginUniqueId_ = pluginUniqueId;
@@ -489,7 +510,7 @@ bool PluginHost::adoptChildHost(std::unique_ptr<PluginProcessHost> host,
         error = "No child host was handed over.";
         return false;
     }
-    parameterInfoLoaded_ = false;
+    invalidateParameterInfoCache();
     pendingUiHostParams_.clear();
 
     // State before the first block: a scene with settings must not render with
@@ -569,16 +590,25 @@ void PluginHost::timerCallback() {
                     remoteParamObserver_(parameterIndex, normalisedValue, gestureStart,
                                          gestureEnd);
             });
-        if (uiParamGap) scheduleParamResync();
+        if (uiParamGap) {
+            // A lost edit may be the gesture end itself: release the strip's
+            // held knob before the resync, or it stays bound forever.
+            if (remoteGestureResetObserver_) remoteGestureResetObserver_();
+            scheduleParamResync();
+        }
         retryPendingUiHostParameters();
     }
     auto host = childHost_.load(std::memory_order_acquire);
     if (host == nullptr || !host->isAlive()) {
         // Nothing to push to: a dead child is repaired by the load path, not by
-        // parameter traffic. Message thread, so stopping here is legal even
-        // though the publish-side start had to hop.
-        stopTimer();
-        paramMirror_.setArmed(false);
+        // parameter traffic. But while the UI host is alive the timer still
+        // owns the editor drain and the pending rack-edit retry above, so only
+        // stop when both are gone. Message thread, so stopping here is legal
+        // even though the publish-side start had to hop.
+        if (uiClient_ == nullptr || !uiClient_->isAlive()) {
+            stopTimer();
+            paramMirror_.setArmed(false);
+        }
         return;
     }
     if (childFailed_.load(std::memory_order_acquire)) {
@@ -732,6 +762,9 @@ bool PluginHost::pushParameterToHost(int parameterIndex, float normalisedValue) 
     if (parameterIndex < 0) return false;
     if (uiClient_ != nullptr && uiClient_->isAlive()
         && uiClient_->pushParameterToHost(parameterIndex, normalisedValue)) {
+        // The edit reached the ring: forget any older value parked for retry,
+        // or the timer would replay it over this one.
+        pendingUiHostParams_.erase(parameterIndex);
         return true;
     }
     // Full ring or no live host: remember the latest value per index for the
@@ -758,11 +791,23 @@ void PluginHost::setRemoteParameterObserver(
     remoteParamObserver_ = std::move(observer);
 }
 
+void PluginHost::setRemoteGestureResetObserver(std::function<void()> observer) {
+    remoteGestureResetObserver_ = std::move(observer);
+}
+
 juce::String PluginHost::editorStateAsBase64() {
-    // The in-process instance owns the editor and the rack's knobs, so its
-    // state is the truth a child with missed edits must be returned to.
-    // Deliberately not getStateAsBase64(): that asks the child first, and the
-    // child is exactly the side holding the stale parameters.
+    // A slot can hold both an in-process instance and an isolated editor, and
+    // remote editor edits land only in the UI host: its state is the truth a
+    // child with missed edits must be returned to. Deliberately not
+    // getStateAsBase64(): that asks the child first, and the child is exactly
+    // the side holding the stale parameters.
+    if (uiClient_ != nullptr && uiClient_->isAlive()) {
+        juce::String error;
+        const auto uiState = uiClient_->stateAsBase64(500, error);
+        if (uiState.isNotEmpty()) return uiState;
+        // Empty (no state, or the ask failed): fall through to the in-process
+        // instance instead of resyncing nothing.
+    }
     {
         const juce::ScopedLock lock(pluginLock);
         if (plugin != nullptr) {
@@ -771,13 +816,6 @@ juce::String PluginHost::editorStateAsBase64() {
             if (state.getSize() > 0) return state.toBase64Encoding();
             return {};
         }
-    }
-    // Child-only slot: no in-process instance exists, so the isolated editor
-    // is the only other state source. Without it a missed parameter edit has
-    // nothing to resync from.
-    if (uiClient_ != nullptr && uiClient_->isAlive()) {
-        juce::String error;
-        return uiClient_->stateAsBase64(500, error);
     }
     return {};
 }
@@ -788,13 +826,13 @@ std::shared_ptr<PluginProcessHost> PluginHost::detachChildHost() {
     // renders through. The caller reaps once it knows the audio thread is out
     // (AudioEngine::reloadInsert does it after leaving stateLock).
     stopChildParamForwarding();
-    parameterInfoLoaded_ = false;
+    invalidateParameterInfoCache();
     return childHost_.exchange(nullptr, std::memory_order_acq_rel);
 }
 
 void PluginHost::stopChildHost() {
     stopChildParamForwarding();
-    parameterInfoLoaded_ = false;
+    invalidateParameterInfoCache();
     auto host = childHost_.exchange(nullptr, std::memory_order_acq_rel);
     if (host != nullptr) {
         host->killAndReap();
@@ -1359,7 +1397,9 @@ void PluginHost::adopt(const LoadedPlugin& loaded, const juce::String& stateBase
     // forward - this instance is the one that renders.
     juce::ignoreUnused(stateBase64, pluginUniqueId);
     const juce::ScopedLock lock(pluginLock);
-    parameterInfoLoaded_ = false;
+    // Already holding pluginLock; the helper re-enters it (same thread) to
+    // bump the generation with the same discipline as every other load path.
+    invalidateParameterInfoCache();
     pendingUiHostParams_.clear();
     if (plugin != nullptr) {
         detachParameterListeners();

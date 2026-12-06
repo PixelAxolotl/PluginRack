@@ -181,6 +181,11 @@ public:
     // pushParameterToHost. Message thread. Empty by default.
     void setRemoteParameterObserver(
         std::function<void(int, float, bool gestureStart, bool gestureEnd)> observer);
+    // Clears a gesture the isolated editor holds when a UI gap proves an edit
+    // was lost (the gesture-end message itself may be the loss). The rack sets
+    // it to PluginKnobWatcher::resetRemoteGesture. Message thread. Empty by
+    // default.
+    void setRemoteGestureResetObserver(std::function<void()> observer);
     // Unpublishes the child and kills it. Only safe once the audio thread can no
     // longer reach this host: killAndReap() closes the Win32 events and unmaps
     // the shared views submitBlock/fetchBlock use. A caller that has not
@@ -316,11 +321,16 @@ private:
     std::atomic<int> cachedLatencySamples_{0};
     // Last parameter list stored by requestParameterInfo, guarded by
     // pluginLock like the instance it describes. parameterInfoLoaded_ is the
-    // cache flag (message thread only): metadata never changes for a loaded
-    // instance, so a second call serves the stored list with no child round
-    // trip. Reset whenever a different instance/child is loaded.
+    // cache flag: metadata never changes for a loaded instance, so a second
+    // call serves the stored list with no child round trip. A reload clears it
+    // through invalidateParameterInfoCache, which also bumps
+    // parameterInfoGeneration_ so a fetch that raced the reload refuses to
+    // publish stale metadata. Reset whenever a different instance/child is
+    // loaded.
     std::vector<ParameterInfo> parameterInfo_;
     bool parameterInfoLoaded_ = false;
+    std::atomic<std::uint64_t> parameterInfoGeneration_{0};
+    void invalidateParameterInfoCache();
 
     // Child-process DSP state. childScratch_ is sized in prepareToPlay and is
     // the only buffer the audio thread hands to the child, so a failed block
@@ -419,6 +429,7 @@ private:
     // child (see timerCallback). Set by the rack to the knob watcher; never
     // calls pushParameterToHost.
     std::function<void(int, float, bool gestureStart, bool gestureEnd)> remoteParamObserver_;
+    std::function<void()> remoteGestureResetObserver_;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(PluginHost)
 };

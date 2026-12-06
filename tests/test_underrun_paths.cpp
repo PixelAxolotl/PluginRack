@@ -2567,22 +2567,46 @@ TEST_CASE("the app relays isolated editor parameter edits") {
     CHECK(contains(rack, "setRemoteValue(index, value, gestureStart, gestureEnd)"));
     // Release path: a gesture end clears the held knob in the watcher so the
     // next editor grab can bind a new parameter; ordinary value changes do
-    // not clear it.
+    // not clear it. A lost gesture end is repaired by the reset observer,
+    // which the timer calls on a UI gap before the resync.
     CHECK(contains(watcher, "gestureEnd"));
     CHECK(contains(watcher, "gestureIndex = -1"));
+    CHECK(contains(watcher, "resetRemoteGesture"));
+    CHECK(contains(host, "void PluginHost::setRemoteGestureResetObserver"));
+    CHECK(contains(host, "remoteGestureResetObserver_"));
+    CHECK(contains(rack, "setRemoteGestureResetObserver"));
+    // Resync source: the isolated editor's state wins when the UI host is
+    // alive; the in-process instance is only the fallback.
+    const auto resync = functionBody(host, "juce::String PluginHost::editorStateAsBase64");
+    CHECK(contains(resync, "stateAsBase64"));
+    CHECK(contains(resync, "uiState.isNotEmpty"));
+    // A successful rack push forgets any older parked value for that index.
+    const auto push = functionBody(host, "bool PluginHost::pushParameterToHost");
+    CHECK(contains(push, "pendingUiHostParams_.erase"));
 
     // UI-side loss repair: the timer resyncs on a toApp gap (not only a DSP
-    // gap) and retries refused rack edits while the UI host is alive.
+    // gap) and retries refused rack edits while the UI host is alive. The
+    // timer stays alive while the UI host is: a dead DSP child alone stops
+    // neither the editor drain nor the retry.
     CHECK(contains(timer, "uiParamGap"));
     CHECK(contains(timer, "if (uiParamGap)"));
     CHECK(contains(timer, "retryPendingUiHostParameters"));
+    CHECK(contains(timer, "remoteGestureResetObserver_"));
+    CHECK(contains(timer, "uiClient_ == nullptr || !uiClient_->isAlive()"));
     const auto retry = functionBody(host, "void PluginHost::retryPendingUiHostParameters");
     CHECK(contains(retry, "pendingUiHostParams_"));
     CHECK(contains(retry, "pushParameterToHost"));
-    const auto push = functionBody(host, "bool PluginHost::pushParameterToHost");
     CHECK(contains(push, "pendingUiHostParams_"));
 
-    // Metadata is fetched once per plugin, not once per dock refresh.
+    // Metadata is fetched once per plugin, not once per dock refresh. The
+    // cache is generation-guarded: a reload that lands mid-fetch refuses to
+    // publish stale metadata.
     const auto meta = functionBody(host, "bool PluginHost::requestParameterInfo");
     CHECK(contains(meta, "parameterInfoLoaded_"));
+    CHECK(contains(meta, "parameterInfoGeneration_"));
+    CHECK(contains(meta, "fetchGeneration"));
+    CHECK(contains(host, "void PluginHost::invalidateParameterInfoCache"));
+    // The UI host listener serialises concurrent plugin callbacks into the
+    // single-producer ring.
+    CHECK(contains(uiHost, "pushLock"));
 }

@@ -57,8 +57,11 @@ void PluginKnobWatcher::setRemoteValue(int parameterIndex, float newValue, bool 
     });
 }
 
-int PluginKnobWatcher::remoteIndexFor(int parameterIndex) const {
-    for (std::size_t i = 0; i < remoteParameters.size(); ++i)
+void PluginKnobWatcher::resetRemoteGesture() {
+    post([](PluginKnobWatcher& watcher) { watcher.gestureIndex = -1; });
+}
+
+int PluginKnobWatcher::remoteIndexFor(int parameterIndex) const {    for (std::size_t i = 0; i < remoteParameters.size(); ++i)
         if (remoteParameters[i].index == parameterIndex) return static_cast<int>(i);
     return -1;
 }

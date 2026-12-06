@@ -99,6 +99,7 @@ struct UiParamListener final : public juce::AudioProcessorParameter::Listener {
 private:
     void push(int parameterIndex, float value, std::uint32_t flags) {
         if (params == nullptr || parameterIndex < 0) return;
+        const juce::ScopedLock lock(pushLock);
         pluginHostIpc::ParamMsg msg;
         msg.id = static_cast<std::uint32_t>(parameterIndex);
         msg.value = juce::jlimit(0.0f, 1.0f, value);
@@ -116,6 +117,10 @@ private:
 
     pluginHostIpc::UiParamSection* params = nullptr; // owned by the shared mapping
     juce::AudioPluginInstance* plugin = nullptr; // owned by run()
+    // The ring is single-producer, but the plugin may deliver listener
+    // callbacks on more than one thread: serialise pushes here. The host has
+    // no audio callback, so a short section is acceptable.
+    juce::CriticalSection pushLock;
 };
 
 void serviceUiCommand(UiHostState& state) {
