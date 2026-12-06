@@ -277,6 +277,18 @@ if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
                      --test-child-sidechain "${fault_plugin_bundle}")
     set_tests_properties(pluginrack_child_sidechain
                          PROPERTIES TIMEOUT 120 LABELS "fault-containment")
+    # Child parameter-metadata diagnostic: the child reports its parameter
+    # list over the control channel; the diagnostic requires a non-empty name
+    # and a normalised default on at least one entry.
+    # PLUGINRACK_ENABLE_DIAGNOSTICS=1 is required by the diagnostics gate in
+    # Main.cpp.
+    add_test(NAME pluginrack_child_parameters
+             COMMAND ${CMAKE_COMMAND} -E env
+                     PLUGINRACK_ENABLE_DIAGNOSTICS=1
+                     $<TARGET_FILE:pluginrack_app>
+                     --test-child-parameters "${fault_plugin_bundle}")
+    set_tests_properties(pluginrack_child_parameters
+                         PROPERTIES TIMEOUT 60 LABELS "fault-containment")
     # UI host embed diagnostic: the fault plugin gains a generic editor so the
     # out-of-process host has a real window to embed; the app checks
     # GetParent(editorHwnd) against a hidden test window.

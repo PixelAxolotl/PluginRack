@@ -410,6 +410,65 @@ bool PluginHost::refreshLatencyCache() {
     return true;
 }
 
+std::vector<PluginHost::ParameterInfo> PluginHost::parameterInfo() const {
+    const juce::ScopedLock lock(pluginLock);
+    return parameterInfo_;
+}
+
+bool PluginHost::requestParameterInfo(int timeoutMs, juce::String& error) {
+    error.clear();
+    std::vector<ParameterInfo> info;
+    if (auto host = childHost_.load(std::memory_order_acquire)) {
+        if (!host->isAlive()) {
+            error = "The plugin host is not running.";
+            return false;
+        }
+        juce::String json;
+        if (!host->getParameters(timeoutMs, json, error)) return false;
+        const auto parsed = juce::JSON::parse(json);
+        if (!parsed.isArray()) {
+            error = "The plugin host sent malformed parameter metadata.";
+            return false;
+        }
+        for (const auto& item : *parsed.getArray()) {
+            if (auto* object = item.getDynamicObject()) {
+                ParameterInfo entry;
+                entry.index = static_cast<int>(object->getProperty("index"));
+                entry.name = object->getProperty("name").toString();
+                entry.minText = object->getProperty("min").toString();
+                entry.maxText = object->getProperty("max").toString();
+                entry.defaultValue = static_cast<float>(object->getProperty("default"));
+                entry.numSteps = static_cast<int>(object->getProperty("steps"));
+                entry.unit = object->getProperty("unit").toString();
+                info.push_back(entry);
+            }
+        }
+    } else {
+        const juce::ScopedLock lock(pluginLock);
+        if (plugin == nullptr) {
+            error = "plugin is not loaded";
+            return false;
+        }
+        const auto& parameters = plugin->getParameters();
+        for (int i = 0; i < parameters.size(); ++i) {
+            auto* p = parameters[i];
+            if (p == nullptr) continue;
+            ParameterInfo entry;
+            entry.index = i;
+            entry.name = p->getName(128);
+            entry.minText = p->getText(0.0f, 32);
+            entry.maxText = p->getText(1.0f, 32);
+            entry.defaultValue = p->getDefaultValue();
+            entry.numSteps = p->getNumSteps();
+            entry.unit = p->getLabel();
+            info.push_back(entry);
+        }
+    }
+    const juce::ScopedLock lock(pluginLock);
+    parameterInfo_ = info;
+    return true;
+}
+
 bool PluginHost::loadChildHost(const juce::File& file, int pluginUniqueId,
                                const juce::String& stateBase64, double sampleRate,
                                int bufferSize, int readyTimeoutMs, juce::String& error) {

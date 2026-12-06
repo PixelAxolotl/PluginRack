@@ -169,7 +169,8 @@ enum class ControlOp : std::uint32_t {
     setState = 2,
     getState = 3,
     getLatency = 4,
-    ping = 5
+    ping = 5,
+    getParameters = 6
 };
 
 enum class ControlStatus : std::uint32_t {
@@ -247,6 +248,7 @@ inline const char* controlOpName(ControlOp op) {
         case ControlOp::getState: return "getState";
         case ControlOp::getLatency: return "getLatency";
         case ControlOp::ping: return "ping";
+        case ControlOp::getParameters: return "getParameters";
         case ControlOp::none: break;
     }
     return "none";

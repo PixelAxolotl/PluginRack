@@ -346,6 +346,25 @@ int RestrictedHost::runHost(const juce::File& file, int pluginUniqueId,
                 case pluginHostIpc::ControlOp::none:
                     reply = okReply();
                     break;
+                case pluginHostIpc::ControlOp::getParameters: {
+                    juce::Array<juce::var> list;
+                    const auto& parameters = plugin->getParameters();
+                    for (int i = 0; i < parameters.size(); ++i) {
+                        auto* p = parameters[i];
+                        if (p == nullptr) continue;
+                        auto* item = new juce::DynamicObject();
+                        item->setProperty("index", i);
+                        item->setProperty("name", p->getName(128));
+                        item->setProperty("min", p->getText(0.0f, 32));
+                        item->setProperty("max", p->getText(1.0f, 32));
+                        item->setProperty("default", p->getDefaultValue());
+                        item->setProperty("steps", p->getNumSteps());
+                        item->setProperty("unit", p->getLabel());
+                        list.add(juce::var(item));
+                    }
+                    reply = juce::JSON::toString(juce::var(list), true);
+                    break;
+                }
             }
         }
 

@@ -334,6 +334,14 @@ int PluginProcessHost::latencySamples(int timeoutMs) {
     return static_cast<int>(jsonValue(reply, "latencySamples").toString().getIntValue());
 }
 
+bool PluginProcessHost::getParameters(int timeoutMs, juce::String& json, juce::String& error) {
+    json.clear();
+    if (!controlCall(pluginHostIpc::ControlOp::getParameters, "{}", timeoutMs, json, error)) {
+        return false;
+    }
+    return true;
+}
+
 bool PluginProcessHost::submitBlock(const juce::AudioBuffer<float>& input, int numSamples,
                                     double sampleRate, int blockSize, const float* keyL,
                                     const float* keyR, int keySamples) {

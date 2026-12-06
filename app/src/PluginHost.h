@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <vector>
 
 #include "PluginProcessHost.h"
 #include "PluginParamMirror.h"
@@ -205,9 +206,30 @@ public:
     std::uint64_t getLatencyRevision() const {
         return latencyRevision_.load(std::memory_order_relaxed);
     }
-    // Returns false when the probe could not take the plugin lock (the audio
-    // thread owns it), so callers keep the previous value and retry later.
+    // Returns false when the plugin lock is held by the audio thread (the
+    // caller keeps the previous value and retries later).
     bool refreshLatencyCache();
+    // Parameter metadata for the rack's generic panel. Values are normalised
+    // 0..1 (the domain AudioProcessorParameter reports); the text fields are
+    // display strings. Message/worker thread only: it allocates and, for a
+    // child slot, waits on the control channel.
+    struct ParameterInfo {
+        int index = 0;
+        juce::String name;
+        float defaultValue = 0.0f;
+        int numSteps = 0;
+        juce::String minText;
+        juce::String maxText;
+        juce::String unit;
+    };
+    // Asks the child for its parameter list (a child slot) or builds the
+    // same list from the in-process instance. Stores the result for
+    // parameterInfo(). Returns false with `error` when the child does not
+    // answer or no instance is loaded.
+    bool requestParameterInfo(int timeoutMs, juce::String& error);
+    // Last list stored by requestParameterInfo. Copy; the caller may hold it
+    // across threads while a later request replaces the stored list.
+    std::vector<ParameterInfo> parameterInfo() const;
     void showEditor();
     // --- Remote editor: out-of-process UI host -----------------------------
     // True for every child-hosted slot, not only an already-started client:
@@ -280,6 +302,9 @@ private:
     int currentBufferSize = 256;
     bool prepared = false;
     std::atomic<int> cachedLatencySamples_{0};
+    // Last parameter list stored by requestParameterInfo, guarded by
+    // pluginLock like the instance it describes.
+    std::vector<ParameterInfo> parameterInfo_;
 
     // Child-process DSP state. childScratch_ is sized in prepareToPlay and is
     // the only buffer the audio thread hands to the child, so a failed block

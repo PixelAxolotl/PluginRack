@@ -49,6 +49,10 @@ public:
                                    .withOutput("Output", juce::AudioChannelSet::stereo(), true)),
           mode(faultMode()),
           triggerAt(triggerBlock()) {
+        // Stable parameter 0 for the metadata tests. Never read by the DSP:
+        // the audio output and fault modes are unchanged by its value.
+        gainParam = new juce::AudioParameterFloat ("gain", "Gain", 0.0f, 1.0f, 0.5f);
+        addParameter (gainParam);
         // hang-load: a plugin that scans cleanly (enumeration does not create an
         // instance) but stalls when the Add path creates one. The Add path must
         // keep the message thread free meanwhile.
@@ -136,6 +140,7 @@ private:
     int triggerAt = 20;
     int blocks = 0;
     bool fired = false;
+    juce::AudioParameterFloat* gainParam = nullptr;
 };
 
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter() {

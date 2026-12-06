@@ -373,7 +373,9 @@ TEST_CASE("control op names match the wire vocabulary") {
     CHECK(std::string(controlOpName(ControlOp::getState)) == "getState");
     CHECK(std::string(controlOpName(ControlOp::getLatency)) == "getLatency");
     CHECK(std::string(controlOpName(ControlOp::ping)) == "ping");
+    CHECK(std::string(controlOpName(ControlOp::getParameters)) == "getParameters");
     CHECK(std::string(controlOpName(ControlOp::none)) == "none");
+    CHECK(static_cast<std::uint32_t>(ControlOp::getParameters) == 6);
 }
 
 TEST_CASE("ui host section exposes distinct command values") {

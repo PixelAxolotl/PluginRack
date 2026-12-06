@@ -308,6 +308,7 @@ public:
             "--test-child-host",
             "--test-child-fault",
             "--test-child-sidechain",
+            "--test-child-parameters",
             "--test-ui-host-embed",
             "--test-plugin",
             "--recall-probe",
@@ -413,6 +414,7 @@ public:
                 "--test-add",        "--test-load-save", "--test-crash-report",
                 "--test-child-null", "--test-child-host", "--test-child-fault",
                 "--test-child-sidechain",
+                "--test-child-parameters",
                 "--test-ui-host-embed",
                 "--test-plugin",
             };
@@ -568,6 +570,7 @@ public:
             args.contains("--test-crash-report") || args.contains("--test-child-null")
             || args.contains("--test-child-host") || args.contains("--test-child-fault")
             || args.contains("--test-child-sidechain")
+            || args.contains("--test-child-parameters")
             || args.contains("--test-ui-host-embed") || args.contains("--test-plugin");
         if (!headlessDiagnostic) {
             lookAndFeel = std::make_unique<ConsoleLookAndFeel>();
@@ -914,6 +917,51 @@ public:
                     + " right=" + juce::String(right);
                 finish(std::abs(left - 0.75f) < 0.01f && std::abs(right + 0.25f) < 0.01f, line);
             });
+            return;
+        }
+
+        // Child parameter-metadata diagnostic: loads one bundle in the child
+        // process only, asks it for its parameter list, and requires at least
+        // one parameter with a non-empty name and a normalised default. No
+        // window, no devices: only the child control channel is exercised.
+        const int paramTestIndex = args.indexOf("--test-child-parameters");
+        if (paramTestIndex >= 0 && paramTestIndex + 1 < args.size()) {
+            const juce::File paramTestFile(args[paramTestIndex + 1].unquoted());
+            juce::Thread::launch([paramTestFile] {
+                const auto finish = [](bool passed, const juce::String& result) {
+                    juce::Logger::writeToLog("test-child-parameters: " + result);
+                    std::cout << result.toStdString() << "\n";
+                    std::cout.flush();
+                    ::exit(passed ? 0 : 1);
+                };
+
+                PluginHost host;
+                host.prepareToPlay(48000.0, 256);
+
+                juce::String error;
+                if (!host.loadChildHost(paramTestFile, 0, {}, 48000.0, 256, 20000, error)) {
+                    finish(false, juce::String("PARAMETERS child load failed: ") + error);
+                    return;
+                }
+                if (!host.requestParameterInfo(5000, error)) {
+                    finish(false, juce::String("PARAMETERS request failed: ") + error);
+                    return;
+                }
+                const auto info = host.parameterInfo();
+                bool ok = false;
+                juce::String detail = juce::String(static_cast<int>(info.size())) + " parameter(s)";
+                for (const auto& entry : info) {
+                    detail += "; [" + juce::String(entry.index) + "] '" + entry.name
+                              + "' default=" + juce::String(entry.defaultValue, 4);
+                    if (entry.name.isNotEmpty() && entry.defaultValue >= 0.0f
+                        && entry.defaultValue <= 1.0f) {
+                        ok = true;
+                    }
+                }
+                finish(ok, (ok ? juce::String("PASS - ") : juce::String("FAIL - ")) + detail);
+            });
+            // No window, no devices: this diagnostic only exercises the child
+            // through PluginHost, so it must not open the audio rig.
             return;
         }
 

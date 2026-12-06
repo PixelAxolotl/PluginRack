@@ -84,6 +84,12 @@ public:
     // header after every prepare.
     int latencySamples(int timeoutMs);
 
+    // Fetches the child's parameter metadata as a JSON array of
+    // {index, name, min, max, default, steps, unit}. One control round trip,
+    // same one-request-in-flight path as the latency query. Any non-audio
+    // thread with a bounded wait; never the audio thread.
+    bool getParameters(int timeoutMs, juce::String& json, juce::String& error);
+
     // Audio thread. submitBlock copies the block into the shared mapping and
     // wakes the child; fetchBlock waits at most `deadlineMs` for that block's
     // answer. numSamples is explicit because the scratch buffer is preallocated
