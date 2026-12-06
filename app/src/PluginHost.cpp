@@ -268,6 +268,7 @@ PluginHost::~PluginHost() {
     paramResyncAlive_->store(false, std::memory_order_release);
     stopTimer();
     stopChildParamForwarding();
+    stopUiHost();
     stopChildHost();
     delete editorWindow;
     editorWindow = nullptr;
@@ -413,6 +414,9 @@ bool PluginHost::loadChildHost(const juce::File& file, int pluginUniqueId,
                                const juce::String& stateBase64, double sampleRate,
                                int bufferSize, int readyTimeoutMs, juce::String& error) {
     stopChildHost();
+    stopUiHost();
+    uiPluginFile_ = file;
+    uiPluginUniqueId_ = pluginUniqueId;
 
     auto host = std::make_unique<PluginProcessHost>();
     if (!host->start(file, pluginUniqueId, sampleRate, bufferSize, error)) {
@@ -701,6 +705,81 @@ PluginHost::ChildHostStatus PluginHost::childHostStatus() const {
 int PluginHost::childProcessId() const {
     auto host = childHost_.load(std::memory_order_acquire);
     return host != nullptr ? host->childProcessId() : 0;
+}
+
+bool PluginHost::hasRemoteEditor() const {
+    return childHost_.load(std::memory_order_acquire) != nullptr;
+}
+
+bool PluginHost::startUiHost(const juce::String& stateBase64, void* parentHwnd, int timeoutMs,
+                             juce::String& error) {
+    error.clear();
+    if (uiClient_ != nullptr && uiClient_->isAlive()) return true;
+    stopUiHost();
+    if (uiPluginFile_.getFullPathName().isEmpty()) {
+        error = "The plugin file for this slot is unknown.";
+        remoteEditorError_ = error;
+        return false;
+    }
+    auto client = std::make_unique<PluginUiHostClient>();
+    if (!client->start(uiPluginFile_, uiPluginUniqueId_, {}, stateBase64, parentHwnd,
+                       timeoutMs, error)) {
+        remoteEditorError_ = error;
+        return false;
+    }
+    uiClient_ = std::move(client);
+    remoteEditorError_.clear();
+    return true;
+}
+
+void PluginHost::stopUiHost() {
+    if (uiClient_ != nullptr) {
+        uiClient_->close();
+        uiClient_.reset();
+    }
+}
+
+bool PluginHost::showEditorInBay(void* parentHwnd, int screenX, int screenY, int width,
+                                 int height) {
+    // Starts the UI host on demand: the first dock pays the 5 s load, later
+    // docks reuse the running editor. The state is the live child state with
+    // the last-known fallback, never a truncated or in-process blob.
+    if (uiClient_ == nullptr || !uiClient_->isAlive()) {
+        // The live child state, falling back to the last state it confirmed
+        // (getStateAsBase64 already does both).
+        const juce::String state = getStateAsBase64();
+        juce::String error;
+        if (!startUiHost(state, parentHwnd, 5000, error)) return false;
+    }
+    juce::String error;
+    if (uiClient_ == nullptr
+        || !uiClient_->show(parentHwnd, screenX, screenY, width, height, error)) {
+        remoteEditorError_ = error;
+        return false;
+    }
+    remoteEditorError_.clear();
+    return true;
+}
+
+void PluginHost::hideEditorInBay() {
+    // Keeps the process alive: reopening re-sends show instead of reloading
+    // the plugin, which is what makes panel switches cheap.
+    if (uiClient_ != nullptr && uiClient_->isAlive()) {
+        juce::String ignored;
+        uiClient_->hide(ignored);
+    }
+}
+
+juce::String PluginHost::remoteEditorError() const {
+    return remoteEditorError_;
+}
+
+int PluginHost::remoteEditorWidth() const {
+    return uiClient_ != nullptr ? uiClient_->editorWidth() : 0;
+}
+
+int PluginHost::remoteEditorHeight() const {
+    return uiClient_ != nullptr ? uiClient_->editorHeight() : 0;
 }
 
 void PluginHost::editorBeingDeleted(juce::AudioProcessorEditor* ed) {

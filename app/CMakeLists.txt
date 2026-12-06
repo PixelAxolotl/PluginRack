@@ -78,6 +78,8 @@ target_sources(pluginrack_app PRIVATE
     src/RestrictedHost.h
     src/PluginUiHost.cpp
     src/PluginUiHost.h
+    src/PluginUiHostClient.cpp
+    src/PluginUiHostClient.h
     src/PluginLibrary.cpp
     src/PluginLibrary.h
     src/PluginMenu.cpp

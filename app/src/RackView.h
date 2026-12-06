@@ -327,6 +327,10 @@ private:
     // Docked editor
     juce::AudioProcessorEditor* dockedEditor = nullptr;
     PluginHost* dockedHost = nullptr;
+    // Last bay rectangle sent to the remote editor: resized() re-sends show
+    // only when it changed, so a steady layout costs no IPC round trip.    // Last bay rectangle sent to the remote editor: resized() re-sends show
+    // only when it changed, so a steady layout costs no IPC round trip.
+    juce::Rectangle<int> lastRemoteBayBounds;
     // The plugin's own UI size at scale 1, measured when it was docked. The bay
     // fits the editor to itself from this size (see applyDockedEditorFit), so a
     // plugin that resizes its UI on its own moves this baseline with it.

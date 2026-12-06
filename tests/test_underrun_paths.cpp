@@ -2452,3 +2452,13 @@ TEST_CASE("side-chained inserts stay on the child renderer") {
     CHECK(getPos < killPos);
     CHECK_FALSE(contains(reload, "sideChainSource !="));
 }
+
+TEST_CASE("the rack uses the remote editor path") {
+    const auto rack = readSource("app/src/RackView.cpp");
+    const auto host = readSource("app/src/PluginHost.cpp");
+    CHECK(contains(rack, "showEditorInBay"));
+    CHECK(contains(rack, "hasRemoteEditor"));
+    CHECK(contains(rack, "hideEditorInBay"));
+    CHECK(contains(rack, "stopUiHost"));
+    CHECK(contains(host, "PluginUiHostClient"));
+}

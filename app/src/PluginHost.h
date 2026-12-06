@@ -7,6 +7,7 @@
 
 #include "PluginProcessHost.h"
 #include "PluginParamMirror.h"
+#include "PluginUiHostClient.h"
 
 // Tracks the plugin file currently inside plugin code so a crash can be blamed
 // on it, and remembers plugins that crashed the app while loading. A plugin
@@ -208,6 +209,29 @@ public:
     // thread owns it), so callers keep the previous value and retry later.
     bool refreshLatencyCache();
     void showEditor();
+    // --- Remote editor: out-of-process UI host -----------------------------
+    // True for every child-hosted slot, not only an already-started client:
+    // the DSP child proves the slot renders out of process, so its editor
+    // must live there too. In-process slots (--in-process-dsp) stay false.
+    // Message thread.
+    bool hasRemoteEditor() const;
+    // Shows the remote editor in the app bay at the given screen rectangle
+    // (converted to client coordinates before publishing). Starts the UI host
+    // on demand with the current child state; on failure returns false and
+    // records remoteEditorError(). No in-process fallback outside
+    // --in-process-dsp. Message thread (bounded waits).
+    bool showEditorInBay(void* parentHwnd, int screenX, int screenY, int width, int height);
+    // Hides the remote editor; the UI host process stays alive. Message thread.
+    void hideEditorInBay();
+    // Starts the UI host for this slot's plugin and pushes `stateBase64`.
+    // Message thread (bounded wait up to timeoutMs).
+    bool startUiHost(const juce::String& stateBase64, void* parentHwnd, int timeoutMs,
+                     juce::String& error);
+    // Asks the UI host to exit and reaps it. Idempotent. Message thread.
+    void stopUiHost();
+    juce::String remoteEditorError() const;
+    int remoteEditorWidth() const;
+    int remoteEditorHeight() const;
     // Channel-view docking: create an editor the caller owns and embeds inline
     // (addAndMakeVisible). Hides any floating window first. Returns null when
     // the plugin has no editor; destroy with destroyDockEditor.
@@ -331,6 +355,14 @@ private:
         std::make_shared<std::atomic<bool>>(true)};
 
     juce::DocumentWindow* editorWindow = nullptr;
+
+    // --- Remote editor state (message thread only) --------------------------
+    // The plugin file and class the DSP child was started for: the UI host
+    // needs both, and the child host itself does not expose them.
+    juce::File uiPluginFile_;
+    int uiPluginUniqueId_ = 0;
+    std::unique_ptr<PluginUiHostClient> uiClient_;
+    juce::String remoteEditorError_;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(PluginHost)
 };

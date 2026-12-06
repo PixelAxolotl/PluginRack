@@ -1550,6 +1550,29 @@ void RackView::refreshEditor() {
 
     dockedHost = &focus->pluginHost;
     dockedHost->closeFloatingEditor();
+    if (dockedHost->hasRemoteEditor()) {
+        dockedEditor = nullptr;
+        retirePrevious();
+        swappingEditor = false;
+        editorWindowShown = false;
+        const auto bounds = editorHolder.getScreenBounds();
+        void* parent = getPeer() != nullptr ? getPeer()->getNativeHandle() : nullptr;
+        if (dockedHost->showEditorInBay(parent, bounds.getX(), bounds.getY(),
+                                        bounds.getWidth(), bounds.getHeight())) {
+            dockedEditorNaturalSize = { dockedHost->remoteEditorWidth(),
+                                        dockedHost->remoteEditorHeight() };
+            lastRemoteBayBounds = bounds;
+            noEditorLabel.setVisible(false);
+            noEditorBypass.setVisible(false);
+        } else {
+            lastRemoteBayBounds = {};
+            noEditorLabel.setText("Editor unavailable: " + dockedHost->remoteEditorError(),
+                                  juce::dontSendNotification);
+            noEditorLabel.setVisible(true);
+        }
+        resized();
+        return;
+    }
     dockedEditor = dockedHost->createEditorForDock();
     if (dockedEditor == nullptr) {
         dockedHost = nullptr;
@@ -2177,6 +2200,18 @@ void RackView::closeDockedEditor() {
     frozenOverlay.reset();
     frozenBayActive = false;
     frozenBayImage = {};
+    if (dockedHost != nullptr && dockedHost->hasRemoteEditor()) {
+        // The bay owns no component for a remote editor: stop the UI host so
+        // the process is reaped when the bay closes, then drop the pointers.
+        dockedHost->stopUiHost();
+        dockedEditor = nullptr;
+        dockedHost = nullptr;
+        dockedEditorNaturalSize = {};
+        dockedEditorScale = 1.0f;
+        applyingDockedEditorScale = false;
+        lastRemoteBayBounds = {};
+        return;
+    }
     if (dockedEditor == nullptr) {
         dockedHost = nullptr;
         return;
@@ -2209,11 +2244,27 @@ void RackView::closeDockedEditor() {
 void RackView::hideDockedEditor() {
     // Nothing to thumbnail while the bay shows a panel instead.
     thumbnailWorker.clearRequest();
+    if (dockedHost != nullptr && dockedHost->hasRemoteEditor()) {
+        // A remote editor is a foreign window: hide it through the UI host
+        // and keep the process alive for the next show.
+        dockedHost->hideEditorInBay();
+        return;
+    }
     if (dockedEditor != nullptr) dockedEditor->setVisible(false);
 }
 
 // Brings the insert editor back once no panel owns the bay any more.
 void RackView::showDockedEditor() {
+    if (dockedHost != nullptr && dockedHost->hasRemoteEditor()) {
+        if (eqFocused || dynamicsFocused || focusedEffectWindow != nullptr) return;
+        const auto bounds = editorHolder.getScreenBounds();
+        void* parent = getPeer() != nullptr ? getPeer()->getNativeHandle() : nullptr;
+        if (dockedHost->showEditorInBay(parent, bounds.getX(), bounds.getY(),
+                                       bounds.getWidth(), bounds.getHeight()))
+            lastRemoteBayBounds = bounds;
+        resized();
+        return;
+    }
     if (dockedEditor == nullptr || eqFocused || dynamicsFocused || focusedEffectWindow != nullptr) return;
     if (dockedEditor->getParentComponent() != &editorHolder) return;
     dockedEditor->setVisible(true);
@@ -3328,7 +3379,22 @@ void RackView::resized() {
         noEditorLabel.setVisible(false);
         noEditorBypass.setVisible(false);
     }
-    if (dockedEditor != nullptr && focusedEffectWindow == nullptr) {
+    if (dockedHost != nullptr && dockedHost->hasRemoteEditor()
+        && focusedEffectWindow == nullptr && !eqFocused && !dynamicsFocused) {
+        // The bay is the allocation: keep the holder at the visible size. The
+        // editor is a foreign window, so only its position moves: re-send show
+        // only when the bay bounds changed, and keep the placeholder label
+        // sized to the bay for the unavailable case.
+        editorHolder.setSize(juce::jmax(0, vw), juce::jmax(0, vh));
+        const auto bounds = editorHolder.getScreenBounds();
+        if (bounds != lastRemoteBayBounds) {
+            void* parent = getPeer() != nullptr ? getPeer()->getNativeHandle() : nullptr;
+            if (dockedHost->showEditorInBay(parent, bounds.getX(), bounds.getY(),
+                                            bounds.getWidth(), bounds.getHeight()))
+                lastRemoteBayBounds = bounds;
+        }
+        noEditorLabel.setBounds(editorHolder.getLocalBounds());
+    } else if (dockedEditor != nullptr && focusedEffectWindow == nullptr) {
         // The bay is the allocation: keep the holder at the visible size; the
         // layout scales the plugin to fit that whole area.
         editorHolder.setSize(juce::jmax(0, vw), juce::jmax(0, vh));
