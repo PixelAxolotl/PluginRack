@@ -6,6 +6,7 @@
 #include "NamedSection.h"
 #include "PluginHostIpc.h"
 
+#include <cstdint>
 #include <functional>
 
 // App-side owner of one out-of-process plugin editor (stability isolation,
@@ -44,8 +45,19 @@ public:
     // here. Lock-free; message thread.
     bool pushParameterToHost(int parameterIndex, float normalisedValue);
     // Drains every editor-side edit the UI host pushed into the toApp ring,
-    // calling sink(index, normalisedValue) once per edit. Lock-free; the only
+    // calling sink(index, normalisedValue, gestureStart) once per edit, where
+    // gestureStart mirrors kParamFlagGestureActive on the message. Returns
+    // true when it observed a new loss: a sequence gap between two delivered
+    // edits, or a pending drop with no later message
+    // (paramRingLostMessages(toApp)). Each detected loss bumps the ring's
+    // paramGapCount once, the same convention the child uses for its own
+    // drain gaps. A pending drop is reported once per pending count: the
+    // baseline resets when the count returns to 0. Lock-free; the only
     // consumer must be the app message thread (PluginHost::timerCallback).
+    bool drainParameterEdits(
+        const std::function<void(int, float, bool gestureStart)>& sink);
+    // 2-arg wrapper for callers that ignore gestures (diagnostics). Drops the
+    // flag and the loss report.
     void drainParameterEdits(const std::function<void(int, float)>& sink);
     // Asks the UI host for UiOp::getState and returns the base64 blob, or
     // empty with error set. Message thread (bounded wait).
@@ -72,6 +84,11 @@ private:
 
     std::unique_ptr<juce::ChildProcess> child;
     juce::String channelName_;
+    // toApp drain state (message thread only): the last delivered sequence
+    // for gap detection, and the last reported pending-drop count so one
+    // pending drop is not reported on every tick.
+    std::uint64_t lastToAppSeq_ = 0;
+    std::uint64_t reportedToAppPending_ = 0;
     pluginHostIpc::NamedSection uiSection;
     pluginHostIpc::NamedSection uiParamSection;
     pluginHostIpc::NamedEvent requestEvent;

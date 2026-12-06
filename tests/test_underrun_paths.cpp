@@ -2549,4 +2549,32 @@ TEST_CASE("the app relays isolated editor parameter edits") {
     const auto rack = readSource("app/src/RackView.cpp");
     CHECK(contains(rack, "setRemote"));
     CHECK(contains(rack, "requestParameterInfo"));
+
+    // Gesture binding: the 3-arg drain forwards kParamFlagGestureActive, the
+    // observer carries it, and the rack binds the strip on grab.
+    CHECK(contains(client, "bool PluginUiHostClient::drainParameterEdits"));
+    CHECK(contains(client, "bool gestureStart"));
+    CHECK(contains(client, "kParamFlagGestureActive"));
+    CHECK(contains(client, "paramSeqGapped"));
+    CHECK(contains(client, "paramRingLostMessages"));
+    CHECK(contains(client, "paramGapCount.fetch_add"));
+    CHECK(contains(host, "void PluginHost::setRemoteParameterObserver"));
+    CHECK(contains(host, "std::function<void(int, float, bool gestureStart)>"));
+    CHECK(contains(rack, "gestureStart"));
+    CHECK(contains(rack, "setRemoteValue(index, value, gestureStart)"));
+
+    // UI-side loss repair: the timer resyncs on a toApp gap (not only a DSP
+    // gap) and retries refused rack edits while the UI host is alive.
+    CHECK(contains(timer, "uiParamGap"));
+    CHECK(contains(timer, "if (uiParamGap)"));
+    CHECK(contains(timer, "retryPendingUiHostParameters"));
+    const auto retry = functionBody(host, "void PluginHost::retryPendingUiHostParameters");
+    CHECK(contains(retry, "pendingUiHostParams_"));
+    CHECK(contains(retry, "pushParameterToHost"));
+    const auto push = functionBody(host, "bool PluginHost::pushParameterToHost");
+    CHECK(contains(push, "pendingUiHostParams_"));
+
+    // Metadata is fetched once per plugin, not once per dock refresh.
+    const auto meta = functionBody(host, "bool PluginHost::requestParameterInfo");
+    CHECK(contains(meta, "parameterInfoLoaded_"));
 }

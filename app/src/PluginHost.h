@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <vector>
 
 #include "ParameterMetadata.h"
@@ -166,15 +167,20 @@ public:
     // Forwards a rack-side edit to the isolated editor's instance (automation,
     // program change). The UI host applies it on its own message thread and
     // its listener echoes it back over the toApp ring, so the timer drain
-    // below must never feed that echo back here. Message thread. Returns
-    // false when no UI host is running or its ring is full.
+    // below must never feed that echo back here. A full ring does not drop
+    // the edit: the latest value per index waits in pendingUiHostParams_ and
+    // the timer retries it while the UI host is alive. Message thread.
+    // Returns false when no UI host is running or its ring refused the edit
+    // (the value is still remembered for retry).
     bool pushParameterToHost(int parameterIndex, float normalisedValue);
     // Observes edits the isolated editor made (knobs turned in the embedded
     // window). The timer drain calls it once per edit, after pushing the edit
-    // to the DSP child. The rack sets it to PluginKnobWatcher::setRemoteValue
-    // so the touch strip follows the editor; it must never call back into
+    // to the DSP child. The rack sets it to forward into
+    // PluginKnobWatcher::setRemoteValue (including the gesture flag) so the
+    // touch strip follows the editor; it must never call back into
     // pushParameterToHost. Message thread. Empty by default.
-    void setRemoteParameterObserver(std::function<void(int, float)> observer);
+    void setRemoteParameterObserver(
+        std::function<void(int, float, bool gestureStart)> observer);
     // Unpublishes the child and kills it. Only safe once the audio thread can no
     // longer reach this host: killAndReap() closes the Win32 events and unmaps
     // the shared views submitBlock/fetchBlock use. A caller that has not
@@ -309,8 +315,12 @@ private:
     bool prepared = false;
     std::atomic<int> cachedLatencySamples_{0};
     // Last parameter list stored by requestParameterInfo, guarded by
-    // pluginLock like the instance it describes.
+    // pluginLock like the instance it describes. parameterInfoLoaded_ is the
+    // cache flag (message thread only): metadata never changes for a loaded
+    // instance, so a second call serves the stored list with no child round
+    // trip. Reset whenever a different instance/child is loaded.
     std::vector<ParameterInfo> parameterInfo_;
+    bool parameterInfoLoaded_ = false;
 
     // Child-process DSP state. childScratch_ is sized in prepareToPlay and is
     // the only buffer the audio thread hands to the child, so a failed block
@@ -398,10 +408,17 @@ private:
     int uiPluginUniqueId_ = 0;
     std::unique_ptr<PluginUiHostClient> uiClient_;
     juce::String remoteEditorError_;
+    // Rack edits the toHost ring refused (full ring or dead client), latest
+    // value per index, retried by the timer while the UI host is alive.
+    // Message thread only. Cleared when the UI host stops or a new plugin
+    // loads. Deliberately not a DSP state resync: the UI host is the stale
+    // side, so a resync would push stale UI state over the correct child.
+    std::map<int, float> pendingUiHostParams_;
+    void retryPendingUiHostParameters();
     // Sees isolated-editor edits after the timer drain pushed them to the
     // child (see timerCallback). Set by the rack to the knob watcher; never
     // calls pushParameterToHost.
-    std::function<void(int, float)> remoteParamObserver_;
+    std::function<void(int, float, bool gestureStart)> remoteParamObserver_;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(PluginHost)
 };

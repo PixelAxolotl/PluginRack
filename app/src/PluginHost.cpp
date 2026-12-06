@@ -417,6 +417,10 @@ std::vector<PluginHost::ParameterInfo> PluginHost::parameterInfo() const {
 
 bool PluginHost::requestParameterInfo(int timeoutMs, juce::String& error) {
     error.clear();
+    // Metadata never changes for a loaded instance, and the rack refreshes on
+    // every dock: serve the stored list after the first success instead of
+    // parking the message thread on another child round trip.
+    if (parameterInfoLoaded_) return true;
     std::vector<ParameterInfo> info;
     if (auto host = childHost_.load(std::memory_order_acquire)) {
         if (!host->isAlive()) {
@@ -449,6 +453,7 @@ bool PluginHost::requestParameterInfo(int timeoutMs, juce::String& error) {
     }
     const juce::ScopedLock lock(pluginLock);
     parameterInfo_ = info;
+    parameterInfoLoaded_ = true;
     return true;
 }
 
@@ -457,6 +462,8 @@ bool PluginHost::loadChildHost(const juce::File& file, int pluginUniqueId,
                                int bufferSize, int readyTimeoutMs, juce::String& error) {
     stopChildHost();
     stopUiHost();
+    parameterInfoLoaded_ = false;
+    pendingUiHostParams_.clear();
     uiPluginFile_ = file;
     uiPluginUniqueId_ = pluginUniqueId;
 
@@ -482,6 +489,8 @@ bool PluginHost::adoptChildHost(std::unique_ptr<PluginProcessHost> host,
         error = "No child host was handed over.";
         return false;
     }
+    parameterInfoLoaded_ = false;
+    pendingUiHostParams_.clear();
 
     // State before the first block: a scene with settings must not render with
     // the plugin's defaults. A failure here is a launch failure, so the caller
@@ -547,14 +556,19 @@ void PluginHost::timerCallback() {
     // Isolated-editor edits ride the UI host's toApp ring, not the child
     // parameter mirror: drain them first, while the UI host is alive, even
     // when the DSP child is already gone. setChildParameter tolerates a
-    // missing child, and the rack knob still follows the editor. The sink
-    // must never call pushParameterToHost: that would echo the editor's own
-    // change back into it.
+    // missing child, and the rack knob still follows the editor. A drained
+    // gap means an editor edit was lost, which only a full state push
+    // repairs. The sink must never call pushParameterToHost: that would echo
+    // the editor's own change back into it.
     if (uiClient_ != nullptr) {
-        uiClient_->drainParameterEdits([this](int parameterIndex, float normalisedValue) {
-            setChildParameter(parameterIndex, normalisedValue);
-            if (remoteParamObserver_) remoteParamObserver_(parameterIndex, normalisedValue);
-        });
+        const bool uiParamGap = uiClient_->drainParameterEdits(
+            [this](int parameterIndex, float normalisedValue, bool gestureStart) {
+                setChildParameter(parameterIndex, normalisedValue);
+                if (remoteParamObserver_)
+                    remoteParamObserver_(parameterIndex, normalisedValue, gestureStart);
+            });
+        if (uiParamGap) scheduleParamResync();
+        retryPendingUiHostParameters();
     }
     auto host = childHost_.load(std::memory_order_acquire);
     if (host == nullptr || !host->isAlive()) {
@@ -713,11 +727,32 @@ void PluginHost::startParamResyncRound() {
 }
 
 bool PluginHost::pushParameterToHost(int parameterIndex, float normalisedValue) {
-    if (uiClient_ == nullptr) return false;
-    return uiClient_->pushParameterToHost(parameterIndex, normalisedValue);
+    if (parameterIndex < 0) return false;
+    if (uiClient_ != nullptr && uiClient_->isAlive()
+        && uiClient_->pushParameterToHost(parameterIndex, normalisedValue)) {
+        return true;
+    }
+    // Full ring or no live host: remember the latest value per index for the
+    // timer to retry. No DSP state resync here: the UI host is the stale
+    // side, so a resync would push stale UI state over the correct child.
+    pendingUiHostParams_[parameterIndex] = normalisedValue;
+    return false;
 }
 
-void PluginHost::setRemoteParameterObserver(std::function<void(int, float)> observer) {
+void PluginHost::retryPendingUiHostParameters() {
+    if (pendingUiHostParams_.empty()) return;
+    if (uiClient_ == nullptr || !uiClient_->isAlive()) return;
+    for (auto it = pendingUiHostParams_.begin(); it != pendingUiHostParams_.end();) {
+        if (uiClient_->pushParameterToHost(it->first, it->second)) {
+            it = pendingUiHostParams_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void PluginHost::setRemoteParameterObserver(
+    std::function<void(int, float, bool gestureStart)> observer) {
     remoteParamObserver_ = std::move(observer);
 }
 
@@ -751,11 +786,13 @@ std::shared_ptr<PluginProcessHost> PluginHost::detachChildHost() {
     // renders through. The caller reaps once it knows the audio thread is out
     // (AudioEngine::reloadInsert does it after leaving stateLock).
     stopChildParamForwarding();
+    parameterInfoLoaded_ = false;
     return childHost_.exchange(nullptr, std::memory_order_acq_rel);
 }
 
 void PluginHost::stopChildHost() {
     stopChildParamForwarding();
+    parameterInfoLoaded_ = false;
     auto host = childHost_.exchange(nullptr, std::memory_order_acq_rel);
     if (host != nullptr) {
         host->killAndReap();
@@ -812,6 +849,7 @@ void PluginHost::stopUiHost() {
         uiClient_->close();
         uiClient_.reset();
     }
+    pendingUiHostParams_.clear();
 }
 
 bool PluginHost::showEditorInBay(void* parentHwnd, int clientX, int clientY, int width,
@@ -1319,6 +1357,8 @@ void PluginHost::adopt(const LoadedPlugin& loaded, const juce::String& stateBase
     // forward - this instance is the one that renders.
     juce::ignoreUnused(stateBase64, pluginUniqueId);
     const juce::ScopedLock lock(pluginLock);
+    parameterInfoLoaded_ = false;
+    pendingUiHostParams_.clear();
     if (plugin != nullptr) {
         detachParameterListeners();
         plugin->removeListener(this);

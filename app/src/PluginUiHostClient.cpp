@@ -194,13 +194,43 @@ bool PluginUiHostClient::pushParameterToHost(int parameterIndex, float normalise
     return pluginHostIpc::paramRingPush(params->toHost, msg);
 }
 
-void PluginUiHostClient::drainParameterEdits(const std::function<void(int, float)>& sink) {
-    if (sink == nullptr || uiParamSection.data() == nullptr) return;
+bool PluginUiHostClient::drainParameterEdits(
+    const std::function<void(int, float, bool gestureStart)>& sink) {
+    if (uiParamSection.data() == nullptr) return false;
     auto* params = static_cast<pluginHostIpc::UiParamSection*>(uiParamSection.data());
-    pluginHostIpc::ParamMsg msg;
-    while (pluginHostIpc::paramRingPop(params->toApp, msg)) {
-        sink(static_cast<int>(msg.id), msg.value);
+    bool loss = false;
+    if (sink != nullptr) {
+        pluginHostIpc::ParamMsg msg;
+        while (pluginHostIpc::paramRingPop(params->toApp, msg)) {
+            if (pluginHostIpc::paramSeqGapped(lastToAppSeq_, msg.seq)) {
+                // A drop between two delivered edits: one count, the same
+                // convention the child uses for its own drain gaps.
+                params->toApp.paramGapCount.fetch_add(1, std::memory_order_release);
+                loss = true;
+            }
+            lastToAppSeq_ = msg.seq;
+            sink(static_cast<int>(msg.id), msg.value,
+                 (msg.flags & pluginHostIpc::kParamFlagGestureActive) != 0);
+        }
     }
+    // A drop with no later message leaves produced ahead of consumed with
+    // nothing to pop. Report it once per pending count; the baseline resets
+    // when the count returns to 0 (a resync drained past it).
+    const auto pending = pluginHostIpc::paramRingLostMessages(params->toApp);
+    if (pending == 0) {
+        reportedToAppPending_ = 0;
+    } else if (pending != reportedToAppPending_) {
+        reportedToAppPending_ = pending;
+        params->toApp.paramGapCount.fetch_add(1, std::memory_order_release);
+        loss = true;
+    }
+    return loss;
+}
+
+void PluginUiHostClient::drainParameterEdits(const std::function<void(int, float)>& sink) {
+    if (sink == nullptr) return;
+    drainParameterEdits(std::function<void(int, float, bool gestureStart)>(
+        [&sink](int index, float value, bool) { sink(index, value); }));
 }
 
 juce::String PluginUiHostClient::stateAsBase64(int timeoutMs, juce::String& error) {
@@ -345,6 +375,8 @@ juce::String PluginUiHostClient::outputAfterExit() {
 void PluginUiHostClient::teardown() {
     launched = false;
     child.reset();
+    lastToAppSeq_ = 0;
+    reportedToAppPending_ = 0;
     uiSection.close();
     uiParamSection.close();
     requestEvent.close();
