@@ -171,6 +171,7 @@ git commit -m "feat(ipc): carry a side-chain key bus to the child"
 ### Task 3: Render the key in the child and prove it
 
 **Files:**
+- Modify: `app/src/PluginHost.cpp`
 - Modify: `app/src/RestrictedHost.cpp`
 - Modify: `tests/fault_plugin/FaultPlugin.cpp`
 - Modify: `app/src/Main.cpp`
@@ -204,24 +205,30 @@ std::cout << "SIDECHAIN left=" << left << " right=" << right << "\n";
 return (std::abs(left - 0.75f) < 0.01f && std::abs(right + 0.25f) < 0.01f) ? 0 : 1;
 ```
 
-Register it in `app/CMakeLists.txt`:
+Register it in `app/CMakeLists.txt` and add `--test-child-sidechain` to the headless switch list and the diagnostics gate list in `Main.cpp`:
 
 ```cmake
 add_test(NAME pluginrack_child_sidechain
          COMMAND $<TARGET_FILE:pluginrack_app>
                  --test-child-sidechain "${fault_plugin_bundle}")
-set_tests_properties(pluginrack_child_sidechain PROPERTIES TIMEOUT 120)
+set_tests_properties(pluginrack_child_sidechain PROPERTIES
+                     TIMEOUT 120
+                     ENVIRONMENT "PLUGINRACK_TEST_FAULT=sidechain")
 ```
+
+The environment selects the fault plugin's side-chain mode in the child process.
 
 - [ ] **Step 2: Run it and verify it fails**
 
-Run: `ctest --test-dir build/app -R pluginrack_child_sidechain --output-on-failure`
+Run: `ctest --test-dir build/dev -R pluginrack_child_sidechain --output-on-failure`
 
 Expected: FAIL, because the child still reads and writes a two-channel scratch and never touches `block.key`.
 
 - [ ] **Step 3: Make the fault plugin expose the key and make the child feed it**
 
-In `tests/fault_plugin/FaultPlugin.cpp`, add a second stereo input bus to `BusesProperties` and a `sidechain` fault mode. In that mode, `processBlock` copies input channels 2 and 3 to output channels 0 and 1.
+In `tests/fault_plugin/FaultPlugin.cpp`, add a second stereo input bus to `BusesProperties` and a `sidechain` fault mode. Accept a 4-input/2-output layout when that bus is enabled. In that mode, before the trigger counter, `processBlock` copies input channels 2 and 3 to output channels 0 and 1.
+
+In `PluginHost.cpp`, the child path must forward the key: pass `sideChainL`, `sideChainR` and `sideChainFrames` to `submitBlock` when `sideChainFrames >= frames`, otherwise pass nothing. Without this, the diagnostic can never reach the child even though `submitBlock` supports the key.
 
 In `RestrictedHost.cpp`:
 
@@ -236,14 +243,14 @@ A plugin with no auxiliary bus reports two input channels and ignores the key, w
 
 - [ ] **Step 4: Run it and verify it passes**
 
-Run: `cmake --build build/app --target pluginrack_app pluginrack_fault_plugin_VST3 && ctest --test-dir build/app -R pluginrack_child_sidechain --output-on-failure`
+Run: `cmake --build build/dev --target pluginrack_app pluginrack_fault_plugin_VST3 && ctest --test-dir build/dev -R pluginrack_child_sidechain --output-on-failure`
 
 Expected: PASS with `SIDECHAIN left=0.75 right=-0.25`.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add app/src/RestrictedHost.cpp tests/fault_plugin/FaultPlugin.cpp app/src/Main.cpp app/CMakeLists.txt
+git add app/src/PluginHost.cpp app/src/RestrictedHost.cpp tests/fault_plugin/FaultPlugin.cpp app/src/Main.cpp app/CMakeLists.txt
 git commit -m "feat(dsp): render the side-chain key in the child host"
 ```
 
