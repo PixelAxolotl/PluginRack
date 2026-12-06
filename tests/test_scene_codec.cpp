@@ -183,6 +183,26 @@ TEST_CASE("v1 scene loads with empty output racks and no errors") {
     REQUIRE(loaded.scene->outputs.front().muted == false);
 }
 
+TEST_CASE("every published schema generation loads at its own version") {
+    // A cheap acceptance fixture for the whole public range: a scene saved by
+    // any generation must not be rejected just because it is old. Feature
+    // migrations (EQ defaults, output racks, plugin state, class ids, crossover
+    // bands) have their own cases below and above.
+    for (int version = 1; version <= pluginrack::kSchemaVersion; ++version) {
+        const std::string json =
+            R"({"schemaVersion": )" + std::to_string(version) +
+            R"(, "name": "legacy", "channels": [{"id": 1}], )"
+            R"("outputs": [{"id": 1}], "routes": []})";
+        const pluginrack::SceneLoadResult loaded = pluginrack::fromJson(json);
+        INFO("schema generation " << version);
+        REQUIRE(loaded.errors.empty());
+        REQUIRE(loaded.scene.has_value());
+        REQUIRE(loaded.scene->schemaVersion == version);
+        REQUIRE(loaded.scene->channels.size() == 1);
+        REQUIRE(loaded.scene->outputs.size() == 1);
+    }
+}
+
 TEST_CASE("slot plugin state is optional and survives a round trip") {
     pluginrack::Scene original;
     original.schemaVersion = pluginrack::kSchemaVersion;
