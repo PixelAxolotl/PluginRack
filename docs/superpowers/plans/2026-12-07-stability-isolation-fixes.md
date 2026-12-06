@@ -627,9 +627,13 @@ git commit -m "feat(plugin): report parameter metadata from the child"
 - Test: `tests/test_underrun_paths.cpp` plus `--test-ui-host-param`
 
 **Interfaces:**
-- Produces: `PluginUiHostClient::drainParameterEdits(const std::function<void(int, float)>& sink)`.
+- Produces: `PluginUiHostClient::drainParameterEdits(const std::function<void(int, float, bool gestureStart)>& sink)` returning `bool` loss, plus the 2-arg `drainParameterEdits(const std::function<void(int, float)>&)` wrapper that drops the flag and the report.
 - Produces: `PluginUiHostClient::pushParameterToHost(int index, float normalisedValue)`.
 - Produces: `PluginUiHostClient::stateAsBase64(int timeoutMs, juce::String& error)`.
+- Consumes: `paramSeqGapped` / `paramRingLostMessages` on `UiParamSection::toApp`, bumping `toApp.paramGapCount` once per detected loss.
+- Produces: `PluginHost::setRemoteParameterObserver(std::function<void(int, float, bool gestureStart)>)`.
+- Produces: `PluginHost::retryPendingUiHostParameters()` backed by `pendingUiHostParams_` (`std::map<int, float>`), cleared in `stopUiHost` and on every new plugin load.
+- Produces: `PluginHost::parameterInfoLoaded_` metadata cache in `requestParameterInfo`.
 - Produces: `struct PluginKnobWatcher::RemoteParameter { int index; juce::String name; float defaultValue; int numSteps; }`.
 - Produces: `PluginKnobWatcher::setRemote(std::vector<RemoteParameter>, std::function<void(int, float)>)` and `setRemoteValue(int, float, bool gestureStart)`.
 
@@ -649,15 +653,15 @@ Expected: FAIL because the rings and client methods do not exist.
 
 In the UI host, attach an `AudioProcessorParameter::Listener` to the editor instance. On value change or gesture, push a `ParamMsg` into `UiParamSection::toApp`. A timer drains `toHost` and calls `setValueNotifyingHost`.
 
-In `PluginHost::timerCallback`, drain `client.drainParameterEdits` before the dead-child early return, and call `setChildParameter` for each edit. The drain sink must also update the rack knob through `PluginKnobWatcher::setRemoteValue`, but it must not call `pushParameterToHost`: that would echo the editor's own change back into the editor. `setRemoteValue` suppresses the watcher's user callback while it applies the remote value. Keep the 30 Hz timer and the existing gap repair.
+In `PluginHost::timerCallback`, drain `client.drainParameterEdits` before the dead-child early return, and call `setChildParameter` for each edit. The drain is the 3-arg form returning a loss flag: a sequence gap between two delivered edits (`paramSeqGapped`) or a pending drop with no later message (`paramRingLostMessages(toApp)`), each bumping `toApp.paramGapCount` once. A pending drop reports once per pending count (baseline resets at 0). When the drain reports a loss, call `scheduleParamResync`. The drain sink forwards each edit to the rack observer with the gesture flag and must not call `pushParameterToHost`: that would echo the editor's own change back into the editor. The rack observer forwards `(index, value, gestureStart)` into `PluginKnobWatcher::setRemoteValue`, which binds the strip only on `gestureStart`. `setRemoteValue` suppresses the watcher's user callback while it applies the remote value. Rack edits that the `toHost` ring refuses wait in `PluginHost::pendingUiHostParams_` (latest value per index); the timer retries them via `retryPendingUiHostParameters` while the UI host is alive, cleared in `stopUiHost` and on every new plugin load. Never repair this direction with a DSP state resync: the UI host is the stale side. Keep the 30 Hz timer and the existing gap repair.
 
-`PluginKnobWatcher` gains a remote mode. `setRemote` fills `parameters` with descriptors and uses a `setValue` callback instead of `AudioProcessorParameter*`. `bind` reads name, default, and step count from the descriptor. The rack builds the descriptors from `PluginHost::requestParameterInfo` and sends user edits to `PluginHost::setChildParameter` and `pushParameterToHost`.
+`PluginKnobWatcher` gains a remote mode. `setRemote` fills `parameters` with descriptors and uses a `setValue` callback instead of `AudioProcessorParameter*`. `bind` reads name, default, and step count from the descriptor. The rack builds the descriptors from `PluginHost::requestParameterInfo` (cached after the first successful fetch per loaded plugin, so dock refreshes cost no child round trip) and sends user edits to `PluginHost::setChildParameter` and `pushParameterToHost`.
 
 `PluginUiHostClient::stateAsBase64` asks the UI host for `UiOp::getState`, and `PluginHost::editorStateAsBase64` uses it when no in-process instance exists. Without that, a child-only slot with a missed parameter edit has no state source to resync from.
 
 - [ ] **Step 4: Run it and verify it passes**
 
-Run: `cmake --build build/dev --target pluginrack_app pluginrack_fault_plugin_VST3 && ctest --test-dir build/dev -R "pluginrack_ui_host_param|pluginrack_child_sidechain" --output-on-failure`
+Run: `cmake --build build/dev --target pluginrack_app pluginrack_fault_plugin_VST3 && ctest --test-dir build/dev -R "pluginrack_(ui_host_param|ui_host_embed|child_parameters|child_parameters_many|child_sidechain|app_tests)" --output-on-failure`
 
 Expected: PASS. Manual: turn a knob in the fault plugin editor and confirm the touch strip follows it.
 
