@@ -215,12 +215,16 @@ public:
     // must live there too. In-process slots (--in-process-dsp) stay false.
     // Message thread.
     bool hasRemoteEditor() const;
-    // Shows the remote editor in the app bay at the given screen rectangle
-    // (converted to client coordinates before publishing). Starts the UI host
+    // Shows the remote editor in the app bay at the given physical client
+    // rectangle (converted by the caller before publishing). Starts the UI host
     // on demand with the current child state; on failure returns false and
     // records remoteEditorError(). No in-process fallback outside
     // --in-process-dsp. Message thread (bounded waits).
-    bool showEditorInBay(void* parentHwnd, int screenX, int screenY, int width, int height);
+    bool showEditorInBay(void* parentHwnd, int clientX, int clientY, int width, int height);
+    // True only when the UI host process exists and is alive. resized() uses
+    // this (not hasRemoteEditor()) so a failed start keeps the placeholder
+    // instead of retrying a 5 s start on every layout. Message thread.
+    bool remoteEditorRunning() const;
     // Hides the remote editor; the UI host process stays alive. Message thread.
     void hideEditorInBay();
     // Starts the UI host for this slot's plugin and pushes `stateBase64`.

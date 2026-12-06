@@ -29,9 +29,10 @@ public:
     bool start(const juce::File& file, int uniqueId, const juce::String& channelName,
                const juce::String& stateBase64, void* parentHwnd, int timeoutMs,
                juce::String& error);
-    // Moves/resizes the embedded editor. Screen coordinates: converted with
-    // ScreenToClient(parent, ...) here before publishing. Message thread.
-    bool show(void* parentHwnd, int screenX, int screenY, int width, int height,
+    // Moves/resizes the embedded editor. Physical client coordinates: the
+    // caller converts with peer->globalToLocal, then scales, before passing
+    // them here; they are published as-is. Message thread.
+    bool show(void* parentHwnd, int clientX, int clientY, int width, int height,
               juce::String& error);
     // Hides the editor window; the host process stays alive. Message thread.
     bool hide(juce::String& error);
@@ -51,6 +52,9 @@ private:
                              juce::String& error);
     juce::String outputAfterExit();
     void teardown();
+    // Kills a running child, waits briefly, then tears everything down.
+    // Safe when nothing is running. Message thread.
+    void abort();
 
     std::unique_ptr<juce::ChildProcess> child;
     juce::String channelName_;

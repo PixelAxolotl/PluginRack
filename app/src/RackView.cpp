@@ -1548,7 +1548,10 @@ void RackView::refreshEditor() {
         destroyEditorWhenIdle(previousEditor, previousHost);
     };
 
-    dockedHost = &focus->pluginHost;
+    auto* nextHost = &focus->pluginHost;
+    if (previousHost != nullptr && previousHost != nextHost && previousHost->hasRemoteEditor())
+        previousHost->stopUiHost();
+    dockedHost = nextHost;
     dockedHost->closeFloatingEditor();
     if (dockedHost->hasRemoteEditor()) {
         dockedEditor = nullptr;
@@ -1556,9 +1559,10 @@ void RackView::refreshEditor() {
         swappingEditor = false;
         editorWindowShown = false;
         const auto bounds = editorHolder.getScreenBounds();
+        const auto client = remoteBayClientRect(bounds);
         void* parent = getPeer() != nullptr ? getPeer()->getNativeHandle() : nullptr;
-        if (dockedHost->showEditorInBay(parent, bounds.getX(), bounds.getY(),
-                                        bounds.getWidth(), bounds.getHeight())) {
+        if (dockedHost->showEditorInBay(parent, client.getX(), client.getY(),
+                                        client.getWidth(), client.getHeight())) {
             dockedEditorNaturalSize = { dockedHost->remoteEditorWidth(),
                                         dockedHost->remoteEditorHeight() };
             lastRemoteBayBounds = bounds;
@@ -2253,14 +2257,27 @@ void RackView::hideDockedEditor() {
     if (dockedEditor != nullptr) dockedEditor->setVisible(false);
 }
 
+juce::Rectangle<int> RackView::remoteBayClientRect(const juce::Rectangle<int>& screenBounds) {
+    auto* bayPeer = getPeer();
+    if (bayPeer == nullptr) return screenBounds;
+    // Global-to-local lands in logical client pixels; SetParent needs the
+    // physical ones, so scale both position and size.
+    const auto local = bayPeer->globalToLocal(screenBounds);
+    const auto scale = bayPeer->getPlatformScaleFactor();
+    return { juce::roundToInt(local.getX() * scale), juce::roundToInt(local.getY() * scale),
+             juce::roundToInt(local.getWidth() * scale),
+             juce::roundToInt(local.getHeight() * scale) };
+}
+
 // Brings the insert editor back once no panel owns the bay any more.
 void RackView::showDockedEditor() {
     if (dockedHost != nullptr && dockedHost->hasRemoteEditor()) {
         if (eqFocused || dynamicsFocused || focusedEffectWindow != nullptr) return;
         const auto bounds = editorHolder.getScreenBounds();
+        const auto client = remoteBayClientRect(bounds);
         void* parent = getPeer() != nullptr ? getPeer()->getNativeHandle() : nullptr;
-        if (dockedHost->showEditorInBay(parent, bounds.getX(), bounds.getY(),
-                                       bounds.getWidth(), bounds.getHeight()))
+        if (dockedHost->showEditorInBay(parent, client.getX(), client.getY(),
+                                       client.getWidth(), client.getHeight()))
             lastRemoteBayBounds = bounds;
         resized();
         return;
@@ -3383,14 +3400,17 @@ void RackView::resized() {
         && focusedEffectWindow == nullptr && !eqFocused && !dynamicsFocused) {
         // The bay is the allocation: keep the holder at the visible size. The
         // editor is a foreign window, so only its position moves: re-send show
-        // only when the bay bounds changed, and keep the placeholder label
-        // sized to the bay for the unavailable case.
+        // only when the bay bounds changed while the host runs, and keep the
+        // placeholder label sized to the bay for the unavailable case.
+        // A failed start leaves lastRemoteBayBounds empty: without the running
+        // guard every layout would retry the 5 s blocking start.
         editorHolder.setSize(juce::jmax(0, vw), juce::jmax(0, vh));
         const auto bounds = editorHolder.getScreenBounds();
-        if (bounds != lastRemoteBayBounds) {
+        if (dockedHost->remoteEditorRunning() && bounds != lastRemoteBayBounds) {
+            const auto client = remoteBayClientRect(bounds);
             void* parent = getPeer() != nullptr ? getPeer()->getNativeHandle() : nullptr;
-            if (dockedHost->showEditorInBay(parent, bounds.getX(), bounds.getY(),
-                                            bounds.getWidth(), bounds.getHeight()))
+            if (dockedHost->showEditorInBay(parent, client.getX(), client.getY(),
+                                            client.getWidth(), client.getHeight()))
                 lastRemoteBayBounds = bounds;
         }
         noEditorLabel.setBounds(editorHolder.getLocalBounds());

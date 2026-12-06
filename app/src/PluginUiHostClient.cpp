@@ -3,16 +3,6 @@
 #include <atomic>
 #include <cstring>
 
-#if JUCE_WINDOWS
- #ifndef NOMINMAX
-  #define NOMINMAX
- #endif
- #ifndef WIN32_LEAN_AND_MEAN
-  #define WIN32_LEAN_AND_MEAN
- #endif
- #include <windows.h>
-#endif
-
 namespace {
 
 // Five-second start deadline shared with the design doc; the caller passes it
@@ -116,18 +106,18 @@ bool PluginUiHostClient::start(const juce::File& file, int uniqueId,
             error = "The plugin editor could not load '"
                 + file.getFileName() + "'."
                 + (note.isNotEmpty() ? " " + note : "");
-            teardown();
+            abort();
             return false;
         }
         if (!isAlive()) {
             error = "The plugin editor exited before it was ready. " + outputAfterExit();
-            teardown();
+            abort();
             return false;
         }
         if (juce::Time::getMillisecondCounterHiRes() >= deadline) {
             error = "The plugin editor did not load '" + file.getFileName()
                 + "' within " + juce::String(timeoutMs / 1000) + " s.";
-            teardown();
+            abort();
             return false;
         }
         juce::Thread::sleep(20);
@@ -142,11 +132,11 @@ bool PluginUiHostClient::start(const juce::File& file, int uniqueId,
     // Windows command line), so it travels as the first command instead.
     if (stateBase64.isNotEmpty()) {
         if (!setUiPayload(*ui, stateBase64, error)) {
-            teardown();
+            abort();
             return false;
         }
         if (!uiCall(pluginHostIpc::UiOp::setState, kCommandTimeoutMs, error)) {
-            teardown();
+            abort();
             return false;
         }
     }
@@ -163,28 +153,16 @@ void PluginUiHostClient::setShowFields(void* parentHwnd, int x, int y, int width
     ui->height.store(height, std::memory_order_release);
 }
 
-bool PluginUiHostClient::show(void* parentHwnd, int screenX, int screenY, int width,
+bool PluginUiHostClient::show(void* parentHwnd, int clientX, int clientY, int width,
                               int height, juce::String& error) {
     error.clear();
     if (!isAlive() || uiSection.data() == nullptr) {
         error = "The plugin editor is not running.";
         return false;
     }
-    // The host embeds with SetParent, which parents in client coordinates:
-    // translate the bay's screen rectangle first.
-    int clientX = screenX;
-    int clientY = screenY;
-#if JUCE_WINDOWS
-    if (parentHwnd != nullptr) {
-        POINT topLeft{static_cast<LONG>(screenX), static_cast<LONG>(screenY)};
-        if (::ScreenToClient(static_cast<HWND>(parentHwnd), &topLeft) == FALSE) {
-            error = "The editor bay position could not be resolved.";
-            return false;
-        }
-        clientX = topLeft.x;
-        clientY = topLeft.y;
-    }
-#endif
+    // Physical client coordinates arrive ready: the caller (RackView)
+    // converted the logical screen bay with peer->globalToLocal and the
+    // platform scale, because SetParent parents in the window's client pixels.
     auto* ui = static_cast<pluginHostIpc::UiSection*>(uiSection.data());
     setShowFields(parentHwnd, clientX, clientY, width, height);
     if (!uiCall(pluginHostIpc::UiOp::show, kCommandTimeoutMs, error)) return false;
@@ -222,10 +200,12 @@ bool PluginUiHostClient::uiCall(pluginHostIpc::UiOp op, int timeoutMs, juce::Str
         if (responded == request) break;
         if (!isAlive()) {
             error = "The plugin editor exited.";
+            abort();
             return false;
         }
         if (juce::Time::getMillisecondCounterHiRes() >= catchUpDeadline) {
             error = "The plugin editor is still answering its previous command.";
+            abort();
             return false;
         }
         responseEvent.wait(10);
@@ -243,11 +223,13 @@ bool PluginUiHostClient::uiCall(pluginHostIpc::UiOp op, int timeoutMs, juce::Str
         if (ui->responseSeq.load(std::memory_order_acquire) == next) break;
         if (!isAlive()) {
             error = "The plugin editor exited during the command. " + outputAfterExit();
+            abort();
             return false;
         }
         const double remaining = deadline - juce::Time::getMillisecondCounterHiRes();
         if (remaining <= 0.0) {
             error = "The plugin editor did not answer in time.";
+            abort();
             return false;
         }
         responseEvent.wait(static_cast<unsigned long>(juce::jmin(remaining, 100.0)));
@@ -333,4 +315,15 @@ void PluginUiHostClient::teardown() {
     requestEvent.close();
     responseEvent.close();
     cachedEditorHwnd_ = nullptr;
+}
+
+void PluginUiHostClient::abort() {
+    // A timed-out or dead child must not stay open with an outstanding
+    // request: kill it, wait briefly, then drop every handle. close() stays
+    // safe afterwards: with nothing launched it returns immediately.
+    if (child != nullptr && child->isRunning()) {
+        child->kill();
+        child->waitForProcessToFinish(kCloseTimeoutMs);
+    }
+    teardown();
 }

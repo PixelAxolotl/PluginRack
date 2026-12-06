@@ -714,7 +714,7 @@ bool PluginHost::hasRemoteEditor() const {
 bool PluginHost::startUiHost(const juce::String& stateBase64, void* parentHwnd, int timeoutMs,
                              juce::String& error) {
     error.clear();
-    if (uiClient_ != nullptr && uiClient_->isAlive()) return true;
+    if (remoteEditorRunning()) return true;
     stopUiHost();
     if (uiPluginFile_.getFullPathName().isEmpty()) {
         error = "The plugin file for this slot is unknown.";
@@ -739,12 +739,12 @@ void PluginHost::stopUiHost() {
     }
 }
 
-bool PluginHost::showEditorInBay(void* parentHwnd, int screenX, int screenY, int width,
+bool PluginHost::showEditorInBay(void* parentHwnd, int clientX, int clientY, int width,
                                  int height) {
     // Starts the UI host on demand: the first dock pays the 5 s load, later
     // docks reuse the running editor. The state is the live child state with
     // the last-known fallback, never a truncated or in-process blob.
-    if (uiClient_ == nullptr || !uiClient_->isAlive()) {
+    if (!remoteEditorRunning()) {
         // The live child state, falling back to the last state it confirmed
         // (getStateAsBase64 already does both).
         const juce::String state = getStateAsBase64();
@@ -753,7 +753,7 @@ bool PluginHost::showEditorInBay(void* parentHwnd, int screenX, int screenY, int
     }
     juce::String error;
     if (uiClient_ == nullptr
-        || !uiClient_->show(parentHwnd, screenX, screenY, width, height, error)) {
+        || !uiClient_->show(parentHwnd, clientX, clientY, width, height, error)) {
         remoteEditorError_ = error;
         return false;
     }
@@ -772,6 +772,10 @@ void PluginHost::hideEditorInBay() {
 
 juce::String PluginHost::remoteEditorError() const {
     return remoteEditorError_;
+}
+
+bool PluginHost::remoteEditorRunning() const {
+    return uiClient_ != nullptr && uiClient_->isAlive();
 }
 
 int PluginHost::remoteEditorWidth() const {

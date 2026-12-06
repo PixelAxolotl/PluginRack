@@ -2462,3 +2462,47 @@ TEST_CASE("the rack uses the remote editor path") {
     CHECK(contains(rack, "stopUiHost"));
     CHECK(contains(host, "PluginUiHostClient"));
 }
+
+TEST_CASE("a remote slot switch stops the previous host and never retries a failed start") {
+    const auto rack = readSource("app/src/RackView.cpp");
+    const auto refresh = functionBody(rack, "void RackView::refreshEditor");
+    // Remote A -> remote B must stop A's host before docking the next one: a
+    // foreign window the bay no longer owns would otherwise stay visible over
+    // the new slot. The same switch covers a new focus with no editor or an
+    // in-process editor, since it runs before either branch.
+    CHECK(contains(refresh, "previousHost != nextHost"));
+    CHECK(contains(refresh, "previousHost->stopUiHost()"));
+    // resized() only re-sends show while the host runs: after a failed start
+    // lastRemoteBayBounds is empty, and without the guard every layout would
+    // retry the 5 s blocking start instead of keeping the placeholder.
+    const auto resized = functionBody(rack, "void RackView::resized");
+    CHECK(contains(resized, "remoteEditorRunning()"));
+
+    // The guard itself: true only with a live client.
+    const auto host = readSource("app/src/PluginHost.cpp");
+    CHECK(contains(host, "bool PluginHost::remoteEditorRunning() const"));
+    CHECK(contains(host, "uiClient_ != nullptr && uiClient_->isAlive()"));
+}
+
+TEST_CASE("a wedged UI host command retires the client process") {
+    const auto client = readSource("app/src/PluginUiHostClient.cpp");
+    // A command timeout or child death must not leave the client "alive" with
+    // an outstanding request: kill the child, then tear everything down.
+    CHECK(contains(client, "void PluginUiHostClient::abort()"));
+    CHECK(countOccurrences(client, "abort();") >= 8);
+    // Physical client pixels cross the channel now: the logical-screen plus
+    // ScreenToClient mix is gone and the parameter names say so.
+    CHECK(contains(client, "int clientX, int clientY"));
+    CHECK_FALSE(contains(client, "ScreenToClient"));
+
+    // The bay converts with the peer: global-to-local, then scaled.
+    const auto rack = readSource("app/src/RackView.cpp");
+    CHECK(contains(rack, "remoteBayClientRect"));
+    CHECK(contains(rack, "globalToLocal"));
+    CHECK(contains(rack, "getPlatformScaleFactor"));
+
+    // The startup embed hides the editor before publishing ready: the first
+    // show (SWP_SHOWWINDOW) is what reveals it, not the (0,0) embed.
+    const auto uiHost = readSource("app/src/PluginUiHost.cpp");
+    CHECK(contains(uiHost, "ShowWindow(editorHwnd, SW_HIDE)"));
+}
