@@ -2850,6 +2850,16 @@ TEST_CASE("removing an insert stops its UI host", "[app][ipc][ui]") {
     CHECK(contains(fault, "hangCondition.wait"));
 }
 
+TEST_CASE("hiding the rack hides its remote editor") {
+    // A remote editor is parented to the main window, not to editorHolder, so
+    // the JUCE visibility of RackView does not reach it. Switching tabs must
+    // hide and re-show it explicitly.
+    const auto rack = readSource("app/src/RackView.cpp");
+    const auto changed = functionBody(rack, "void RackView::visibilityChanged");
+    CHECK(contains(changed, "if (isVisible()) showDockedEditor()"));
+    CHECK(contains(changed, "else hideDockedEditor()"));
+}
+
 TEST_CASE("the default editor path is remote") {
     const auto host = readSource("app/src/PluginHost.cpp");
     const auto show = functionBody(host, "void PluginHost::showEditor");

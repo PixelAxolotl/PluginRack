@@ -828,6 +828,11 @@ void RackView::layoutSlots() {
 }
 
 void RackView::visibilityChanged() {
+    // A remote editor is a foreign HWND parented to the main window, not a
+    // JUCE child of editorHolder, so hiding this view does not hide it. Do
+    // that explicitly, and bring it back when the rack tab returns.
+    if (isVisible()) showDockedEditor();
+    else hideDockedEditor();
     if (isShowing()) startMiniTimer();
     else {
         stopTimer();
