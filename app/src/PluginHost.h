@@ -106,6 +106,18 @@ public:
     // Captures the plugin's own state (parameters, programs) as base64 text.
     // Empty when no plugin is loaded or the plugin exposes no state.
     juce::String getStateAsBase64() const;
+    // Bounded capture of the plugin's state. Child slots ask the child with
+    // the 500 ms control timeout; a timeout keeps the last known blob and
+    // marks it stale, or unavailable when no blob was ever known. Slots
+    // without a child use the in-process instance directly; that path enters
+    // plugin code and is not time-bounded.
+    struct StateCapture {
+        juce::String base64;
+        bool stale = false;
+        bool unavailable = false;
+        std::int64_t capturedAtMs = 0;
+    };
+    StateCapture captureState() const;
     // Pushes a saved state into the live instance. Used by value-only scene
     // recall: the instance and its editor stay alive, only its settings change.
     // Message thread. Returns false with `error` when the state cannot be

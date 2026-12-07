@@ -20,7 +20,7 @@ namespace pluginrack {
 // Bumped only when an older file must be read differently. The writer stamps
 // this value, the reader compares against it, and the validator rejects
 // anything newer, so the number lives in one place.
-inline constexpr int kSchemaVersion = 18;
+inline constexpr int kSchemaVersion = 19;
 
 // Where an insert's side-chain input is fed from. None keeps the pre-v8
 // behaviour (the plugin's side-chain bus is disabled). Channel and Output
@@ -49,6 +49,14 @@ struct InsertSlot {
     // it on save and feeds it back to the plugin when the slot is rebuilt.
     // Empty means the plugin keeps its defaults.
     std::string pluginState;
+    // Save-time capture markers (schema 19). Set by the host when the child
+    // state fetch raced a wedge: stale means the blob is the last known good
+    // one, unavailable means no blob was ever known (pluginState is then
+    // empty). Absent in older scenes; both default to false with a zero
+    // timestamp.
+    bool pluginStateStale = false;
+    bool pluginStateUnavailable = false;
+    std::int64_t pluginStateCapturedAtMs = 0;
     // Side-chain routing (schema 8). Defaults reproduce the old behaviour, so
     // scenes written before v8 load with the side-chain bus disabled.
     SideChainSource sideChainSource = SideChainSource::None;

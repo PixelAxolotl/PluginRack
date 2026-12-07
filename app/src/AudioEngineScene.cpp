@@ -223,29 +223,62 @@ pluginrack::Scene AudioEngine::makeScene(bool includePluginState) const {
 
     // Capture the live parameter/program state so reopening the scene does not
     // reset every insert to its defaults. Runs unlocked: this is the part that
-    // enters plugin code.
+    // enters plugin code. A failed insert has no live instance to ask for
+    // state; it keeps the blob already copied by copyInserts.
+    bool anyStaleCapture = false;
     for (std::size_t c = 0; c < channelHosts.size(); ++c) {
         for (std::size_t i = 0; i < channelHosts[c].size(); ++i) {
-            // Only a live instance can describe its state. For a failed insert
-            // keep the saved blob (already copied by copyInserts).
-            if (channelHosts[c][i]->hasPlugin())
-                scene.channels[c].inserts[i].pluginState =
-                    channelHosts[c][i]->getStateAsBase64().toStdString();
+            const auto* host = channelHosts[c][i];
+            // Child-only inserts have no in-process instance; captureState
+            // reaches them through the child control channel.
+            if (host->hasPlugin() || host->childHostEnabled()) {
+                const auto captured = host->captureState();
+                auto& slot = scene.channels[c].inserts[i];
+                // A failed capture keeps the prior blob; only an unavailable
+                // one clears it, so a wedge never erases a good save.
+                slot.pluginState =
+                    captured.unavailable ? std::string{} : captured.base64.toStdString();
+                slot.pluginStateStale = captured.stale;
+                slot.pluginStateUnavailable = captured.unavailable;
+                slot.pluginStateCapturedAtMs = captured.capturedAtMs;
+                anyStaleCapture = anyStaleCapture || captured.stale || captured.unavailable;
+            }
         }
     }
     for (std::size_t o = 0; o < outputHosts.size(); ++o) {
         for (std::size_t i = 0; i < outputHosts[o].size(); ++i) {
-            if (outputHosts[o][i]->hasPlugin())
-                scene.outputs[o].inserts[i].pluginState =
-                    outputHosts[o][i]->getStateAsBase64().toStdString();
+            const auto* host = outputHosts[o][i];
+            if (host->hasPlugin() || host->childHostEnabled()) {
+                const auto captured = host->captureState();
+                auto& slot = scene.outputs[o].inserts[i];
+                slot.pluginState =
+                    captured.unavailable ? std::string{} : captured.base64.toStdString();
+                slot.pluginStateStale = captured.stale;
+                slot.pluginStateUnavailable = captured.unavailable;
+                slot.pluginStateCapturedAtMs = captured.capturedAtMs;
+                anyStaleCapture = anyStaleCapture || captured.stale || captured.unavailable;
+            }
         }
     }
     for (std::size_t b = 0; b < busHosts.size(); ++b) {
         for (std::size_t i = 0; i < busHosts[b].size(); ++i) {
-            if (busHosts[b][i]->hasPlugin())
-                scene.buses[b].inserts[i].pluginState =
-                    busHosts[b][i]->getStateAsBase64().toStdString();
+            const auto* host = busHosts[b][i];
+            if (host->hasPlugin() || host->childHostEnabled()) {
+                const auto captured = host->captureState();
+                auto& slot = scene.buses[b].inserts[i];
+                slot.pluginState =
+                    captured.unavailable ? std::string{} : captured.base64.toStdString();
+                slot.pluginStateStale = captured.stale;
+                slot.pluginStateUnavailable = captured.unavailable;
+                slot.pluginStateCapturedAtMs = captured.capturedAtMs;
+                anyStaleCapture = anyStaleCapture || captured.stale || captured.unavailable;
+            }
         }
+    }
+    if (anyStaleCapture) {
+        juce::Logger::writeToLog(
+            "scene: one or more plugin states were stale or unavailable; "
+            "the save keeps the last known blobs");
     }
     return scene;
 }

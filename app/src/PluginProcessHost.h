@@ -122,6 +122,10 @@ public:
     // a copy: the stored string is rewritten by setState/getState, which may
     // run on the resync worker while a caller on another thread reads it.
     juce::String lastKnownState() const;
+    // Wall-clock time (juce::Time::currentTimeMillis) the last known state was
+    // stored. Read under the same control lock; 0 when nothing was ever
+    // stored.
+    std::int64_t lastKnownStateAtMs() const;
     // Producer sequence the child's parameter ring has published. Read together
     // with the editor's state to build a resync snapshot: taken before the
     // state blob, it is the highest edit that blob is guaranteed to contain,
@@ -174,6 +178,7 @@ private:
     mutable juce::CriticalSection controlLock_;
     bool launched = false;
     juce::String lastKnownState_; // guarded by controlLock_
+    std::int64_t lastKnownStateAtMs_ = 0; // guarded by controlLock_
 
     std::atomic<bool> hostDead{false};
     std::atomic<bool> stopWatcher{false};

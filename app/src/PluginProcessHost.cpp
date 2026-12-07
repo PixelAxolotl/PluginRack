@@ -279,6 +279,7 @@ bool PluginProcessHost::setState(const juce::String& stateBase64, int timeoutMs,
     if (ok) {
         const juce::ScopedLock lock(controlLock_);
         lastKnownState_ = stateBase64;
+        lastKnownStateAtMs_ = juce::Time::currentTimeMillis();
     }
     return ok;
 }
@@ -292,6 +293,7 @@ juce::String PluginProcessHost::getState(int timeoutMs, juce::String& error) {
     if (state.isNotEmpty()) {
         const juce::ScopedLock lock(controlLock_);
         lastKnownState_ = state;
+        lastKnownStateAtMs_ = juce::Time::currentTimeMillis();
     }
     return state;
 }
@@ -299,6 +301,11 @@ juce::String PluginProcessHost::getState(int timeoutMs, juce::String& error) {
 juce::String PluginProcessHost::lastKnownState() const {
     const juce::ScopedLock lock(controlLock_);
     return lastKnownState_;
+}
+
+std::int64_t PluginProcessHost::lastKnownStateAtMs() const {
+    const juce::ScopedLock lock(controlLock_);
+    return lastKnownStateAtMs_;
 }
 
 std::uint64_t PluginProcessHost::paramProducerSeq() const {

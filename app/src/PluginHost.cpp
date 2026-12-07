@@ -335,30 +335,42 @@ juce::AudioPluginInstance* PluginHost::getInstance() const {
     return plugin.get();
 }
 
-juce::String PluginHost::getStateAsBase64() const {
-    // Ask the child first: it is the instance that actually renders, so its
-    // state is the one that matters. Bounded wait on the calling (message)
-    // thread; a timeout falls back to the last state the child confirmed,
-    // never to a truncated or in-process blob.
-    auto host = childHost_.load(std::memory_order_acquire);
-    if (host != nullptr) {
+PluginHost::StateCapture PluginHost::captureState() const {
+    // One child timeout/fallback path: the child is the instance that
+    // actually renders, so its state is the one that matters. Bounded wait
+    // on the calling (message) thread; a timeout falls back to the last
+    // state the child confirmed, never to a truncated or in-process blob.
+    if (auto host = childHost_.load(std::memory_order_acquire)) {
         juce::String childError;
         const auto live = host->getState(kChildControlTimeoutMs, childError);
-        if (live.isNotEmpty()) {
-            return live;
+        // A successful fetch can legitimately be empty (a plugin with no
+        // state); only an error means the child did not answer.
+        if (childError.isEmpty()) {
+            return {live, false, false, juce::Time::currentTimeMillis()};
         }
-        if (childError.isNotEmpty()) {
-            juce::Logger::writeToLog("plugin: child state fetch failed (" + childError
-                                     + "); using the last known state");
+        juce::Logger::writeToLog("plugin: child state fetch failed (" + childError
+                                 + "); using the last known state");
+        const auto lastKnown = host->lastKnownState();
+        const auto lastKnownAt = host->lastKnownStateAtMs();
+        if (lastKnown.isNotEmpty()) {
+            return {lastKnown, true, false, lastKnownAt};
         }
-        return host->lastKnownState();
+        return {{}, true, true, lastKnownAt};
     }
 
+    // No child (in-process fallback slot): capture from the live instance.
+    // This path enters plugin code directly and is not time-bounded; the
+    // caller (save) documents that.
     const juce::ScopedLock lock(pluginLock);
     if (plugin == nullptr) return {};
     juce::MemoryBlock state;
     plugin->getStateInformation(state);
-    return state.getSize() > 0 ? state.toBase64Encoding() : juce::String{};
+    if (state.getSize() == 0) return {};
+    return {state.toBase64Encoding(), false, false, juce::Time::currentTimeMillis()};
+}
+
+juce::String PluginHost::getStateAsBase64() const {
+    return captureState().base64;
 }
 
 int PluginHost::getLatencySamples() const {

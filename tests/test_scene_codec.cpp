@@ -1130,3 +1130,42 @@ TEST_CASE("a v14 scene loads the 512-sample denoiser frame") {
     REQUIRE(effects.size() == 1);
     REQUIRE(effects.front().fftSize == 512);
 }
+
+TEST_CASE("plugin state capture flags round-trip") {
+    pluginrack::Scene scene;
+    scene.channels.resize(1);
+    scene.channels[0].inserts.resize(1);
+    scene.channels[0].inserts[0].pluginState = "AAAA";
+    scene.channels[0].inserts[0].pluginStateStale = true;
+    scene.channels[0].inserts[0].pluginStateUnavailable = true;
+    scene.channels[0].inserts[0].pluginStateCapturedAtMs = 1700000000000;
+    const auto json = pluginrack::toJson(scene);
+    const auto loaded = pluginrack::fromJson(json);
+    REQUIRE(loaded.scene.has_value());
+    const auto& insert = loaded.scene->channels[0].inserts[0];
+    CHECK(insert.pluginStateStale);
+    CHECK(insert.pluginStateUnavailable);
+    CHECK(insert.pluginStateCapturedAtMs == 1700000000000);
+}
+
+TEST_CASE("old scenes default the capture flags off") {
+    pluginrack::Scene scene;
+    scene.sampleRate = 48000;
+    pluginrack::Channel channel;
+    channel.id = 1;
+    pluginrack::InsertSlot insert;
+    insert.id = 1;
+    insert.pluginState = "AAAA";
+    channel.inserts.push_back(insert);
+    scene.channels.push_back(channel);
+    auto json = pluginrack::toJson(scene);
+    const auto at = json.find("\"schemaVersion\":19");
+    REQUIRE(at != std::string::npos);
+    json.replace(at, std::string("\"schemaVersion\":19").size(), "\"schemaVersion\":18");
+    const auto loaded = pluginrack::fromJson(json);
+    REQUIRE(loaded.scene.has_value());
+    const auto& loadedInsert = loaded.scene->channels[0].inserts[0];
+    CHECK_FALSE(loadedInsert.pluginStateStale);
+    CHECK_FALSE(loadedInsert.pluginStateUnavailable);
+    CHECK(loadedInsert.pluginStateCapturedAtMs == 0);
+}

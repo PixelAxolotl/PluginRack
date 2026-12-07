@@ -3,6 +3,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cstdint>
 
 namespace pluginrack {
 
@@ -444,6 +445,17 @@ void to_json(nlohmann::json& j, const InsertSlot& slot) {
     if (slot.pluginUniqueId != 0) {
         j["pluginUniqueId"] = slot.pluginUniqueId;
     }
+    // Optional: capture markers, written only when they carry information so
+    // pre-v19 saves stay byte-for-byte identical.
+    if (slot.pluginStateStale) {
+        j["pluginStateStale"] = slot.pluginStateStale;
+    }
+    if (slot.pluginStateUnavailable) {
+        j["pluginStateUnavailable"] = slot.pluginStateUnavailable;
+    }
+    if (slot.pluginStateCapturedAtMs != 0) {
+        j["pluginStateCapturedAtMs"] = slot.pluginStateCapturedAtMs;
+    }
     // Optional: absent unless the insert uses a side chain, so scenes without
     // one stay byte-for-byte compatible with pre-v8 saves.
     if (slot.sideChainSource != SideChainSource::None) {
@@ -466,6 +478,11 @@ void from_json(const nlohmann::json& j, InsertSlot& slot) {
     slot.pluginUniqueId = j.value("pluginUniqueId", 0);
     slot.bypassed = j.value("bypassed", false);
     slot.pluginState = j.value("pluginState", std::string{});
+    // Absent in scenes written before v19; an old save loads with both flags
+    // off and a zero timestamp.
+    slot.pluginStateStale = j.value("pluginStateStale", false);
+    slot.pluginStateUnavailable = j.value("pluginStateUnavailable", false);
+    slot.pluginStateCapturedAtMs = j.value("pluginStateCapturedAtMs", std::int64_t{0});
     // Absent keys keep the pre-v8 behaviour (no side chain).
     if (j.contains("sideChainSource")) {
         j.at("sideChainSource").get_to(slot.sideChainSource);

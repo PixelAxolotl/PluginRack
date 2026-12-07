@@ -1007,8 +1007,29 @@ TEST_CASE("the staged restore keeps the message loop free", "[plugin][restore]")
 TEST_CASE("scene save captures the live plugin state", "[plugin][restore]") {
     const auto body = functionBody(readAudioEngineSource(),
                                    "pluginrack::Scene AudioEngine::makeScene");
-    CHECK(contains(body, "getStateAsBase64"));
+    CHECK(contains(body, "captureState"));
+    CHECK(contains(body, "childHostEnabled"));
+    CHECK(contains(body, "pluginStateStale"));
+    CHECK(contains(body, "pluginStateUnavailable"));
+    CHECK(contains(body, "pluginStateCapturedAtMs"));
     CHECK(contains(body, "pluginState"));
+
+    // An empty but successful child fetch is not a timeout: only an error
+    // may produce the stale/unavailable fallback.
+    const auto capture = functionBody(
+        readSource("app/src/PluginHost.cpp"),
+        "PluginHost::StateCapture PluginHost::captureState");
+    CHECK(contains(capture, "if (childError.isEmpty())"));
+}
+
+TEST_CASE("scene save captures state with the bounded path") {
+    const auto body = functionBody(readSource("app/src/AudioEngineScene.cpp"),
+                                   "pluginrack::Scene AudioEngine::makeScene");
+    CHECK(contains(body, "captureState"));
+    CHECK(contains(body, "childHostEnabled"));
+    CHECK(contains(body, "pluginStateStale"));
+    CHECK(contains(body, "pluginStateUnavailable"));
+    CHECK(contains(body, "pluginStateCapturedAtMs"));
 }
 
 TEST_CASE("views read device strings through the locked snapshot", "[underrun][thread]") {
@@ -1132,7 +1153,7 @@ TEST_CASE("scene save captures plugin state outside the audio lock", "[underrun]
     // after it (the plugin state capture) runs unlocked.
     const auto lockEnd = save.find("scene.audio = getDeviceSettings();");
     REQUIRE(lockEnd != std::string::npos);
-    const auto capture = save.find("getStateAsBase64");
+    const auto capture = save.find("captureState");
     REQUIRE(capture != std::string::npos);
     CHECK(capture > lockEnd);
 }
