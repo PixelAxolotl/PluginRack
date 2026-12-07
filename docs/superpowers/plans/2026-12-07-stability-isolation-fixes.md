@@ -992,17 +992,21 @@ git commit -m "fix(scene): bound plugin state capture and mark stale saves"
 - Test: `tests/test_underrun_paths.cpp`
 
 **Interfaces:**
-- `PluginHost::showEditor`, `createEditorForDock`, `editorStateAsBase64` are used only when `--in-process-dsp` is set.
-- `MainComponent` logs the flag warning once and marks the session as fallback.
+- `PluginHost::showEditor` and `createEditorForDock` are used only when the slot has no child host (legacy `--in-process-dsp` or a diagnostic probe). A child-only slot opens its editor through `RackView`/`showEditorInBay`.
+- `editorStateAsBase64` asks the remote UI host when a child host exists; the in-process instance is the fallback only when the slot has no child.
+- `MainComponent` logs the fallback warning once when `--in-process-dsp` is active.
 
 - [ ] **Step 1: Write the failing source test**
 
 ```cpp
 TEST_CASE("the default editor path is remote") {
-    const auto body = functionBody(readSource("app/src/PluginHost.cpp"),
-                                   "void PluginHost::showEditor");
-    CHECK(contains(body, "hasRemoteEditor"));
-    CHECK(contains(body, "startUiHost"));
+    const auto host = readSource("app/src/PluginHost.cpp");
+    const auto show = functionBody(host, "void PluginHost::showEditor");
+    CHECK(contains(show, "childHostEnabled"));
+    CHECK(contains(show, "hasRemoteEditor"));
+    const auto dock = functionBody(host, "juce::AudioProcessorEditor* PluginHost::createEditorForDock");
+    CHECK(contains(dock, "childHostEnabled"));
+    CHECK(contains(dock, "return nullptr"));
 }
 ```
 
@@ -1014,7 +1018,7 @@ Expected: FAIL.
 
 - [ ] **Step 3: Gate the old paths**
 
-`showEditor` starts the UI host when the slot is child-only and calls `show(nullptr, 0, 0, 0, 0)` so the UI host opens an owned top-level window. `createEditorForDock` returns null for child-only slots. `editorStateAsBase64` is called only from the fallback resync branch; when a remote editor exists it asks `PluginUiHostClient::stateAsBase64(500, error)` instead of the in-process instance. Add a log line at startup when `--in-process-dsp` is active: plugin editors and DSP run in the app process.
+`showEditor` returns immediately for a child-only slot: the rack's bay is the only editor surface, and the UI host refuses a show without a parent window. Guard with `childHostEnabled()` and `hasRemoteEditor()` so the legacy floating path cannot run. `createEditorForDock` returns null for a child-only slot for the same reason. `editorStateAsBase64` asks `PluginUiHostClient::stateAsBase64(500, error)` whenever a child host exists; it returns the remote result even when empty, and falls back to the in-process instance only when there is no child. Add a log line at startup when `--in-process-dsp` is active: plugin editors and DSP run in the app process, so a plugin fault can end the session.
 
 Update `docs/snapshot-open-items.md` items for Add-VST freeze, side-chain demotion and unbounded capture with their new status.
 
