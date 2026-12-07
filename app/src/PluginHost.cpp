@@ -858,15 +858,20 @@ void PluginHost::setRemoteGestureResetObserver(std::function<void()> observer) {
 juce::String PluginHost::editorStateAsBase64() {
     // A slot can hold both an in-process instance and an isolated editor, and
     // remote editor edits land only in the UI host: its state is the truth a
-    // child with missed edits must be returned to. Deliberately not
-    // getStateAsBase64(): that asks the child first, and the child is exactly
+    // child with missed edits must be returned to. Deliberately not the
+    // child-first capture: that asks the child first, and the child is exactly
     // the side holding the stale parameters.
-    if (uiClient_ != nullptr && uiClient_->isAlive()) {
-        juce::String error;
-        const auto uiState = uiClient_->stateAsBase64(500, error);
-        if (uiState.isNotEmpty()) return uiState;
-        // Empty (no state, or the ask failed): fall through to the in-process
-        // instance instead of resyncing nothing.
+    if (hasRemoteEditor()) {
+        juce::String uiState;
+        if (uiClient_ != nullptr && uiClient_->isAlive()) {
+            juce::String error;
+            uiState = uiClient_->stateAsBase64(500, error);
+        }
+        // The UI host answer wins even when it is empty (uiState.isNotEmpty()
+        // is not the gate): empty means no state, and the in-process instance
+        // on a child slot never saw the remote edits, so falling through to
+        // it would resync the wrong blob.
+        return uiState;
     }
     {
         const juce::ScopedLock lock(pluginLock);
@@ -1041,6 +1046,10 @@ void PluginHost::closeEditorWindow(juce::DocumentWindow* window) {
 }
 
 void PluginHost::showEditor() {
+    // A child-hosted slot (childHostEnabled) edits only through the rack bay:
+    // hasRemoteEditor is true, the UI host refuses show without a parent, and
+    // the slot holds no in-process editor to float.
+    if (hasRemoteEditor()) return; // bay owns the isolated editor
     if (!hasPlugin()) return;
 
     if (editorWindow != nullptr) {
@@ -1076,6 +1085,11 @@ void PluginHost::showEditor() {
 }
 
 juce::AudioProcessorEditor* PluginHost::createEditorForDock() {
+    // Child-hosted slots (childHostEnabled) have no in-process editor to
+    // dock: hasRemoteEditor is true and the rack already branches to the
+    // remote bay, so null guards any stale caller. Slots without a child
+    // (fallback flag, diagnostic probes) keep the legacy path below.
+    if (hasRemoteEditor()) return nullptr;
     closeFloatingEditor();
     const juce::ScopedLock lock(pluginLock);
     if (plugin != nullptr && plugin->hasEditor()) {

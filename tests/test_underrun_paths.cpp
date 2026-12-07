@@ -2811,3 +2811,41 @@ TEST_CASE("removing an insert stops its UI host", "[app][ipc][ui]") {
     CHECK(contains(fault, "editor_hang"));
     CHECK(contains(fault, "hangCondition.wait"));
 }
+
+TEST_CASE("the default editor path is remote") {
+    const auto host = readSource("app/src/PluginHost.cpp");
+    const auto show = functionBody(host, "void PluginHost::showEditor");
+    CHECK(contains(show, "if (hasRemoteEditor()) return"));
+    const auto dock = functionBody(host, "juce::AudioProcessorEditor* PluginHost::createEditorForDock");
+    CHECK(contains(dock, "if (hasRemoteEditor()) return nullptr"));
+}
+
+TEST_CASE("a child slot never builds an in-process editor") {
+    const auto host = readSource("app/src/PluginHost.cpp");
+    // showEditor: the remote gate runs before the legacy in-process body, so
+    // the floating window path is unreachable for a child slot. Diagnostic
+    // probes have no child host and still reach the legacy body.
+    const auto show = functionBody(host, "void PluginHost::showEditor");
+    const auto showGate = show.find("hasRemoteEditor");
+    const auto legacyBody = show.find("hasPlugin");
+    REQUIRE(showGate != std::string::npos);
+    REQUIRE(legacyBody != std::string::npos);
+    CHECK(showGate < legacyBody);
+    // createEditorForDock: a child slot gets null before any editor is
+    // created; the rack already branches to the remote bay on
+    // hasRemoteEditor, so this guards stale callers.
+    const auto dock = functionBody(host, "juce::AudioProcessorEditor* PluginHost::createEditorForDock");
+    const auto dockGate = dock.find("hasRemoteEditor");
+    const auto create = dock.find("createEditorAndMakeActive");
+    REQUIRE(dockGate != std::string::npos);
+    REQUIRE(create != std::string::npos);
+    CHECK(dockGate < create);
+    // editorStateAsBase64: a child slot returns the UI host answer even when
+    // empty and never substitutes the in-process blob.
+    const auto resync = functionBody(host, "juce::String PluginHost::editorStateAsBase64");
+    CHECK(contains(resync, "hasRemoteEditor"));
+    CHECK_FALSE(contains(resync, "getStateAsBase64"));
+    // The fallback warning names the app process so the risk is explicit.
+    const auto main = readSource("app/src/MainComponent.cpp");
+    CHECK(contains(main, "app process"));
+}

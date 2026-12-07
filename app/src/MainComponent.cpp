@@ -512,7 +512,7 @@ MainComponent::MainComponent()
     const bool inProcessDsp = args.contains("--in-process-dsp");
     audioEngine.setChildProcessDsp(!inProcessDsp);
     juce::Logger::writeToLog(inProcessDsp
-                                 ? "plugin: in-process DSP requested via --in-process-dsp"
+                                 ? "plugin: in-process DSP requested via --in-process-dsp: plugin DSP and editors run in the app process, so a plugin fault can end the session"
                                  : "plugin: child DSP enabled (default)");
     if (args.contains("--staged-recall")) {
         audioEngine.setStagedRecall(true);

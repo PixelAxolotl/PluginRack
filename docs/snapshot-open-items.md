@@ -43,10 +43,21 @@ per message-loop turn.
 Child-process rendering is the default since 2026-12-06. The isolation covers
 the plugin's **audio callback**: if a child dies or stops answering, its insert
 plays dry until it is reloaded, and the rest of the session keeps running.
-Loading, editors and state capture still execute in-process, so a fault in those
-paths can still end the app. Instance creation is included: JUCE posts
-`createPluginInstance` to the message thread and waits for it, so a hung loader
-freezes the UI even when the call starts on a worker (stack taken 2026-12-07).
+The default path also scans in a child process (`PluginHost::scanFile`) and
+starts the DSP child on a worker, so a large VST3 load no longer blocks the
+message thread; the default child add creates no app-side instance. Editors
+for child slots live only in the UI host docked by the rack bay: the
+in-process floating and docked editor paths are unreachable for a child slot
+and remain only behind `--in-process-dsp` and for diagnostic probes, which
+have no child host. Save capture for a child slot is bounded (the child
+answer, 500 ms, with a last-known fallback); the editor resync state comes
+from the UI host (500 ms). Neither falls back to the in-process instance; with
+`--in-process-dsp` the capture calls the plugin's `getStateInformation`
+under the host's plugin lock with no timeout, so a hung in-process plugin can
+repeat the last wet block and freeze the UI indefinitely. Bounding in-process
+plugin code requires a separate isolation design (F08) and is not claimed
+here. In child mode the staged restore can also wait up to 20 seconds for a
+child to start, one insert per message-loop turn.
 
 Its audio IPC carries the main stereo bus plus the side-chain key, so a keyed
 insert stays on its child renderer. The side-chain bar no longer warns about
