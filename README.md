@@ -531,11 +531,10 @@ cmake --build build/core --parallel
 build/core/tests/pluginrack_tests.exe
 ```
 
-Last verified on 2026-12-07 (MSVC x64, Release): **579 core test cases,
-799158 assertions, all passing**, plus the JUCE-linked app test and two
-fault-containment tests against the in-repo fault VST3 (582 ctest entries in
-total). CI also runs the core suite under AddressSanitizer and UBSan with clang
-on Linux (`core-sanitizers` job).
+Last verified on 2026-12-07 (MSVC x64, Release): **598 core test cases,
+799,485 assertions, all passing**, plus the JUCE-linked app and isolation
+batteries (612 ctest entries with the app build). CI also runs the core suite
+under AddressSanitizer and UBSan with clang on Linux (`core-sanitizers` job).
 
 Most of those tests never run app code: they read app sources as text to pin the
 audio path. The app-level targets cover that gap: `pluginrack_app_tests` (meter)
