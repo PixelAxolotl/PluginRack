@@ -136,6 +136,17 @@ delay), because the source's fader is only final after its own chain has run.
 **+ Bus** creates a dedicated aux bus and **Sources** picks which channels feed
 it; buses are saved with the scene.
 
+### Isolated editor audio visualisation
+
+A shown VST editor receives a copy of its insert's pre-plugin stereo audio,
+so the plugin's own meters and scopes move in the docked editor. Hiding or
+closing the editor stops the feed; hidden editors are silent. The visuals are
+indicative, not sample-accurate monitoring. Mono input is duplicated to both
+channels; MIDI and side-chain keys are never sent. Under load a full buffer
+drops visual frames rather than delaying audio. A wedged UI host is killed
+after its timeout (5 s at startup) and the bay shows the error while app
+audio keeps running.
+
 ### Devices and the clock
 
 Each channel and output strip has a device menu: **System Default**, **None -
@@ -532,9 +543,10 @@ cmake --build build/core --parallel
 build/core/tests/pluginrack_tests.exe
 ```
 
-Last verified on 2026-12-07 (MSVC x64, Release): **604 core test cases,
-799,513 assertions, all passing**, plus the JUCE-linked app and isolation
-batteries (618 ctest entries with the app build). CI also runs the core suite
+Last verified on 2026-12-08 (MSVC x64, Release): **613 core test cases,
+799,572 assertions, all passing** (617 ctest entries core-only), plus the
+JUCE-linked app and isolation batteries (628 ctest entries with the app
+build, including `pluginrack_ui_host_audio`). CI also runs the core suite
 under AddressSanitizer and UBSan with clang on Linux (`core-sanitizers` job).
 
 Most of those tests never run app code: they read app sources as text to pin the
