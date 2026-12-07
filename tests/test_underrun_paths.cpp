@@ -2614,6 +2614,18 @@ TEST_CASE("the child key bus is always stereo") {
     CHECK_FALSE(contains(instantiate, "target.size() >= 2 ? target"));
 }
 
+TEST_CASE("the ui host prepares the editor instance before creating it") {
+    const auto uiHost = readSource("app/src/PluginUiHost.cpp");
+    const auto run = functionBody(uiHost, "int PluginUiHost::run");
+    const auto prepare = run.find("prepareToPlay(48000.0, 512)");
+    const auto editor = run.find("createEditorAndMakeActive()");
+    REQUIRE(prepare != std::string::npos);
+    REQUIRE(editor != std::string::npos);
+    // Some real editors divide by a prepared rate or buffer size as soon as
+    // their message loop starts (Waveform Compressor: 0xC0000094).
+    CHECK(prepare < editor);
+}
+
 TEST_CASE("the rack uses the remote editor path") {
     const auto rack = readSource("app/src/RackView.cpp");
     const auto host = readSource("app/src/PluginHost.cpp");

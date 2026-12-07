@@ -400,6 +400,9 @@ int PluginUiHost::run(const pluginHostIpc::UiLaunch& launch) {
         return 1;
     }
 
+    // Editors may read prepared state (buffer sizes, rates) from timers or
+    // paint. The DSP child prepares; this editor-only instance must too.
+    loaded.instance->prepareToPlay(48000.0, 512);
     std::unique_ptr<juce::AudioProcessorEditor> editor(
         loaded.instance->createEditorAndMakeActive());
     if (editor == nullptr) {
