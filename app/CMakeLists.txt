@@ -322,6 +322,20 @@ if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
                      --test-ui-host-param "${fault_plugin_bundle}")
     set_tests_properties(pluginrack_ui_host_param
                          PROPERTIES TIMEOUT 60 LABELS "fault-containment")
+    # UI host fault containment: the fault plugin's editor_crash kills the UI
+    # host during startup and editor_hang wedges it there. Each run must leave
+    # the app alive with no UI host process remaining. Exit code 1 on
+    # regression. PLUGINRACK_TEST_FAULT selects the editor mode in the host.
+    foreach(ui_fault editor_crash editor_hang)
+        add_test(NAME pluginrack_ui_host_fault_${ui_fault}
+                 COMMAND ${CMAKE_COMMAND} -E env
+                         PLUGINRACK_ENABLE_DIAGNOSTICS=1
+                         "PLUGINRACK_TEST_FAULT=${ui_fault}"
+                         $<TARGET_FILE:pluginrack_app>
+                         --test-ui-host-fault "${fault_plugin_bundle}")
+        set_tests_properties(pluginrack_ui_host_fault_${ui_fault}
+                             PROPERTIES TIMEOUT 60 LABELS "fault-containment")
+    endforeach()
 elseif(PLUGINRACK_BUILD_APP_TESTS)
     message(WARNING "PLUGINRACK_BUILD_APP_TESTS ignored: Catch2 is not available")
 endif()

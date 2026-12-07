@@ -313,6 +313,7 @@ public:
             "--test-child-parameters-many",
             "--test-ui-host-embed",
             "--test-ui-host-param",
+            "--test-ui-host-fault",
             "--test-plugin",
             "--recall-probe",
         };
@@ -420,6 +421,7 @@ public:
                 "--test-child-parameters",
                 "--test-child-parameters-many",
                 "--test-ui-host-embed", "--test-ui-host-param",
+                "--test-ui-host-fault",
                 "--test-plugin",
             };
             for (const auto* flag : gated) {
@@ -577,6 +579,7 @@ public:
             || args.contains("--test-child-parameters")
             || args.contains("--test-child-parameters-many")
             || args.contains("--test-ui-host-embed") || args.contains("--test-ui-host-param")
+            || args.contains("--test-ui-host-fault")
             || args.contains("--test-plugin");
         if (!headlessDiagnostic) {
             lookAndFeel = std::make_unique<ConsoleLookAndFeel>();
@@ -1281,6 +1284,75 @@ public:
                 finish(matched,
                        matched ? "PASS - parameter 0 echoed 0.25"
                                : "FAIL - no echo of parameter 0 = 0.25 within 500 ms");
+            });
+            // No window, no devices: this diagnostic only exercises the UI host
+            // through its shared channel, so it must not open the audio rig.
+            return;
+        }
+
+        // UI host fault containment diagnostic: starts the UI host with the
+        // fault plugin (editor_crash/editor_hang via PLUGINRACK_TEST_FAULT),
+        // waits for the start to fail or the host to die (up to 10 s total),
+        // then requires this process to still be alive with no UI host left.
+        // Reaps the host before exit. No window, no devices.
+        const int uiFaultTestIndex = args.indexOf("--test-ui-host-fault");
+        if (uiFaultTestIndex >= 0 && uiFaultTestIndex + 1 < args.size()) {
+            const juce::File uiFaultTestFile(args[uiFaultTestIndex + 1].unquoted());
+            juce::Thread::launch([uiFaultTestFile] {
+                PluginUiHostClient client;
+                const auto finish = [&client](bool passed, const juce::String& result) {
+                    // Reap the UI host before exit; ::exit alone would skip the
+                    // client's destructor and orphan it.
+                    client.close();
+                    juce::Logger::writeToLog("test-ui-host-fault: " + result);
+                    std::cout << result.toStdString() << "\n";
+                    std::cout.flush();
+                    ::exit(passed ? 0 : 1);
+                };
+
+                juce::String error;
+                // The 5000 ms start deadline is the design's: editor_hang
+                // faults the start into a timeout, editor_crash into an early
+                // exit. Either way start must fail and leave no child behind.
+                const bool started =
+                    client.start(uiFaultTestFile, 0, {}, {}, nullptr, 5000, error);
+                const int hostPid = client.processId();
+                // A crash may already be gone; a hang dies to the timeout's
+                // kill inside start. Wait for death up to 10 s total.
+                const auto deadline = juce::Time::getMillisecondCounterHiRes() + 10000.0;
+                while (client.isAlive()
+                       && juce::Time::getMillisecondCounterHiRes() < deadline)
+                    juce::Thread::sleep(50);
+                const bool hostDead = !client.isAlive();
+                client.close(); // reap before the orphan check and exit
+                // No-orphan evidence: the host PID captured from the channel
+                // must be gone from the system after the reap. A crashed host
+                // can linger seconds in OS crash reporting after the kill, so
+                // allow a grace period before calling it orphaned.
+                bool orphan = false;
+                if (hostPid != 0) {
+                    const auto goneDeadline =
+                        juce::Time::getMillisecondCounterHiRes() + 5000.0;
+                    for (;;) {
+                        HANDLE probe = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,
+                                                     FALSE,
+                                                     static_cast<DWORD>(hostPid));
+                        if (probe == nullptr) break;
+                        ::CloseHandle(probe);
+                        if (juce::Time::getMillisecondCounterHiRes() >= goneDeadline) {
+                            orphan = true;
+                            break;
+                        }
+                        juce::Thread::sleep(100);
+                    }
+                }
+                const bool passed = hostDead && !orphan;
+                finish(passed,
+                       juce::String(passed ? "PASS" : "FAIL")
+                           + " - start=" + juce::String(started ? "unexpected-ok" : "failed")
+                           + " hostDead=" + juce::String(hostDead ? "yes" : "no") + " orphan="
+                           + juce::String(orphan ? "yes" : "no") + " hostPid="
+                           + juce::String(hostPid) + " err=" + error);
             });
             // No window, no devices: this diagnostic only exercises the UI host
             // through its shared channel, so it must not open the audio rig.

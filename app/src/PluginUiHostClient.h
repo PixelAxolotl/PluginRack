@@ -8,6 +8,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <thread>
 
 // App-side owner of one out-of-process plugin editor (stability isolation,
 // UI side). The UI host process owns the plugin instance and its editor
@@ -84,6 +85,8 @@ private:
     void abort();
 
     std::unique_ptr<juce::ChildProcess> child;
+    void startWatcher();
+    void stopWatcher();
     juce::String channelName_;
     // toApp drain state (message thread only): the last delivered sequence
     // for gap detection, and the last reported pending-drop count so one
@@ -95,7 +98,20 @@ private:
     pluginHostIpc::NamedEvent requestEvent;
     pluginHostIpc::NamedEvent responseEvent;
     bool launched = false;
-    void* cachedEditorHwnd_ = nullptr;
+    // Death watch: the child can die without a command in flight (a crash in
+    // its editor), and isAlive() must go false within ~100 ms of the exit so
+    // the rack never shows a dead editor. The watcher only touches atomics
+    // and the raw child handle: it never joins, closes or deletes, so it
+    // cannot block the message thread it reports to. teardown()/close() stop
+    // and join it, never from inside itself.
+    std::thread watchThread_;
+    std::atomic<bool> watchStop_{false};
+    std::atomic<bool> alive_{false};
+    std::atomic<std::uintptr_t> cachedEditorHwndValue_{0};
+    // Last host PID seen in the section, kept after teardown closes the
+    // mapping so a failed start can still name (and the caller can probe) the
+    // process it started. Reset on every start.
+    std::atomic<int> lastHostPid_{0};
     int cachedEditorWidth_ = 0;
     int cachedEditorHeight_ = 0;
 

@@ -3438,6 +3438,16 @@ void RackView::resized() {
         noEditorLabel.setVisible(false);
         noEditorBypass.setVisible(false);
     }
+    // A remote editor that went away behind the bay (its child host was torn
+    // down without the slot itself leaving) must not keep the last foreign
+    // frame or an empty holder on screen: close the bay and say so.
+    if (dockedHost != nullptr && dockedEditor == nullptr && !dockedHost->hasRemoteEditor()
+        && focusedEffectWindow == nullptr && !eqFocused && !dynamicsFocused
+        && !lastRemoteBayBounds.isEmpty()) {
+        closeDockedEditor();
+        noEditorLabel.setText("Editor unavailable", juce::dontSendNotification);
+        noEditorLabel.setVisible(true);
+    }
     if (dockedHost != nullptr && dockedHost->hasRemoteEditor()
         && focusedEffectWindow == nullptr && !eqFocused && !dynamicsFocused) {
         // The bay is the allocation: keep the holder at the visible size. The
@@ -3454,6 +3464,16 @@ void RackView::resized() {
             if (dockedHost->showEditorInBay(parent, client.getX(), client.getY(),
                                             client.getWidth(), client.getHeight()))
                 lastRemoteBayBounds = bounds;
+        }
+        if (dockedHost->remoteEditorRunning()) {
+            noEditorLabel.setVisible(false);
+        } else if (!lastRemoteBayBounds.isEmpty()) {
+            // The UI host died (its DSP child latched dead, or the editor
+            // crashed): the foreign window is gone with its process. Say so
+            // instead of showing a blank bay, and do not retry the start from
+            // a layout - the next explicit dock re-shows or fails loudly.
+            noEditorLabel.setText("Editor unavailable", juce::dontSendNotification);
+            noEditorLabel.setVisible(true);
         }
         noEditorLabel.setBounds(editorHolder.getLocalBounds());
     } else if (dockedEditor != nullptr && focusedEffectWindow == nullptr) {

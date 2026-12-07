@@ -418,6 +418,10 @@ private:
     int uiPluginUniqueId_ = 0;
     std::unique_ptr<PluginUiHostClient> uiClient_;
     juce::String remoteEditorError_;
+    // Bumps on every stopUiHost: a start that was already pending must not
+    // install its client after the stop. stopUiHost never runs on the audio
+    // thread; the timer calls it on the message thread.
+    std::atomic<std::uint64_t> uiGeneration_{0};
     // Rack edits the toHost ring refused (full ring or dead client), latest
     // value per index, retried by the timer while the UI host is alive.
     // Message thread only. Cleared when the UI host stops or a new plugin

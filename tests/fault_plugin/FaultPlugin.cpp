@@ -2,6 +2,8 @@
 
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <mutex>
 #include <thread>
 
 #if JUCE_WINDOWS
@@ -13,10 +15,14 @@
 // callback or wedges it. The parent must keep rendering and play the insert dry.
 //
 // Mode comes from PLUGINRACK_TEST_FAULT, inherited by the child host process:
-//   crash     - raise an access violation inside processBlock
-//   hang      - block the audio callback for 10 s
-//   hang-load - block plugin instance configuration for 10 s, after the scan
-//               has already succeeded (scans do not call setBusesLayout)
+//   crash       - raise an access violation inside processBlock
+//   hang        - block the audio callback for 10 s
+//   hang-load   - block plugin instance configuration for 10 s, after the scan
+//                 has already succeeded (scans do not call setBusesLayout)
+//   editor_crash - raise an access violation inside createEditor
+//   editor_hang  - block createEditor forever on a condition that never fires
+// The editor modes only ever run inside the UI host process: the app never
+// instantiates this plugin's editor in-process for a child slot.
 // Trigger block comes from PLUGINRACK_TEST_FAULT_AT (default 20).
 namespace {
 
@@ -122,6 +128,21 @@ public:
     }
 
     juce::AudioProcessorEditor* createEditor() override {
+        // UI-host-only fault modes: the editor constructor runs on the UI
+        // host's thread, so editor_crash kills that process and editor_hang
+        // wedges its startup before hostReady is ever published. The app must
+        // notice the dead/wedged host, reap it, and stay alive.
+        if (mode == "editor_crash") {
+            raiseFault();
+            return nullptr;
+        }
+        if (mode == "editor_hang") {
+            static std::mutex hangMutex;
+            static std::condition_variable hangCondition;
+            std::unique_lock<std::mutex> hangLock(hangMutex);
+            hangCondition.wait(hangLock);
+            return nullptr;
+        }
         return new juce::GenericAudioProcessorEditor(*this);
     }
     bool hasEditor() const override { return true; }

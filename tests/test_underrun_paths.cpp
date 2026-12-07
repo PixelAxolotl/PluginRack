@@ -2620,3 +2620,71 @@ TEST_CASE("the app relays isolated editor parameter edits") {
     // single-producer ring.
     CHECK(contains(uiHost, "pushLock"));
 }
+
+TEST_CASE("removing an insert stops its UI host", "[app][ipc][ui]") {
+    // Slot teardown must not orphan the editor process: both remove paths
+    // stop the UI host after the unlink (outside stateLock, which the 5 s
+    // start wait and the close/kill below must never hold), and the shared
+    // strip retire covers removeChannel/removeOutput/removeBus.
+    const auto engine = readAudioEngineSource();
+    const auto remove = functionBody(engine, "void AudioEngine::removePlugin");
+    CHECK(contains(remove, "stopUiHost"));
+    const auto removeOutput =
+        functionBody(engine, "void AudioEngine::removeOutputPlugin");
+    CHECK(contains(removeOutput, "stopUiHost"));
+    const auto retire =
+        functionBody(readSource("app/src/AudioEngineInternal.cpp"),
+                     "void retireInsert(AudioEngine::InsertSlot& slot)");
+    CHECK(contains(retire, "stopUiHost"));
+
+    // stopUiHost itself: idempotent, bumps a generation so a start that was
+    // already pending cannot install its client afterwards, and drops the
+    // client pointer before closing so nothing observes a half-closed host.
+    const auto hostCpp = readSource("app/src/PluginHost.cpp");
+    const auto stop = functionBody(hostCpp, "void PluginHost::stopUiHost");
+    CHECK(contains(stop, "uiGeneration_.fetch_add"));
+    CHECK(contains(stop, "std::move(uiClient_)"));
+    CHECK(contains(stop, "client->close()"));
+    const auto starter = functionBody(hostCpp, "bool PluginHost::startUiHost");
+    CHECK(contains(starter, "uiGeneration_.load"));
+    CHECK(contains(readSource("app/src/PluginHost.h"), "uiGeneration_"));
+    // The generation must be sampled after the initial stop: stopping bumps
+    // it, so sampling first would make every start look superseded.
+    const auto stopAt = starter.find("stopUiHost()");
+    const auto generationAt = starter.find("uiGeneration_.load");
+    CHECK(stopAt != std::string::npos);
+    CHECK(generationAt != std::string::npos);
+    CHECK(stopAt < generationAt);
+    // Pending strip edits survive an editor close so the next start can
+    // flush them; plugin load paths clear them explicitly instead.
+    CHECK_FALSE(contains(stop, "pendingUiHostParams_.clear"));
+
+    // A latched DSP child (noteChildMiss on the audio thread) retires the
+    // editor from the message-thread timer, never from the audio thread: the
+    // foreign window dies with its process, so the bay must not keep it.
+    const auto timer = functionBody(hostCpp, "void PluginHost::timerCallback");
+    CHECK(contains(timer, "childFailed_.load"));
+    CHECK(contains(timer, "stopUiHost"));
+
+    // The client notices a dead host without a command round trip: a watcher
+    // polls the child, marks the client dead within ~100 ms and clears the
+    // cached editor window handle on that path.
+    const auto client = readSource("app/src/PluginUiHostClient.cpp");
+    CHECK(contains(client, "watchThread_"));
+    CHECK(contains(client, "alive_.store(false"));
+    CHECK(contains(client, "cachedEditorHwndValue_.store(0"));
+
+    // The rack closes the bay when the remote editor is gone instead of
+    // leaving the last foreign frame or an empty holder on screen.
+    const auto rack = readSource("app/src/RackView.cpp");
+    const auto resized = functionBody(rack, "void RackView::resized");
+    CHECK(contains(resized, "Editor unavailable"));
+
+    // The fault plugin faults from its editor, which only ever runs inside
+    // the UI host: crash raises immediately, hang waits on a condition that
+    // is never notified.
+    const auto fault = readSource("tests/fault_plugin/FaultPlugin.cpp");
+    CHECK(contains(fault, "editor_crash"));
+    CHECK(contains(fault, "editor_hang"));
+    CHECK(contains(fault, "hangCondition.wait"));
+}

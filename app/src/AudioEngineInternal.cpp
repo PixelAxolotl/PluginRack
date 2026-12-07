@@ -15,8 +15,11 @@ namespace audioengine_detail {
 // A removed insert or strip is stopped after stateLock is released:
 // closeFloatingEditor must run on the message thread and stopChildHost joins
 // the sandbox process, so neither may happen while render() holds the lock.
+// The UI host stops here too: its close/kill can block, and a removed slot
+// must not orphan its editor process.
 void retireInsert(AudioEngine::InsertSlot& slot) {
     slot.pluginHost.closeFloatingEditor();
+    slot.pluginHost.stopUiHost();
     slot.pluginHost.stopChildHost();
     slot.pluginHost.releaseResources();
 }

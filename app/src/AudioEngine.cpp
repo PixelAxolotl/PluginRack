@@ -1989,8 +1989,10 @@ void AudioEngine::removePlugin(std::uint32_t channelId, std::uint32_t insertId) 
     }
     // stateLock is released and render() can no longer reach this insert.
     // Stopping it here reaps the VST3 instance and its child process instead of
-    // keeping both alive until shutdown.
+    // keeping both alive until shutdown. The UI host stops outside the lock
+    // too: its close/kill can block, and the lock must never wait on it.
     audioengine_detail::retireInsert(*removed);
+    removed->pluginHost.stopUiHost();
     bumpStructureRevision();
 }
 
@@ -2668,8 +2670,10 @@ void AudioEngine::removeOutputPlugin(std::uint32_t outputId, std::uint32_t inser
         return;
     }
     // Reaped outside stateLock exactly like the channel path: unlinking the
-    // insert under the lock is what makes it safe to stop here.
+    // insert under the lock is what makes it safe to stop here. The UI host
+    // stops outside the lock for the same reason (close/kill can block).
     removed->pluginHost.closeFloatingEditor();
+    removed->pluginHost.stopUiHost();
     removed->pluginHost.stopChildHost();
     removed->pluginHost.releaseResources();
     bumpStructureRevision();

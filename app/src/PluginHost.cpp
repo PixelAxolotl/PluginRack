@@ -598,6 +598,14 @@ void PluginHost::timerCallback() {
         }
         retryPendingUiHostParameters();
     }
+    // The DSP child latched dead on the audio thread (noteChildMiss): retire
+    // the editor here, on the message thread, never on the audio thread. The
+    // foreign window dies with its process; keeping the client would pin a
+    // dead host in the bay. Audio already falls through the child-miss path
+    // and plays dry.
+    if (childFailed_.load(std::memory_order_acquire) && uiClient_ != nullptr) {
+        stopUiHost();
+    }
     auto host = childHost_.load(std::memory_order_acquire);
     if (host == nullptr || !host->isAlive()) {
         // Nothing to push to: a dead child is repaired by the load path, not by
@@ -867,7 +875,12 @@ bool PluginHost::startUiHost(const juce::String& stateBase64, void* parentHwnd, 
                              juce::String& error) {
     error.clear();
     if (remoteEditorRunning()) return true;
+    // Retire any previous host first, then capture the generation: a
+    // stopUiHost that lands while this start is pending (slot removed, timer
+    // on a dead child) bumps it, and the client below must then be dropped,
+    // never installed.
     stopUiHost();
+    const auto generation = uiGeneration_.load(std::memory_order_acquire);
     if (uiPluginFile_.getFullPathName().isEmpty()) {
         error = "The plugin file for this slot is unknown.";
         remoteEditorError_ = error;
@@ -877,6 +890,14 @@ bool PluginHost::startUiHost(const juce::String& stateBase64, void* parentHwnd, 
     if (!client->start(uiPluginFile_, uiPluginUniqueId_, {}, stateBase64, parentHwnd,
                        timeoutMs, error)) {
         remoteEditorError_ = error;
+        return false;
+    }
+    if (generation != uiGeneration_.load(std::memory_order_acquire)) {
+        // A stop landed mid-start: reap the client we just built and report
+        // stopped, so no UI host outlives the stop.
+        error = "The plugin editor was stopped while it started.";
+        remoteEditorError_ = error;
+        client->close();
         return false;
     }
     uiClient_ = std::move(client);
@@ -889,11 +910,17 @@ bool PluginHost::startUiHost(const juce::String& stateBase64, void* parentHwnd, 
 }
 
 void PluginHost::stopUiHost() {
-    if (uiClient_ != nullptr) {
-        uiClient_->close();
-        uiClient_.reset();
-    }
-    pendingUiHostParams_.clear();
+    // Idempotent and safe while a start is pending: the generation bump makes
+    // the pending start drop its client. Never call this while holding
+    // AudioEngine::stateLock (close/kill can block); every caller runs outside
+    // it on the message thread.
+    uiGeneration_.fetch_add(1, std::memory_order_acq_rel);
+    // Null the client first, then close and reap: nothing observes a
+    // half-closed host, and a failed start never outlives this call.
+    auto client = std::move(uiClient_);
+    // Keep pending edits: closing an editor must not discard the strip's last
+    // value, and load paths clear them explicitly when the plugin changes.
+    if (client != nullptr) client->close();
 }
 
 bool PluginHost::showEditorInBay(void* parentHwnd, int clientX, int clientY, int width,

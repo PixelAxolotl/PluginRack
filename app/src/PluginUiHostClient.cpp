@@ -1,6 +1,7 @@
 #include "PluginUiHostClient.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <functional>
 
@@ -42,6 +43,7 @@ bool PluginUiHostClient::start(const juce::File& file, int uniqueId,
                                int timeoutMs, juce::String& error) {
     error.clear();
     close();
+    lastHostPid_.store(0, std::memory_order_relaxed);
     if (timeoutMs <= 0) timeoutMs = kDefaultStartTimeoutMs;
 
     const auto executable = juce::File::getSpecialLocation(juce::File::currentExecutableFile);
@@ -93,6 +95,9 @@ bool PluginUiHostClient::start(const juce::File& file, int uniqueId,
         return false;
     }
     launched = true;
+    alive_.store(true, std::memory_order_release);
+    cachedEditorHwndValue_.store(0, std::memory_order_relaxed);
+    startWatcher();
 
     // Poll the shared ready flag, never stdout: reading the child's output
     // pipe blocks when there is nothing buffered (see
@@ -100,6 +105,10 @@ bool PluginUiHostClient::start(const juce::File& file, int uniqueId,
     auto* ui = static_cast<pluginHostIpc::UiSection*>(uiSection.data());
     const auto deadline = juce::Time::getMillisecondCounterHiRes() + timeoutMs;
     for (;;) {
+        // Snapshot the host PID every poll: a failed start tears the section
+        // down, and the caller still needs the PID for the orphan check.
+        lastHostPid_.store(static_cast<int>(ui->hostPid.load(std::memory_order_acquire)),
+                           std::memory_order_relaxed);
         const auto state = ui->hostReady.load(std::memory_order_acquire);
         if (state == pluginHostIpc::kUiReadyLoaded) break;
         if (state == pluginHostIpc::kUiReadyFailed) {
@@ -124,8 +133,9 @@ bool PluginUiHostClient::start(const juce::File& file, int uniqueId,
         juce::Thread::sleep(20);
     }
 
-    cachedEditorHwnd_ = reinterpret_cast<void*>(
-        static_cast<std::uintptr_t>(ui->editorHwnd.load(std::memory_order_acquire)));
+    cachedEditorHwndValue_.store(
+        static_cast<std::uintptr_t>(ui->editorHwnd.load(std::memory_order_acquire)),
+        std::memory_order_relaxed);
     cachedEditorWidth_ = ui->editorWidth.load(std::memory_order_acquire);
     cachedEditorHeight_ = ui->editorHeight.load(std::memory_order_acquire);
 
@@ -331,11 +341,15 @@ void PluginUiHostClient::close() {
 }
 
 bool PluginUiHostClient::isAlive() const {
-    return launched && child != nullptr && child->isRunning();
+    // alive_ falls within ~100 ms of the exit through the watcher even when
+    // no command is in flight; the direct poll covers the window before the
+    // watcher's first check.
+    return launched && alive_.load(std::memory_order_acquire) && child != nullptr
+        && child->isRunning();
 }
 
 void* PluginUiHostClient::editorHwnd() const {
-    return cachedEditorHwnd_;
+    return reinterpret_cast<void*>(cachedEditorHwndValue_.load(std::memory_order_acquire));
 }
 
 int PluginUiHostClient::editorWidth() const {
@@ -357,9 +371,13 @@ int PluginUiHostClient::editorHeight() const {
 }
 
 int PluginUiHostClient::processId() const {
-    if (uiSection.data() == nullptr) return 0;
-    const auto* ui = static_cast<const pluginHostIpc::UiSection*>(uiSection.data());
-    return static_cast<int>(ui->hostPid.load(std::memory_order_acquire));
+    // Live while the section is mapped; the last snapshot after teardown so
+    // a failed start can still name its process.
+    if (uiSection.data() != nullptr) {
+        const auto* ui = static_cast<const pluginHostIpc::UiSection*>(uiSection.data());
+        return static_cast<int>(ui->hostPid.load(std::memory_order_acquire));
+    }
+    return lastHostPid_.load(std::memory_order_acquire);
 }
 
 juce::String PluginUiHostClient::outputAfterExit() {
@@ -374,7 +392,9 @@ juce::String PluginUiHostClient::outputAfterExit() {
 }
 
 void PluginUiHostClient::teardown() {
+    stopWatcher();
     launched = false;
+    alive_.store(false, std::memory_order_release);
     child.reset();
     lastToAppSeq_ = 0;
     reportedToAppPending_ = 0;
@@ -382,7 +402,39 @@ void PluginUiHostClient::teardown() {
     uiParamSection.close();
     requestEvent.close();
     responseEvent.close();
-    cachedEditorHwnd_ = nullptr;
+    cachedEditorHwndValue_.store(0, std::memory_order_relaxed);
+}
+
+void PluginUiHostClient::startWatcher() {
+    stopWatcher();
+    watchStop_.store(false, std::memory_order_release);
+    // The raw handle stays valid until teardown joins this thread: the
+    // unique_ptr is only reset after the join.
+    juce::ChildProcess* const raw = child.get();
+    watchThread_ = std::thread([this, raw] {
+        for (;;) {
+            if (watchStop_.load(std::memory_order_acquire)) return;
+            if (raw == nullptr || !raw->isRunning()) {
+                // The host is gone: clear the cached window handle (a foreign
+                // window dies with its process) and report dead within one
+                // poll period of the exit.
+                cachedEditorHwndValue_.store(0, std::memory_order_release);
+                alive_.store(false, std::memory_order_release);
+                return;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+    });
+}
+
+void PluginUiHostClient::stopWatcher() {
+    watchStop_.store(true, std::memory_order_release);
+    // Never join from inside the watcher itself: it never calls close,
+    // teardown or abort, so this is always the message thread (or the
+    // destructor on it).
+    if (watchThread_.joinable()
+        && std::this_thread::get_id() != watchThread_.get_id())
+        watchThread_.join();
 }
 
 void PluginUiHostClient::abort() {
