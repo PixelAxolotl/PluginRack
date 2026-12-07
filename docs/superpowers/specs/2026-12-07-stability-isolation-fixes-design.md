@@ -120,6 +120,24 @@ No audio device is required. This covers rendering, scene load and validation, n
 
 Measure first with a release build and a full 64-slot rig. If `findSlot` shows in a profile, replace the scan with a fixed index table keyed by strip id, registered and cleared under the existing message-thread rule. Otherwise document the measurement and close the item.
 
+#### Meter lookup measurement (Task 17, 2026-12-07)
+
+Release build (`build/ci`, MSVC `/O2`), temporary uncommitted benchmark:
+64 channel ids registered via `setTargets`, then 200,000 blocks of
+`observeChannelRealtime` x 64 + `advance(256, 48000)`, timed with
+`std::chrono::steady_clock`. Denominator: `MixerEngine` rendering 256-frame
+blocks for a 64-channel / 8-output scene (20,000 blocks, same toolchain).
+
+- Before: meter 1.96-2.05 us/block, render 90.5-95.5 us/block, ratio ~2.15%.
+  Above the 1% bar, so the index was implemented.
+- After: meter 0.57-0.59 us/block, render ~86.8 us/block, ratio ~0.66%.
+- Decision: fixed direct-mapped index (`MeterBank::Index`, one packed
+  `(id, slot+1)` atomic per row per table) with the linear prefix scan kept
+  as the fallback. Writes happen only on the message thread (first
+  activation in `observe`, `clear`, `reset`, move); the audio thread only
+  reads. A miss or collision falls back to the scan, so the index can cost
+  a scan but never misresolve an id.
+
 ## Order and dependencies
 
 1. Phase 1 unblocks child rendering for side-chained inserts.

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -18,7 +19,7 @@ namespace pluginrack {
 // in droppedRegistrations().
 class MeterBank {
 public:
-    MeterBank() noexcept = default;
+    MeterBank() noexcept;
     MeterBank(const MeterBank&) = delete;
     MeterBank& operator=(const MeterBank&) = delete;
     // Moves the registered ids; the source is emptied. Copies are refused so a
@@ -62,20 +63,36 @@ private:
     };
 
     using Table = Slot[kMaxSlots];
+    // Fixed id-to-slot index, one entry per table row. Each entry packs
+    // (id, slot+1) in a single atomic so an audio-thread load is tear-free;
+    // 0 means empty. Only the message thread writes (on first activation,
+    // clear, reset, move); the audio thread only reads. Entries only ever
+    // accelerate the scan: a miss or collision falls back to the linear
+    // prefix scan, so the index can never misresolve an id.
+    using Index = std::array<std::atomic<std::uint64_t>, kMaxSlots>;
 
-    static Slot* findSlot(Table& table, std::uint32_t id) noexcept;
-    static const Slot* findSlot(const Table& table, std::uint32_t id) noexcept;
+    static Slot* findSlot(Table& table, Index& index, std::uint32_t id) noexcept;
+    static const Slot* findSlot(const Table& table, const Index& index,
+                                std::uint32_t id) noexcept;
     // False when every slot is active and the id was dropped (never logs).
-    static bool observe(Table& table, std::uint32_t id, float peak) noexcept;
-    static float observeRealtime(Table& table, std::uint32_t id, float peak) noexcept;
+    static bool observe(Table& table, Index& index, std::uint32_t id,
+                        float peak) noexcept;
+    static float observeRealtime(Table& table, Index& index, std::uint32_t id,
+                                 float peak) noexcept;
     static void decay(Table& table, float multiplier) noexcept;
-    static float peakOf(const Table& table, std::uint32_t id) noexcept;
-    static void clear(Table& table) noexcept;
-    static void transfer(Table& to, Table& from) noexcept;
+    static float peakOf(const Table& table, const Index& index,
+                        std::uint32_t id) noexcept;
+    static void clear(Table& table, Index& index) noexcept;
+    static void indexClear(Index& index) noexcept;
+    static void transfer(Table& to, Index& toIndex, Table& from,
+                         Index& fromIndex) noexcept;
 
     Table channelPeaks_;
     Table outputPeaks_;
     Table busPeaks_;
+    Index channelIndex_;
+    Index outputIndex_;
+    Index busIndex_;
     std::atomic<std::uint32_t> droppedRegistrations_{0};
 
     // The release multiplier only changes when the block size or rate does, so

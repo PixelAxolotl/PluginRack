@@ -260,3 +260,42 @@ TEST_CASE("retargeting while the audio thread updates stays memory safe") {
     REQUIRE(meters.channelPeak(42) == 0.75f);
     REQUIRE(meters.channelPeak(1) == 0.0f);
 }
+
+TEST_CASE("meter index resolves a registered strip") {
+    pluginrack::MeterBank bank;
+    bank.observeChannel(7, 0.25f);
+    CHECK(bank.channelPeak(7) > 0.0f);
+    CHECK(bank.channelPeak(8) == 0.0f);
+}
+
+TEST_CASE("meter index resolves all 64 registered ids") {
+    pluginrack::MeterBank bank;
+    for (std::uint32_t id = 1; id <= 64; ++id) {
+        bank.observeChannel(id, static_cast<float>(id) * 0.01f);
+    }
+    // Every id reads back its own peak: no aliasing between live slots.
+    for (std::uint32_t id = 1; id <= 64; ++id) {
+        CHECK(bank.channelPeak(id) ==
+              Catch::Approx(static_cast<float>(id) * 0.01f));
+    }
+    // An unknown id stays unmetered and does not disturb a live slot.
+    CHECK(bank.channelPeak(999) == 0.0f);
+    CHECK(bank.channelPeak(64) == Catch::Approx(0.64f));
+    CHECK(bank.observeChannelRealtime(999, 1.0f) == 0.0f);
+    CHECK(bank.channelPeak(1) == Catch::Approx(0.01f));
+
+    // Re-targeting drops the old ids: realtime updates for them are ignored
+    // and the new id resolves.
+    const std::vector<std::uint32_t> next{100};
+    bank.setTargets(next.data(), next.size(), nullptr, 0);
+    bank.observeChannelRealtime(1, 0.5f);
+    CHECK(bank.channelPeak(1) == 0.0f);
+    CHECK(bank.channelPeak(999) == 0.0f);
+    bank.observeChannelRealtime(100, 0.3f);
+    CHECK(bank.channelPeak(100) == Catch::Approx(0.3f));
+
+    // Reset clears every table: nothing resolves afterwards.
+    bank.reset();
+    CHECK(bank.channelPeak(100) == 0.0f);
+    CHECK(bank.observeChannelRealtime(100, 0.5f) == 0.0f);
+}
