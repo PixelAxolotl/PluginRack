@@ -4,7 +4,10 @@
 #include "NamedSection.h"
 #include "PluginHost.h"
 
+#include <array>
+#include <cstring>
 #include <iostream>
+#include <memory>
 
 #if JUCE_WINDOWS
  #ifndef NOMINMAX
@@ -60,9 +63,23 @@ BOOL embedEditor(HWND editorHwnd, HWND parent, int x, int y, int w, int h,
     return previous != nullptr || setError == 0;
 }
 
+struct UiHostState;
+class UiAudioWorker;
+
 struct UiHostState {
     juce::AudioPluginInstance* plugin = nullptr;
     juce::AudioProcessorEditor* editor = nullptr;
+    // Serialises the editor instance's audio/state calls: the render worker's
+    // processBlock against the message thread's setState/getState commands.
+    juce::CriticalSection renderLock;
+    // The render worker, alive only while the editor is shown: it must never
+    // call processBlock while the message thread hides, repaints or tears
+    // down the editor window.
+    std::unique_ptr<UiAudioWorker> audioWorker;
+    // Renders the published ring through the editor-only instance with the
+    // same in-process path the --test-plugin probe uses (bus composite,
+    // prepare sequence), instead of calling the instance directly.
+    std::unique_ptr<PluginHost> audioHost;
     HWND editorHwnd = nullptr;
     HWND requestedParent = nullptr;
     bool steadyChecked = false;
@@ -123,6 +140,80 @@ private:
     juce::CriticalSection pushLock;
 };
 
+// Drains the app-published stereo ring and renders it through the editor-only
+// instance so meters and visualisers move. Owned by UiHostState and alive only
+// while the editor is shown (started by UiOp::show, stopped by UiOp::hide):
+// it must never call processBlock while the message thread hides, repaints or
+// tears down the editor window. Every plugin call takes state.renderLock,
+// which the message thread also holds for setState/getState. The block buffer
+// is preallocated at the largest ring read, so the steady loop allocates
+// nothing. No MIDI, no key bus, first two channels only.
+class UiAudioWorker final : public juce::Thread {
+public:
+    explicit UiAudioWorker(UiHostState& state) : juce::Thread("UiAudioWorker"), state_(state) {}
+
+    void run() override {
+        std::array<float, pluginHostIpc::kMaxBlockFrames * 2> interleaved{};
+        // Matches the format run() adopted the host with; PluginHost owns
+        // preparation, this only forwards a genuine format change.
+        double preparedRate = 48000.0;
+        int preparedBlockSize = 480;
+        while (!threadShouldExit()) {
+            double rate = 0.0;
+            int blockSize = 0;
+            const int frames = pluginHostIpc::uiAudioRead(
+                state_.ui->audio, interleaved.data(), pluginHostIpc::kMaxBlockFrames, rate,
+                blockSize);
+            if (frames <= 0) {
+                wait(2);
+                continue;
+            }
+            if (rate <= 0.0 || blockSize <= 0) continue;
+            const juce::ScopedLock lock(state_.renderLock);
+            if (state_.audioHost == nullptr) continue;
+            if (rate != preparedRate || blockSize > preparedBlockSize) {
+                state_.audioHost->prepareToPlay(rate, blockSize);
+                preparedRate = rate;
+                preparedBlockSize = blockSize;
+            }
+            // The ring may hand back several app blocks at once. PluginHost
+            // drops a block larger than the prepared size, so split by the
+            // published block size and count only chunks it actually renders.
+            const int chunkFrames = juce::jlimit(1, block_.getNumSamples(), blockSize);
+            for (int offset = 0; offset < frames; offset += chunkFrames) {
+                const int useFrames = juce::jmin(chunkFrames, frames - offset);
+                for (int channel = 0; channel < 2; ++channel) {
+                    float* dst = block_.getWritePointer(channel);
+                    for (int i = 0; i < useFrames; ++i)
+                        dst[i] = interleaved[static_cast<std::size_t>(offset + i) * 2
+                                             + static_cast<std::size_t>(channel)];
+                }
+                juce::AudioBuffer<float> view(block_.getArrayOfWritePointers(), 2, 0, useFrames);
+                state_.audioHost->processBlock(view);
+                state_.ui->audioBlocksProcessed.fetch_add(1, std::memory_order_release);
+            }
+        }
+    }
+
+private:
+    UiHostState& state_;
+    juce::AudioBuffer<float> block_{2, pluginHostIpc::kMaxBlockFrames};
+};
+
+void stopAudioWorker(UiHostState& state) {
+    if (state.audioWorker == nullptr) return;
+    state.audioWorker->signalThreadShouldExit();
+    state.audioWorker->stopThread(5000);
+    if (state.audioWorker->isThreadRunning()) {
+        // A plugin that will not leave processBlock cannot be safely torn
+        // down: its instance is shared with this worker. Contain it by
+        // terminating this helper process; the app sees the host die.
+        ::TerminateProcess(::GetCurrentProcess(), 1);
+        return;
+    }
+    state.audioWorker.reset();
+}
+
 void serviceUiCommand(UiHostState& state) {
     auto* ui = state.ui;
     const auto op = static_cast<pluginHostIpc::UiOp>(ui->op.load(std::memory_order_acquire));
@@ -160,6 +251,12 @@ void serviceUiCommand(UiHostState& state) {
                                     + " got=" + hwndText(gotParent));
                 break;
             }
+            // Feed only while shown: start the render worker once a successful
+            // embed makes the editor visible. A repeated show reuses it.
+            if (state.audioWorker == nullptr) {
+                state.audioWorker = std::make_unique<UiAudioWorker>(state);
+                state.audioWorker->startThread();
+            }
             break;
         }
         case pluginHostIpc::UiOp::hide: {
@@ -168,7 +265,16 @@ void serviceUiCommand(UiHostState& state) {
                 setUiError(*ui, "no editor window");
                 break;
             }
-            ::ShowWindow(state.editorHwnd, SW_HIDE);
+            // Stop the renderer before hiding: no processBlock may overlap the
+            // hide or the repaints around it.
+            stopAudioWorker(state);
+            // Hide by moving offscreen, never ShowWindow(SW_HIDE): some editor
+            // windows fault on WM_SHOWWINDOW once they have rendered
+            // (Waveform: 0xC0000005 in its D3D teardown on hide). The next
+            // show re-embeds with SWP_SHOWWINDOW and moves it back.
+            ::SetWindowPos(state.editorHwnd, nullptr, -32000, -32000,
+                           state.editor->getWidth(), state.editor->getHeight(),
+                           SWP_NOACTIVATE | SWP_NOZORDER);
             break;
         }
         case pluginHostIpc::UiOp::setState: {
@@ -185,13 +291,19 @@ void serviceUiCommand(UiHostState& state) {
                 setUiError(*ui, "state could not be decoded");
                 break;
             }
-            state.plugin->setStateInformation(decoded.getData(),
-                                              static_cast<int>(decoded.getSize()));
+            {
+                const juce::ScopedLock lock(state.renderLock);
+                state.plugin->setStateInformation(decoded.getData(),
+                                                  static_cast<int>(decoded.getSize()));
+            }
             break;
         }
         case pluginHostIpc::UiOp::getState: {
             juce::MemoryBlock saved;
-            state.plugin->getStateInformation(saved);
+            {
+                const juce::ScopedLock lock(state.renderLock);
+                state.plugin->getStateInformation(saved);
+            }
             if (saved.getSize() == 0) {
                 status = pluginHostIpc::ControlStatus::refused;
                 setUiError(*ui, "the plugin exposes no state");
@@ -400,11 +512,19 @@ int PluginUiHost::run(const pluginHostIpc::UiLaunch& launch) {
         return 1;
     }
 
-    // Editors may read prepared state (buffer sizes, rates) from timers or
-    // paint. The DSP child prepares; this editor-only instance must too.
-    loaded.instance->prepareToPlay(48000.0, 512);
+    // The editor-only instance renders through a PluginHost, exactly like the
+    // --test-plugin probe (prepare, adopt, in-process processBlock with the
+    // bus composite), so its processBlock sees the configuration it was
+    // written for.
+    auto audioHost = std::make_unique<PluginHost>();
+    audioHost->prepareToPlay(48000.0, 480);
+    audioHost->adopt(loaded);
+    if (audioHost->getInstance() == nullptr) {
+        hostFail("The plugin instance could not be adopted.");
+        return 1;
+    }
     std::unique_ptr<juce::AudioProcessorEditor> editor(
-        loaded.instance->createEditorAndMakeActive());
+        audioHost->getInstance()->createEditorAndMakeActive());
     if (editor == nullptr) {
         hostFail("The plugin exposes no editor.");
         return 1;
@@ -458,7 +578,8 @@ int PluginUiHost::run(const pluginHostIpc::UiLaunch& launch) {
     std::cout.flush();
 
     UiHostState state;
-    state.plugin = loaded.instance.get();
+    state.audioHost = std::move(audioHost);
+    state.plugin = state.audioHost->getInstance();
     state.editor = editor.get();
     state.editorHwnd = editorHwnd;
     state.requestedParent =
@@ -480,6 +601,10 @@ int PluginUiHost::run(const pluginHostIpc::UiLaunch& launch) {
     std::cout.flush();
     timer.stopTimer();
 
+    // The worker must be stopped and joined before the editor is touched:
+    // it may be inside processBlock while teardown runs.
+    stopAudioWorker(state);
+
     // The instance dies below: a stale listener firing into this stack frame
     // would fault the host on its way out.
     for (auto* parameter : state.plugin->getParameters())
@@ -491,5 +616,8 @@ int PluginUiHost::run(const pluginHostIpc::UiLaunch& launch) {
     detachEditor(editorHwnd);
     editor->removeFromDesktop();
     editor.reset();
+    // Destroy the editor first, then the rendering host, then the shared
+    // instance (a loaded local) drops last.
+    state.audioHost.reset();
     return 0;
 }

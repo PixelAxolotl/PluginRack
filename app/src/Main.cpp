@@ -314,6 +314,7 @@ public:
             "--test-ui-host-embed",
             "--test-ui-host-param",
             "--test-ui-host-fault",
+            "--test-ui-host-audio",
             "--test-plugin",
             "--recall-probe",
         };
@@ -421,7 +422,7 @@ public:
                 "--test-child-parameters",
                 "--test-child-parameters-many",
                 "--test-ui-host-embed", "--test-ui-host-param",
-                "--test-ui-host-fault",
+                "--test-ui-host-fault", "--test-ui-host-audio",
                 "--test-plugin",
             };
             for (const auto* flag : gated) {
@@ -579,7 +580,7 @@ public:
             || args.contains("--test-child-parameters")
             || args.contains("--test-child-parameters-many")
             || args.contains("--test-ui-host-embed") || args.contains("--test-ui-host-param")
-            || args.contains("--test-ui-host-fault")
+            || args.contains("--test-ui-host-fault") || args.contains("--test-ui-host-audio")
             || args.contains("--test-plugin");
         if (!headlessDiagnostic) {
             lookAndFeel = std::make_unique<ConsoleLookAndFeel>();
@@ -1284,6 +1285,141 @@ public:
                 finish(matched,
                        matched ? "PASS - parameter 0 echoed 0.25"
                                : "FAIL - no echo of parameter 0 = 0.25 within 500 ms");
+            });
+            // No window, no devices: this diagnostic only exercises the UI host
+            // through its shared channel, so it must not open the audio rig.
+            return;
+        }
+
+        // UI host audio visualisation diagnostic: publishes pre-insert stereo
+        // blocks through the real PluginUiHostClient and requires the
+        // isolated editor to process them. Drives the production path: nothing
+        // is published before show (audioOpen is false), ten 48 kHz sine
+        // blocks flow after show and the worker renders them, then hiding
+        // stops the feed while the host drains. Uses a hidden STATIC parent
+        // like the embed diagnostic. No devices.
+        const int uiAudioTestIndex = args.indexOf("--test-ui-host-audio");
+        if (uiAudioTestIndex >= 0 && uiAudioTestIndex + 1 < args.size()) {
+            const juce::File uiAudioTestFile(args[uiAudioTestIndex + 1].unquoted());
+            juce::Thread::launch([uiAudioTestFile] {
+                PluginUiHostClient client;
+                HWND parent = nullptr;
+                const auto finish = [&client, &parent](bool passed,
+                                                      const juce::String& result) {
+                    // Reap the UI host before exit; ::exit alone would skip the
+                    // client's destructor and orphan it.
+                    client.close();
+                    if (parent != nullptr) {
+                        ::DestroyWindow(parent);
+                        parent = nullptr;
+                    }
+                    juce::Logger::writeToLog("test-ui-host-audio: " + result);
+                    std::cout << result.toStdString() << "\n";
+                    std::cout.flush();
+                    ::exit(passed ? 0 : 1);
+                };
+
+                parent = ::CreateWindowExW(
+                    0, L"STATIC", L"ui-audio-test", WS_POPUP, 0, 0, 64, 64, nullptr,
+                    nullptr, ::GetModuleHandleW(nullptr), nullptr);
+                if (parent == nullptr) {
+                    finish(false, "FAIL - could not create the parent window");
+                    return;
+                }
+
+                juce::String error;
+                if (!client.start(uiAudioTestFile, 0, {}, {}, nullptr, 20000, error)) {
+                    finish(false, juce::String("FAIL - start: ") + error);
+                    return;
+                }
+
+                constexpr double rate = 48000.0;
+                // Matches the host preparation (48000 Hz, 480 frames, the
+                // --test-plugin probe format): the host plays blocks larger
+                // than prepared dry, so a bigger block would never render.
+                constexpr int frames = 480;
+                juce::AudioBuffer<float> block(2, frames);
+                double phase = 0.0;
+                const double step = 2.0 * juce::MathConstants<double>::pi * 440.0 / rate;
+                const auto fillSine = [&] {
+                    for (int i = 0; i < frames; ++i) {
+                        const auto sample = static_cast<float>(0.25 * std::sin(phase));
+                        block.setSample(0, i, sample);
+                        block.setSample(1, i, sample);
+                        phase += step;
+                    }
+                };
+                fillSine();
+
+                // Before show the feed is closed: every publish is a no-op and
+                // the worker must stay at zero.
+                for (int i = 0; i < 10; ++i) client.publishAudio(block, frames, rate, frames);
+                juce::Thread::sleep(100);
+                if (client.audioBlocksProcessed() != 0) {
+                    finish(false, "FAIL - the hidden editor processed audio before show");
+                    return;
+                }
+
+                if (!client.show(parent, 0, 0, 64, 64, error)) {
+                    finish(false, juce::String("FAIL - show: ") + error);
+                    return;
+                }
+                for (int i = 0; i < 10; ++i) {
+                    fillSine();
+                    client.publishAudio(block, frames, rate, frames);
+                }
+                const auto renderDeadline =
+                    juce::Time::getMillisecondCounterHiRes() + 5000.0;
+                while (client.audioBlocksProcessed() == 0
+                       && juce::Time::getMillisecondCounterHiRes() < renderDeadline)
+                    juce::Thread::sleep(10);
+                if (client.audioBlocksProcessed() == 0) {
+                    finish(false, "FAIL - the isolated editor processed no audio within 5 s");
+                    return;
+                }
+
+                error.clear();
+                if (!client.hide(error)) {
+                    finish(false, juce::String("FAIL - hide: ") + error);
+                    return;
+                }
+                juce::Thread::sleep(100);
+                const auto settled = client.audioBlocksProcessed();
+                for (int i = 0; i < 10; ++i) {
+                    fillSine();
+                    client.publishAudio(block, frames, rate, frames);
+                }
+                juce::Thread::sleep(100);
+                if (client.audioBlocksProcessed() != settled) {
+                    finish(false, "FAIL - the hidden editor processed audio after hide");
+                    return;
+                }
+                // A second show must restart the worker: this catches a hide
+                // path that stops the feed without stopping the renderer.
+                error.clear();
+                if (!client.show(parent, 0, 0, 64, 64, error)) {
+                    finish(false, juce::String("FAIL - second show: ") + error);
+                    return;
+                }
+                for (int i = 0; i < 10; ++i) {
+                    fillSine();
+                    client.publishAudio(block, frames, rate, frames);
+                }
+                const auto restartDeadline =
+                    juce::Time::getMillisecondCounterHiRes() + 5000.0;
+                while (client.audioBlocksProcessed() == settled
+                       && juce::Time::getMillisecondCounterHiRes() < restartDeadline)
+                    juce::Thread::sleep(10);
+                if (client.audioBlocksProcessed() == settled) {
+                    finish(false, "FAIL - the render worker did not restart after show");
+                    return;
+                }
+                error.clear();
+                if (!client.hide(error)) {
+                    finish(false, juce::String("FAIL - second hide: ") + error);
+                    return;
+                }
+                finish(true, "PASS - the isolated editor rendered 48 kHz audio while shown");
             });
             // No window, no devices: this diagnostic only exercises the UI host
             // through its shared channel, so it must not open the audio rig.

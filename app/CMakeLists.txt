@@ -336,6 +336,16 @@ if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
         set_tests_properties(pluginrack_ui_host_fault_${ui_fault}
                              PROPERTIES TIMEOUT 60 LABELS "fault-containment")
     endforeach()
+    # Isolated editor audio visualisation: the app publishes pre-insert stereo
+    # blocks through the real UI host client and requires the editor-only
+    # instance to process them while shown, and to stay silent while hidden.
+    add_test(NAME pluginrack_ui_host_audio
+             COMMAND ${CMAKE_COMMAND} -E env
+                     PLUGINRACK_ENABLE_DIAGNOSTICS=1
+                     $<TARGET_FILE:pluginrack_app>
+                     --test-ui-host-audio "${fault_plugin_bundle}")
+    set_tests_properties(pluginrack_ui_host_audio
+                         PROPERTIES TIMEOUT 60 LABELS "fault-containment")
 elseif(PLUGINRACK_BUILD_APP_TESTS)
     message(WARNING "PLUGINRACK_BUILD_APP_TESTS ignored: Catch2 is not available")
 endif()

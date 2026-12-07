@@ -2617,7 +2617,9 @@ TEST_CASE("the child key bus is always stereo") {
 TEST_CASE("the ui host prepares the editor instance before creating it") {
     const auto uiHost = readSource("app/src/PluginUiHost.cpp");
     const auto run = functionBody(uiHost, "int PluginUiHost::run");
-    const auto prepare = run.find("prepareToPlay(48000.0, 512)");
+    // The instance renders through a PluginHost adopted at the probe format
+    // before the editor is created.
+    const auto prepare = run.find("audioHost->adopt(loaded)");
     const auto editor = run.find("createEditorAndMakeActive()");
     REQUIRE(prepare != std::string::npos);
     REQUIRE(editor != std::string::npos);
@@ -2944,6 +2946,26 @@ TEST_CASE("the ui host client survives stopUiHost") {
     const auto stop = functionBody(source, "void PluginHost::stopUiHost()");
     CHECK_FALSE(contains(stop, "std::move(uiClient_)"));
     CHECK(contains(stop, "uiClient_->close()"));
+}
+
+TEST_CASE("the ui host render worker locks state commands") {
+    const auto source = readSource("app/src/PluginUiHost.cpp");
+    CHECK(contains(source, "class UiAudioWorker"));
+    CHECK(contains(source, "state.renderLock"));
+    CHECK(contains(source, "uiAudioRead"));
+    CHECK(contains(source, "audioBlocksProcessed"));
+    CHECK(contains(source, "chunkFrames"));
+    CHECK(contains(source, "stopAudioWorker(state)"));
+    CHECK(contains(source, "TerminateProcess"));
+    const auto body = functionBody(source, "void serviceUiCommand(UiHostState& state)");
+    CHECK(contains(body, "case pluginHostIpc::UiOp::setState"));
+    CHECK(contains(body, "ScopedLock lock(state.renderLock)"));
+}
+
+TEST_CASE("the ui host re-prepares only when the format grows") {
+    const auto source = readSource("app/src/PluginUiHost.cpp");
+    CHECK(contains(source, "rate != preparedRate"));
+    CHECK(contains(source, "blockSize > preparedBlockSize"));
 }
 
 TEST_CASE("the ui host client gates and drains audio writers") {
