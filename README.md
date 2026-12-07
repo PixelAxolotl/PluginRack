@@ -11,13 +11,16 @@ built-in effects.
 > Status: early development, Windows x64 only. Interfaces and the scene format
 > can still change.
 
-> **Plugin trust warning:** plugin *scanning* happens in a separate process,
-> and plugin *rendering* runs in a restricted child process by default, so an
-> insert whose audio callback faults or wedges plays dry instead of ending the
-> session. Loading, editors and state capture still run inside the app, so a
-> fault there can still take it down. Inserts with an external side-chain stay
-> in-process because the child audio path carries the main stereo bus only.
-> `--in-process-dsp` keeps the old whole-app rendering for comparison. Treat
+> **Plugin trust warning:** plugin *scanning* and audio *rendering* run in
+> child processes by default, so an insert whose audio callback faults or
+> wedges plays dry instead of ending the session. A new insert starts its DSP
+> child on a worker and creates no app-side instance; when the child fails to
+> start, the slot is installed dry and reports the error instead of falling
+> back into the app process. Editors run in a per-slot UI host process, so
+> a fault there closes the editor bay while audio keeps running. Side-chain
+> keys travel to the child over IPC in the same block, so keyed inserts stay
+> isolated too. `--in-process-dsp` keeps the old whole-app DSP and editor path
+> for comparison; a plugin fault can then end the session. Treat
 > every plugin as untrusted: never open an untrusted VST3 from the internet or
 > an email, and only load plugins from publishers you trust.
 
@@ -26,8 +29,8 @@ built-in effects.
 - **Channel strips** with trim, gain, pan, mute/solo, peak metering, and mono or
   stereo layout (mono is upmixed for processing).
 - **VST3 inserts** — multiple host slots per channel and per output, rendered in a
-  restricted child process (side-chained inserts stay in-process),
-  with bypass and plugin editors docked in the Rack view. Each insert can take a
+  restricted child process (side-chain keys included), with bypass and editors
+  in a per-slot UI host process docked in the Rack view. Each insert can take a
   **side-chain** key from any channel, output or dedicated aux bus, tapped
   pre-insert or post-fader, with its own gain and a live key-level meter.
 - **Plugin library** — an empty insert slot opens a menu of what is actually
@@ -354,11 +357,14 @@ trim, pan, mute, solo, channel layout, EQ, built-in effects and plugin state.
 Device fields are never written into a scene. If a save is opened without its
 default scene, the stored default scene is loaded first.
 
-Scene files are schema-versioned. The current writer emits **schema 18**, and
-loaders accept every published generation from **1 to 18**, migrating old
+Scene files are schema-versioned. The current writer emits **schema 19**, and
+loaders accept every published generation from **1 to 19**, migrating old
 fields on load while saving at the current version. A file newer than the
 running build is rejected with the expected range instead of being guessed at,
-so a downgrade cannot silently drop fields it does not know.
+so a downgrade cannot silently drop fields it does not know. Each insert also
+saves three state markers: **stale** (the child did not answer in time, so the
+last known state was written), **unavailable** (no state could be captured),
+and **captured-at** (when the written state was taken).
 
 Recall skips a full rebuild when only values changed, so plugin instances and
 their tails stay alive. A structural recall reuses strips that already match the
@@ -413,9 +419,9 @@ vendor, from the command line.
 | Exclusive mode is refused or slower | Turn **Prefer exclusive mode** off and Apply. Shared WASAPI is the default. |
 | Round-trip measurement fails | Connect a physical cable from the clock output to the input chosen in **Listen on**; the app reports "No return" otherwise. |
 | The app crashed | The reason is written to `%APPDATA%\PluginRack\logs`: `PluginRack.log` has the run milestones and `crash-<time>.txt` has the fault address and a backtrace. Keep `PluginRack.pdb` next to the exe and run `llvm-symbolizer --obj=PluginRack.exe 0x<address>` to get the function and line. |
-| A plugin is refused after a crash | A plugin that crashed the app while it was loading is written to `%APPDATA%\PluginRack\plugins\blocked-plugin-loads.txt` and skipped on later loads, because a fault inside the plugin's own DLL cannot be caught in-process. Delete that line, or run `PluginRack.exe --clear-blocked-plugins`, to load it again. |
+| A plugin is refused after a crash | A plugin that faulted while it was being scanned is recorded in `%APPDATA%\PluginRack\plugins\blocked-plugin-loads.txt` and skipped on later loads. A plugin whose DSP child fails to start is installed as a dry slot instead, and the error is reported. Delete that line, or run `PluginRack.exe --clear-blocked-plugins`, to load it again. |
 | A plugin is suspected of crashing the app | Run `PluginRack.exe --test-plugin "<path to .vst3>"`: it loads that one plugin the same way the Add-VST button does, writes the result to the log and quits, so you can tell a broken plugin from a broken session. |
-| A second `PluginRack.exe` appears briefly | Adding a plugin scans its bundle in a short-lived child process (`PluginRack.exe --scan-plugin <file>`). That scan takes seconds for large VST3s and runs outside the window, so the UI keeps drawing and a plugin that faults while scanning cannot take the app down. The child exits as soon as it is done. |
+| A second `PluginRack.exe` appears briefly | Adding a plugin scans its bundle in a short-lived child process (`PluginRack.exe --scan-plugin <file>`), and every insert renders in its own DSP child. Opening an editor starts a per-slot UI host child (`PluginRack.exe --plugin-ui-host`) that stays alive while that editor is open. That scan takes seconds for large VST3s and runs outside the window, so the UI keeps drawing and a plugin that faults while scanning cannot take the app down. A finished scan exits as soon as it is done; the DSP child lives as long as its insert, and the UI host as long as its editor is open. |
 | Quitting does not unload the plugins | `shutdown` ends the process right after the scene is saved. Destroying a VST3 and letting Windows unload its DLL is plugin code, and some of them block or fault there (Native Instruments editors), so PluginRack does not run that teardown. |
 
 ## Development
@@ -482,7 +488,7 @@ saved scene to WAV files without any audio device, using the same core mixer the
 app uses, so a scene can be checked outside a live session:
 
 ```powershell
-pluginrack-render <scene.json> <outDir> [--scene <name|index>] [--tone <hz>] [--seconds <n>]
+pluginrack-render <scene.json> <outDir> [--scene <name|index>] [--tone <hz>] [--seconds <n>] [--require-signal]
 ```
 
 - `scene.json` — a saved scene, or a document with several scenes.
@@ -491,11 +497,17 @@ pluginrack-render <scene.json> <outDir> [--scene <name|index>] [--tone <hz>] [--
   zero-based index); defaults to the document's default scene.
 - `--tone` — input tone frequency in Hz (default 440).
 - `--seconds` — length to render (default 2).
+- `--require-signal` — fail with a non-zero exit instead of writing the WAVs
+  when any output is silent, contains a non-finite sample, or clips (peak
+  above 1.0).
 
 Every input is fed the same tone, devices are assumed present, and the exit code
 is non-zero with a message on stderr for an unreadable, oversized or invalid
 scene. It is included in the core-only build, so it needs neither JUCE nor the
-VST3 SDK.
+VST3 SDK. CI soaks three 10 s scenes through this renderer with
+`--require-signal`: `pluginrack_render_soak_unity-440` (a plain tone),
+`pluginrack_render_soak_soak-bus` (a bus-routed mix), and
+`pluginrack_render_soak_soak-chain` (a chain with a built-in EQ).
 
 ### Tests
 
@@ -529,14 +541,25 @@ Most of those tests never run app code: they read app sources as text to pin the
 audio path. The app-level targets cover that gap: `pluginrack_app_tests` (meter)
 and `pluginrack_child_fault_crash` / `pluginrack_child_fault_hang`, which load
 the in-repo fault VST3 through the real child host and require the insert to go
-dry and the parent to stay alive. They are off by default because they add a
-second JUCE application and a VST3 target to configure:
+dry and the parent to stay alive. The isolated-editor battery
+(`pluginrack_ui_host_embed`, `pluginrack_ui_host_param`, and the two
+`pluginrack_ui_host_fault_editor_*` crash/hang cases) docks an editor from its
+UI host process, relays a parameter edit both ways, and requires the app to
+survive an editor fault. The child parameter and side-chain checks
+(`pluginrack_child_parameters`, including the many-parameter chunk case, and
+`pluginrack_child_sidechain`) read parameter metadata back from the child and
+prove the side-chain key reaches the child renderer. They are off by default
+because they add a second JUCE application and a VST3 target to configure:
 
 ```powershell
 cmake -B build/dev -DPLUGINRACK_BUILD_APP_TESTS=ON ...
 cmake --build build/dev --target pluginrack_app_tests
-ctest --test-dir build/dev -R "pluginrack_app_tests|pluginrack_child_fault" --output-on-failure
+ctest --test-dir build/dev -R "pluginrack_app_tests|pluginrack_child|pluginrack_ui_host" --output-on-failure
 ```
+
+In CI, the core job runs the whole suite including the three 10 s render soaks,
+and the app job runs the fault-containment step plus the isolated-editor,
+side-chain and child-parameter battery.
 
 The first CMake configure is slow because Catch2 is fetched from GitHub; JUCE
 and the VST3 SDK are configured from the given paths.

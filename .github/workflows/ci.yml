@@ -150,3 +150,7 @@ jobs:
       # insert must go dry, stay dry, and return blocks inside the IPC deadline.
       - name: Run child fault-containment tests
         run: ctest --test-dir build/app --output-on-failure -R pluginrack_child_fault
+      - name: Run isolated editor and side-chain containment tests
+        run: >
+          ctest --test-dir build/app --output-on-failure
+          -R "pluginrack_ui_host|pluginrack_child_sidechain|pluginrack_child_parameters"
