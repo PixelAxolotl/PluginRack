@@ -812,17 +812,25 @@ git commit -m "fix(plugin): load new inserts in the child first"
 - Test: `tests/test_underrun_paths.cpp`
 
 **Interfaces:**
-- `loadNextPendingInsert` starts one child load on a worker and does not wait on the timer thread.
-- Restore completion still fires after every pending insert resolves or fails.
+- `loadNextPendingInsert` starts one child load on a worker and polls its result on the next timer tick; it never waits on the message thread.
+- `loadNextPendingInsertBlocking` keeps the synchronous contract for `restoreScene` and diagnostics, using the same child-first handshake.
+- Restore completion still fires after every pending insert resolves or fails. `restoreJob_->loading` holds the one in-flight result; `commitSceneRestore` runs only when `pending` and `loading` are both empty.
+- The worker owns the child and a result object. It never captures `this`; abort sets `cancelled`, and a worker that finishes after abort kills its child instead of publishing.
 
 - [ ] **Step 1: Write the failing source test**
 
 ```cpp
 TEST_CASE("scene restore starts inserts on the child") {
-    const auto body = functionBody(readSource("app/src/AudioEngineScene.cpp"),
-                                   "bool AudioEngine::loadNextPendingInsert");
+    const auto file = readSource("app/src/AudioEngineScene.cpp");
+    const auto body = functionBody(file, "bool AudioEngine::loadNextPendingInsert");
     CHECK(contains(body, "startChildInsert"));
     CHECK(contains(body, "getChildProcessDsp"));
+    CHECK(contains(body, "loading"));
+    const auto blocking = functionBody(file, "bool AudioEngine::loadNextPendingInsertBlocking");
+    CHECK(contains(blocking, "startChildInsert"));
+    CHECK(contains(blocking, "adoptPreparedChildHost"));
+    CHECK(contains(blocking, "prepareToPlay"));
+    CHECK_FALSE(contains(body, "loadPlugin"));
 }
 ```
 
@@ -834,9 +842,23 @@ Expected: FAIL.
 
 - [ ] **Step 3: Make the staged loader asynchronous**
 
-`loadNextPendingInsert` pops one entry, launches a worker through `startChildInsert`, and stores the result in a `restoreJob_->loading` slot. The next timer tick consumes the result, updates `restoreDone_`, records errors, and starts the next entry. `onFinished` runs only when `pending` is empty and `loading` is empty.
+Extend `AudioEngine::startChildInsert` with the saved state: after `waitReady`, push non-empty state with `setState`, then `prepare`, then query latency. New-insert callers pass an empty string. This is the only child handshake; it stays static and worker-only.
 
-The `--in-process-dsp` branch keeps the synchronous `loadPlugin` path.
+Add an `AsyncInsertLoad` result owned by `restoreJob_->loading`:
+- `PendingInsertLoad load`
+- `std::unique_ptr<PluginProcessHost> child`
+- `int latencySamples`
+- `juce::String error`
+- `std::atomic<bool> done`, `std::atomic<bool> cancelled`
+
+`loadNextPendingInsert` behaves as a small state machine:
+1. If `loading` exists and `done` is false, return true: the timer tick has nothing else to do.
+2. If `loading` is done, consume it on the message thread: on success set identity, `pluginHost.prepareToPlay(rate, buffer)`, call `adoptPreparedChildHost`, clear `savedPluginState`, store latency; on failure append the owner/plugin error and leave the saved state in place. Clear `loading`, bump `restoreDone_`, return true.
+3. Otherwise pop one entry, create `AsyncInsertLoad`, store it in `loading`, and launch a worker that captures the shared result and `prepareAliveToken_`. The worker calls static `startChildInsert` with the saved state, checks `cancelled` and the alive token, kills the child and returns if either says stop, then publishes the result and sets `done`. It never calls `callAsync` and never touches `AudioEngine*`.
+
+`loadNextPendingInsertBlocking` runs the same pop/start/adopt sequence synchronously for `restoreScene`. It does not build an app-side instance. `restoreScene` calls the blocking variant in its drain loop.
+
+The `--in-process-dsp` branch keeps the synchronous `loadPlugin` path. `abortSceneRestore` sets `cancelled` on any in-flight result before resetting the job; the worker then reaps its child. No thread object lives in the job, so reset never joins or blocks.
 
 - [ ] **Step 4: Run it and verify it passes**
 
