@@ -1020,6 +1020,17 @@ TEST_CASE("scene save captures the live plugin state", "[plugin][restore]") {
         readSource("app/src/PluginHost.cpp"),
         "PluginHost::StateCapture PluginHost::captureState");
     CHECK(contains(capture, "if (childError.isEmpty())"));
+    CHECK(contains(capture, "kNoStateReply"));
+}
+
+TEST_CASE("control calls bound the lock wait as well as the reply") {
+    // A resync worker can hold controlLock_ inside a 5 s setState. The save
+    // budget must also cover the wait for that lock.
+    const auto call = functionBody(readSource("app/src/PluginProcessHost.cpp"),
+                                   "bool PluginProcessHost::controlCall");
+    CHECK(contains(call, "tryEnter"));
+    CHECK(contains(call, "control channel is busy"));
+    CHECK(contains(call, "deadline"));
 }
 
 TEST_CASE("scene save captures state with the bounded path") {

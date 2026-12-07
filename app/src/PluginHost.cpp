@@ -348,6 +348,11 @@ PluginHost::StateCapture PluginHost::captureState(int timeoutMs) const {
         if (childError.isEmpty()) {
             return {live, false, false, juce::Time::currentTimeMillis()};
         }
+        if (childError == pluginHostIpc::kNoStateReply) {
+            // The child answered; the plugin simply has no state. This is not
+            // a timeout, so it must not be marked stale.
+            return {{}, false, true, 0};
+        }
         juce::Logger::writeToLog("plugin: child state fetch failed (" + childError
                                  + "); using the last known state");
         const auto lastKnown = host->lastKnownState();
@@ -365,7 +370,7 @@ PluginHost::StateCapture PluginHost::captureState(int timeoutMs) const {
     if (plugin == nullptr) return {};
     juce::MemoryBlock state;
     plugin->getStateInformation(state);
-    if (state.getSize() == 0) return {};
+    if (state.getSize() == 0) return {{}, false, true, 0};
     return {state.toBase64Encoding(), false, false, juce::Time::currentTimeMillis()};
 }
 

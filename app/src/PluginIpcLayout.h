@@ -180,6 +180,11 @@ enum class ControlStatus : std::uint32_t {
     failed = 2   // could not do it (plugin rejected the state, no instance)
 };
 
+// A refused getState with this text means the plugin is healthy but exposes
+// no state blob. The app records that as unavailable (not a timed-out stale
+// capture); keep both sides on one spelling.
+constexpr const char* kNoStateReply = "the plugin exposes no state";
+
 // Handshake states for ControlSection::hostReady. Zero is the zeroed mapping
 // (still starting), so there is no named pending state.
 constexpr std::uint32_t kHostReadyLoaded = 1;

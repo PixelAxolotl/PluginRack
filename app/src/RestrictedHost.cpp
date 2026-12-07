@@ -326,7 +326,7 @@ int RestrictedHost::runHost(const juce::File& file, int pluginUniqueId,
                     const auto encoded = state.toBase64Encoding();
                     if (encoded.isEmpty()) {
                         status = pluginHostIpc::ControlStatus::refused;
-                        reply = errorReply("the plugin exposes no state");
+                        reply = errorReply(pluginHostIpc::kNoStateReply);
                         break;
                     }
                     auto* object = new juce::DynamicObject();

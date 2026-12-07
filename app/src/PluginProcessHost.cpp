@@ -195,7 +195,22 @@ bool PluginProcessHost::waitReady(int timeoutMs, juce::String& error) {
 bool PluginProcessHost::controlCall(pluginHostIpc::ControlOp op, const juce::String& requestJson,
                                     int timeoutMs, juce::String& responseJson,
                                     juce::String& error) {
-    const juce::ScopedLock lock(controlLock_);
+    const auto deadline =
+        juce::Time::getMillisecondCounterHiRes() + juce::jmax(0, timeoutMs);
+    // The deadline covers the lock wait too. A parameter-resync worker may be
+    // inside a 5 s setState; a save capture must fall back instead of sitting
+    // behind it and blowing its own budget.
+    while (!controlLock_.tryEnter()) {
+        if (juce::Time::getMillisecondCounterHiRes() >= deadline) {
+            error = "The plugin host control channel is busy.";
+            return false;
+        }
+        juce::Thread::sleep(1);
+    }
+    struct Unlock {
+        juce::CriticalSection& lock;
+        ~Unlock() { lock.exit(); }
+    } unlock{controlLock_};
     if (!controlSection.isOpen() || !controlRequestEvent.isOpen()
         || !controlResponseEvent.isOpen()) {
         error = "The plugin host control channel is not open.";
@@ -230,7 +245,6 @@ bool PluginProcessHost::controlCall(pluginHostIpc::ControlOp op, const juce::Str
     control->requestSeq.store(next, std::memory_order_release);
     controlRequestEvent.signal();
 
-    const auto deadline = juce::Time::getMillisecondCounterHiRes() + timeoutMs;
     for (;;) {
         if (control->responseSeq.load(std::memory_order_acquire) == next) break;
         if (isDead()) {
