@@ -527,16 +527,27 @@ bool PluginHost::adoptChildHost(std::unique_ptr<PluginProcessHost> host,
         return false;
     }
 
+    const int latency = juce::jmax(0, host->latencySamples(kChildQueryTimeoutMs));
+    publishPreparedChildHost(std::shared_ptr<PluginProcessHost>(std::move(host)), sampleRate,
+                             bufferSize, latency);
+    return true;
+}
+
+void PluginHost::publishPreparedChildHost(std::shared_ptr<PluginProcessHost> host, double sampleRate,
+                                          int bufferSize, int latencySamples) {
+    // The shared publication half: reset the miss counters, store the play
+    // format and latency, publish the host, set child renderer mode, and arm
+    // parameter forwarding. Never blocks: no setState/prepare/latencySamples
+    // here. The worker already ran the blocking handshake for a prepared
+    // child, and this runs on the message thread.
     childFailed_.store(false, std::memory_order_relaxed);
     childConsecutiveMisses_.store(0, std::memory_order_relaxed);
     childMissRunMs_.store(0, std::memory_order_relaxed);
     childRetryCountdown_.store(0, std::memory_order_relaxed);
     playSampleRate_.store(sampleRate, std::memory_order_relaxed);
     playBufferSize_.store(bufferSize, std::memory_order_relaxed);
-    cachedLatencySamples_.store(juce::jmax(0, host->latencySamples(kChildQueryTimeoutMs)),
-                                std::memory_order_relaxed);
-    childHost_.store(std::shared_ptr<PluginProcessHost>(std::move(host)),
-                     std::memory_order_release);
+    cachedLatencySamples_.store(juce::jmax(0, latencySamples), std::memory_order_relaxed);
+    childHost_.store(std::move(host), std::memory_order_release);
     auto published = childHost_.load(std::memory_order_acquire);
     rendererMode_.store(1, std::memory_order_release);
     // The state push above already carries every edit made so far, so nothing
@@ -545,7 +556,36 @@ bool PluginHost::adoptChildHost(std::unique_ptr<PluginProcessHost> host,
     startChildParamForwarding();
     juce::Logger::writeToLog("plugin: child host ready (" + juce::String(published->childProcessId())
                              + ")");
+}
+
+bool PluginHost::adoptPreparedChildHost(std::unique_ptr<PluginProcessHost> host, double sampleRate,
+                                        int bufferSize, int latencySamples, juce::String& error) {
+    // Message thread only. The worker already ran waitReady, prepare, and the
+    // latency query, so this only publishes: no setState, no prepare, no
+    // latencySamples. Anything blocking here stalls the message thread for up
+    // to ~600 ms.
+    if (host == nullptr) {
+        error = "No child host was handed over.";
+        return false;
+    }
+    if (host->isDead()) {
+        error = "The child host exited before it could be adopted.";
+        host->killAndReap();
+        return false;
+    }
+    publishPreparedChildHost(std::shared_ptr<PluginProcessHost>(std::move(host)), sampleRate,
+                             bufferSize, latencySamples);
     return true;
+}
+
+void PluginHost::setPluginIdentity(const juce::File& file, int pluginUniqueId) {
+    // A fresh slot owns no client yet, so there is nothing to stop; just
+    // record what the UI host must open. The cache clear matches every other
+    // load path, so a re-added slot cannot serve the previous plugin's list.
+    invalidateParameterInfoCache();
+    pendingUiHostParams_.clear();
+    uiPluginFile_ = file;
+    uiPluginUniqueId_ = pluginUniqueId;
 }
 
 void PluginHost::startChildParamForwarding() {

@@ -1271,6 +1271,86 @@ TEST_CASE("the picked class inside a bundle reaches the loader", "[plugin][ui]")
     CHECK(contains(load, "description.uniqueId == pluginUniqueId"));
 }
 
+TEST_CASE("new inserts start on the child") {
+    // A fresh insert must never build an app-side instance on the child path:
+    // the worker starts the child (including the blocking format handshake)
+    // and the message thread only publishes it.
+    const auto engine = readAudioEngineSource();
+    const auto engineHeader = readSource("app/src/AudioEngine.h");
+    // The handshake helper is static: the worker must never dereference the
+    // engine, which may be destroyed while the worker runs.
+    CHECK(contains(engineHeader, "static bool startChildInsert"));
+    const auto startBody = functionBody(engine, "bool AudioEngine::startChildInsert");
+    CHECK(contains(startBody, "->prepare("));
+    CHECK(contains(startBody, "latencySamples(100)"));
+    CHECK(contains(startBody, "killAndReap()"));
+    // The prepared adoption publishes without blocking: no state push, no
+    // format publish, no latency query on the message thread.
+    const auto host = readSource("app/src/PluginHost.cpp");
+    const auto prepared = functionBody(host, "bool PluginHost::adoptPreparedChildHost");
+    CHECK(contains(prepared, "publishPreparedChildHost("));
+    CHECK_FALSE(contains(prepared, "setState("));
+    CHECK_FALSE(contains(prepared, "->prepare("));
+    CHECK_FALSE(contains(prepared, "latencySamples("));
+    // A rejected child is reaped, not leaked: the dead-child branch kills it,
+    // and a dropped insert's destructor stops the host.
+    CHECK(contains(prepared, "killAndReap()"));
+    for (const char* signature : {"void AudioEngine::addPluginAsync",
+                                  "void AudioEngine::addOutputPluginAsync"}) {
+        const auto body = functionBody(engine, signature);
+        CHECK(contains(body, "startChildInsert"));
+        CHECK(contains(body, "adoptPreparedChildHost"));
+        CHECK(contains(body, "getChildProcessDsp"));
+        // Startup and the format handshake run on the worker (before the
+        // hop), adoption on the message thread (after it). The child never
+        // takes the message-thread instance path, so loadChildHost is gone
+        // here and exactly one instantiate remains: the --in-process-dsp
+        // branch. The call sites (not the comments naming them) order the
+        // handoff.
+        const auto post = body.find("MessageManager::callAsync");
+        const auto start = body.find("AudioEngine::startChildInsert(");
+        const auto adopt = body.find("adoptPreparedChildHost(std::move(child)");
+        REQUIRE(post != std::string::npos);
+        REQUIRE(start != std::string::npos);
+        REQUIRE(adopt != std::string::npos);
+        CHECK(start < post);
+        CHECK(post < adopt);
+        CHECK_FALSE(contains(body, "loadChildHost"));
+        CHECK(countOccurrences(body, "PluginHost::instantiate") == 1);
+        // The worker captures no `this` and checks the alive token before
+        // scanning, before starting, after the handshake, and on the message
+        // thread before touching the engine.
+        CHECK_FALSE(contains(body, "launch([this"));
+        CHECK(countOccurrences(body, "if (!alive->load(") >= 3);
+        // The format snapshot is taken under the first lock and verified
+        // under the install lock; a moved clock refuses the install (the
+        // message callback reaches the engine through `self`, so either
+        // qualification matches).
+        CHECK(contains(body, "rate = currentSampleRate;"));
+        CHECK(contains(body, "block = currentBufferSize;"));
+        CHECK(contains(body, "currentSampleRate != rate"));
+        CHECK(contains(body, "currentBufferSize != block"));
+        CHECK(contains(body, "The audio format changed while the plugin was loading. Please try again."));
+        // Dry-slot shape: metadata (path/name/class) is set outside the
+        // child-null branch and the install push is outside it too, so a
+        // failed child still installs a dry Reload-able slot. The adoption
+        // branch (with its brace) is the anchor: the early alive-check reaps
+        // with no brace.
+        const auto meta = body.find("insert->pluginPath = file.getFullPathName();");
+        const auto branch = body.find("if (child != nullptr) {");
+        const auto push = body.find("push_back(std::move(insert))");
+        REQUIRE(meta != std::string::npos);
+        REQUIRE(branch != std::string::npos);
+        REQUIRE(push != std::string::npos);
+        CHECK(meta < branch);
+        CHECK(push > branch);
+        // A failed child keeps latency 0: the store only runs on adoption
+        // success (the slot default is 0), and an installed-dry slot reports
+        // that it was installed instead of reading as an add failure.
+        CHECK(contains(body, "but its audio engine could not start ("));
+    }
+}
+
 TEST_CASE("the plugin menu refreshes when the scan finishes", "[plugin][ui]") {
     const auto menu = readSource("app/src/PluginMenu.cpp");
     const auto refresh = functionBody(menu, "class ScanRefresh final : public juce::ChangeListener");
@@ -2076,13 +2156,18 @@ TEST_CASE("a child slot receives editor parameter edits from the message thread"
     CHECK(contains(push, "setChildParameter(index, value)"));
 
     // Publishing a child arms forwarding, and the state push that runs first
-    // already contains every edit made so far.
-    const auto adopt = functionBody(hostCpp, "bool PluginHost::adoptChildHost");
-    const auto publishIdx = adopt.find("childHost_.store(");
-    const auto armIdx = adopt.find("startChildParamForwarding();");
+    // already contains every edit made so far. Both adoption paths share the
+    // publication half, so the pin reads it there.
+    const auto publish = functionBody(hostCpp, "void PluginHost::publishPreparedChildHost");
+    const auto publishIdx = publish.find("childHost_.store(");
+    const auto armIdx = publish.find("startChildParamForwarding();");
     REQUIRE(publishIdx != std::string::npos);
     REQUIRE(armIdx != std::string::npos);
     CHECK(publishIdx < armIdx);
+    const auto adopt = functionBody(hostCpp, "bool PluginHost::adoptChildHost");
+    CHECK(contains(adopt, "publishPreparedChildHost("));
+    const auto preparedAdopt = functionBody(hostCpp, "bool PluginHost::adoptPreparedChildHost");
+    CHECK(contains(preparedAdopt, "publishPreparedChildHost("));
 
     // Arming happens on the worker that finished the handshake; a JUCE timer
     // must be started on the message thread.

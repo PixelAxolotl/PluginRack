@@ -47,6 +47,12 @@ namespace {
 
 // A detected impulse further away than this cannot be the loopback.
 constexpr double kLatencyMeasureMaxSeconds = 5.0;
+// New-insert child startup (addPluginAsync/addOutputPluginAsync): the
+// HOSTREADY wait on the worker matches the old message-thread loadChildHost
+// call, and the adoption budget matches the control timeout loadChildHost
+// gives the same state push and format publish.
+constexpr int kChildInsertReadyTimeoutMs = 20000;
+constexpr int kChildInsertAdoptTimeoutMs = 500;
 // Single rename rule for setChannelName/setOutputName: trim first, then
 // refuse empty, case-insensitive duplicates within the strip family, and
 // names longer than 48 characters. The setters stay void (their
@@ -1846,8 +1852,46 @@ juce::String AudioEngine::removeOutput(std::uint32_t outputId) {
     return {};
 }
 
+bool AudioEngine::startChildInsert(const juce::File& file, int pluginUniqueId, double rate,
+                                    int blockSize, int readyTimeoutMs, int prepareTimeoutMs,
+                                    std::unique_ptr<PluginProcessHost>& out, int& latencySamples,
+                                    juce::String& error) {
+    // Worker thread only, and static: no `this` (the engine may be gone before
+    // this returns; the caller checks the alive token). start() spawns the
+    // child and waitReady() blocks for the seconds a large VST3 takes to
+    // initialise. A new insert has no saved state, so no state is pushed; the
+    // blocking format handshake (prepare + latency query) also runs here so
+    // the message thread only publishes via adoptPreparedChildHost.
+    latencySamples = 0;
+    auto host = std::make_unique<PluginProcessHost>();
+    if (!host->start(file, pluginUniqueId, rate, blockSize, error)) {
+        host->killAndReap();
+        return false;
+    }
+    if (!host->waitReady(readyTimeoutMs, error)) {
+        juce::Logger::writeToLog("plugin: child host not ready for " + file.getFileName() + " ("
+                                 + error + ")");
+        host->killAndReap();
+        return false;
+    }
+    if (!host->prepare(rate, blockSize, prepareTimeoutMs, error)) {
+        juce::Logger::writeToLog("plugin: child host refused the format for " + file.getFileName()
+                                 + " (" + error + ")");
+        host->killAndReap();
+        return false;
+    }
+    latencySamples = juce::jmax(0, host->latencySamples(100));
+    out = std::move(host);
+    return true;
+}
+
 void AudioEngine::addPluginAsync(std::uint32_t channelId, const juce::File& file,
                                  int pluginUniqueId, std::function<void(juce::String)> done) {
+    // Snapshot the play format under the lock: the worker prepares the child
+    // for exactly this pair, and the install below refuses to publish when
+    // the live pair has moved on meanwhile.
+    double rate = 0.0;
+    int block = 0;
     {
         const juce::ScopedLock lock(stateLock);
         auto* channel = findChannel(channelId);
@@ -1860,98 +1904,185 @@ void AudioEngine::addPluginAsync(std::uint32_t channelId, const juce::File& file
                  + " VST inserts.");
             return;
         }
+        rate = currentSampleRate;
+        block = currentBufferSize;
     }
 
-    // Scanning happens in a child process (PluginHost::scanFile), so it is safe
-    // on a worker and keeps the window responsive through the seconds a large
-    // VST3 takes to enumerate its classes. Creating the instance has to run on
-    // the message thread, and the strip is left untouched until it exists.
-    const double rate = currentSampleRate;
-    const int block = currentBufferSize;
+    // Scanning runs in a child process (PluginHost::scanFile) and the DSP
+    // child starts on a worker, so neither blocks the message thread through
+    // the seconds a large VST3 takes to load. Only --in-process-dsp still
+    // creates the instance, and that stays on the message thread: JUCE
+    // creates plugins there, and loading the DLL on one thread and using it
+    // on another faults inside some VST3s. The strip is left untouched until
+    // the message publishes the result.
+    const bool childDsp = getChildProcessDsp();
     auto alive = prepareAliveToken_;
     juce::Logger::writeToLog("plugin: loading " + file.getFileName());
-    juce::Thread::launch([this, alive, channelId, file, pluginUniqueId, rate, block,
+    // No `this`: the engine may be destroyed while the worker runs, so the
+    // worker only checks the alive token and calls the static startChildInsert.
+    // `self` is captured by value and only forwarded to the message callback,
+    // which checks the token before touching it; the worker never dereferences
+    // it. Shutdown never joins this thread.
+    AudioEngine* self = this;
+    juce::Thread::launch([alive, channelId, file, pluginUniqueId, rate, block, childDsp, self,
                           done = std::move(done)]() mutable {
+        if (!alive->load(std::memory_order_acquire)) return;
         juce::String scanError;
         const auto descriptions = PluginHost::scanFile(file, scanError);
+        if (!alive->load(std::memory_order_acquire)) return;
+        const juce::PluginDescription chosen =
+            descriptions.isEmpty() ? juce::PluginDescription{}
+                                   : audioengine_detail::chooseDescription(descriptions, pluginUniqueId);
+        // A new insert carries no saved state, so the worker spawns the
+        // child, waits for HOSTREADY, and runs the blocking format handshake
+        // (prepare + latency query) via startChildInsert. Adoption on the
+        // message thread below only publishes via adoptPreparedChildHost.
+        std::unique_ptr<PluginProcessHost> child;
+        int childLatency = 0;
+        juce::String childError;
+        if (childDsp && !descriptions.isEmpty()
+            && !AudioEngine::startChildInsert(file, chosen.uniqueId, rate, block,
+                                              kChildInsertReadyTimeoutMs,
+                                              kChildInsertAdoptTimeoutMs, child, childLatency,
+                                              childError)) {
+            child.reset();
+        }
+        if (!alive->load(std::memory_order_acquire)) {
+            // The engine is gone: destroy the child here and skip the message
+            // callback entirely, so nothing touches a dead engine.
+            if (child != nullptr) child->killAndReap();
+            return;
+        }
         juce::MessageManager::callAsync(
-            [this, alive, channelId, file, pluginUniqueId, rate, block, descriptions, scanError,
+            [self, alive, channelId, file, descriptions, scanError, chosen, childDsp,
+             child = std::move(child), childLatency, childError, rate, block,
              done = std::move(done)]() mutable {
-                if (!alive->load(std::memory_order_acquire)) return;
+                if (!alive->load(std::memory_order_acquire)) {
+                    if (child != nullptr) child->killAndReap();
+                    return;
+                }
 
-                auto loaded = PluginHost::LoadedPlugin{};
-                loaded.path = file.getFullPathName();
-                int resolvedUniqueId = 0;
                 if (descriptions.isEmpty()) {
-                    loaded.error =
+                    const juce::String error =
                         scanError.isNotEmpty()
                             ? scanError
                             : juce::String("No VST3 plugin was found in the selected file.");
-                } else {
-                    const auto chosen = audioengine_detail::chooseDescription(descriptions, pluginUniqueId);
-                    resolvedUniqueId = chosen.uniqueId;
-                    loaded = PluginHost::instantiate(chosen, file, rate, block);
-                }
-                if (loaded.error.isNotEmpty()) {
-                    juce::Logger::writeToLog("plugin: failed - " + loaded.error);
-                    done(loaded.error);
+                    juce::Logger::writeToLog("plugin: failed - " + error);
+                    done(error);
                     return;
                 }
+                const int resolvedUniqueId = chosen.uniqueId;
 
                 auto insert = std::make_unique<InsertSlot>();
                 // Size the side-chain scratch here too: prepareToPlayImpl only
                 // sizes inserts that exist when the engine is prepared, and a
                 // freshly added insert renders before the next prepare. An
                 // unsized buffer means null read pointers in the render loop.
-                insert->sideChainBuffer.setSize(2, juce::jmax(1, currentBufferSize), false, true,
+                // The worker snapshot, not the live pair: the child was
+                // prepared for exactly this block.
+                insert->sideChainBuffer.setSize(2, juce::jmax(1, block), false, true,
                                                 true);
-                insert->pluginHost.prepareToPlay(currentSampleRate, currentBufferSize);
-                insert->pluginHost.adopt(loaded);
-                insert->pluginPath = loaded.path;
-                insert->pluginName = loaded.name;
-                insert->pluginUniqueId = resolvedUniqueId;
-                insert->latencySamples.store(insert->pluginHost.getLatencySamples());
-
-                if (getChildProcessDsp()) {
-                    juce::String childError;
-                    const bool ok = insert->pluginHost.loadChildHost(
-                        juce::File(loaded.path), resolvedUniqueId,
-                        insert->pluginHost.getStateAsBase64(), currentSampleRate,
-                        currentBufferSize, 20000, childError);
-                    juce::Logger::writeToLog(ok
-                                                 ? "plugin: child host ready for " + loaded.name
-                                                 : "plugin: child host unavailable for " + loaded.name
-                                                       + " (" + childError + ")");
-                }
+                insert->pluginHost.prepareToPlay(rate, block);
+                // The UI host needs the file and class even when no instance
+                // was ever built in this process (child-only slot).
+                insert->pluginHost.setPluginIdentity(file, resolvedUniqueId);
 
                 juce::String error;
-                {
-                    const juce::ScopedLock lock(stateLock);
-                    auto* channel = findChannel(channelId);
-                    if (channel == nullptr) {
-                        error = "The channel no longer exists.";
-                    } else if (channel->inserts.size() >= kMaxInserts) {
-                        error = "This strip already holds " + juce::String(kMaxInserts)
-                                + " VST inserts.";
+                bool installed = false;
+                bool formatChanged = false;
+                if (!childDsp) {
+                    auto loaded = PluginHost::instantiate(chosen, file, rate, block);
+                    if (loaded.error.isNotEmpty()) {
+                        juce::Logger::writeToLog("plugin: failed - " + loaded.error);
+                        done(loaded.error);
+                        return;
+                    }
+                    insert->pluginHost.adopt(loaded);
+                    insert->pluginPath = loaded.path;
+                    insert->pluginName = loaded.name;
+                    insert->pluginUniqueId = resolvedUniqueId;
+                    insert->latencySamples.store(insert->pluginHost.getLatencySamples());
+                } else {
+                    insert->pluginPath = file.getFullPathName();
+                    insert->pluginName = chosen.name;
+                    insert->pluginUniqueId = resolvedUniqueId;
+                    if (child != nullptr) {
+                        juce::String adoptError;
+                        if (insert->pluginHost.adoptPreparedChildHost(std::move(child), rate,
+                                                                      block, childLatency,
+                                                                      adoptError)) {
+                            insert->latencySamples.store(insert->pluginHost.getLatencySamples());
+                        } else {
+                            error = adoptError;
+                        }
                     } else {
-                        insert->id = nextInsertId++;
-                        const auto insertId = insert->id;
-                        insert->crashLabel = audioengine_detail::makeCrashLabel(channel->name, insertId,
-                                                            insert->pluginName,
-                                                            insert->pluginPath);
-                        channel->inserts.push_back(std::move(insert));
-                        channel->chain.push_back({pluginrack::ChainItemType::Insert, insertId});
-                        rebuildRenderPlan(*channel, currentSampleRate);
-                        refreshAllSideChainCachesLocked();
-                        // The insert (and its chain row) is now part of the
-                        // saved scene.
-                        bumpStructureRevision();
+                        error = childError;
+                    }
+                    // No in-process fallback: the slot renders dry until the
+                    // child is rebuilt. The slot is still installed below so
+                    // the strip keeps its shape and Reload can pick it up.
+                    juce::Logger::writeToLog(
+                        error.isEmpty() ? "plugin: child host ready for " + insert->pluginName
+                                        : "plugin: child host unavailable for " + insert->pluginName
+                                              + " (" + error + ")");
+                }
+
+                {
+                    const juce::ScopedLock lock(self->stateLock);
+                    if (self->currentSampleRate != rate || self->currentBufferSize != block) {
+                        // The clock moved while the child was loading: the
+                        // child was prepared for a stale format, so it must
+                        // not be installed. The (possibly adopted) child is
+                        // reaped below and the insert is dropped.
+                        formatChanged = true;
+                        error =
+                            "The audio format changed while the plugin was loading. Please try again.";
+                    } else if (auto* channel = self->findChannel(channelId)) {
+                        if (channel->inserts.size() >= kMaxInserts) {
+                            error = "This strip already holds " + juce::String(kMaxInserts)
+                                    + " VST inserts.";
+                        } else {
+                            insert->id = self->nextInsertId++;
+                            const auto insertId = insert->id;
+                            insert->crashLabel = audioengine_detail::makeCrashLabel(channel->name, insertId,
+                                                                insert->pluginName,
+                                                                insert->pluginPath);
+                            channel->inserts.push_back(std::move(insert));
+                            channel->chain.push_back({pluginrack::ChainItemType::Insert, insertId});
+                            self->rebuildRenderPlan(*channel, rate);
+                            self->refreshAllSideChainCachesLocked();
+                            // The insert (and its chain row) is now part of the
+                            // saved scene.
+                            self->bumpStructureRevision();
+                            installed = true;
+                        }
+                    } else {
+                        error = "The channel no longer exists.";
                     }
                 }
-                juce::Logger::writeToLog(error.isEmpty()
-                                             ? "plugin: loaded " + loaded.name
-                                             : "plugin: install failed - " + error);
-                done(error);
+                if (formatChanged) {
+                    // The insert was never published, so the audio thread
+                    // cannot reach it: reaping here is safe under no lock.
+                    if (insert != nullptr) insert->pluginHost.stopChildHost();
+                    juce::Logger::writeToLog("plugin: install failed - " + error);
+                    done(error);
+                    return;
+                }
+                if (installed && error.isEmpty()) {
+                    juce::Logger::writeToLog("plugin: loaded " + chosen.name);
+                    done(error);
+                } else if (installed) {
+                    // Installed but dry: the slot is in place (Reload can pick
+                    // it up), only its audio engine failed to start. Say so,
+                    // so the warning is not read as "the add failed".
+                    juce::Logger::writeToLog("plugin: installed dry - " + error);
+                    done("Added " + chosen.name
+                         + " but its audio engine could not start (" + error
+                         + "). The slot is installed and stays silent; use Reload to try again.");
+                } else {
+                    juce::Logger::writeToLog("plugin: install failed - " + error);
+                    done(error);
+                }
             });
     });
 }
@@ -2534,6 +2665,11 @@ bool AudioEngine::reloadInsert(std::uint32_t channelId, std::uint32_t insertId) 
 
 void AudioEngine::addOutputPluginAsync(std::uint32_t outputId, const juce::File& file,
                                        int pluginUniqueId, std::function<void(juce::String)> done) {
+    // Snapshot the play format under the lock: the worker prepares the child
+    // for exactly this pair, and the install below refuses to publish when
+    // the live pair has moved on meanwhile.
+    double rate = 0.0;
+    int block = 0;
     {
         const juce::ScopedLock lock(stateLock);
         auto* output = findOutput(outputId);
@@ -2546,94 +2682,185 @@ void AudioEngine::addOutputPluginAsync(std::uint32_t outputId, const juce::File&
                  + " VST inserts.");
             return;
         }
+        rate = currentSampleRate;
+        block = currentBufferSize;
     }
 
-    const double rate = currentSampleRate;
-    const int block = currentBufferSize;
+    // Scanning runs in a child process (PluginHost::scanFile) and the DSP
+    // child starts on a worker, so neither blocks the message thread through
+    // the seconds a large VST3 takes to load. Only --in-process-dsp still
+    // creates the instance, and that stays on the message thread: JUCE
+    // creates plugins there, and loading the DLL on one thread and using it
+    // on another faults inside some VST3s. The strip is left untouched until
+    // the message publishes the result.
+    const bool childDsp = getChildProcessDsp();
     auto alive = prepareAliveToken_;
     juce::Logger::writeToLog("plugin: loading " + file.getFileName());
-    juce::Thread::launch([this, alive, outputId, file, pluginUniqueId, rate, block,
+    // No `this`: the engine may be destroyed while the worker runs, so the
+    // worker only checks the alive token and calls the static startChildInsert.
+    // `self` is captured by value and only forwarded to the message callback,
+    // which checks the token before touching it; the worker never dereferences
+    // it. Shutdown never joins this thread.
+    AudioEngine* self = this;
+    juce::Thread::launch([alive, outputId, file, pluginUniqueId, rate, block, childDsp, self,
                           done = std::move(done)]() mutable {
+        if (!alive->load(std::memory_order_acquire)) return;
         juce::String scanError;
         const auto descriptions = PluginHost::scanFile(file, scanError);
+        if (!alive->load(std::memory_order_acquire)) return;
+        const juce::PluginDescription chosen =
+            descriptions.isEmpty() ? juce::PluginDescription{}
+                                   : audioengine_detail::chooseDescription(descriptions, pluginUniqueId);
+        // A new insert carries no saved state, so the worker spawns the
+        // child, waits for HOSTREADY, and runs the blocking format handshake
+        // (prepare + latency query) via startChildInsert. Adoption on the
+        // message thread below only publishes via adoptPreparedChildHost.
+        std::unique_ptr<PluginProcessHost> child;
+        int childLatency = 0;
+        juce::String childError;
+        if (childDsp && !descriptions.isEmpty()
+            && !AudioEngine::startChildInsert(file, chosen.uniqueId, rate, block,
+                                              kChildInsertReadyTimeoutMs,
+                                              kChildInsertAdoptTimeoutMs, child, childLatency,
+                                              childError)) {
+            child.reset();
+        }
+        if (!alive->load(std::memory_order_acquire)) {
+            // The engine is gone: destroy the child here and skip the message
+            // callback entirely, so nothing touches a dead engine.
+            if (child != nullptr) child->killAndReap();
+            return;
+        }
         juce::MessageManager::callAsync(
-            [this, alive, outputId, file, pluginUniqueId, rate, block, descriptions, scanError,
+            [self, alive, outputId, file, descriptions, scanError, chosen, childDsp,
+             child = std::move(child), childLatency, childError, rate, block,
              done = std::move(done)]() mutable {
-                if (!alive->load(std::memory_order_acquire)) return;
+                if (!alive->load(std::memory_order_acquire)) {
+                    if (child != nullptr) child->killAndReap();
+                    return;
+                }
 
-                auto loaded = PluginHost::LoadedPlugin{};
-                loaded.path = file.getFullPathName();
-                int resolvedUniqueId = 0;
                 if (descriptions.isEmpty()) {
-                    loaded.error =
+                    const juce::String error =
                         scanError.isNotEmpty()
                             ? scanError
                             : juce::String("No VST3 plugin was found in the selected file.");
-                } else {
-                    const auto chosen = audioengine_detail::chooseDescription(descriptions, pluginUniqueId);
-                    resolvedUniqueId = chosen.uniqueId;
-                    loaded = PluginHost::instantiate(chosen, file, rate, block);
-                }
-                if (loaded.error.isNotEmpty()) {
-                    juce::Logger::writeToLog("plugin: failed - " + loaded.error);
-                    done(loaded.error);
+                    juce::Logger::writeToLog("plugin: failed - " + error);
+                    done(error);
                     return;
                 }
+                const int resolvedUniqueId = chosen.uniqueId;
 
                 auto insert = std::make_unique<InsertSlot>();
                 // Size the side-chain scratch here too: prepareToPlayImpl only
                 // sizes inserts that exist when the engine is prepared, and a
                 // freshly added insert renders before the next prepare. An
                 // unsized buffer means null read pointers in the render loop.
-                insert->sideChainBuffer.setSize(2, juce::jmax(1, currentBufferSize), false, true,
+                // The worker snapshot, not the live pair: the child was
+                // prepared for exactly this block.
+                insert->sideChainBuffer.setSize(2, juce::jmax(1, block), false, true,
                                                 true);
-                insert->pluginHost.prepareToPlay(currentSampleRate, currentBufferSize);
-                insert->pluginHost.adopt(loaded);
-                insert->pluginPath = loaded.path;
-                insert->pluginName = loaded.name;
-                insert->pluginUniqueId = resolvedUniqueId;
-                insert->latencySamples.store(insert->pluginHost.getLatencySamples());
-
-                if (getChildProcessDsp()) {
-                    juce::String childError;
-                    const bool ok = insert->pluginHost.loadChildHost(
-                        juce::File(loaded.path), resolvedUniqueId,
-                        insert->pluginHost.getStateAsBase64(), currentSampleRate,
-                        currentBufferSize, 20000, childError);
-                    juce::Logger::writeToLog(ok
-                                                 ? "plugin: child host ready for " + loaded.name
-                                                 : "plugin: child host unavailable for " + loaded.name
-                                                       + " (" + childError + ")");
-                }
+                insert->pluginHost.prepareToPlay(rate, block);
+                // The UI host needs the file and class even when no instance
+                // was ever built in this process (child-only slot).
+                insert->pluginHost.setPluginIdentity(file, resolvedUniqueId);
 
                 juce::String error;
-                {
-                    const juce::ScopedLock lock(stateLock);
-                    auto* output = findOutput(outputId);
-                    if (output == nullptr) {
-                        error = "The output no longer exists.";
-                    } else if (output->inserts.size() >= kMaxInserts) {
-                        error = "This strip already holds " + juce::String(kMaxInserts)
-                                + " VST inserts.";
+                bool installed = false;
+                bool formatChanged = false;
+                if (!childDsp) {
+                    auto loaded = PluginHost::instantiate(chosen, file, rate, block);
+                    if (loaded.error.isNotEmpty()) {
+                        juce::Logger::writeToLog("plugin: failed - " + loaded.error);
+                        done(loaded.error);
+                        return;
+                    }
+                    insert->pluginHost.adopt(loaded);
+                    insert->pluginPath = loaded.path;
+                    insert->pluginName = loaded.name;
+                    insert->pluginUniqueId = resolvedUniqueId;
+                    insert->latencySamples.store(insert->pluginHost.getLatencySamples());
+                } else {
+                    insert->pluginPath = file.getFullPathName();
+                    insert->pluginName = chosen.name;
+                    insert->pluginUniqueId = resolvedUniqueId;
+                    if (child != nullptr) {
+                        juce::String adoptError;
+                        if (insert->pluginHost.adoptPreparedChildHost(std::move(child), rate,
+                                                                      block, childLatency,
+                                                                      adoptError)) {
+                            insert->latencySamples.store(insert->pluginHost.getLatencySamples());
+                        } else {
+                            error = adoptError;
+                        }
                     } else {
-                        insert->id = nextInsertId++;
-                        const auto insertId = insert->id;
-                        insert->crashLabel = audioengine_detail::makeCrashLabel(output->name, insertId,
-                                                            insert->pluginName,
-                                                            insert->pluginPath);
-                        output->inserts.push_back(std::move(insert));
-                        output->chain.push_back({pluginrack::ChainItemType::Insert, insertId});
-                        rebuildRenderPlan(*output, currentSampleRate);
-                        refreshAllSideChainCachesLocked();
-                        // The insert (and its chain row) is now part of the
-                        // saved scene.
-                        bumpStructureRevision();
+                        error = childError;
+                    }
+                    // No in-process fallback: the slot renders dry until the
+                    // child is rebuilt. The slot is still installed below so
+                    // the strip keeps its shape and Reload can pick it up.
+                    juce::Logger::writeToLog(
+                        error.isEmpty() ? "plugin: child host ready for " + insert->pluginName
+                                        : "plugin: child host unavailable for " + insert->pluginName
+                                              + " (" + error + ")");
+                }
+
+                {
+                    const juce::ScopedLock lock(self->stateLock);
+                    if (self->currentSampleRate != rate || self->currentBufferSize != block) {
+                        // The clock moved while the child was loading: the
+                        // child was prepared for a stale format, so it must
+                        // not be installed. The (possibly adopted) child is
+                        // reaped below and the insert is dropped.
+                        formatChanged = true;
+                        error =
+                            "The audio format changed while the plugin was loading. Please try again.";
+                    } else if (auto* output = self->findOutput(outputId)) {
+                        if (output->inserts.size() >= kMaxInserts) {
+                            error = "This strip already holds " + juce::String(kMaxInserts)
+                                    + " VST inserts.";
+                        } else {
+                            insert->id = self->nextInsertId++;
+                            const auto insertId = insert->id;
+                            insert->crashLabel = audioengine_detail::makeCrashLabel(output->name, insertId,
+                                                                insert->pluginName,
+                                                                insert->pluginPath);
+                            output->inserts.push_back(std::move(insert));
+                            output->chain.push_back({pluginrack::ChainItemType::Insert, insertId});
+                            self->rebuildRenderPlan(*output, rate);
+                            self->refreshAllSideChainCachesLocked();
+                            // The insert (and its chain row) is now part of the
+                            // saved scene.
+                            self->bumpStructureRevision();
+                            installed = true;
+                        }
+                    } else {
+                        error = "The output no longer exists.";
                     }
                 }
-                juce::Logger::writeToLog(error.isEmpty()
-                                             ? "plugin: loaded " + loaded.name
-                                             : "plugin: install failed - " + error);
-                done(error);
+                if (formatChanged) {
+                    // The insert was never published, so the audio thread
+                    // cannot reach it: reaping here is safe under no lock.
+                    if (insert != nullptr) insert->pluginHost.stopChildHost();
+                    juce::Logger::writeToLog("plugin: install failed - " + error);
+                    done(error);
+                    return;
+                }
+                if (installed && error.isEmpty()) {
+                    juce::Logger::writeToLog("plugin: loaded " + chosen.name);
+                    done(error);
+                } else if (installed) {
+                    // Installed but dry: the slot is in place (Reload can pick
+                    // it up), only its audio engine failed to start. Say so,
+                    // so the warning is not read as "the add failed".
+                    juce::Logger::writeToLog("plugin: installed dry - " + error);
+                    done("Added " + chosen.name
+                         + " but its audio engine could not start (" + error
+                         + "). The slot is installed and stays silent; use Reload to try again.");
+                } else {
+                    juce::Logger::writeToLog("plugin: install failed - " + error);
+                    done(error);
+                }
             });
     });
 }

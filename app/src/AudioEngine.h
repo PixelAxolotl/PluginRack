@@ -1138,6 +1138,19 @@ private:
     juce::String prepareSceneRestore(const pluginrack::Scene& scene, bool openDevicesNow,
                                      bool reuseUnchangedStrips = false,
                                      const pluginrack::Scene* liveScene = nullptr);
+    // Starts one DSP child for a new insert: spawn, the HOSTREADY handshake,
+    // the format publish, and the latency query. Worker thread only (it waits
+    // for the plugin to load and blocks on the control channel). A new insert
+    // carries no saved state, so nothing is pushed here; the message thread
+    // publishes the host with adoptPreparedChildHost. Static so the worker
+    // never touches `this` (the engine may be destroyed while it runs; the
+    // worker checks the alive token instead). Kills and reaps the child on any
+    // failure. Returns false with `error` set; `latencySamples` carries the
+    // worker-side query (0 when the child reported none).
+    static bool startChildInsert(const juce::File& file, int pluginUniqueId, double rate,
+                                 int blockSize, int readyTimeoutMs, int prepareTimeoutMs,
+                                 std::unique_ptr<PluginProcessHost>& out, int& latencySamples,
+                                 juce::String& error);
     bool loadNextPendingInsert();
     juce::String commitSceneRestore();
     // The two commit shapes. The dispatcher above picks one per job.

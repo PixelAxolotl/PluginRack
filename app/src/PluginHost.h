@@ -154,6 +154,18 @@ public:
     // Pushes state and the format; returns false if the child cannot take them.
     bool adoptChildHost(std::unique_ptr<PluginProcessHost> host, const juce::String& stateBase64,
                         double sampleRate, int bufferSize, int timeoutMs, juce::String& error);
+    // Takes over a child the worker already handshook AND formatted: state was
+    // empty for a new insert, prepare() ran on the worker, and latencySamples
+    // was queried there. Message thread only. Publishes without blocking, so
+    // it must not call setState, prepare, or latencySamples. Rejects (and
+    // reaps) a null or dead child.
+    bool adoptPreparedChildHost(std::unique_ptr<PluginProcessHost> host, double sampleRate,
+                                int bufferSize, int latencySamples, juce::String& error);
+    // Records the plugin file and class for the UI host without building an
+    // instance. Message thread. A child-only slot never runs loadChildHost's
+    // bookkeeping, so the add path calls this on both branches; adoptChildHost
+    // itself leaves the identity alone.
+    void setPluginIdentity(const juce::File& file, int pluginUniqueId);
     // Mirrors an editor-side parameter change into the child. The value is
     // normalised (0..1), the same domain the plugin reports.
     //
@@ -379,6 +391,11 @@ private:
     static constexpr int kChildMissLatchMs = 1000;
 
     void noteChildMiss();
+    // Shared publication half of adoptChildHost/adoptPreparedChildHost: reset
+    // the miss counters, store the play format and latency, publish the host,
+    // set child renderer mode, and arm parameter forwarding. Never blocks.
+    void publishPreparedChildHost(std::shared_ptr<PluginProcessHost> host, double sampleRate,
+                                  int bufferSize, int latencySamples);
 
     // Full-state recovery for parameter traffic the child could not receive.
     // Coalesced: one pending push, one snapshot, one push per round. The
