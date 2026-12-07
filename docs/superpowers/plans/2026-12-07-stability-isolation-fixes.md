@@ -1070,7 +1070,7 @@ foreach(soak_scene unity-440 soak-bus soak-chain)
 endforeach()
 ```
 
-Create the two new fixtures by cloning `tests/fixtures/unity-440.json`. `soak-bus` routes the channel through one bus. `soak-chain` adds one built-in chain item (EQ) to the channel's `chain`. Keep both at 48 kHz with one output, and make sure every output carries signal.
+Create the two new fixtures by cloning `tests/fixtures/unity-440.json`. Set `schemaVersion` to **19**: the bus keys are dropped below schema 9. `soak-bus` routes the channel through one bus. `soak-chain` adds one built-in chain item (EQ) with **id 0** (id 1 is rejected) to the channel's `chain`, and sets `eqEnabled`. Keep both at 48 kHz with one output, and make sure every output carries signal. The negative silence fixture can be a muted clone.
 
 - [ ] **Step 2: Run it and verify it fails**
 
