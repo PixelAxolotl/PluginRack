@@ -2830,13 +2830,14 @@ TEST_CASE("removing an insert stops its UI host", "[app][ipc][ui]") {
     CHECK(contains(retire, "stopUiHost"));
 
     // stopUiHost itself: idempotent, bumps a generation so a start that was
-    // already pending cannot install its client afterwards, and drops the
-    // client pointer before closing so nothing observes a half-closed host.
+    // already pending cannot install its client afterwards. The client object
+    // outlives the stop (the audio thread holds a stable pointer to it), so
+    // the stop only closes it instead of moving it away.
     const auto hostCpp = readSource("app/src/PluginHost.cpp");
     const auto stop = functionBody(hostCpp, "void PluginHost::stopUiHost");
     CHECK(contains(stop, "uiGeneration_.fetch_add"));
-    CHECK(contains(stop, "std::move(uiClient_)"));
-    CHECK(contains(stop, "client->close()"));
+    CHECK_FALSE(contains(stop, "std::move(uiClient_)"));
+    CHECK(contains(stop, "uiClient_->close()"));
     const auto starter = functionBody(hostCpp, "bool PluginHost::startUiHost");
     CHECK(contains(starter, "uiGeneration_.load"));
     CHECK(contains(readSource("app/src/PluginHost.h"), "uiGeneration_"));
@@ -2927,4 +2928,28 @@ TEST_CASE("a child slot never builds an in-process editor") {
     // The fallback warning names the app process so the risk is explicit.
     const auto main = readSource("app/src/MainComponent.cpp");
     CHECK(contains(main, "app process"));
+}
+
+TEST_CASE("the child render tap publishes before submitBlock") {
+    const auto source = readSource("app/src/PluginHost.cpp");
+    const auto body = functionBody(source,
+        "void PluginHost::processBlock(juce::AudioBuffer<float>& buffer, bool bypassed,");
+    const auto tap = body.find("publishAudio(childScratch_");
+    REQUIRE(tap != std::string::npos);
+    CHECK(tap < body.find("submitBlock("));
+}
+
+TEST_CASE("the ui host client survives stopUiHost") {
+    const auto source = readSource("app/src/PluginHost.cpp");
+    const auto stop = functionBody(source, "void PluginHost::stopUiHost()");
+    CHECK_FALSE(contains(stop, "std::move(uiClient_)"));
+    CHECK(contains(stop, "uiClient_->close()"));
+}
+
+TEST_CASE("the ui host client gates and drains audio writers") {
+    const auto source = readSource("app/src/PluginUiHostClient.cpp");
+    CHECK(contains(source, "audioOpen_.load"));
+    CHECK(contains(source, "audioWriters_.fetch_add"));
+    CHECK(contains(source, "audioWriters_.fetch_sub"));
+    CHECK(contains(source, "uiAudioWrite"));
 }

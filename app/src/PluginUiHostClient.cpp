@@ -177,6 +177,7 @@ bool PluginUiHostClient::show(void* parentHwnd, int clientX, int clientY, int wi
     auto* ui = static_cast<pluginHostIpc::UiSection*>(uiSection.data());
     setShowFields(parentHwnd, clientX, clientY, width, height);
     if (!uiCall(pluginHostIpc::UiOp::show, kCommandTimeoutMs, error)) return false;
+    audioOpen_.store(true, std::memory_order_release);
     cachedEditorWidth_ = ui->editorWidth.load(std::memory_order_acquire);
     cachedEditorHeight_ = ui->editorHeight.load(std::memory_order_acquire);
     return true;
@@ -184,6 +185,7 @@ bool PluginUiHostClient::show(void* parentHwnd, int clientX, int clientY, int wi
 
 bool PluginUiHostClient::hide(juce::String& error) {
     error.clear();
+    audioOpen_.store(false, std::memory_order_release);
     if (!isAlive() || uiSection.data() == nullptr) {
         error = "The plugin editor is not running.";
         return false;
@@ -324,7 +326,47 @@ bool PluginUiHostClient::uiCall(pluginHostIpc::UiOp op, int timeoutMs, juce::Str
     return true;
 }
 
+void PluginUiHostClient::publishAudio(const juce::AudioBuffer<float>& buffer, int frames,
+                                        double sampleRate, int blockSize) noexcept {
+    // Audio thread: no allocation, no locks, no logging. The open flag is
+    // cleared before the section is unmapped, and close() waits out in-flight
+    // writers, so the mapping below stays valid.
+    if (!audioOpen_.load(std::memory_order_acquire)) return;
+    audioWriters_.fetch_add(1, std::memory_order_acq_rel);
+    if (!audioOpen_.load(std::memory_order_acquire)) {
+        audioWriters_.fetch_sub(1, std::memory_order_acq_rel);
+        return;
+    }
+    int safeFrames = frames;
+    if (safeFrames > pluginHostIpc::kMaxBlockFrames) safeFrames = pluginHostIpc::kMaxBlockFrames;
+    if (safeFrames > buffer.getNumSamples()) safeFrames = buffer.getNumSamples();
+    if (safeFrames <= 0) {
+        audioWriters_.fetch_sub(1, std::memory_order_acq_rel);
+        return;
+    }
+    const int channels = buffer.getNumChannels();
+    const float* left = channels > 0 ? buffer.getReadPointer(0) : nullptr;
+    const float* right = channels > 1 ? buffer.getReadPointer(1) : left;
+    for (int i = 0; i < safeFrames; ++i) {
+        audioScratch_[static_cast<std::size_t>(i) * 2] = left != nullptr ? left[i] : 0.0f;
+        audioScratch_[static_cast<std::size_t>(i) * 2 + 1] =
+            right != nullptr ? right[i] : (left != nullptr ? left[i] : 0.0f);
+    }
+    if (auto* ui = static_cast<pluginHostIpc::UiSection*>(uiSection.data())) {
+        pluginHostIpc::uiAudioWrite(ui->audio, audioScratch_.data(), safeFrames, sampleRate,
+                                    blockSize);
+    }
+    audioWriters_.fetch_sub(1, std::memory_order_acq_rel);
+}
+
+std::uint64_t PluginUiHostClient::audioBlocksProcessed() const noexcept {
+    auto* ui = static_cast<const pluginHostIpc::UiSection*>(uiSection.data());
+    if (ui == nullptr) return 0;
+    return ui->audioBlocksProcessed.load(std::memory_order_acquire);
+}
+
 void PluginUiHostClient::close() {
+    audioOpen_.store(false, std::memory_order_release);
     if (!launched && child == nullptr) return;
     if (isAlive() && uiSection.data() != nullptr && requestEvent.isOpen()
         && responseEvent.isOpen()) {
@@ -336,6 +378,12 @@ void PluginUiHostClient::close() {
             child->kill();
             child->waitForProcessToFinish(kCloseTimeoutMs);
         }
+    }
+    // Drain in-flight audio writers before unmapping: the tap holds the client
+    // pointer across close, so the section must stay mapped until it is out.
+    for (int i = 0; i < 50; ++i) {
+        if (audioWriters_.load(std::memory_order_acquire) == 0) break;
+        juce::Thread::sleep(1);
     }
     teardown();
 }

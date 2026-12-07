@@ -448,6 +448,11 @@ private:
     juce::File uiPluginFile_;
     int uiPluginUniqueId_ = 0;
     std::unique_ptr<PluginUiHostClient> uiClient_;
+    // Stable audio-thread pointer to the slot's client. The client object
+    // outlives stopUiHost (which only closes it), so the render tap never
+    // observes a destroyed client. Null while no client exists. The section
+    // itself stays mapped until in-flight writers drain in close().
+    std::atomic<PluginUiHostClient*> uiAudioClient_{nullptr};
     juce::String remoteEditorError_;
     // Bumps on every stopUiHost: a start that was already pending must not
     // install its client after the stop. stopUiHost never runs on the audio

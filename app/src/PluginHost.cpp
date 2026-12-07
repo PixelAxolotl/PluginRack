@@ -655,6 +655,12 @@ void PluginHost::timerCallback() {
         }
         retryPendingUiHostParameters();
     }
+    // A dead UI host leaves a stale client behind: the watcher already marked
+    // it, so retire it here on the message thread. The object itself stays
+    // alive for the slot, only the process is gone.
+    if (uiClient_ != nullptr && !uiClient_->isAlive()) {
+        stopUiHost();
+    }
     // The DSP child latched dead on the audio thread (noteChildMiss): retire
     // the editor here, on the message thread, never on the audio thread. The
     // foreign window dies with its process; keeping the client would pin a
@@ -948,21 +954,24 @@ bool PluginHost::startUiHost(const juce::String& stateBase64, void* parentHwnd, 
         remoteEditorError_ = error;
         return false;
     }
-    auto client = std::make_unique<PluginUiHostClient>();
-    if (!client->start(uiPluginFile_, uiPluginUniqueId_, {}, stateBase64, parentHwnd,
-                       timeoutMs, error)) {
+    if (uiClient_ == nullptr) uiClient_ = std::make_unique<PluginUiHostClient>();
+    if (!uiClient_->start(uiPluginFile_, uiPluginUniqueId_, {}, stateBase64, parentHwnd,
+                           timeoutMs, error)) {
         remoteEditorError_ = error;
+        uiAudioClient_.store(nullptr, std::memory_order_release);
         return false;
     }
     if (generation != uiGeneration_.load(std::memory_order_acquire)) {
-        // A stop landed mid-start: reap the client we just built and report
-        // stopped, so no UI host outlives the stop.
+        // A stop landed mid-start: close the client we just started and report
+        // stopped, so no UI host outlives the stop. The client object itself
+        // stays alive for the slot lifetime.
         error = "The plugin editor was stopped while it started.";
         remoteEditorError_ = error;
-        client->close();
+        uiClient_->close();
+        uiAudioClient_.store(nullptr, std::memory_order_release);
         return false;
     }
-    uiClient_ = std::move(client);
+    uiAudioClient_.store(uiClient_.get(), std::memory_order_release);
     remoteEditorError_.clear();
     // Rack edits made while no UI host ran wait in pendingUiHostParams_:
     // flush them now that the client is alive. The running child timer covers
@@ -975,14 +984,13 @@ void PluginHost::stopUiHost() {
     // Idempotent and safe while a start is pending: the generation bump makes
     // the pending start drop its client. Never call this while holding
     // AudioEngine::stateLock (close/kill can block); every caller runs outside
-    // it on the message thread.
+    // it on the message thread. The client object outlives the stop so the
+    // audio thread keeps a stable pointer: only close it.
     uiGeneration_.fetch_add(1, std::memory_order_acq_rel);
-    // Null the client first, then close and reap: nothing observes a
-    // half-closed host, and a failed start never outlives this call.
-    auto client = std::move(uiClient_);
+    uiAudioClient_.store(nullptr, std::memory_order_release);
     // Keep pending edits: closing an editor must not discard the strip's last
     // value, and load paths clear them explicitly when the plugin changes.
-    if (client != nullptr) client->close();
+    if (uiClient_ != nullptr) uiClient_->close();
 }
 
 bool PluginHost::showEditorInBay(void* parentHwnd, int clientX, int clientY, int width,
@@ -1648,6 +1656,14 @@ void PluginHost::processBlock(juce::AudioBuffer<float>& buffer, bool bypassed,
             const int source = juce::jmin(channel, sourceChannels - 1);
             childScratch_.copyFrom(channel, 0, buffer, source, 0, frames);
         }
+
+        // Pre-insert tap for the isolated editor: dry stereo input, published
+        // before the block is handed to the child. A full ring drops the block
+        // rather than delaying audio.
+        if (auto* client = uiAudioClient_.load(std::memory_order_acquire))
+            client->publishAudio(childScratch_, frames,
+                                 playSampleRate_.load(std::memory_order_relaxed),
+                                 playBufferSize_.load(std::memory_order_relaxed));
 
         // Forward the side-chain key when it covers this block; otherwise
         // pass nothing so the child renders main-only (keyChannels = 0).

@@ -6,6 +6,7 @@
 #include "NamedSection.h"
 #include "PluginHostIpc.h"
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <thread>
@@ -64,6 +65,14 @@ public:
     // Asks the UI host for UiOp::getState and returns the base64 blob, or
     // empty with error set. Message thread (bounded wait).
     juce::String stateAsBase64(int timeoutMs, juce::String& error);
+    // Publishes pre-insert stereo audio into the isolated editor's ring. Audio
+    // thread safe: never allocates, blocks, or logs. A no-op unless the editor
+    // is shown.
+    void publishAudio(const juce::AudioBuffer<float>& buffer, int frames, double sampleRate,
+                      int blockSize) noexcept;
+    // Count of audio blocks the isolated editor has processed, or 0 when the
+    // channel is not mapped. Any thread.
+    std::uint64_t audioBlocksProcessed() const noexcept;
     // Asks the host to exit, waits briefly, kills and reaps it. Idempotent.
     // Message thread only (bounded wait).
     void close();
@@ -95,6 +104,9 @@ private:
     std::uint64_t reportedToAppPending_ = 0;
     pluginHostIpc::NamedSection uiSection;
     pluginHostIpc::NamedSection uiParamSection;
+    std::atomic<bool> audioOpen_{false};
+    std::atomic<int> audioWriters_{0};
+    std::array<float, pluginHostIpc::kMaxBlockFrames * 2> audioScratch_{};
     pluginHostIpc::NamedEvent requestEvent;
     pluginHostIpc::NamedEvent responseEvent;
     bool launched = false;
