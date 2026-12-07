@@ -69,7 +69,7 @@ std::string fileKey(const std::string& fileName) {
 
 void usage() {
     std::cerr << "usage: pluginrack-render <scene.json> <outDir>"
-                 " [--scene <name|index>] [--tone <hz>] [--seconds <n>]\n";
+                 " [--scene <name|index>] [--tone <hz>] [--seconds <n>] [--require-signal]\n";
 }
 
 } // namespace
@@ -84,10 +84,15 @@ int main(int argc, char** argv) {
     double toneHz = 440.0;
     double seconds = 2.0;
     std::string sceneChoice;
+    bool requireSignal = false;
     for (int i = 3; i < argc; ++i) {
         const std::string arg = argv[i];
         double* destination = nullptr;
         std::string value;
+        if (arg == "--require-signal") {
+            requireSignal = true;
+            continue;
+        }
         if (arg == "--scene" && i + 1 < argc) {
             sceneChoice = argv[++i];
             continue;
@@ -221,6 +226,19 @@ int main(int argc, char** argv) {
     std::unordered_set<std::string> usedFileNames;
     usedFileNames.reserve(scene.outputs.size() * 2 + 1);
     for (std::size_t o = 0; o < scene.outputs.size(); ++o) {
+        float peak = 0.0f;
+        bool finite = true;
+        if (o < buffers.size()) {
+            for (const float sample : buffers[o]) {
+                finite = finite && std::isfinite(sample);
+                peak = std::max(peak, std::fabs(sample));
+            }
+        }
+        if (requireSignal && (!finite || peak <= 1e-6f || peak > 1.0f)) {
+            std::cerr << "error: output \"" << scene.outputs[o].name
+                      << "\" is silent, non-finite, or clips\n";
+            return 1;
+        }
         const std::string stem = outputFileStem(scene.outputs[o]);
         std::string fileName = stem + ".wav";
         if (!usedFileNames.insert(fileKey(fileName)).second) {
@@ -238,13 +256,6 @@ int main(int argc, char** argv) {
                                   static_cast<int>(scene.sampleRate))) {
             std::cerr << "error: cannot write '" << outPath << "'\n";
             return 1;
-        }
-        float peak = 0.0f;
-        for (const float sample : buffers[o]) {
-            const float abs = std::fabs(sample);
-            if (abs > peak) {
-                peak = abs;
-            }
         }
         std::cout << "output \"" << scene.outputs[o].name << "\": peak " << peak << "\n";
     }
