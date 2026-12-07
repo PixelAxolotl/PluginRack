@@ -2308,13 +2308,12 @@ juce::Rectangle<int> RackView::remoteEditorClientRect(
     const auto physicalW = static_cast<float>(natural.x) * scale;
     const auto physicalH = static_cast<float>(natural.y) * scale;
     if (physicalW <= 0.0f || physicalH <= 0.0f) return client;
-    // Fit down only: a plugin that fits keeps its 100% size instead of being
-    // stretched to the bay. The tighter axis decides, preserving aspect ratio.
+    // Fill the bay as far as the tighter axis allows. Scaling up as well as
+    // down keeps a small editor from sitting in the middle of a large bay;
+    // the aspect ratio stays native, so nothing is stretched.
     const auto fitW = static_cast<float>(client.getWidth()) / physicalW;
     const auto fitH = static_cast<float>(client.getHeight()) / physicalH;
-    float fit = 1.0f;
-    if (fitW < fit) fit = fitW;
-    if (fitH < fit) fit = fitH;
+    const auto fit = juce::jmin(fitW, fitH);
     const auto width = juce::roundToInt(physicalW * fit);
     const auto height = juce::roundToInt(physicalH * fit);
     return { client.getX() + (client.getWidth() - width) / 2,

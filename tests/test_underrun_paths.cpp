@@ -2644,10 +2644,9 @@ TEST_CASE("a remote editor is fitted to the bay instead of stretched into it") {
     REQUIRE(!fit.empty());
     CHECK(contains(fit, "remoteEditorWidth()"));
     CHECK(contains(fit, "remoteEditorHeight()"));
-    // Never enlarge past the plugin's own size, and keep its aspect ratio.
-    CHECK(contains(fit, "float fit = 1.0f"));
-    CHECK(contains(fit, "if (fitW < fit)"));
-    CHECK(contains(fit, "if (fitH < fit)"));
+    // Scale up or down to the bay, keeping the plugin's aspect ratio.
+    CHECK(contains(fit, "const auto fit = juce::jmin(fitW, fitH)"));
+    CHECK_FALSE(contains(fit, "float fit = 1.0f"));
     CHECK(contains(fit, "physicalW * fit"));
     CHECK(contains(fit, "physicalH * fit"));
     // Both dock paths go through the fit: the first show and later resizes.
