@@ -507,7 +507,7 @@ juce::String AudioEngine::restoreScene(const pluginrack::Scene& scene, bool open
     }
     auto error = prepareSceneRestore(scene, openDevicesNow);
     if (error.isNotEmpty()) return error;
-    while (loadNextPendingInsert()) {
+    while (loadNextPendingInsertBlocking()) {
     }
     return commitSceneRestore();
 }
@@ -529,9 +529,88 @@ juce::String AudioEngine::beginSceneRestore(const pluginrack::Scene& scene, bool
 }
 
 bool AudioEngine::loadNextPendingInsert() {
+    if (restoreJob_ == nullptr) return false;
+    auto& job = *restoreJob_;
+    // A finished handshake waits for the message thread to publish it.
+    if (job.loading != nullptr) {
+        if (!job.loading->done.load(std::memory_order_acquire)) return true;
+        auto result = std::move(job.loading);
+        job.loading.reset();
+        if (result->error.isNotEmpty() || result->child == nullptr) {
+            job.errors += result->load.ownerName + ": " + result->error + "\n";
+        } else {
+            const juce::File file(result->load.insert->pluginPath);
+            result->load.insert->pluginHost.setPluginIdentity(
+                file, result->load.pluginUniqueId);
+            result->load.insert->pluginHost.prepareToPlay(job.sampleRate, job.bufferSize);
+            juce::String adoptError;
+            if (result->load.insert->pluginHost.adoptPreparedChildHost(
+                    std::move(result->child), job.sampleRate, job.bufferSize,
+                    result->latencySamples, adoptError)) {
+                result->load.insert->savedPluginState.clear();
+                result->load.insert->latencySamples.store(
+                    result->load.insert->pluginHost.getLatencySamples());
+            } else {
+                job.errors += result->load.ownerName + ": " + adoptError + "\n";
+            }
+        }
+        const auto total = restoreTotal_.load(std::memory_order_relaxed);
+        restoreDone_.store(total - static_cast<int>(job.pending.size()),
+                           std::memory_order_relaxed);
+        return true;
+    }
+    if (job.pending.empty()) return false;
+    // Without the child flag the staged tick stays synchronous: only the
+    // child path leaves the message thread.
+    if (!getChildProcessDsp()) return loadNextPendingInsertBlocking();
+    PendingInsertLoad load = std::move(job.pending.front());
+    job.pending.erase(job.pending.begin());
+    const auto total = restoreTotal_.load(std::memory_order_relaxed);
+    const auto started = total - static_cast<int>(job.pending.size());
+    // The run log still names each plugin, so a slow one stays visible.
+    juce::Logger::writeToLog("scene: instantiating "
+                             + juce::File(load.insert->pluginPath).getFileName() + " ("
+                             + juce::String(started) + " of " + juce::String(total) + ")");
+    auto result = std::make_shared<AsyncInsertLoad>();
+    result->load = std::move(load);
+    job.loading = result;
+    auto alive = prepareAliveToken_;
+    const juce::File file(result->load.insert->pluginPath);
+    const int uniqueId = result->load.pluginUniqueId;
+    const double rate = job.sampleRate;
+    const int block = job.bufferSize;
+    const juce::String state = result->load.pluginState;
+    // The blocking handshake runs on a worker; the message thread only
+    // publishes. The worker owns a shared copy of the result plus copies of
+    // every value it needs, since the engine may be gone before it returns.
+    juce::Thread::launch([result, alive, file, uniqueId, rate, block, state]() mutable {
+        std::unique_ptr<PluginProcessHost> child;
+        int latency = 0;
+        juce::String error;
+        if (!AudioEngine::startChildInsert(file, uniqueId, rate, block,
+                                           kChildInsertReadyTimeoutMs,
+                                           kChildInsertAdoptTimeoutMs, state, child, latency,
+                                           error)) {
+            child.reset();
+        }
+        if (result->cancelled.load(std::memory_order_acquire)
+            || !alive->load(std::memory_order_acquire)) {
+            if (child != nullptr) child->killAndReap();
+            result->done.store(true, std::memory_order_release);
+            return;
+        }
+        result->child = std::move(child);
+        result->latencySamples = latency;
+        result->error = error;
+        result->done.store(true, std::memory_order_release);
+    });
+    return true;
+}
+
+bool AudioEngine::loadNextPendingInsertBlocking() {
     if (restoreJob_ == nullptr || restoreJob_->pending.empty()) return false;
     auto& job = *restoreJob_;
-    const PendingInsertLoad load = std::move(job.pending.front());
+    PendingInsertLoad load = std::move(job.pending.front());
     job.pending.erase(job.pending.begin());
     const auto total = restoreTotal_.load(std::memory_order_relaxed);
     const auto done = total - static_cast<int>(job.pending.size());
@@ -539,27 +618,43 @@ bool AudioEngine::loadNextPendingInsert() {
     juce::Logger::writeToLog("scene: instantiating "
                              + juce::File(load.insert->pluginPath).getFileName() + " ("
                              + juce::String(done) + " of " + juce::String(total) + ")");
-    const auto error = load.insert->pluginHost.loadPlugin(
-        juce::File(load.insert->pluginPath), load.pluginState, load.pluginUniqueId);
-    if (error.isNotEmpty()) {
-        job.errors += load.ownerName + ": " + error + "\n";
-    } else {
-        // The live instance now owns the state; savedPluginState is only the
-        // fallback for an insert that never loaded.
-        load.insert->savedPluginState.clear();
-    }
-    load.insert->latencySamples.store(load.insert->pluginHost.getLatencySamples());
-    // A keyed slot keeps its child too: the child IPC carries the key bus
-    // with the main block.
     if (getChildProcessDsp()) {
-        juce::String childError;
-        const bool ok = load.insert->pluginHost.loadChildHost(
-            juce::File(load.insert->pluginPath), load.pluginUniqueId, load.pluginState,
-            job.sampleRate, job.bufferSize, 20000, childError);
-        juce::Logger::writeToLog(ok
-                                     ? "plugin: child host ready for " + load.insert->pluginName
-                                     : "plugin: child host unavailable for "
-                                           + load.insert->pluginName + " (" + childError + ")");
+        // Child path only: no app-side instance is ever built, even when the
+        // child refuses the load. A failed insert stays dry and keeps the
+        // scene blob for the next save.
+        const juce::File file(load.insert->pluginPath);
+        std::unique_ptr<PluginProcessHost> child;
+        int latency = 0;
+        juce::String error;
+        if (!startChildInsert(file, load.pluginUniqueId, job.sampleRate, job.bufferSize,
+                              kChildInsertReadyTimeoutMs, kChildInsertAdoptTimeoutMs,
+                              load.pluginState, child, latency, error)) {
+            job.errors += load.ownerName + ": " + error + "\n";
+        } else {
+            load.insert->pluginHost.setPluginIdentity(file, load.pluginUniqueId);
+            load.insert->pluginHost.prepareToPlay(job.sampleRate, job.bufferSize);
+            juce::String adoptError;
+            if (load.insert->pluginHost.adoptPreparedChildHost(
+                    std::move(child), job.sampleRate, job.bufferSize, latency, adoptError)) {
+                load.insert->savedPluginState.clear();
+                load.insert->latencySamples.store(
+                    load.insert->pluginHost.getLatencySamples());
+            } else {
+                job.errors += load.ownerName + ": " + adoptError + "\n";
+            }
+        }
+    } else {
+        // --in-process-dsp keeps the synchronous instance path.
+        const auto error = load.insert->pluginHost.loadPlugin(
+            juce::File(load.insert->pluginPath), load.pluginState, load.pluginUniqueId);
+        if (error.isNotEmpty()) {
+            job.errors += load.ownerName + ": " + error + "\n";
+        } else {
+            // The live instance now owns the state; savedPluginState is only the
+            // fallback for an insert that never loaded.
+            load.insert->savedPluginState.clear();
+        }
+        load.insert->latencySamples.store(load.insert->pluginHost.getLatencySamples());
     }
     restoreDone_.store(done, std::memory_order_relaxed);
     return true;
@@ -1201,6 +1296,12 @@ void AudioEngine::timerCallback() {
 
 void AudioEngine::abortSceneRestore() {
     stopTimer();
+    if (restoreJob_ != nullptr && restoreJob_->loading != nullptr) {
+        // The worker owns its own shared copy: flag the load dead and drop
+        // the job without joining. The worker reaps its child once the
+        // blocking handshake returns.
+        restoreJob_->loading->cancelled.store(true, std::memory_order_release);
+    }
     restoreJob_.reset();
     restoreActive_.store(false, std::memory_order_release);
     restoreDone_.store(0, std::memory_order_relaxed);

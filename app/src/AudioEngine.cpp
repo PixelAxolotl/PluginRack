@@ -47,12 +47,8 @@ namespace {
 
 // A detected impulse further away than this cannot be the loopback.
 constexpr double kLatencyMeasureMaxSeconds = 5.0;
-// New-insert child startup (addPluginAsync/addOutputPluginAsync): the
-// HOSTREADY wait on the worker matches the old message-thread loadChildHost
-// call, and the adoption budget matches the control timeout loadChildHost
-// gives the same state push and format publish.
-constexpr int kChildInsertReadyTimeoutMs = 20000;
-constexpr int kChildInsertAdoptTimeoutMs = 500;
+// New-insert child startup budgets live on AudioEngine now, shared with the
+// staged scene restore in the scene unit.
 // Single rename rule for setChannelName/setOutputName: trim first, then
 // refuse empty, case-insensitive duplicates within the strip family, and
 // names longer than 48 characters. The setters stay void (their
@@ -1854,14 +1850,15 @@ juce::String AudioEngine::removeOutput(std::uint32_t outputId) {
 
 bool AudioEngine::startChildInsert(const juce::File& file, int pluginUniqueId, double rate,
                                     int blockSize, int readyTimeoutMs, int prepareTimeoutMs,
+                                    const juce::String& stateBase64,
                                     std::unique_ptr<PluginProcessHost>& out, int& latencySamples,
                                     juce::String& error) {
     // Worker thread only, and static: no `this` (the engine may be gone before
     // this returns; the caller checks the alive token). start() spawns the
     // child and waitReady() blocks for the seconds a large VST3 takes to
-    // initialise. A new insert has no saved state, so no state is pushed; the
-    // blocking format handshake (prepare + latency query) also runs here so
-    // the message thread only publishes via adoptPreparedChildHost.
+    // initialise. Restores push their saved scene blob before the format
+    // handshake so the plugin never renders with defaults; the message
+    // thread only publishes via adoptPreparedChildHost.
     latencySamples = 0;
     auto host = std::make_unique<PluginProcessHost>();
     if (!host->start(file, pluginUniqueId, rate, blockSize, error)) {
@@ -1871,6 +1868,12 @@ bool AudioEngine::startChildInsert(const juce::File& file, int pluginUniqueId, d
     if (!host->waitReady(readyTimeoutMs, error)) {
         juce::Logger::writeToLog("plugin: child host not ready for " + file.getFileName() + " ("
                                  + error + ")");
+        host->killAndReap();
+        return false;
+    }
+    if (stateBase64.isNotEmpty() && !host->setState(stateBase64, prepareTimeoutMs, error)) {
+        juce::Logger::writeToLog("plugin: child host refused the saved state for "
+                                 + file.getFileName() + " (" + error + ")");
         host->killAndReap();
         return false;
     }
@@ -1943,7 +1946,7 @@ void AudioEngine::addPluginAsync(std::uint32_t channelId, const juce::File& file
         if (childDsp && !descriptions.isEmpty()
             && !AudioEngine::startChildInsert(file, chosen.uniqueId, rate, block,
                                               kChildInsertReadyTimeoutMs,
-                                              kChildInsertAdoptTimeoutMs, child, childLatency,
+                                              kChildInsertAdoptTimeoutMs, {}, child, childLatency,
                                               childError)) {
             child.reset();
         }
@@ -2721,7 +2724,7 @@ void AudioEngine::addOutputPluginAsync(std::uint32_t outputId, const juce::File&
         if (childDsp && !descriptions.isEmpty()
             && !AudioEngine::startChildInsert(file, chosen.uniqueId, rate, block,
                                               kChildInsertReadyTimeoutMs,
-                                              kChildInsertAdoptTimeoutMs, child, childLatency,
+                                              kChildInsertAdoptTimeoutMs, {}, child, childLatency,
                                               childError)) {
             child.reset();
         }

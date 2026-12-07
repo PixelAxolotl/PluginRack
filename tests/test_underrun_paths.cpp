@@ -947,11 +947,27 @@ TEST_CASE("input and output buffer sizes are independently configurable",
     CHECK(contains(cpp, "requestedOutputBufferSize_"));
 }
 
+TEST_CASE("scene restore starts inserts on the child") {
+    const auto file = readSource("app/src/AudioEngineScene.cpp");
+    const auto body = functionBody(file, "bool AudioEngine::loadNextPendingInsert");
+    CHECK(contains(body, "startChildInsert"));
+    CHECK(contains(body, "getChildProcessDsp"));
+    CHECK(contains(body, "loading"));
+    const auto blocking = functionBody(file, "bool AudioEngine::loadNextPendingInsertBlocking");
+    CHECK(contains(blocking, "startChildInsert"));
+    CHECK(contains(blocking, "adoptPreparedChildHost"));
+    CHECK(contains(blocking, "prepareToPlay"));
+    CHECK_FALSE(contains(body, "loadPlugin"));
+    CHECK_FALSE(contains(body, "callAsync"));
+    CHECK_FALSE(contains(body, "[this"));
+    CHECK_FALSE(contains(body, ", this"));
+}
+
 TEST_CASE("scene restore loads plugins before the device handoff",
           "[plugin][restore]") {
     const auto cpp = readAudioEngineSource();
     const auto prepare = functionBody(cpp, "juce::String AudioEngine::prepareSceneRestore");
-    const auto load = functionBody(cpp, "bool AudioEngine::loadNextPendingInsert");
+    const auto load = functionBody(cpp, "bool AudioEngine::loadNextPendingInsertBlocking");
     const auto commit = restoreCommitBodies(cpp);
     // Building queues every insert with its saved state; only the staged
     // loader instantiates them, and the commit never loads a plugin itself.
@@ -959,6 +975,7 @@ TEST_CASE("scene restore loads plugins before the device handoff",
     CHECK(contains(prepare, "pending.push_back"));
     CHECK(contains(load, "loadPlugin"));
     CHECK(contains(load, "load.pluginState"));
+    CHECK(contains(load, "startChildInsert"));
     CHECK(!contains(commit, "loadPlugin"));
     // Devices are opened only after every queued plugin was committed.
     CHECK(contains(commit, "openStripsDevicesAsync()"));
@@ -968,7 +985,7 @@ TEST_CASE("the synchronous restore drains the staged queue", "[plugin][restore]"
     const auto body = functionBody(readAudioEngineSource(),
                                    "juce::String AudioEngine::restoreScene");
     CHECK(contains(body, "prepareSceneRestore"));
-    CHECK(contains(body, "loadNextPendingInsert"));
+    CHECK(contains(body, "loadNextPendingInsertBlocking"));
     CHECK(contains(body, "commitSceneRestore"));
 }
 

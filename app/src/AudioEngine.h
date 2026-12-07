@@ -1105,6 +1105,19 @@ private:
         int pluginUniqueId = 0;
     };
 
+    // One child insert mid-handshake. The worker owns a shared copy and fills
+    // it after the blocking startChildInsert returns; the message thread
+    // consumes it on the next timer tick. done is the handoff flag, cancelled
+    // tells a late worker to reap its child instead of publishing it.
+    struct AsyncInsertLoad {
+        PendingInsertLoad load;
+        std::unique_ptr<PluginProcessHost> child;
+        int latencySamples = 0;
+        juce::String error;
+        std::atomic<bool> done{false};
+        std::atomic<bool> cancelled{false};
+    };
+
     // Everything a staged restore owns between begin and commit. Prepared
     // strips stay private to the engine; the live rig only changes hands in
     // commitSceneRestore(), which is the same brief swap restoreScene always
@@ -1120,6 +1133,9 @@ private:
         std::vector<std::uint32_t> outputIds;
         std::vector<std::uint32_t> busIds;
         std::vector<PendingInsertLoad> pending;
+        // The one in-flight async insert, if any. Empty while the message
+        // thread is idle and while the blocking drain runs.
+        std::shared_ptr<AsyncInsertLoad> loading;
         std::map<std::uint32_t, juce::String> desiredInputDevices;
         std::map<std::uint32_t, juce::String> desiredOutputDevices;
         juce::String errors;
@@ -1140,8 +1156,8 @@ private:
                                      const pluginrack::Scene* liveScene = nullptr);
     // Starts one DSP child for a new insert: spawn, the HOSTREADY handshake,
     // the format publish, and the latency query. Worker thread only (it waits
-    // for the plugin to load and blocks on the control channel). A new insert
-    // carries no saved state, so nothing is pushed here; the message thread
+    // for the plugin to load and blocks on the control channel). Restores push
+    // their saved scene blob here (empty for a new insert); the message thread
     // publishes the host with adoptPreparedChildHost. Static so the worker
     // never touches `this` (the engine may be destroyed while it runs; the
     // worker checks the alive token instead). Kills and reaps the child on any
@@ -1149,9 +1165,21 @@ private:
     // worker-side query (0 when the child reported none).
     static bool startChildInsert(const juce::File& file, int pluginUniqueId, double rate,
                                  int blockSize, int readyTimeoutMs, int prepareTimeoutMs,
+                                 const juce::String& stateBase64,
                                  std::unique_ptr<PluginProcessHost>& out, int& latencySamples,
                                  juce::String& error);
     bool loadNextPendingInsert();
+    // The synchronous twin of the staged loader: pops one pending insert and
+    // runs the same child handshake inline. restoreScene drains it; the async
+    // timer never runs it. On the child path no app-side instance is ever
+    // built; only --in-process-dsp loads in-process.
+    // Child startup budgets shared by the add paths and the scene restore:
+    // the HOSTREADY wait matches the old message-thread loadChildHost call,
+    // and the adoption budget matches the control timeout loadChildHost gives
+    // the same state push and format publish.
+    static constexpr int kChildInsertReadyTimeoutMs = 20000;
+    static constexpr int kChildInsertAdoptTimeoutMs = 500;
+    bool loadNextPendingInsertBlocking();
     juce::String commitSceneRestore();
     // The two commit shapes. The dispatcher above picks one per job.
     juce::String commitSceneRestoreWholeRig();
