@@ -395,3 +395,66 @@ TEST_CASE("ui host section exposes distinct command values") {
     CHECK(section->editorHwnd.load() == 0);
     CHECK(section->payload[0] == '\0');
 }
+
+TEST_CASE("ui audio ring round-trips blocks and format") {
+    UiAudioRing ring;
+    const float input[8] = {0.1f, -0.1f, 0.2f, -0.2f, 0.3f, -0.3f, 0.4f, -0.4f};
+    REQUIRE(uiAudioWrite(ring, input, 4, 48000.0, 512));
+    CHECK(uiAudioAvailable(ring) == 4);
+
+    float output[8] = {};
+    double rate = 0.0;
+    int block = 0;
+    CHECK(uiAudioRead(ring, output, 8, rate, block) == 4);
+    CHECK(rate == 48000.0);
+    CHECK(block == 512);
+    for (int i = 0; i < 8; ++i) CHECK(output[i] == input[i]);
+    CHECK(uiAudioAvailable(ring) == 0);
+}
+
+TEST_CASE("ui audio ring keeps the format stable for buffered audio") {
+    UiAudioRing ring;
+    const float first[4] = {0.1f, 0.2f, 0.3f, 0.4f};
+    REQUIRE(uiAudioWrite(ring, first, 2, 44100.0, 256));
+
+    const float second[4] = {0.5f, 0.6f, 0.7f, 0.8f};
+    CHECK_FALSE(uiAudioWrite(ring, second, 2, 48000.0, 512));
+
+    float output[4] = {};
+    double rate = 0.0;
+    int block = 0;
+    REQUIRE(uiAudioRead(ring, output, 4, rate, block) == 2);
+    CHECK(rate == 44100.0);
+    CHECK(block == 256);
+
+    REQUIRE(uiAudioWrite(ring, second, 2, 48000.0, 512));
+    REQUIRE(uiAudioRead(ring, output, 4, rate, block) == 2);
+    CHECK(rate == 48000.0);
+    CHECK(block == 512);
+}
+
+TEST_CASE("ui audio ring wraps a block across the end") {
+    UiAudioRing ring;
+    double rate = 0.0;
+    int block = 0;
+    std::vector<float> silence(kUiAudioFrames * 2, 0.0f);
+    REQUIRE(uiAudioWrite(ring, silence.data(), kUiAudioFrames - 2, 44100.0, 256));
+    REQUIRE(uiAudioRead(ring, silence.data(), kUiAudioFrames - 2, rate, block)
+            == kUiAudioFrames - 2);
+
+    const float tail[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    REQUIRE(uiAudioWrite(ring, tail, 4, 44100.0, 256));
+    float output[8] = {};
+    REQUIRE(uiAudioRead(ring, output, 8, rate, block) == 4);
+    for (int i = 0; i < 8; ++i) CHECK(output[i] == tail[i]);
+}
+
+TEST_CASE("ui audio ring refuses a full block without partial writes") {
+    UiAudioRing ring;
+    std::vector<float> block(kUiAudioFrames * 2, 1.0f);
+    REQUIRE(uiAudioWrite(ring, block.data(), kUiAudioFrames, 48000.0, 512));
+    const auto before = ring.writeFrame.load();
+    const float extra[2] = {9.0f, 9.0f};
+    CHECK_FALSE(uiAudioWrite(ring, extra, 1, 48000.0, 512));
+    CHECK(ring.writeFrame.load() == before);
+}

@@ -28,6 +28,7 @@
 // honest across the event waits.
 
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -35,6 +36,89 @@
 namespace pluginHostIpc {
 
 constexpr int kMaxBlockFrames = 8192;
+inline constexpr int kUiAudioFrames = kMaxBlockFrames * 4;
+static_assert((kUiAudioFrames & (kUiAudioFrames - 1)) == 0, "ui audio ring size must be a power of two");
+
+struct UiAudioRing {
+    std::atomic<std::uint64_t> writeFrame{0}; // producer publishes here
+    std::atomic<std::uint64_t> readFrame{0}; // consumer publishes here
+    std::atomic<std::uint64_t> sampleRateBits{0};
+    std::atomic<int> blockSize{0};
+    float samples[kUiAudioFrames * 2] = {};
+};
+
+// Single producer, single consumer. The writer stores the format fields
+// before publishing writeFrame with release ordering; the reader loads
+// writeFrame with acquire before touching the samples. A full ring refuses
+// the block outright: no partial writes, so the reader never sees a torn
+// block. The format only changes while the ring is empty, so buffered audio
+// is never labelled with the next block's format.
+inline bool uiAudioWrite(UiAudioRing& ring, const float* interleaved, int frames, double sampleRate,
+                         int blockSize) noexcept {
+    if (frames <= 0 || interleaved == nullptr) return false;
+    const auto write = ring.writeFrame.load(std::memory_order_relaxed);
+    const auto read = ring.readFrame.load(std::memory_order_acquire);
+    const std::uint64_t used = write - read;
+    if (static_cast<std::uint64_t>(frames) > static_cast<std::uint64_t>(kUiAudioFrames) - used)
+        return false;
+    if (used > 0) {
+        const auto currentRate =
+            std::bit_cast<double>(ring.sampleRateBits.load(std::memory_order_acquire));
+        if (currentRate != sampleRate || ring.blockSize.load(std::memory_order_acquire) != blockSize)
+            return false;
+    }
+    constexpr std::uint64_t mask = static_cast<std::uint64_t>(kUiAudioFrames - 1);
+    const std::uint32_t start = static_cast<std::uint32_t>(write & mask);
+    const std::uint32_t first =
+        (static_cast<std::uint32_t>(frames) < static_cast<std::uint32_t>(kUiAudioFrames) - start)
+            ? static_cast<std::uint32_t>(frames)
+            : static_cast<std::uint32_t>(kUiAudioFrames) - start;
+    std::memcpy(ring.samples + start * 2, interleaved, first * 2 * sizeof(float));
+    const std::uint32_t second = static_cast<std::uint32_t>(frames) - first;
+    if (second > 0) std::memcpy(ring.samples, interleaved + first * 2, second * 2 * sizeof(float));
+    if (used == 0) {
+        ring.sampleRateBits.store(std::bit_cast<std::uint64_t>(sampleRate), std::memory_order_release);
+        ring.blockSize.store(blockSize, std::memory_order_release);
+    }
+    ring.writeFrame.store(write + static_cast<std::uint64_t>(frames), std::memory_order_release);
+    return true;
+}
+
+inline int uiAudioAvailable(const UiAudioRing& ring) noexcept {
+    const auto write = ring.writeFrame.load(std::memory_order_acquire);
+    const auto read = ring.readFrame.load(std::memory_order_acquire);
+    return static_cast<int>(write - read);
+}
+
+// Copies at most maxFrames and never more than available. Empty (or a null
+// destination) reads zero frames and leaves readFrame untouched.
+inline int uiAudioRead(UiAudioRing& ring, float* interleaved, int maxFrames, double& sampleRate,
+                       int& blockSize) noexcept {
+    if (interleaved == nullptr || maxFrames <= 0) return 0;
+    const auto write = ring.writeFrame.load(std::memory_order_acquire);
+    const auto read = ring.readFrame.load(std::memory_order_relaxed);
+    const std::uint64_t available = write - read;
+    std::uint64_t toRead = available;
+    if (toRead > static_cast<std::uint64_t>(maxFrames)) toRead = static_cast<std::uint64_t>(maxFrames);
+    if (toRead == 0) {
+        sampleRate = std::bit_cast<double>(ring.sampleRateBits.load(std::memory_order_acquire));
+        blockSize = ring.blockSize.load(std::memory_order_acquire);
+        return 0;
+    }
+    constexpr std::uint64_t mask = static_cast<std::uint64_t>(kUiAudioFrames - 1);
+    const std::uint32_t start = static_cast<std::uint32_t>(read & mask);
+    const std::uint32_t first =
+        (toRead < static_cast<std::uint64_t>(kUiAudioFrames - start))
+            ? static_cast<std::uint32_t>(toRead)
+            : static_cast<std::uint32_t>(kUiAudioFrames - start);
+    std::memcpy(interleaved, ring.samples + start * 2, first * 2 * sizeof(float));
+    const std::uint32_t second = static_cast<std::uint32_t>(toRead) - first;
+    if (second > 0) std::memcpy(interleaved + first * 2, ring.samples, second * 2 * sizeof(float));
+    sampleRate = std::bit_cast<double>(ring.sampleRateBits.load(std::memory_order_acquire));
+    blockSize = ring.blockSize.load(std::memory_order_acquire);
+    ring.readFrame.store(read + toRead, std::memory_order_release);
+    return static_cast<int>(toRead);
+}
 inline constexpr std::uint32_t kSharedAudioFormatVersion = 2;
 
 struct SharedAudioBlock {
@@ -299,6 +383,8 @@ struct UiSection {
     std::atomic<std::int32_t> height{0};
     std::atomic<std::uint32_t> op{0};
     std::atomic<std::uint32_t> status{0};
+    UiAudioRing audio;
+    std::atomic<std::uint64_t> audioBlocksProcessed{0};
     char payload[kControlPayloadBytes] = {};
     char error[512] = {};
 };
