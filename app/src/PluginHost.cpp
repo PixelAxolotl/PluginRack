@@ -335,14 +335,14 @@ juce::AudioPluginInstance* PluginHost::getInstance() const {
     return plugin.get();
 }
 
-PluginHost::StateCapture PluginHost::captureState() const {
+PluginHost::StateCapture PluginHost::captureState(int timeoutMs) const {
     // One child timeout/fallback path: the child is the instance that
     // actually renders, so its state is the one that matters. Bounded wait
     // on the calling (message) thread; a timeout falls back to the last
     // state the child confirmed, never to a truncated or in-process blob.
     if (auto host = childHost_.load(std::memory_order_acquire)) {
         juce::String childError;
-        const auto live = host->getState(kChildControlTimeoutMs, childError);
+        const auto live = host->getState(juce::jmax(0, timeoutMs), childError);
         // A successful fetch can legitimately be empty (a plugin with no
         // state); only an error means the child did not answer.
         if (childError.isEmpty()) {
@@ -1397,10 +1397,11 @@ PluginHost::LoadedPlugin PluginHost::instantiate(const juce::PluginDescription& 
         auto target = busInfo != nullptr ? busInfo->getDefaultLayout()
                                          : juce::AudioChannelSet::stereo();
         if (!enabledSideChain && !target.isDisabled() && target.size() >= 1) {
-            // A mono aux bus is widened to stereo so the engine can always
-            // hand the plugin a two-channel side-chain.
-            layout.inputBuses.getReference(bus) =
-                target.size() >= 2 ? target : juce::AudioChannelSet::stereo();
+            // The child IPC key bus is always stereo, so a mono aux bus is
+            // widened and a wider one is narrowed. Activating the default
+            // width of a 4/6-channel key bus would configure the plugin for
+            // inputs the child never receives.
+            layout.inputBuses.getReference(bus) = juce::AudioChannelSet::stereo();
             enabledSideChain = true;
         } else {
             layout.inputBuses.getReference(bus) = juce::AudioChannelSet::disabled();

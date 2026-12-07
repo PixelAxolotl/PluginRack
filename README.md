@@ -422,6 +422,7 @@ vendor, from the command line.
 | A plugin is refused after a crash | A plugin that faulted while it was being scanned is recorded in `%APPDATA%\PluginRack\plugins\blocked-plugin-loads.txt` and skipped on later loads. A plugin whose DSP child fails to start is installed as a dry slot instead, and the error is reported. Delete that line, or run `PluginRack.exe --clear-blocked-plugins`, to load it again. |
 | A plugin is suspected of crashing the app | Run `PluginRack.exe --test-plugin "<path to .vst3>"`: it loads that one plugin the same way the Add-VST button does, writes the result to the log and quits, so you can tell a broken plugin from a broken session. |
 | A second `PluginRack.exe` appears briefly | Adding a plugin scans its bundle in a short-lived child process (`PluginRack.exe --scan-plugin <file>`), and every insert renders in its own DSP child. Opening an editor starts a per-slot UI host child (`PluginRack.exe --plugin-ui-host`) that stays alive while that editor is open. That scan takes seconds for large VST3s and runs outside the window, so the UI keeps drawing and a plugin that faults while scanning cannot take the app down. A finished scan exits as soon as it is done; the DSP child lives as long as its insert, and the UI host as long as its editor is open. |
+| The window pauses when opening an editor | The per-slot UI host starts and loads the plugin on the message thread, bounded at **5 s**. A very large or wedged plugin can hold the window for that long; the host is then killed and the bay shows the error. Moving startup off the message thread is a known follow-up. |
 | Quitting does not unload the plugins | `shutdown` ends the process right after the scene is saved. Destroying a VST3 and letting Windows unload its DLL is plugin code, and some of them block or fault there (Native Instruments editors), so PluginRack does not run that teardown. |
 
 ## Development
@@ -531,9 +532,9 @@ cmake --build build/core --parallel
 build/core/tests/pluginrack_tests.exe
 ```
 
-Last verified on 2026-12-07 (MSVC x64, Release): **598 core test cases,
-799,485 assertions, all passing**, plus the JUCE-linked app and isolation
-batteries (612 ctest entries with the app build). CI also runs the core suite
+Last verified on 2026-12-07 (MSVC x64, Release): **600 core test cases,
+799,494 assertions, all passing**, plus the JUCE-linked app and isolation
+batteries (614 ctest entries with the app build). CI also runs the core suite
 under AddressSanitizer and UBSan with clang on Linux (`core-sanitizers` job).
 
 Most of those tests never run app code: they read app sources as text to pin the

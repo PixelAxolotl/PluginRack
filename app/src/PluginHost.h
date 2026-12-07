@@ -117,7 +117,9 @@ public:
         bool unavailable = false;
         std::int64_t capturedAtMs = 0;
     };
-    StateCapture captureState() const;
+    // timeoutMs bounds the child control call; the default is the save budget
+    // of 500 ms. A zero timeout still returns the last confirmed state.
+    StateCapture captureState(int timeoutMs = 500) const;
     // Pushes a saved state into the live instance. Used by value-only scene
     // recall: the instance and its editor stay alive, only its settings change.
     // Message thread. Returns false with `error` when the state cannot be

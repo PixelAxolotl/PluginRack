@@ -26,9 +26,12 @@ app before shutdown, relaunch, and confirm the original format comes back.
 ## Autosave and exit state capture
 
 Manual Save, Save As, and Snapshot capture plugin state one insert at a time on
-the message loop. Autosave and exit still take the synchronous path because they
-must finish during shutdown. A wedged plugin can therefore delay an autosave or
-exit by its state-capture timeout.
+the message loop and mark a timed-out child stale. Autosave and exit still take
+the synchronous path because they must finish during shutdown, but all child
+captures in one `makeScene` share a 2 s total budget (500 ms per insert), so a
+rig full of wedged children cannot multiply the wait by its insert count.
+In-process instances still call `getStateInformation` directly and are not
+bounded by that budget.
 
 For an in-process plugin the capture calls the plugin's `getStateInformation`
 under the host's plugin lock with no timeout, so the 500 ms child control

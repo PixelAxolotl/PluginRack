@@ -1025,11 +1025,26 @@ TEST_CASE("scene save captures the live plugin state", "[plugin][restore]") {
 TEST_CASE("scene save captures state with the bounded path") {
     const auto body = functionBody(readSource("app/src/AudioEngineScene.cpp"),
                                    "pluginrack::Scene AudioEngine::makeScene");
+    CHECK(contains(body, "captureState(captureTimeout())"));
+    CHECK(contains(body, "childHostEnabled"));
+    CHECK(contains(body, "pluginStateStale"));
+    CHECK(contains(body, "pluginStateUnavailable"));
+    CHECK(contains(body, "pluginStateCapturedAtMs"));
+    CHECK(contains(body, "kSceneCaptureBudgetMs"));
+}
+
+TEST_CASE("manual save marks bounded plugin captures") {
+    // Explicit saves fill the heavy state after the cheap scene copy. They
+    // must use the same stale/unavailable markers as makeScene, and include
+    // child-only slots, or a timeout is saved as a fresh state.
+    const auto body = functionBody(readAudioEngineSource(),
+                                   "void AudioEngine::captureScenePluginStates");
     CHECK(contains(body, "captureState"));
     CHECK(contains(body, "childHostEnabled"));
     CHECK(contains(body, "pluginStateStale"));
     CHECK(contains(body, "pluginStateUnavailable"));
     CHECK(contains(body, "pluginStateCapturedAtMs"));
+    CHECK_FALSE(contains(body, "getStateAsBase64"));
 }
 
 TEST_CASE("views read device strings through the locked snapshot", "[underrun][thread]") {
@@ -2574,6 +2589,18 @@ TEST_CASE("side-chained inserts stay on the child renderer") {
     REQUIRE(killPos != std::string::npos);
     CHECK(getPos < killPos);
     CHECK_FALSE(contains(reload, "sideChainSource !="));
+}
+
+TEST_CASE("the child key bus is always stereo") {
+    // The IPC key bus carries two channels. Activating a wider aux bus would
+    // make the plugin read inputs the child never sends.
+    const auto host = readSource("app/src/PluginHost.cpp");
+    const auto instantiate = functionBody(
+        host, "PluginHost::LoadedPlugin PluginHost::instantiate");
+    CHECK(contains(instantiate,
+                   "layout.inputBuses.getReference(bus) = "
+                   "juce::AudioChannelSet::stereo();"));
+    CHECK_FALSE(contains(instantiate, "target.size() >= 2 ? target"));
 }
 
 TEST_CASE("the rack uses the remote editor path") {

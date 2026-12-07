@@ -3904,20 +3904,26 @@ void AudioEngine::captureScenePluginStates(pluginrack::Scene scene,
             else if (target.kind == 1) findInsert(outputs);
             else findInsert(buses);
         }
-        if (slot != nullptr && slot->pluginHost.hasPlugin()) {
-            auto pluginState = slot->pluginHost.getStateAsBase64();
-            if (!pluginState.isEmpty()) {
-                const auto store = [&](auto& strips) {
-                    if (target.sceneStrip >= strips.size()) return;
-                    auto& strip = strips[target.sceneStrip];
-                    if (target.sceneInsert < strip.inserts.size())
-                        strip.inserts[target.sceneInsert].pluginState =
-                            pluginState.toStdString();
-                };
-                if (target.kind == 0) store(state->scene.channels);
-                else if (target.kind == 1) store(state->scene.outputs);
-                else store(state->scene.buses);
-            }
+        if (slot != nullptr
+            && (slot->pluginHost.hasPlugin() || slot->pluginHost.childHostEnabled())) {
+            // Manual saves take the same bounded capture as makeScene, so a
+            // timed-out child is marked stale instead of its fallback blob
+            // being written as a fresh state.
+            const auto captured = slot->pluginHost.captureState();
+            const auto store = [&](auto& strips) {
+                if (target.sceneStrip >= strips.size()) return;
+                auto& strip = strips[target.sceneStrip];
+                if (target.sceneInsert >= strip.inserts.size()) return;
+                auto& saved = strip.inserts[target.sceneInsert];
+                saved.pluginState =
+                    captured.unavailable ? std::string{} : captured.base64.toStdString();
+                saved.pluginStateStale = captured.stale;
+                saved.pluginStateUnavailable = captured.unavailable;
+                saved.pluginStateCapturedAtMs = captured.capturedAtMs;
+            };
+            if (target.kind == 0) store(state->scene.channels);
+            else if (target.kind == 1) store(state->scene.outputs);
+            else store(state->scene.buses);
         }
         ++state->index;
         juce::MessageManager::callAsync([state] { state->step(); });

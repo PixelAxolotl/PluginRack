@@ -37,6 +37,12 @@ using audioengine_detail::kProbeRenderBlockFrames;
 
 namespace {
 
+// A save must not multiply one plugin's bounded wait by the insert count. The
+// budget is shared by every child capture in makeScene; in-process instances
+// still run plugin code directly and document that separately.
+constexpr int kSceneCaptureBudgetMs = 2000;
+constexpr int kPerPluginCaptureMs = 500;
+
 // A full meter table is a setup error, not an audio fault: report it once per
 // change from the message thread that rebuilds the scene, never from observe().
 void logDroppedMeters(const pluginrack::MeterBank& meters) {
@@ -226,13 +232,20 @@ pluginrack::Scene AudioEngine::makeScene(bool includePluginState) const {
     // enters plugin code. A failed insert has no live instance to ask for
     // state; it keeps the blob already copied by copyInserts.
     bool anyStaleCapture = false;
+    const auto captureDeadline =
+        juce::Time::getMillisecondCounterHiRes() + kSceneCaptureBudgetMs;
+    const auto captureTimeout = [captureDeadline] {
+        const auto left = captureDeadline - juce::Time::getMillisecondCounterHiRes();
+        return juce::jmin(kPerPluginCaptureMs,
+                          juce::jmax(0, static_cast<int>(left)));
+    };
     for (std::size_t c = 0; c < channelHosts.size(); ++c) {
         for (std::size_t i = 0; i < channelHosts[c].size(); ++i) {
             const auto* host = channelHosts[c][i];
             // Child-only inserts have no in-process instance; captureState
             // reaches them through the child control channel.
             if (host->hasPlugin() || host->childHostEnabled()) {
-                const auto captured = host->captureState();
+                const auto captured = host->captureState(captureTimeout());
                 auto& slot = scene.channels[c].inserts[i];
                 // A failed capture keeps the prior blob; only an unavailable
                 // one clears it, so a wedge never erases a good save.
@@ -249,7 +262,7 @@ pluginrack::Scene AudioEngine::makeScene(bool includePluginState) const {
         for (std::size_t i = 0; i < outputHosts[o].size(); ++i) {
             const auto* host = outputHosts[o][i];
             if (host->hasPlugin() || host->childHostEnabled()) {
-                const auto captured = host->captureState();
+                const auto captured = host->captureState(captureTimeout());
                 auto& slot = scene.outputs[o].inserts[i];
                 slot.pluginState =
                     captured.unavailable ? std::string{} : captured.base64.toStdString();
@@ -264,7 +277,7 @@ pluginrack::Scene AudioEngine::makeScene(bool includePluginState) const {
         for (std::size_t i = 0; i < busHosts[b].size(); ++i) {
             const auto* host = busHosts[b][i];
             if (host->hasPlugin() || host->childHostEnabled()) {
-                const auto captured = host->captureState();
+                const auto captured = host->captureState(captureTimeout());
                 auto& slot = scene.buses[b].inserts[i];
                 slot.pluginState =
                     captured.unavailable ? std::string{} : captured.base64.toStdString();
