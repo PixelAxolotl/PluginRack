@@ -2636,6 +2636,25 @@ TEST_CASE("the rack uses the remote editor path") {
     CHECK(contains(host, "PluginUiHostClient"));
 }
 
+TEST_CASE("a remote editor is fitted to the bay instead of stretched into it") {
+    const auto rack = readSource("app/src/RackView.cpp");
+    const auto fit = functionBody(rack, "juce::Rectangle<int> RackView::remoteEditorClientRect");
+    REQUIRE(!fit.empty());
+    CHECK(contains(fit, "remoteEditorWidth()"));
+    CHECK(contains(fit, "remoteEditorHeight()"));
+    // Never enlarge past the plugin's own size, and keep its aspect ratio.
+    CHECK(contains(fit, "float fit = 1.0f"));
+    CHECK(contains(fit, "if (fitW < fit)"));
+    CHECK(contains(fit, "if (fitH < fit)"));
+    CHECK(contains(fit, "physicalW * fit"));
+    CHECK(contains(fit, "physicalH * fit"));
+    // Both dock paths go through the fit: the first show and later resizes.
+    const auto refresh = functionBody(rack, "void RackView::refreshEditor");
+    CHECK(contains(refresh, "remoteEditorClientRect(bounds)"));
+    const auto resized = functionBody(rack, "void RackView::resized");
+    CHECK(contains(resized, "remoteEditorClientRect(bounds)"));
+}
+
 TEST_CASE("a remote slot switch stops the previous host and never retries a failed start") {
     const auto rack = readSource("app/src/RackView.cpp");
     const auto refresh = functionBody(rack, "void RackView::refreshEditor");

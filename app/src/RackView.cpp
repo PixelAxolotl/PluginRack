@@ -1567,8 +1567,23 @@ void RackView::refreshEditor() {
         swappingEditor = false;
         editorWindowShown = false;
         const auto bounds = editorHolder.getScreenBounds();
-        const auto client = remoteBayClientRect(bounds);
         void* parent = getPeer() != nullptr ? getPeer()->getNativeHandle() : nullptr;
+        // Start first: the host publishes the editor's natural size, and the
+        // fitted rectangle below needs it before the first show. Starting and
+        // showing in one call would place the editor at full bay size.
+        if (!dockedHost->remoteEditorRunning()) {
+            juce::String error;
+            if (!dockedHost->startUiHost(dockedHost->getStateAsBase64(), parent, 5000,
+                                         error)) {
+                lastRemoteBayBounds = {};
+                noEditorLabel.setText("Editor unavailable: " + dockedHost->remoteEditorError(),
+                                      juce::dontSendNotification);
+                noEditorLabel.setVisible(true);
+                resized();
+                return;
+            }
+        }
+        const auto client = remoteEditorClientRect(bounds);
         if (dockedHost->showEditorInBay(parent, client.getX(), client.getY(),
                                         client.getWidth(), client.getHeight())) {
             dockedEditorNaturalSize = { dockedHost->remoteEditorWidth(),
@@ -2278,6 +2293,32 @@ juce::Rectangle<int> RackView::remoteBayClientRect(const juce::Rectangle<int>& s
     return { juce::roundToInt(local.getX() * scale), juce::roundToInt(local.getY() * scale),
              juce::roundToInt(local.getWidth() * scale),
              juce::roundToInt(local.getHeight() * scale) };
+}
+
+juce::Rectangle<int> RackView::remoteEditorClientRect(
+    const juce::Rectangle<int>& screenBounds) {
+    auto client = remoteBayClientRect(screenBounds);
+    if (dockedHost == nullptr || !dockedHost->remoteEditorRunning()) return client;
+    const auto natural = juce::Point<int>(dockedHost->remoteEditorWidth(),
+                                           dockedHost->remoteEditorHeight());
+    if (natural.x <= 0 || natural.y <= 0) return client;
+    auto* peer = getPeer();
+    const auto scale = peer != nullptr
+        ? static_cast<float>(peer->getPlatformScaleFactor()) : 1.0f;
+    const auto physicalW = static_cast<float>(natural.x) * scale;
+    const auto physicalH = static_cast<float>(natural.y) * scale;
+    if (physicalW <= 0.0f || physicalH <= 0.0f) return client;
+    // Fit down only: a plugin that fits keeps its 100% size instead of being
+    // stretched to the bay. The tighter axis decides, preserving aspect ratio.
+    const auto fitW = static_cast<float>(client.getWidth()) / physicalW;
+    const auto fitH = static_cast<float>(client.getHeight()) / physicalH;
+    float fit = 1.0f;
+    if (fitW < fit) fit = fitW;
+    if (fitH < fit) fit = fitH;
+    const auto width = juce::roundToInt(physicalW * fit);
+    const auto height = juce::roundToInt(physicalH * fit);
+    return { client.getX() + (client.getWidth() - width) / 2,
+             client.getY() + (client.getHeight() - height) / 2, width, height };
 }
 
 void RackView::armRemoteKnobWatcher(PluginHost* host) {
@@ -3464,7 +3505,7 @@ void RackView::resized() {
         editorHolder.setSize(juce::jmax(0, vw), juce::jmax(0, vh));
         const auto bounds = editorHolder.getScreenBounds();
         if (dockedHost->remoteEditorRunning() && bounds != lastRemoteBayBounds) {
-            const auto client = remoteBayClientRect(bounds);
+            const auto client = remoteEditorClientRect(bounds);
             void* parent = getPeer() != nullptr ? getPeer()->getNativeHandle() : nullptr;
             if (dockedHost->showEditorInBay(parent, client.getX(), client.getY(),
                                             client.getWidth(), client.getHeight()))

@@ -532,9 +532,9 @@ cmake --build build/core --parallel
 build/core/tests/pluginrack_tests.exe
 ```
 
-Last verified on 2026-12-07 (MSVC x64, Release): **601 core test cases,
-799,498 assertions, all passing**, plus the JUCE-linked app and isolation
-batteries (616 ctest entries with the app build). CI also runs the core suite
+Last verified on 2026-12-07 (MSVC x64, Release): **604 core test cases,
+799,513 assertions, all passing**, plus the JUCE-linked app and isolation
+batteries (618 ctest entries with the app build). CI also runs the core suite
 under AddressSanitizer and UBSan with clang on Linux (`core-sanitizers` job).
 
 Most of those tests never run app code: they read app sources as text to pin the
