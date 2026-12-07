@@ -381,8 +381,9 @@ void PluginUiHostClient::close() {
     }
     // Drain in-flight audio writers before unmapping: the tap holds the client
     // pointer across close, so the section must stay mapped until it is out.
-    for (int i = 0; i < 50; ++i) {
-        if (audioWriters_.load(std::memory_order_acquire) == 0) break;
+    // Each writer is a bounded memcpy, so wait for zero rather than unmapping
+    // under a writer that lost the scheduling race.
+    while (audioWriters_.load(std::memory_order_acquire) != 0) {
         juce::Thread::sleep(1);
     }
     teardown();

@@ -71,7 +71,8 @@ public:
     void publishAudio(const juce::AudioBuffer<float>& buffer, int frames, double sampleRate,
                       int blockSize) noexcept;
     // Count of audio blocks the isolated editor has processed, or 0 when the
-    // channel is not mapped. Any thread.
+    // channel is not mapped. Message thread while the client is alive; do not
+    // call concurrently with close().
     std::uint64_t audioBlocksProcessed() const noexcept;
     // Asks the host to exit, waits briefly, kills and reaps it. Idempotent.
     // Message thread only (bounded wait).

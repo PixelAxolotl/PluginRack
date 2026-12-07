@@ -2952,4 +2952,7 @@ TEST_CASE("the ui host client gates and drains audio writers") {
     CHECK(contains(source, "audioWriters_.fetch_add"));
     CHECK(contains(source, "audioWriters_.fetch_sub"));
     CHECK(contains(source, "uiAudioWrite"));
+    // Unmapping must wait for every writer, not give up after a deadline.
+    CHECK(contains(source, "while (audioWriters_.load"));
+    CHECK_FALSE(contains(source, "for (int i = 0; i < 50"));
 }
