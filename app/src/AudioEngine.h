@@ -521,6 +521,7 @@ public:
         std::uint64_t outputDroppedFrames = 0;
         std::uint64_t outputLowWatermarks = 0;
         std::uint64_t renderMisses = 0;
+        std::uint64_t childBudgetExhaustions = 0; // [DEBUG-pop] Temporary probe: summed PluginHost::childBudgetExhaustions().
     };
 
     AudioEngine();

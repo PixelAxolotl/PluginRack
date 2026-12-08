@@ -2977,3 +2977,9 @@ TEST_CASE("the ui host client gates and drains audio writers") {
     CHECK(contains(source, "while (audioWriters_.load"));
     CHECK_FALSE(contains(source, "for (int i = 0; i < 50"));
 }
+
+TEST_CASE("child budget probe is tagged and temporary", "[underrun]") {
+    const auto host = readSource("app/src/PluginHost.cpp");
+    CHECK(contains(host, "[DEBUG-pop]"));
+    CHECK(contains(host, "childBudgetExhaustions"));
+}

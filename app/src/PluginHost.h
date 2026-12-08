@@ -233,6 +233,10 @@ public:
     int rendererMode() const { return rendererMode_.load(std::memory_order_acquire); }
     ChildHostStatus childHostStatus() const;
     int childProcessId() const;
+    // [DEBUG-pop] Temporary probe: slots that played dry on a spent budget. [DEBUG-pop]
+    std::uint64_t childBudgetExhaustions() const noexcept { // [DEBUG-pop]
+        return childBudgetExhaustions_.load(std::memory_order_relaxed); // [DEBUG-pop]
+    } // [DEBUG-pop]
 
     double getSampleRate() const;
     int getBufferSize() const;
@@ -403,6 +407,8 @@ private:
     // dry and waits this long between attempts, so a wedge costs one deadline
     // wait per second instead of one per block - and a hiccup is not terminal.
     std::atomic<int> childRetryCountdown_{0};
+    // [DEBUG-pop] Temporary probe: budget-spent dry plays on the audio thread. [DEBUG-pop]
+    std::atomic<std::uint64_t> childBudgetExhaustions_{0}; // [DEBUG-pop]
 
     // Continuous-miss budget before a slot is declared failed, in milliseconds
     // of block time (see noteChildMiss).

@@ -1686,6 +1686,7 @@ void PluginHost::processBlock(juce::AudioBuffer<float>& buffer, bool bypassed,
         if (const int remaining = remainingChildBudgetMs(); remaining >= 0)
             waitMs = juce::jmin(waitMs, remaining);
         if (waitMs <= 0) {
+            childBudgetExhaustions_.fetch_add(1, std::memory_order_relaxed); // [DEBUG-pop] Temporary probe: budget spent, slot plays dry.
             // The block's shared budget is spent: play this slot dry instead of
             // making the callback wait past the block for another child.
             noteChildMiss();

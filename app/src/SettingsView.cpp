@@ -565,6 +565,9 @@ void SettingsView::refresh() {
     if (fifo.outputLowWatermarks > 0 || fifo.renderMisses > 0)
         counterParts.add("Output (low/render) " + juce::String((juce::int64)fifo.outputLowWatermarks)
                          + "/" + juce::String((juce::int64)fifo.renderMisses));
+    if (fifo.childBudgetExhaustions > 0) // [DEBUG-pop] Temporary probe display.
+        counterParts.add("Child budget spent " // [DEBUG-pop] Temporary probe display.
+                         + juce::String((juce::int64)fifo.childBudgetExhaustions)); // [DEBUG-pop] Temporary probe display.
     const juce::String countedIssues = counterParts.joinIntoString("   -   ");
 
     juce::String issues;
