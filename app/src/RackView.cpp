@@ -567,6 +567,7 @@ void RackView::refreshSlots() {
     multibandCard = nullptr;
     deEsserCard = nullptr;
     limiterCard = nullptr;
+    spectralDenoiserCard = nullptr;
     dynamicsCard = nullptr;
     dynamicsCardPaired = false;
     vstCards.clear();
@@ -578,7 +579,14 @@ void RackView::refreshSlots() {
     // EQ/Dynamics pair. New channels start with defaultChain() == {}.
     const std::vector<pluginrack::ChainItem> noItems;
     const auto& items = chain != nullptr ? *chain : noItems;
-    const double liveRateHz = audioEngine.getLatencyReport().sampleRate;
+    // getLatencyReport uses a try-lock and returns a zeroed report under
+    // contention, which would hide every delay line until the next rebuild.
+    // Fall back to the engine rate (and 48 kHz) like PatchesView does.
+    const double reportRateHz = audioEngine.getLatencyReport().sampleRate;
+    const double engineRateHz = audioEngine.getSampleRate();
+    const double liveRateHz = reportRateHz > 0.0
+                                  ? reportRateHz
+                                  : (engineRateHz > 0.0 ? engineRateHz : 48000.0);
 
     int row = 0;
     int y = kSlotInset;
@@ -610,6 +618,9 @@ void RackView::refreshSlots() {
     const bool eqBypassed = selectedChannel != nullptr ? selectedChannel->eqBypassed.get()
                             : selectedOutput != nullptr ? selectedOutput->eqBypassed.get()
                                                         : false;
+    const float eqDelayMs = selectedChannel != nullptr ? selectedChannel->eqDelayMs
+                            : selectedOutput != nullptr ? selectedOutput->eqDelayMs
+                                                        : 0.0f;
     const auto* compressor = effectOfType(pluginrack::DynamicsEffectType::Compressor);
 
     for (const auto& rowIndices : rows) {
@@ -670,7 +681,9 @@ void RackView::refreshSlots() {
         }
 
         if (item.type == pluginrack::ChainItemType::Eq) {
-            slot->setBuiltIn(item, "EQ", eqBypassed);
+            slot->setBuiltIn(item, "EQ", eqBypassed,
+                             pluginrack::eqLatencySamples(true, eqBypassed, eqDelayMs, liveRateHz),
+                             liveRateHz);
             auto mini = std::make_unique<InsertMiniView>();
             mini->showEq(eqBands, liveRateHz);
             slot->setMiniView(std::move(mini));
@@ -692,7 +705,42 @@ void RackView::refreshSlots() {
                 if (item.type == pluginrack::ChainItemType::FeedbackSuppressor) for (auto& e : out->feedbackSuppressorEffects) if (e.id==item.id) bp=e.bypassed;
                 if (item.type == pluginrack::ChainItemType::SpectralDenoiser) for (auto& e : out->spectralDenoiserEffects) if (e.id==item.id) bp=e.bypassed;
             }
-            slot->setBuiltIn(item, name, bp);
+            int builtInLatency = 0;
+            if (item.type == pluginrack::ChainItemType::Multiband) {
+                const pluginrack::MultibandEffect* found = nullptr;
+                if (selectedChannel != nullptr) {
+                    for (const auto& e : selectedChannel->multibandEffects)
+                        if (e.id == item.id) { found = &e; break; }
+                } else if (selectedOutput != nullptr) {
+                    for (const auto& e : selectedOutput->multibandEffects)
+                        if (e.id == item.id) { found = &e; break; }
+                }
+                if (found != nullptr)
+                    builtInLatency = pluginrack::multibandLatencySamples(*found, liveRateHz);
+            } else if (item.type == pluginrack::ChainItemType::Limiter) {
+                const pluginrack::LimiterEffect* found = nullptr;
+                if (selectedChannel != nullptr) {
+                    for (const auto& e : selectedChannel->limiterEffects)
+                        if (e.id == item.id) { found = &e; break; }
+                } else if (selectedOutput != nullptr) {
+                    for (const auto& e : selectedOutput->limiterEffects)
+                        if (e.id == item.id) { found = &e; break; }
+                }
+                if (found != nullptr)
+                    builtInLatency = pluginrack::limiterLatencySamples(*found, liveRateHz);
+            } else if (item.type == pluginrack::ChainItemType::SpectralDenoiser) {
+                const pluginrack::SpectralDenoiserEffect* found = nullptr;
+                if (selectedChannel != nullptr) {
+                    for (const auto& e : selectedChannel->spectralDenoiserEffects)
+                        if (e.id == item.id) { found = &e; break; }
+                } else if (selectedOutput != nullptr) {
+                    for (const auto& e : selectedOutput->spectralDenoiserEffects)
+                        if (e.id == item.id) { found = &e; break; }
+                }
+                if (found != nullptr)
+                    builtInLatency = pluginrack::spectralDenoiserLatencySamples(*found);
+            }
+            slot->setBuiltIn(item, name, bp, builtInLatency, liveRateHz);
             if (item.type == pluginrack::ChainItemType::Multiband) {
                 auto mini = std::make_unique<InsertMiniView>();
                 const auto* selectedEffect = [&] {
@@ -741,6 +789,11 @@ void RackView::refreshSlots() {
                 slot->setMiniView(std::move(mini));
                 slot->setSelected(limiterWindow != nullptr);
                 limiterCard = slot;
+            } else if (item.type == pluginrack::ChainItemType::SpectralDenoiser) {
+                // Header-only card (no preview yet): the delay line is the
+                // latency readout, same rule Patches uses per row.
+                slot->setSelected(spectralDenoiserWindow != nullptr);
+                spectralDenoiserCard = slot;
             }
         } else {
             // A chain missing its partner leaves one dynamics effect on a row
@@ -971,6 +1024,77 @@ void RackView::timerCallback() {
         }
     } else {
         lastSourceRefreshMs = 0;
+    }
+
+    // Delay lines follow live knob moves (lookahead, EQ delay) while their
+    // editor is open; a rebuild-only bill would stay stale until the strip
+    // is reselected. Re-bill a few times a second, same pace as the list.
+    {
+        const auto now = juce::Time::getMillisecondCounter();
+        if (lastLatencyRefreshMs == 0 || now - lastLatencyRefreshMs >= 250) {
+            lastLatencyRefreshMs = now;
+            const double reportRateHz = audioEngine.getLatencyReport().sampleRate;
+            const double engineRateHz = audioEngine.getSampleRate();
+            const double rateHz = reportRateHz > 0.0
+                                      ? reportRateHz
+                                      : (engineRateHz > 0.0 ? engineRateHz : 48000.0);
+            auto* ch = currentChannel();
+            auto* out = currentOutput();
+            if (eqCard != nullptr) {
+                const bool bypassed = ch != nullptr ? ch->eqBypassed.get()
+                                      : out != nullptr ? out->eqBypassed.get()
+                                                       : true;
+                const float delayMs = ch != nullptr ? ch->eqDelayMs
+                                      : out != nullptr ? out->eqDelayMs
+                                                       : 0.0f;
+                eqCard->setBuiltInLatency(
+                    pluginrack::eqLatencySamples(true, bypassed, delayMs, rateHz), rateHz);
+            }
+            if (multibandCard != nullptr) {
+                const auto itemId = multibandCard->chainItemId().id;
+                const pluginrack::MultibandEffect* found = nullptr;
+                if (ch != nullptr) {
+                    for (const auto& e : ch->multibandEffects)
+                        if (e.id == itemId) { found = &e; break; }
+                } else if (out != nullptr) {
+                    for (const auto& e : out->multibandEffects)
+                        if (e.id == itemId) { found = &e; break; }
+                }
+                multibandCard->setBuiltInLatency(
+                    found != nullptr ? pluginrack::multibandLatencySamples(*found, rateHz) : 0,
+                    rateHz);
+            }
+            if (limiterCard != nullptr) {
+                const auto itemId = limiterCard->chainItemId().id;
+                const pluginrack::LimiterEffect* found = nullptr;
+                if (ch != nullptr) {
+                    for (const auto& e : ch->limiterEffects)
+                        if (e.id == itemId) { found = &e; break; }
+                } else if (out != nullptr) {
+                    for (const auto& e : out->limiterEffects)
+                        if (e.id == itemId) { found = &e; break; }
+                }
+                limiterCard->setBuiltInLatency(
+                    found != nullptr ? pluginrack::limiterLatencySamples(*found, rateHz) : 0,
+                    rateHz);
+            }
+            if (spectralDenoiserCard != nullptr) {
+                const auto itemId = spectralDenoiserCard->chainItemId().id;
+                const pluginrack::SpectralDenoiserEffect* found = nullptr;
+                if (ch != nullptr) {
+                    for (const auto& e : ch->spectralDenoiserEffects)
+                        if (e.id == itemId) { found = &e; break; }
+                } else if (out != nullptr) {
+                    for (const auto& e : out->spectralDenoiserEffects)
+                        if (e.id == itemId) { found = &e; break; }
+                }
+                spectralDenoiserCard->setBuiltInLatency(
+                    found != nullptr ? pluginrack::spectralDenoiserLatencySamples(*found) : 0,
+                    rateHz);
+            }
+            for (const auto& kv : vstCards)
+                if (kv.second != nullptr) kv.second->refreshDelayLabel();
+        }
     }
 
     // Built-in thumbnails each read their own plugin's tap, so the EQ

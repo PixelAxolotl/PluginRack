@@ -222,6 +222,7 @@ public:
     void setInsert(AudioEngine::InsertSlot* newInsert, double sampleRateHz = 0.0) {
         insert = newInsert;
         delaySampleRate = sampleRateHz;
+        builtInLatencySamples = 0;
         chainItem = insert == nullptr ? pluginrack::ChainItem{} :
                                         pluginrack::ChainItem{pluginrack::ChainItemType::Insert, insert->id};
         builtIn = false;
@@ -271,6 +272,7 @@ public:
         addSlot = true;
         addSlotPrimary = primary;
         paired = false;
+        builtInLatencySamples = 0;
         delayLabel.setVisible(false);
         pairFirstButton.setVisible(false);
         pairSecondButton.setVisible(false);
@@ -284,13 +286,16 @@ public:
         repaint();
     }
 
-    void setBuiltIn(pluginrack::ChainItem item, const juce::String& title, bool bypassed) {
+    void setBuiltIn(pluginrack::ChainItem item, const juce::String& title, bool bypassed,
+                    int latencySamples = 0, double sampleRateHz = 0.0) {
         insert = nullptr;
         chainItem = item;
         builtIn = true;
         addSlot = false;
         addSlotPrimary = false;
         paired = false;
+        builtInLatencySamples = latencySamples;
+        delaySampleRate = sampleRateHz;
         delayLabel.setVisible(false);
         pairFirstButton.setVisible(false);
         pairSecondButton.setVisible(false);
@@ -323,6 +328,27 @@ public:
 
     InsertMiniView* miniView() const { return mini.get(); }
 
+    pluginrack::ChainItem chainItemId() const { return chainItem; }
+
+    // Live latency refresh without a full rebuild: the timer re-bills the
+    // card from the strip's current effect values while its editor is open.
+    void setBuiltInLatency(int latencySamples, double sampleRateHz) {
+        if (!builtIn || paired) return;
+        builtInLatencySamples = latencySamples;
+        delaySampleRate = sampleRateHz;
+        updateDelayLabel();
+        resized();
+        repaint();
+    }
+
+    // VST inserts publish latency through the polled atomic; re-bill the
+    // line when it may have moved.
+    void refreshDelayLabel() {
+        updateDelayLabel();
+        resized();
+        repaint();
+    }
+
     // One card for two built-in effects: both chain rows are shown as a single
     // unit with a bypass switch each, because the two effects share one editor.
     // bodyItem is what a plain click on the row opens. The card is one node:
@@ -334,6 +360,7 @@ public:
         builtIn = true;
         addSlot = false;
         paired = true;
+        builtInLatencySamples = 0;
         delayLabel.setVisible(false);
         pairFirst = first;
         pairSecond = second;
@@ -417,10 +444,16 @@ public:
         bypassButton.setBounds(area.removeFromRight(18));
         area.removeFromRight(3);
         // Rack cards stack the delay line under the name; compact mixer rows
-        // never show it, so their single line keeps the full row.
+        // never show it, so their single line keeps the full row. Both
+        // lines stay horizontally centred; vertically they meet in the
+        // middle (name bottom, delay top) so the gap stays one px.
         if (delayLabel.isVisible()) {
             const int delayHeight = juce::jmin(kDelayLineHeight, area.getHeight() / 2);
             delayLabel.setBounds(area.removeFromBottom(delayHeight));
+            nameLabel.setJustificationType(juce::Justification::centredBottom);
+            delayLabel.setJustificationType(juce::Justification::centredTop);
+        } else {
+            nameLabel.setJustificationType(juce::Justification::centred);
         }
         nameLabel.setBounds(area);
     }
@@ -530,18 +563,29 @@ public:
     }
 
 private:
-    // Rack cards show the plugin's reported delay under its name. Plugins that
-    // report none, built-ins, empty slots, crashed inserts, and compact mixer
-    // rows keep the line hidden so the name is never followed by a blank row.
+    // Rack cards show the reported delay under their name. VST inserts use
+    // the plugin's latency; built-ins (multiband lookahead, limiter
+    // lookahead, EQ delay, denoiser FFT) use the effect's latency passed in
+    // through setBuiltIn. Empty slots, crashed inserts, bypassed-silent
+    // latencies, and compact mixer rows keep the line hidden so the name is
+    // never followed by a blank row.
     void updateDelayLabel() {
-        const bool show = mini != nullptr && insert != nullptr && !builtIn && !addSlot
-                          && !insert->failed.get() && insert->latencySamples > 0
-                          && delaySampleRate > 0.0;
-        if (!show) {
+        int latency = 0;
+        // VST cards need their preview to count as rack cards; compact
+        // mixer rows share the class with no preview and no rate, so the
+        // line stays hidden there. Built-ins show with or without a
+        // preview: the denoiser is header-only and still bills its FFT.
+        if (!addSlot && delaySampleRate > 0.0) {
+            if (insert != nullptr && !builtIn && mini != nullptr && !insert->failed.get())
+                latency = insert->latencySamples.load();
+            else if (builtIn && insert == nullptr && !paired)
+                latency = builtInLatencySamples;
+        }
+        if (latency <= 0) {
             delayLabel.setVisible(false);
             return;
         }
-        const int ms = juce::roundToInt(insert->latencySamples / delaySampleRate * 1000.0);
+        const int ms = juce::roundToInt(latency / delaySampleRate * 1000.0);
         if (ms <= 0) {
             delayLabel.setVisible(false);
             return;
@@ -571,6 +615,7 @@ private:
     juce::Label nameLabel;
     juce::Label delayLabel;
     double delaySampleRate = 0.0;
+    int builtInLatencySamples = 0;
     MiniButton bypassButton{"B"};
     MiniButton removeButton{juce::String::fromUTF8("\xc3\x97")};
     MiniButton pairFirstButton{"EQ"};

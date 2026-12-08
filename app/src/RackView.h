@@ -261,6 +261,7 @@ private:
     InsertSlotComponent* multibandCard = nullptr;
     InsertSlotComponent* deEsserCard = nullptr;
     InsertSlotComponent* limiterCard = nullptr;
+    InsertSlotComponent* spectralDenoiserCard = nullptr;
     MiniSpectrum multibandSpectrum;
     MiniSpectrum deEsserSpectrum;
     float multibandMeterLevelDb = -60.0f;
@@ -328,6 +329,9 @@ private:
     // Paces the Inputs refresh: sends and device names only move on user
     // action, so a few times a second is enough.
     juce::uint32 lastSourceRefreshMs = 0;
+    // Paces the delay-line refresh: lookahead/delay knobs move live while
+    // their editor is open, so the card re-bills a few times a second.
+    juce::uint32 lastLatencyRefreshMs = 0;
 
     // Far-right touch surface: drives whichever dial was touched last.
     TouchSlideBar touchBar;
