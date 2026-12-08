@@ -2991,11 +2991,25 @@ TEST_CASE("a spent child budget still renders the slot instead of playing dry",
     CHECK(contains(body, "kChildBudgetFloorMs"));
     CHECK(body.find("kChildBudgetFloorMs") < body.find("fetchBlock(view, waitMs)"));
     CHECK_FALSE(contains(body, "waitMs <= 0"));
-    // Continuity across the boundary: the child path touches the last-wet
-    // state (repeat on a missed fetch, remember on a hit) so the fix itself
-    // cannot click. The in-process path below accounts for three uses; the
-    // child path adds the rest.
-    CHECK(countOccurrences(body, "lastWet_") >= 6);
+    // Continuity across the boundary: the child path repeats the last wet
+    // block on a brief miss (submit and fetch alike) and remembers it on a
+    // hit, so the fix itself cannot click. The repeat is bounded to a short
+    // miss run; longer runs fall through to the old dry path instead of
+    // looping one frozen block for the whole latch window.
+    const auto fetchPos = body.find("fetchBlock(view, waitMs)");
+    REQUIRE(fetchPos != std::string::npos);
+    const auto fetchReturn = body.find("return;", fetchPos);
+    REQUIRE(fetchReturn != std::string::npos);
+    const auto fetchMiss = body.substr(fetchPos, fetchReturn - fetchPos);
+    CHECK(contains(fetchMiss, "lastWet_"));
+    CHECK(contains(fetchMiss, "childConsecutiveMisses_"));
+    const auto submitPos = body.find("submitBlock(childScratch_");
+    REQUIRE(submitPos != std::string::npos);
+    const auto submitReturn = body.find("return;", submitPos);
+    REQUIRE(submitReturn != std::string::npos);
+    const auto submitMiss = body.substr(submitPos, submitReturn - submitPos);
+    CHECK(contains(submitMiss, "lastWet_"));
+    CHECK(contains(submitMiss, "childConsecutiveMisses_"));
 }
 
 TEST_CASE("no temporary pop probe remains in the shipped sources", "[underrun]") {

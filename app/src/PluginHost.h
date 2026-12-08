@@ -408,9 +408,9 @@ private:
     // of block time (see noteChildMiss).
     static constexpr int kChildMissLatchMs = 1000;
     // Floor wait for a slot whose shared block budget is already spent: long
-    // enough for a ready child to answer, short enough to keep the callback
-    // inside the block. Matches the 1 ms granularity of
-    // remainingChildBudgetMs.
+    // enough for a ready child to answer. It can overrun the shared budget
+    // by up to ~1 ms per late slot; that bounded overrun buys no dry click.
+    // Matches the 1 ms granularity of remainingChildBudgetMs.
     static constexpr int kChildBudgetFloorMs = 1;
 
     void noteChildMiss();

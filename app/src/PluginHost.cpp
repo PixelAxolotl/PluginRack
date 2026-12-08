@@ -1678,6 +1678,15 @@ void PluginHost::processBlock(juce::AudioBuffer<float>& buffer, bool bypassed,
                                hasKey ? sideChainL : nullptr, hasKey ? sideChainR : nullptr,
                                hasKey ? sideChainFrames : 0)) {
             noteChildMiss();
+            // Same bounded repeat as the fetch path below: only for a short
+            // miss run, so a brief hiccup does not click. Longer runs stay
+            // dry instead of looping one frozen block.
+            if (childConsecutiveMisses_.load(std::memory_order_relaxed) <= 3
+                && hasLastWet_.load(std::memory_order_relaxed)
+                && frames > 0 && lastWet_.getNumSamples() >= frames) {
+                for (int channel = 0; channel < channels; ++channel)
+                    buffer.copyFrom(channel, 0, lastWet_, juce::jmin(channel, 1), 0, frames);
+            }
             return; // dry
         }
 
@@ -1693,8 +1702,12 @@ void PluginHost::processBlock(juce::AudioBuffer<float>& buffer, bool bypassed,
             noteChildMiss();
             // Continuity across the boundary: repeat the last wet block for
             // one block instead of stepping to dry, the same shape the
-            // in-process path uses under the plugin lock.
-            if (hasLastWet_.load(std::memory_order_relaxed)
+            // in-process path uses under the plugin lock. Bounded to a short
+            // miss run (the three-miss hiccup window in noteChildMiss):
+            // longer runs fall through to the old dry path so a dead child
+            // does not loop one frozen block for the latch window.
+            if (childConsecutiveMisses_.load(std::memory_order_relaxed) <= 3
+                && hasLastWet_.load(std::memory_order_relaxed)
                 && frames > 0 && lastWet_.getNumSamples() >= frames) {
                 for (int channel = 0; channel < channels; ++channel)
                     buffer.copyFrom(channel, 0, lastWet_, juce::jmin(channel, 1), 0, frames);
