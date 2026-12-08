@@ -1388,6 +1388,21 @@ void RackView::releaseEditorsNow() {
         }
     };
 
+    if (dockedHost != nullptr && dockedHost->hasRemoteEditor()) {
+        // The bay owns no component for a remote editor: stop the UI host so
+        // its foreign window does not outlive the strip (scene load, mixer
+        // remove) and linger over the next view. Mirrors closeDockedEditor.
+        dockedHost->setRemoteParameterObserver(nullptr);
+        dockedHost->setRemoteGestureResetObserver(nullptr);
+        dockedHost->stopUiHost();
+        dockedEditor = nullptr;
+        dockedHost = nullptr;
+        dockedEditorNaturalSize = {};
+        dockedEditorScale = 1.0f;
+        applyingDockedEditorScale = false;
+        lastRemoteBayBounds = {};
+        return;
+    }
     if (dockedEditor == nullptr) {
         dockedHost = nullptr;
         return;
@@ -1701,6 +1716,15 @@ void RackView::refreshEditor() {
         retirePrevious();
         swappingEditor = false;
         editorWindowShown = false;
+        // A foreign window ignores JUCE visibility: never start or position it
+        // while the rack tab is hidden (scene load, mixer remove). The return
+        // to the rack starts it via showDockedEditor, so no frame ever lands
+        // over Saves/Mixer.
+        if (!isShowing()) {
+            lastRemoteBayBounds = {};
+            resized();
+            return;
+        }
         const auto bounds = editorHolder.getScreenBounds();
         void* parent = getPeer() != nullptr ? getPeer()->getNativeHandle() : nullptr;
         // Start first: the host publishes the editor's natural size, and the
@@ -3639,11 +3663,17 @@ void RackView::resized() {
         editorHolder.setSize(juce::jmax(0, vw), juce::jmax(0, vh));
         const auto bounds = editorHolder.getScreenBounds();
         if (dockedHost->remoteEditorRunning() && bounds != lastRemoteBayBounds) {
-            const auto client = remoteEditorClientRect(bounds);
-            void* parent = getPeer() != nullptr ? getPeer()->getNativeHandle() : nullptr;
-            if (dockedHost->showEditorInBay(parent, client.getX(), client.getY(),
-                                            client.getWidth(), client.getHeight()))
-                lastRemoteBayBounds = bounds;
+            // Layouts run while hidden: never position the foreign window
+            // over Saves/Mixer, hide it until the rack returns.
+            if (!isShowing()) {
+                dockedHost->hideEditorInBay();
+            } else {
+                const auto client = remoteEditorClientRect(bounds);
+                void* parent = getPeer() != nullptr ? getPeer()->getNativeHandle() : nullptr;
+                if (dockedHost->showEditorInBay(parent, client.getX(), client.getY(),
+                                                client.getWidth(), client.getHeight()))
+                    lastRemoteBayBounds = bounds;
+            }
         }
         if (dockedHost->remoteEditorRunning()) {
             noEditorLabel.setVisible(false);
