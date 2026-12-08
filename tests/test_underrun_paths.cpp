@@ -10,6 +10,7 @@
 #include "DeviceOpenGate.h"
 
 #include <atomic>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -2978,8 +2979,50 @@ TEST_CASE("the ui host client gates and drains audio writers") {
     CHECK_FALSE(contains(source, "for (int i = 0; i < 50"));
 }
 
-TEST_CASE("child budget probe is tagged and temporary", "[underrun]") {
+TEST_CASE("a spent child budget still renders the slot instead of playing dry",
+          "[underrun]") {
     const auto host = readSource("app/src/PluginHost.cpp");
-    CHECK(contains(host, "[DEBUG-pop]"));
-    CHECK(contains(host, "childBudgetExhaustions"));
+    const auto body = functionBody(
+        host, "void PluginHost::processBlock(juce::AudioBuffer<float>& buffer, bool bypassed,");
+    // The shared block budget may be spent before a late slot waits: the slot
+    // still gets a brief floor wait instead of playing dry, so it keeps
+    // contributing instead of clicking out.
+    CHECK(contains(readSource("app/src/PluginHost.h"), "kChildBudgetFloorMs = 1"));
+    CHECK(contains(body, "kChildBudgetFloorMs"));
+    CHECK(body.find("kChildBudgetFloorMs") < body.find("fetchBlock(view, waitMs)"));
+    CHECK_FALSE(contains(body, "waitMs <= 0"));
+    // Continuity across the boundary: the child path touches the last-wet
+    // state (repeat on a missed fetch, remember on a hit) so the fix itself
+    // cannot click. The in-process path below accounts for three uses; the
+    // child path adds the rest.
+    CHECK(countOccurrences(body, "lastWet_") >= 6);
+}
+
+TEST_CASE("no temporary pop probe remains in the shipped sources", "[underrun]") {
+    for (const char* path : {"app/src/PluginHost.cpp", "app/src/PluginHost.h",
+                             "app/src/AudioEngine.h", "app/src/SettingsView.cpp"}) {
+        INFO(path);
+        CHECK_FALSE(contains(readSource(path), "[DEBUG-pop]"));
+    }
+    CHECK_FALSE(contains(readAudioEngineSource(), "[DEBUG-pop]"));
+    CHECK_FALSE(contains(readAudioEngineSource(), "childBudgetExhaustions"));
+    // No counter, getter, or display survives the probe's removal.
+    for (const char* path : {"app/src/PluginHost.cpp", "app/src/PluginHost.h",
+                             "app/src/AudioEngine.h", "app/src/SettingsView.cpp"}) {
+        INFO(path);
+        CHECK_FALSE(contains(readSource(path), "childBudgetExhaustions"));
+    }
+    // Full sweep: no debug tag in any app source, not just the files above.
+    const std::string appDir = std::string(PLUGINRACK_SOURCE_DIR) + "/app/src";
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(appDir)) {
+        if (!entry.is_regular_file()) continue;
+        const auto ext = entry.path().extension().string();
+        if (ext != ".cpp" && ext != ".h") continue;
+        std::ifstream in(entry.path(), std::ios::binary);
+        REQUIRE(in.is_open());
+        std::ostringstream contents;
+        contents << in.rdbuf();
+        INFO(entry.path().string());
+        CHECK_FALSE(contains(contents.str(), "[DEBUG-pop]"));
+    }
 }

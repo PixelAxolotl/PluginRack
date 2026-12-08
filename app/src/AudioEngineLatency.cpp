@@ -595,18 +595,6 @@ AudioEngine::FifoDiagnostics AudioEngine::getFifoDiagnostics() const {
         }
     }
     diagnostics.renderMisses = renderMisses_.load(std::memory_order_relaxed);
-    const auto addChildBudget = [&](const auto& strips) { // [DEBUG-pop] Temporary probe: sum per-slot budget exhaustions.
-        for (const auto& strip : strips) { // [DEBUG-pop]
-            if (strip == nullptr) continue; // [DEBUG-pop]
-            for (const auto& insert : strip->inserts) { // [DEBUG-pop]
-                if (insert == nullptr) continue; // [DEBUG-pop]
-                diagnostics.childBudgetExhaustions += insert->pluginHost.childBudgetExhaustions(); // [DEBUG-pop]
-            } // [DEBUG-pop]
-        } // [DEBUG-pop]
-    }; // [DEBUG-pop]
-    addChildBudget(channels); // [DEBUG-pop]
-    addChildBudget(outputs); // [DEBUG-pop]
-    addChildBudget(buses); // [DEBUG-pop]
 
     return diagnostics;
 }

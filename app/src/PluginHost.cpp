@@ -1685,16 +1685,21 @@ void PluginHost::processBlock(juce::AudioBuffer<float>& buffer, bool bypassed,
         int waitMs = childBlockDeadlineMs_.load(std::memory_order_relaxed);
         if (const int remaining = remainingChildBudgetMs(); remaining >= 0)
             waitMs = juce::jmin(waitMs, remaining);
-        if (waitMs <= 0) {
-            childBudgetExhaustions_.fetch_add(1, std::memory_order_relaxed); // [DEBUG-pop] Temporary probe: budget spent, slot plays dry.
-            // The block's shared budget is spent: play this slot dry instead of
-            // making the callback wait past the block for another child.
-            noteChildMiss();
-            return;
-        }
+        // The block's shared budget may be spent before a late slot waits:
+        // still give the child a brief floor wait instead of playing dry, so
+        // the slot keeps contributing instead of clicking out.
+        waitMs = juce::jmax(waitMs, kChildBudgetFloorMs);
         if (!host->fetchBlock(view, waitMs)) {
             noteChildMiss();
-            return; // dry
+            // Continuity across the boundary: repeat the last wet block for
+            // one block instead of stepping to dry, the same shape the
+            // in-process path uses under the plugin lock.
+            if (hasLastWet_.load(std::memory_order_relaxed)
+                && frames > 0 && lastWet_.getNumSamples() >= frames) {
+                for (int channel = 0; channel < channels; ++channel)
+                    buffer.copyFrom(channel, 0, lastWet_, juce::jmin(channel, 1), 0, frames);
+            }
+            return;
         }
 
         // Healthy block: forget the miss run. A slot that latched during a
@@ -1707,6 +1712,13 @@ void PluginHost::processBlock(juce::AudioBuffer<float>& buffer, bool bypassed,
         }
         for (int channel = 0; channel < channels; ++channel) {
             buffer.copyFrom(channel, 0, childScratch_, juce::jmin(channel, 1), 0, frames);
+        }
+        // Remember the wet block for the continuity repeat above: the scratch
+        // is preallocated, so this copies without allocating or locking.
+        if (frames > 0 && channels > 0 && lastWet_.getNumSamples() >= frames) {
+            for (int channel = 0; channel < 2; ++channel)
+                lastWet_.copyFrom(channel, 0, childScratch_, juce::jmin(channel, 1), 0, frames);
+            hasLastWet_.store(true, std::memory_order_relaxed);
         }
         return;
     }
