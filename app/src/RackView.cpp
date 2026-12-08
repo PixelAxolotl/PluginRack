@@ -1304,13 +1304,24 @@ void RackView::timerCallback() {
     // That capture must not run here: PrintWindow makes the plugin repaint its
     // whole UI, and doing that from a message-thread timer at display rates
     // starved every other message (the window froze while audio kept running).
-    const bool wantsThumbnail = dockedEditor != nullptr && focusedInsertId != 0
+    // The isolated editor lives in its own process, so dockedEditor stays
+    // null for VST slots: capture its embedded HWND instead.
+    void* remoteHwnd = (dockedHost != nullptr) ? dockedHost->remoteEditorHwnd() : nullptr;
+    const bool remoteShowing = remoteHwnd != nullptr && focusedInsertId != 0
                                 && !eqFocused && !dynamicsFocused
                                 && !swappingEditor
-                                && dockedEditor->isShowing();
+                                && focusedEffectWindow == nullptr;
+    const bool wantsThumbnail = (dockedEditor != nullptr && focusedInsertId != 0
+                                && !eqFocused && !dynamicsFocused
+                                && !swappingEditor
+                                && dockedEditor->isShowing())
+                                || remoteShowing;
     const int targetWidth = juce::jmax(32, slotViewport.getWidth() - 2 * kSlotInset);
     if (wantsThumbnail) {
-        if (auto* pluginWindow = nativedisplay::pluginWindowOf(*dockedEditor)) {
+        void* pluginWindow = remoteHwnd;
+        if (pluginWindow == nullptr && dockedEditor != nullptr)
+            pluginWindow = nativedisplay::pluginWindowOf(*dockedEditor);
+        if (pluginWindow != nullptr) {
             // The worker keeps only the newest request, so a slow plugin lowers
             // the thumbnail rate instead of backing the UI thread up.
             const auto insertId = focusedInsertId;
@@ -1319,7 +1330,7 @@ void RackView::timerCallback() {
                                     [safe, insertId](juce::Image thumbnail) {
                 if (safe != nullptr) safe->applyVstThumbnail(insertId, thumbnail);
             });
-        } else {
+        } else if (dockedEditor != nullptr) {
             // A software-drawn editor can only be rendered on the message thread, so
             // pace it with what the previous snapshot cost.
             const auto now = juce::Time::getMillisecondCounter();

@@ -1040,6 +1040,10 @@ int PluginHost::remoteEditorHeight() const {
     return uiClient_ != nullptr ? uiClient_->editorHeight() : 0;
 }
 
+void* PluginHost::remoteEditorHwnd() const {
+    return uiClient_ != nullptr ? uiClient_->editorHwnd() : nullptr;
+}
+
 void PluginHost::editorBeingDeleted(juce::AudioProcessorEditor* ed) {
     const juce::ScopedLock lock(pluginLock);
     if (plugin != nullptr && ed != nullptr) {

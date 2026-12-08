@@ -301,6 +301,10 @@ public:
     juce::String remoteEditorError() const;
     int remoteEditorWidth() const;
     int remoteEditorHeight() const;
+    // Native HWND of the isolated editor, or null while its host is down.
+    // Lets the rack thumbnail the remote editor the same way it did the
+    // in-process one. Message thread.
+    void* remoteEditorHwnd() const;
     // Channel-view docking: create an editor the caller owns and embeds inline
     // (addAndMakeVisible). Hides any floating window first. Returns null when
     // the plugin has no editor; destroy with destroyDockEditor.
