@@ -2,6 +2,12 @@ name: CI
 
 on:
   push:
+    # A docs-only push cannot break the build, so it skips the expensive jobs.
+    # Pull requests stay unfiltered: every change is still validated before
+    # merge, and a filtered workflow would leave required checks pending.
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
   pull_request:
 
 jobs:
@@ -13,15 +19,9 @@ jobs:
       - uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
-      - name: Configure core/tests
-        run: >
-          cmake -B build/ci -G Ninja
-          -DCMAKE_BUILD_TYPE=Release
-          -DPLUGINRACK_BUILD_APP=OFF
-      - name: Build core and tests
-        run: cmake --build build/ci --parallel 4
-      - name: Run tests
-        run: ctest --test-dir build/ci --output-on-failure
+      - uses: ./.github/actions/core-ci
+        with:
+          configure-args: -G Ninja
       - name: SBOM
         uses: anchore/sbom-action@v0
         with:
@@ -39,15 +39,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Configure core/tests
-        run: >
-          cmake -B build/ci-linux
-          -DCMAKE_BUILD_TYPE=Release
-          -DPLUGINRACK_BUILD_APP=OFF
-      - name: Build core and tests
-        run: cmake --build build/ci-linux --parallel 4
-      - name: Run tests
-        run: ctest --test-dir build/ci-linux --output-on-failure
+      - uses: ./.github/actions/core-ci
+        with:
+          build-dir: build/ci-linux
       # trivy-action is a Docker container action, so it can only run on a
       # Linux runner. The scan covers the same repository checkout the Windows
       # core job sees.
@@ -66,32 +60,29 @@ jobs:
   # the process, and the tests are not written to prove leak-freedom.
   core-sanitizers:
     runs-on: ubuntu-latest
+    env:
+      # AllocCounter.h swaps operator new/delete for malloc/free inside two
+      # test TUs, so a block allocated by operator new in another TU is
+      # freed through free() there. ASan reports that as an alloc-dealloc
+      # mismatch even though both routes share the same allocator; the
+      # replacement is a test shim, not engine code.
+      ASAN_OPTIONS: detect_leaks=0:abort_on_error=1:alloc_dealloc_mismatch=0
+      UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
     steps:
       - uses: actions/checkout@v4
       - name: Install clang and ninja
         run: sudo apt-get update && sudo apt-get install -y clang ninja-build
-      - name: Configure with ASan and UBSan
+      - uses: ./.github/actions/core-ci
+        with:
+          build-dir: build/sanitizers
+          build-type: RelWithDebInfo
+          configure-args: >-
+            -G Ninja
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all"
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
         env:
           CC: clang
           CXX: clang++
-        run: >
-          cmake -B build/sanitizers -G Ninja
-          -DCMAKE_BUILD_TYPE=RelWithDebInfo
-          -DPLUGINRACK_BUILD_APP=OFF
-          -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all"
-          -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
-      - name: Build core and tests
-        run: cmake --build build/sanitizers --parallel 4
-      - name: Run tests under sanitizers
-        env:
-          # AllocCounter.h swaps operator new/delete for malloc/free inside two
-          # test TUs, so a block allocated by operator new in another TU is
-          # freed through free() there. ASan reports that as an alloc-dealloc
-          # mismatch even though both routes share the same allocator; the
-          # replacement is a test shim, not engine code.
-          ASAN_OPTIONS: detect_leaks=0:abort_on_error=1:alloc_dealloc_mismatch=0
-          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
-        run: ctest --test-dir build/sanitizers --output-on-failure
 
   app:
     runs-on: windows-2022

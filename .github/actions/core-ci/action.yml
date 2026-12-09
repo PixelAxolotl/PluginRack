@@ -1,0 +1,33 @@
+name: Core CI
+description: Configure, build and test the portable core library without the app.
+
+inputs:
+  build-dir:
+    description: CMake build directory.
+    required: false
+    default: build/ci
+  build-type:
+    description: CMAKE_BUILD_TYPE for the configure step.
+    required: false
+    default: Release
+  configure-args:
+    description: Extra arguments appended to the configure command.
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Configure core/tests
+      shell: bash
+      run: >
+        cmake -B ${{ inputs.build-dir }}
+        -DCMAKE_BUILD_TYPE=${{ inputs.build-type }}
+        -DPLUGINRACK_BUILD_APP=OFF
+        ${{ inputs.configure-args }}
+    - name: Build core and tests
+      shell: bash
+      run: cmake --build ${{ inputs.build-dir }} --parallel 4
+    - name: Run tests
+      shell: bash
+      run: ctest --test-dir ${{ inputs.build-dir }} --output-on-failure
