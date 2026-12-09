@@ -34,22 +34,31 @@ public:
             && std::abs(report_.unexpectedMs) > blockPeriodMs;
 
         int row = 0;
+        // A stripe behind every other row, matching the alternating rhythm of
+        // the table below: labels sit at the left edge and values at the right,
+        // so without it the eye loses which number belongs to which stage.
+        const auto shadeRow = [&](int index) {
+            if (index % 2 == 0) return;
+            g.setColour(theme::text().withAlpha(0.045f));
+            g.fillRect(0, index * kRowH, getWidth(), kRowH);
+        };
         const auto drawRow = [&](const juce::String& label, const juce::String& detail,
                                  const juce::String& value, juce::Colour valueColour,
                                  bool bold) {
             auto bounds = juce::Rectangle<int>(0, row * kRowH, getWidth(), kRowH);
+            shadeRow(row);
             g.setColour(bold ? theme::text() : theme::dim());
             g.setFont(bold ? theme::ui::bodyBoldFont() : theme::ui::captionFont());
-            g.drawText(label, bounds, juce::Justification::centredLeft, true);
+            g.drawText(label, bounds.reduced(kPadX, 0), juce::Justification::centredLeft, true);
             if (detail.isNotEmpty()) {
                 const int labelWidth = juce::GlyphArrangement::getStringWidthInt(g.getCurrentFont(), label);
                 g.setColour(theme::dim());
-                g.drawText(detail, bounds.withTrimmedLeft(labelWidth + 8),
+                g.drawText(detail, bounds.withTrimmedLeft(labelWidth + 8 + kPadX),
                            juce::Justification::centredLeft, true);
             }
             g.setColour(valueColour);
             g.setFont(bold ? theme::ui::numberBoldFont() : theme::ui::numberFont());
-            g.drawText(value, bounds, juce::Justification::centredRight, false);
+            g.drawText(value, bounds.reduced(kPadX, 0), juce::Justification::centredRight, false);
             ++row;
         };
 
@@ -68,15 +77,27 @@ public:
         const juce::String clockName = report_.clockDeviceType.isNotEmpty()
                                            ? backend
                                            : juce::String("Clock");
-        drawRow(clockName,
-                "buffer " + bufferOrigin + "  -  " + juce::String(juce::roundToInt(report_.sampleRate))
-                    + " Hz",
-                juce::String(),
-                deviceBackendIsAsio(report_.clockDeviceType) ? theme::green() : theme::text(), false);
+
+        // The clock line is a caption for the table, not a stage: it has no
+        // timing of its own, so it stays outside the striped rows and the six
+        // stage rows below it each pair with exactly one value.
+        {
+            auto bounds = juce::Rectangle<int>(0, row * kRowH, getWidth(), kRowH);
+            g.setColour(deviceBackendIsAsio(report_.clockDeviceType) ? theme::green() : theme::dim());
+            g.setFont(theme::ui::captionFont());
+            g.drawText(clockName + "  buffer " + bufferOrigin + "  -  "
+                           + juce::String(juce::roundToInt(report_.sampleRate)) + " Hz",
+                       bounds.reduced(kPadX, 0), juce::Justification::centredLeft, true);
+            g.setColour(theme::line());
+            g.drawText("stage time", bounds.reduced(kPadX, 0),
+                       juce::Justification::centredRight, true);
+            ++row;
+        }
 
         drawRow("Input device", "driver", ms(report_.inputDeviceLatencyMs), theme::text(), false);
         drawRow("Input buffer", frames(report_.inputReadDelayFrames) + " read delay",
-                ms(report_.inputFifoDelayMs), theme::text(), false);        drawRow(report_.maxInsertName.isNotEmpty() && report_.maxInsertMs > 0.0
+                ms(report_.inputFifoDelayMs), theme::text(), false);
+        drawRow(report_.maxInsertName.isNotEmpty() && report_.maxInsertMs > 0.0
                     ? "Plugin chain"
                     : "Plugins",
                 report_.maxInsertMs > 0.0
@@ -94,7 +115,9 @@ public:
                 frames(report_.outputBufferSize) + " / " + ms(report_.outputBufferMs),
                 theme::text(), false);
 
-        auto divider = juce::Rectangle<int>(0, row * kRowH + 2, getWidth(), 1);
+        // A gap and a rule separate the stages from the summary, so the two
+        // kinds of row never read as one continuous list.
+        auto divider = juce::Rectangle<int>(kPadX, row * kRowH + kRowH / 2, getWidth() - kPadX * 2, 1);
         g.setColour(theme::border().withAlpha(0.5f));
         g.fillRect(divider);
         ++row;
@@ -111,7 +134,8 @@ public:
         // The read delay exists because capture and playback are bridged. Say
         // so where the number is, and say what removes it.
         if (report_.separateClocks && report_.inputReadDelayFrames > 0) {
-            auto hint = juce::Rectangle<int>(0, row * kRowH, getWidth(), kRowH * 2);
+            auto hint = juce::Rectangle<int>(0, row * kRowH, getWidth(), kRowH * 2)
+                            .reduced(kPadX, 2);
             g.setColour(theme::amber().withAlpha(0.85f));
             g.setFont(theme::ui::captionFont());
             g.drawFittedText("Capture and playback are different devices, so the read delay "
@@ -123,8 +147,11 @@ public:
 
 private:
     static constexpr int kRowH = 15;
-    // 12 data rows + room for the two-line clock-bridge hint (drawn at row 11
-    // spanning kRowH*2): 13 rows = 195 px so both hint lines render unclipped.
+    // Text inset only; the stripe runs the full width so it reads as a band.
+    static constexpr int kPadX = 2;
+    // Clock caption + 6 stage rows + divider + 3 summary rows + the two-line
+    // clock-bridge hint (drawn at row 11 spanning kRowH*2) = 13 rows = 195 px,
+    // so both hint lines render unclipped.
     static constexpr int kRows = 13;
     AudioEngine::LatencyReport report_{};
 };

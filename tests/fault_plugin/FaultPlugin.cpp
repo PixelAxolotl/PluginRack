@@ -21,6 +21,9 @@
 //                 has already succeeded (scans do not call setBusesLayout)
 //   editor_crash - raise an access violation inside createEditor
 //   editor_hang  - block createEditor forever on a condition that never fires
+//   sidechain    - copy the key bus (inputs 2/3) to the outputs, never fault
+//   latency      - pass audio, then raise the reported latency at the trigger
+//                  block, so the app must realign compensation without a reload
 // The editor modes only ever run inside the UI host process: the app never
 // instantiates this plugin's editor in-process for a child slot.
 // Trigger block comes from PLUGINRACK_TEST_FAULT_AT (default 20).
@@ -106,6 +109,16 @@ public:
             }
             return;
         }
+        if (mode == "latency") {
+            // Live latency probe: pass audio at half gain, then raise the
+            // reported latency once at the trigger block. JUCE's
+            // setLatencySamples notifies the host, so the child's
+            // getLatencySamples() changes and the app must realign
+            // compensation without a reload.
+            applyGain(buffer);
+            if (++blocks == triggerAt) setLatencySamples(kLatencyAfterTrigger);
+            return;
+        }
         if (fired) return;
 
         if (++blocks < triggerAt) {
@@ -166,6 +179,10 @@ private:
     static void applyGain(juce::AudioBuffer<float>& buffer) {
         buffer.applyGain(0.5f);
     }
+
+    // Latency the "latency" mode reports after the trigger block. Fixed and
+    // non-zero so the diagnostic can tell "no report" from "report changed".
+    static constexpr int kLatencyAfterTrigger = 64;
 
     juce::String mode;
     int triggerAt = 20;

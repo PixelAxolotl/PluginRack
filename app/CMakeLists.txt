@@ -281,6 +281,17 @@ if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
                      --test-child-sidechain "${fault_plugin_bundle}")
     set_tests_properties(pluginrack_child_sidechain
                          PROPERTIES TIMEOUT 120 LABELS "fault-containment")
+    # Child live-latency diagnostic: the fault plugin's "latency" mode raises
+    # its reported latency at the trigger block, so the parent must notice from
+    # the per-block header and expose the new value without a reload.
+    add_test(NAME pluginrack_child_latency
+             COMMAND ${CMAKE_COMMAND} -E env
+                     PLUGINRACK_ENABLE_DIAGNOSTICS=1
+                     "PLUGINRACK_TEST_FAULT=latency"
+                     $<TARGET_FILE:pluginrack_app>
+                     --test-child-latency "${fault_plugin_bundle}")
+    set_tests_properties(pluginrack_child_latency
+                         PROPERTIES TIMEOUT 120 LABELS "fault-containment")
     # Child parameter-metadata diagnostic: the child reports its parameter
     # list over the control channel; the diagnostic requires a non-empty name
     # and a normalised default on at least one entry.

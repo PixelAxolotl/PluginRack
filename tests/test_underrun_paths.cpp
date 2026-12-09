@@ -230,9 +230,13 @@ TEST_CASE("output FIFO follows the clock block and corrects independent clocks",
     const auto callback = functionBody(
         device, "void OutputPlayback::audioDeviceIOCallbackWithContext");
     CHECK(contains(header, "int renderBlockFrames = 0"));
+    CHECK(contains(header, "double resamplePhase_ = 0.0"));
     CHECK(contains(open, "renderBlockFrames_ * 2"));
     CHECK(contains(callback, "kMaxDriftCorrection"));
-    CHECK(contains(callback, "fifo->read(sourceFrames)"));
+    CHECK(contains(callback, "fifo->prepareToRead(sourceFrames"));
+    CHECK(contains(callback, "fifo->finishedRead(consumeFrames)"));
+    CHECK(contains(callback, "!rendered && targetFill > 0"));
+    CHECK(contains(callback, "resamplePhase_"));
     CHECK(contains(callback, "exactRead"));
 }
 
@@ -3010,6 +3014,56 @@ TEST_CASE("a spent child budget still renders the slot instead of playing dry",
     const auto submitMiss = body.substr(submitPos, submitReturn - submitPos);
     CHECK(contains(submitMiss, "lastWet_"));
     CHECK(contains(submitMiss, "childConsecutiveMisses_"));
+    // Crossfade from the last wet boundary sample instead of looping the whole
+    // previous block, and crossfade back into wet on recovery.
+    CHECK(contains(fetchMiss, "lastWetFrames_ - 1"));
+    CHECK(contains(submitMiss, "lastWetFrames_ - 1"));
+    CHECK(contains(body, "const bool recovering ="));
+}
+
+TEST_CASE("child DSP host runs with Pro Audio MMCSS, no EcoQoS throttling, and FTZ/DAZ",
+          "[underrun][rt]") {
+    const auto child = readSource("app/src/RestrictedHost.cpp");
+    const auto run = functionBody(child, "int RestrictedHost::runHost");
+    CHECK(contains(run, "realtime::disableProcessPowerThrottling()"));
+    CHECK(contains(run, "realtime::registerProAudioThread()"));
+    CHECK(contains(run, "juce::ScopedNoDenormals"));
+
+    const auto helper = readSource("app/src/RealtimeThread.h");
+    CHECK(contains(helper, "ProcessPowerThrottling"));
+    CHECK(contains(helper, "timeBeginPeriod(1)"));
+}
+
+TEST_CASE("child-only prepareToPlay preserves child latency and marks prepared",
+          "[underrun][latency]") {
+    const auto host = readSource("app/src/PluginHost.cpp");
+    const auto prep = functionBody(host, "void PluginHost::prepareToPlay");
+    CHECK(contains(prep, "else if (host != nullptr)"));
+    CHECK(contains(prep, "if (host != nullptr)"));
+    CHECK(contains(prep, "if (childLatency >= 0)"));
+
+    const auto pub = functionBody(host, "void PluginHost::publishPreparedChildHost");
+    CHECK(contains(pub, "prepared = true;"));
+}
+
+TEST_CASE("render skips side-chain key pointers when no side-chain is active",
+          "[underrun][ipc]") {
+    const auto render = functionBody(readAudioEngineSource(), "void AudioEngine::render(int frames)");
+    CHECK(countOccurrences(render, "const bool hasSideChain =") >= 2);
+    CHECK(contains(render, "hasSideChain ? count : 0"));
+}
+
+TEST_CASE("render submits independent child inserts in parallel per stage",
+          "[underrun][ipc][rt]") {
+    const auto render = functionBody(readAudioEngineSource(), "void AudioEngine::render(int frames)");
+    CHECK(contains(render, "submitChildBlock("));
+    CHECK(contains(render, "finishChildBlock("));
+    CHECK(contains(render, "processOutputStage(buses)"));
+    CHECK(contains(render, "processOutputStage(outputs)"));
+
+    const auto host = readSource("app/src/PluginHost.cpp");
+    const auto budget = functionBody(host, "void PluginHost::beginChildBlockBudget");
+    CHECK(contains(budget, "blockMs * 0.75"));
 }
 
 TEST_CASE("no temporary pop probe remains in the shipped sources", "[underrun]") {
@@ -3038,5 +3092,79 @@ TEST_CASE("no temporary pop probe remains in the shipped sources", "[underrun]")
         contents << in.rdbuf();
         INFO(entry.path().string());
         CHECK_FALSE(contains(contents.str(), "[DEBUG-pop]"));
+        CHECK_FALSE(contains(contents.str(), "[DEBUG-stage]"));
     }
+}
+
+TEST_CASE("the slim render stage diagnostics stay wired to Settings", "[underrun]") {
+    // The permanent diagnostics publish every render's five stages; Settings
+    // is the only consumer and its line carries no debug tag (proved by the
+    // sweep above).
+    const auto header = readSource("app/src/AudioEngine.h");
+    const auto engine = readAudioEngineSource();
+    const auto latency = readSource("app/src/AudioEngineLatency.cpp");
+    const auto settings = readSource("app/src/SettingsView.cpp");
+
+    CHECK(contains(header, "struct RenderStageSample {"));
+    CHECK(contains(header, "std::uint64_t inputNs = 0;"));
+    CHECK(contains(header, "std::uint64_t childNs = 0;"));
+    CHECK(contains(header, "std::uint64_t dspNs = 0;"));
+    CHECK(contains(header, "std::uint64_t mixNs = 0;"));
+    CHECK(contains(header, "std::uint64_t otherNs = 0;"));
+    CHECK(contains(header, "std::uint64_t sampleMs = 0;"));
+    CHECK(contains(header, "std::atomic<std::uint64_t> stagePeakTotalNs_{0};"));
+    CHECK(contains(header, "std::atomic<std::uint64_t> stageSampleMs_{0};"));
+    CHECK(contains(header, "RenderStageSample consumeRenderStageDiagnostics();"));
+
+    // Every render publishes its whole sample; the peak total is stored last
+    // as the commit mark the read side checks around the five loads.
+    CHECK(contains(engine, "pluginrack::deadlineExceededMs("));
+    CHECK(contains(engine, "pluginrack::deadlineBudgetMs(frames, currentSampleRate, 0.8)"));
+    CHECK(contains(engine, "PluginHost::childWaitNanosThisBlock()"));
+    CHECK(contains(engine, "stageSampleMs_.store("));
+    CHECK(contains(engine, "stagePeakTotalNs_.store("));
+    CHECK(contains(latency, "stagePeakTotalNs_.load(std::memory_order_relaxed)"));  // read-side coherence check
+
+    // The consume path resets the hold so each render shows once, and it
+    // is the only writer of zero across the five fields and the timestamp.
+    CHECK(contains(latency, "consumeRenderStageDiagnostics"));
+    CHECK(contains(latency, "stageInputNs_.store(0"));
+    CHECK(contains(latency, "stageChildNs_.store(0"));
+    CHECK(contains(latency, "stageDspNs_.store(0"));
+    CHECK(contains(latency, "stageMixNs_.store(0"));
+    CHECK(contains(latency, "stageOtherNs_.store(0"));
+    CHECK(contains(latency, "stageSampleMs_.store(0"));
+    CHECK(contains(latency, "stagePeakTotalNs_.store(0"));
+    const auto getter =
+        functionBody(latency, "AudioEngine::FifoDiagnostics AudioEngine::getFifoDiagnostics");
+    CHECK_FALSE(contains(getter, "stageInputNs_"));
+
+    // Settings renders the line from the consume, not from getFifoDiagnostics.
+    CHECK(contains(settings, "consumeRenderStageDiagnostics"));
+    CHECK(contains(settings, "Stages ms (in/child/dsp/mix/other)"));
+    CHECK_FALSE(contains(settings, "fifo.stageInputNs"));
+}
+
+TEST_CASE("stage line shows the latest sample and stays aligned", "[underrun]") {
+    const auto view = readSource("app/src/SettingsView.cpp");
+    CHECK(contains(view, "Stages ms (in/child/dsp/mix/other)"));
+    CHECK(contains(view, "lastSlowStages"));
+    // The row always carries its age; a view that has never seen a render
+    // shows no row at all rather than invented zeros.
+    CHECK(contains(view, "s ago"));
+    CHECK(contains(view, "if (lastSlowStagesAtMs_ > 0)"));
+    CHECK(contains(view, "lastSlowStagesAtMs_ = stages.sampleMs"));
+    // The age is shown on every refresh, including the first tick after a
+    // hidden page missed the publish, so a stale sample cannot pass as current.
+    CHECK_FALSE(contains(view, "if (!stageSlow)"));
+    // Each status line gets its own row, so the stage data starts on the shared
+    // inset instead of trailing the counters text, and the fixed card slot has
+    // room for all three rows.
+    CHECK(contains(view, "issueLines.add(stageLine)"));
+    CHECK_FALSE(contains(view, "countedIssues + \"   -   \" + stageLine"));
+    CHECK(contains(view, "constexpr int kStatusLines = 3"));
+    // The wrapped rows are trimmed by the same text inset the juce::Label stat
+    // rows use for their CLOCK/LATENCY/BUFFER captions.
+    CHECK(contains(view, "textInset"));
+    CHECK(contains(view, "withTrimmedLeft(textInset)"));
 }

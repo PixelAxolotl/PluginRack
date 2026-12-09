@@ -6,6 +6,7 @@
 #include <pluginrack/SceneLimits.h>
 
 #include <algorithm>
+#include <chrono>
 #include <climits>
 #include <cmath>
 #include <cstring>
@@ -564,6 +565,15 @@ void PluginHost::publishPreparedChildHost(std::shared_ptr<PluginProcessHost> hos
     playSampleRate_.store(sampleRate, std::memory_order_relaxed);
     playBufferSize_.store(bufferSize, std::memory_order_relaxed);
     cachedLatencySamples_.store(juce::jmax(0, latencySamples), std::memory_order_relaxed);
+    // Baseline for noteChildLatency: the worker already asked the child for this
+    // value, so the first fetched block matches and no false revision is raised.
+    childLatencySeen_.store(juce::jmax(0, latencySamples), std::memory_order_relaxed);
+    {
+        const juce::ScopedLock lock(pluginLock);
+        currentSampleRate = sampleRate;
+        currentBufferSize = bufferSize;
+        prepared = true;
+    }
     childHost_.store(std::move(host), std::memory_order_release);
     auto published = childHost_.load(std::memory_order_acquire);
     rendererMode_.store(1, std::memory_order_release);
@@ -1542,6 +1552,9 @@ void PluginHost::adopt(const LoadedPlugin& loaded, const juce::String& stateBase
 // leak between the live device thread and an offline render.
 thread_local bool childBudgetActive = false;
 thread_local std::int64_t childBudgetDeadlineTicks = 0;
+// Child-fetch wait summed over the current render block, ns. Reset by
+// beginChildBlockBudget and read by AudioEngine::render for the stage split.
+thread_local std::uint64_t childWaitNanosThisRenderBlock = 0;
 
 int remainingChildBudgetMs() noexcept {
     if (!childBudgetActive) return -1; // no block budget: keep the per-slot one
@@ -1553,24 +1566,29 @@ int remainingChildBudgetMs() noexcept {
 }
 
 void PluginHost::beginChildBlockBudget(double sampleRate, int frames) noexcept {
+    childWaitNanosThisRenderBlock = 0;
     childBudgetActive = sampleRate > 0.0 && frames > 0;
     if (!childBudgetActive) return;
     const double blockMs = 1000.0 * static_cast<double>(frames) / sampleRate;
-    const double totalMs = juce::jlimit(1.0, 20.0, blockMs * 0.5);
+    const double totalMs = juce::jlimit(1.0, 20.0, blockMs * 0.75);
     childBudgetDeadlineTicks =
         juce::Time::getHighResolutionTicks()
         + juce::Time::secondsToHighResolutionTicks(totalMs / 1000.0);
 }
 
+std::uint64_t PluginHost::childWaitNanosThisBlock() noexcept {
+    return childWaitNanosThisRenderBlock;
+}
+
 void PluginHost::prepareToPlay(double sampleRate, int samplesPerBlock) {
-    // Audio-thread-visible format, plus the per-block IPC deadline from the
-    // fault containment spec (IPC-3): half a block, clamped to 1..20 ms. A
-    // child that cannot answer inside that gets a dry block, never a stall.
+    // Audio-thread-visible format, plus the per-block IPC deadline: 75% of a
+    // block, clamped to 1..20 ms, so multi-insert chains have headroom without
+    // stalling past the hardware callback period.
     playSampleRate_.store(sampleRate, std::memory_order_relaxed);
     playBufferSize_.store(samplesPerBlock, std::memory_order_relaxed);
     if (sampleRate > 0.0 && samplesPerBlock > 0) {
         const double blockMs = 1000.0 * static_cast<double>(samplesPerBlock) / sampleRate;
-        const double deadline = juce::jlimit(1.0, 20.0, blockMs * 0.5);
+        const double deadline = juce::jlimit(1.0, 20.0, blockMs * 0.75);
         childBlockDeadlineMs_.store(static_cast<int>(deadline + 0.5), std::memory_order_relaxed);
     }
     // The constructor sizes the scratch to kMaxBlockFrames. If a device ever
@@ -1589,6 +1607,7 @@ void PluginHost::prepareToPlay(double sampleRate, int samplesPerBlock) {
     }
 
     auto host = childHost_.load(std::memory_order_acquire);
+    int childLatency = -1;
     if (host != nullptr && host->isAlive() && !unchanged) {
         // Never run control traffic on a path the audio thread can be waiting
         // on: the child re-prepare happens before pluginLock is taken.
@@ -1596,6 +1615,8 @@ void PluginHost::prepareToPlay(double sampleRate, int samplesPerBlock) {
         if (!host->prepare(sampleRate, samplesPerBlock, kChildControlTimeoutMs, childError)) {
             juce::Logger::writeToLog("plugin: child host could not re-prepare ("
                                      + childError + ")");
+        } else {
+            childLatency = host->latencySamples(kChildQueryTimeoutMs);
         }
     }
 
@@ -1606,9 +1627,16 @@ void PluginHost::prepareToPlay(double sampleRate, int samplesPerBlock) {
     if (plugin != nullptr && !unchanged) {
         pluginprepare::prepareInstance(*plugin, sampleRate, samplesPerBlock);
         prepared = true;
+    } else if (host != nullptr) {
+        prepared = true;
     }
-    cachedLatencySamples_.store(plugin != nullptr ? plugin->getLatencySamples() : 0,
-                                std::memory_order_relaxed);
+    if (host != nullptr) {
+        if (childLatency >= 0)
+            cachedLatencySamples_.store(childLatency, std::memory_order_relaxed);
+    } else {
+        cachedLatencySamples_.store(plugin != nullptr ? plugin->getLatencySamples() : 0,
+                                    std::memory_order_relaxed);
+    }
 }
 
 void PluginHost::releaseResources() {
@@ -1620,6 +1648,130 @@ void PluginHost::releaseResources() {
 
 void PluginHost::processBlock(juce::AudioBuffer<float>& buffer, bool bypassed) {
     processBlock(buffer, bypassed, nullptr, nullptr, 0);
+}
+
+bool PluginHost::submitChildBlock(juce::AudioBuffer<float>& buffer, bool bypassed,
+                                  const float* sideChainL, const float* sideChainR,
+                                  int sideChainFrames) {
+    if (bypassed || rendererMode_.load(std::memory_order_acquire) != 1) return false;
+    auto host = childHost_.load(std::memory_order_acquire);
+    if (host == nullptr || !host->isAlive()) return false;
+    if (childFailed_.load(std::memory_order_acquire)) {
+        const auto countdown = childRetryCountdown_.load(std::memory_order_relaxed);
+        if (countdown > 0) {
+            childRetryCountdown_.store(countdown - 1, std::memory_order_relaxed);
+            return false;
+        }
+    }
+
+    const int frames = buffer.getNumSamples();
+    const int channels = buffer.getNumChannels();
+    if (frames <= 0 || channels <= 0 || childScratch_.getNumSamples() < frames) return false;
+
+    const int sourceChannels = juce::jmin(channels, 2);
+    for (int channel = 0; channel < 2; ++channel) {
+        const int source = juce::jmin(channel, sourceChannels - 1);
+        childScratch_.copyFrom(channel, 0, buffer, source, 0, frames);
+    }
+
+    if (auto* client = uiAudioClient_.load(std::memory_order_acquire))
+        client->publishAudio(childScratch_, frames,
+                             playSampleRate_.load(std::memory_order_relaxed),
+                             playBufferSize_.load(std::memory_order_relaxed));
+
+    const bool hasKey = sideChainL != nullptr && sideChainR != nullptr
+        && sideChainFrames >= frames;
+    if (!host->submitBlock(childScratch_, frames, playSampleRate_.load(std::memory_order_relaxed),
+                           playBufferSize_.load(std::memory_order_relaxed),
+                           hasKey ? sideChainL : nullptr, hasKey ? sideChainR : nullptr,
+                           hasKey ? sideChainFrames : 0)) {
+        noteChildMiss();
+        if (childConsecutiveMisses_.load(std::memory_order_relaxed) == 1
+            && hasLastWet_.load(std::memory_order_relaxed)
+            && lastWetFrames_ > 0 && lastWetFrames_ <= lastWet_.getNumSamples()) {
+            const int fade = juce::jmin(64, frames);
+            for (int channel = 0; channel < channels; ++channel) {
+                const float prev = lastWet_.getSample(juce::jmin(channel, 1), lastWetFrames_ - 1);
+                float* dst = buffer.getWritePointer(channel);
+                for (int i = 0; i < fade; ++i) {
+                    const float t = static_cast<float>(i + 1) / static_cast<float>(fade + 1);
+                    dst[i] = prev * (1.0f - t) + dst[i] * t;
+                }
+            }
+        }
+        return false;
+    }
+    return true;
+}
+
+void PluginHost::finishChildBlock(juce::AudioBuffer<float>& buffer) {
+    auto host = childHost_.load(std::memory_order_acquire);
+    if (host == nullptr) return;
+    const int frames = buffer.getNumSamples();
+    const int channels = buffer.getNumChannels();
+    if (frames <= 0 || channels <= 0 || childScratch_.getNumSamples() < frames) return;
+
+    juce::AudioBuffer<float> view(childScratch_.getArrayOfWritePointers(), 2, 0, frames);
+    int waitMs = childBlockDeadlineMs_.load(std::memory_order_relaxed);
+    if (const int remaining = remainingChildBudgetMs(); remaining >= 0)
+        waitMs = juce::jmin(waitMs, remaining);
+    waitMs = juce::jmax(waitMs, kChildBudgetFloorMs);
+    const auto childWaitStart = std::chrono::steady_clock::now();
+    const bool childBlockReady = host->fetchBlock(view, waitMs);
+    childWaitNanosThisRenderBlock += static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - childWaitStart)
+            .count());
+    if (!childBlockReady) {
+        noteChildMiss();
+        if (childConsecutiveMisses_.load(std::memory_order_relaxed) == 1
+            && hasLastWet_.load(std::memory_order_relaxed)
+            && lastWetFrames_ > 0 && lastWetFrames_ <= lastWet_.getNumSamples()) {
+            const int fade = juce::jmin(64, frames);
+            for (int channel = 0; channel < channels; ++channel) {
+                const float prev = lastWet_.getSample(juce::jmin(channel, 1), lastWetFrames_ - 1);
+                float* dst = buffer.getWritePointer(channel);
+                for (int i = 0; i < fade; ++i) {
+                    const float t = static_cast<float>(i + 1) / static_cast<float>(fade + 1);
+                    dst[i] = prev * (1.0f - t) + dst[i] * t;
+                }
+            }
+        }
+        return;
+    }
+
+    noteChildLatency(*host);
+    const bool recovering =
+        childConsecutiveMisses_.load(std::memory_order_relaxed) > 0
+        || childFailed_.load(std::memory_order_relaxed);
+    childConsecutiveMisses_.store(0, std::memory_order_relaxed);
+    childMissRunMs_.store(0, std::memory_order_relaxed);
+    if (childFailed_.load(std::memory_order_relaxed)) {
+        childFailed_.store(false, std::memory_order_release);
+        childRetryCountdown_.store(0, std::memory_order_relaxed);
+    }
+    const int fade = recovering ? juce::jmin(64, frames) : 0;
+    for (int channel = 0; channel < channels; ++channel) {
+        const int srcCh = juce::jmin(channel, 1);
+        if (fade > 0) {
+            float* dst = buffer.getWritePointer(channel);
+            const float* wet = childScratch_.getReadPointer(srcCh);
+            for (int i = 0; i < fade; ++i) {
+                const float t = static_cast<float>(i + 1) / static_cast<float>(fade + 1);
+                dst[i] = dst[i] * (1.0f - t) + wet[i] * t;
+            }
+            if (frames > fade)
+                buffer.copyFrom(channel, fade, childScratch_, srcCh, fade, frames - fade);
+        } else {
+            buffer.copyFrom(channel, 0, childScratch_, srcCh, 0, frames);
+        }
+    }
+    if (frames > 0 && channels > 0 && lastWet_.getNumSamples() >= frames) {
+        for (int channel = 0; channel < 2; ++channel)
+            lastWet_.copyFrom(channel, 0, childScratch_, juce::jmin(channel, 1), 0, frames);
+        lastWetFrames_ = frames;
+        hasLastWet_.store(true, std::memory_order_relaxed);
+    }
 }
 
 void PluginHost::processBlock(juce::AudioBuffer<float>& buffer, bool bypassed,
@@ -1678,14 +1830,21 @@ void PluginHost::processBlock(juce::AudioBuffer<float>& buffer, bool bypassed,
                                hasKey ? sideChainL : nullptr, hasKey ? sideChainR : nullptr,
                                hasKey ? sideChainFrames : 0)) {
             noteChildMiss();
-            // Same bounded repeat as the fetch path below: only for a short
-            // miss run, so a brief hiccup does not click. Longer runs stay
-            // dry instead of looping one frozen block.
-            if (childConsecutiveMisses_.load(std::memory_order_relaxed) <= 3
+            // Crossfade from the last wet boundary sample into dry on the
+            // first miss instead of looping the whole previous block (which
+            // creates block-rate buzz/bit-crushing). Later misses stay dry.
+            if (childConsecutiveMisses_.load(std::memory_order_relaxed) == 1
                 && hasLastWet_.load(std::memory_order_relaxed)
-                && frames > 0 && lastWet_.getNumSamples() >= frames) {
-                for (int channel = 0; channel < channels; ++channel)
-                    buffer.copyFrom(channel, 0, lastWet_, juce::jmin(channel, 1), 0, frames);
+                && lastWetFrames_ > 0 && lastWetFrames_ <= lastWet_.getNumSamples()) {
+                const int fade = juce::jmin(64, frames);
+                for (int channel = 0; channel < channels; ++channel) {
+                    const float prev = lastWet_.getSample(juce::jmin(channel, 1), lastWetFrames_ - 1);
+                    float* dst = buffer.getWritePointer(channel);
+                    for (int i = 0; i < fade; ++i) {
+                        const float t = static_cast<float>(i + 1) / static_cast<float>(fade + 1);
+                        dst[i] = prev * (1.0f - t) + dst[i] * t;
+                    }
+                }
             }
             return; // dry
         }
@@ -1698,39 +1857,66 @@ void PluginHost::processBlock(juce::AudioBuffer<float>& buffer, bool bypassed,
         // still give the child a brief floor wait instead of playing dry, so
         // the slot keeps contributing instead of clicking out.
         waitMs = juce::jmax(waitMs, kChildBudgetFloorMs);
-        if (!host->fetchBlock(view, waitMs)) {
+        const auto childWaitStart = std::chrono::steady_clock::now();
+        const bool childBlockReady = host->fetchBlock(view, waitMs);
+        childWaitNanosThisRenderBlock += static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - childWaitStart)
+                .count());
+        if (!childBlockReady) {
             noteChildMiss();
-            // Continuity across the boundary: repeat the last wet block for
-            // one block instead of stepping to dry, the same shape the
-            // in-process path uses under the plugin lock. Bounded to a short
-            // miss run (the three-miss hiccup window in noteChildMiss):
-            // longer runs fall through to the old dry path so a dead child
-            // does not loop one frozen block for the latch window.
-            if (childConsecutiveMisses_.load(std::memory_order_relaxed) <= 3
+            // Crossfade from the last wet boundary sample into dry on the
+            // first miss instead of looping the whole previous block.
+            if (childConsecutiveMisses_.load(std::memory_order_relaxed) == 1
                 && hasLastWet_.load(std::memory_order_relaxed)
-                && frames > 0 && lastWet_.getNumSamples() >= frames) {
-                for (int channel = 0; channel < channels; ++channel)
-                    buffer.copyFrom(channel, 0, lastWet_, juce::jmin(channel, 1), 0, frames);
+                && lastWetFrames_ > 0 && lastWetFrames_ <= lastWet_.getNumSamples()) {
+                const int fade = juce::jmin(64, frames);
+                for (int channel = 0; channel < channels; ++channel) {
+                    const float prev = lastWet_.getSample(juce::jmin(channel, 1), lastWetFrames_ - 1);
+                    float* dst = buffer.getWritePointer(channel);
+                    for (int i = 0; i < fade; ++i) {
+                        const float t = static_cast<float>(i + 1) / static_cast<float>(fade + 1);
+                        dst[i] = prev * (1.0f - t) + dst[i] * t;
+                    }
+                }
             }
             return;
         }
 
+        noteChildLatency(*host);
         // Healthy block: forget the miss run. A slot that latched during a
         // stall and has been probing since heals the moment a probe lands.
+        const bool recovering =
+            childConsecutiveMisses_.load(std::memory_order_relaxed) > 0
+            || childFailed_.load(std::memory_order_relaxed);
         childConsecutiveMisses_.store(0, std::memory_order_relaxed);
         childMissRunMs_.store(0, std::memory_order_relaxed);
         if (childFailed_.load(std::memory_order_relaxed)) {
             childFailed_.store(false, std::memory_order_release);
             childRetryCountdown_.store(0, std::memory_order_relaxed);
         }
+        const int fade = recovering ? juce::jmin(64, frames) : 0;
         for (int channel = 0; channel < channels; ++channel) {
-            buffer.copyFrom(channel, 0, childScratch_, juce::jmin(channel, 1), 0, frames);
+            const int srcCh = juce::jmin(channel, 1);
+            if (fade > 0) {
+                float* dst = buffer.getWritePointer(channel);
+                const float* wet = childScratch_.getReadPointer(srcCh);
+                for (int i = 0; i < fade; ++i) {
+                    const float t = static_cast<float>(i + 1) / static_cast<float>(fade + 1);
+                    dst[i] = dst[i] * (1.0f - t) + wet[i] * t;
+                }
+                if (frames > fade)
+                    buffer.copyFrom(channel, fade, childScratch_, srcCh, fade, frames - fade);
+            } else {
+                buffer.copyFrom(channel, 0, childScratch_, srcCh, 0, frames);
+            }
         }
         // Remember the wet block for the continuity repeat above: the scratch
         // is preallocated, so this copies without allocating or locking.
         if (frames > 0 && channels > 0 && lastWet_.getNumSamples() >= frames) {
             for (int channel = 0; channel < 2; ++channel)
                 lastWet_.copyFrom(channel, 0, childScratch_, juce::jmin(channel, 1), 0, frames);
+            lastWetFrames_ = frames;
             hasLastWet_.store(true, std::memory_order_relaxed);
         }
         return;
@@ -1833,6 +2019,21 @@ void PluginHost::noteChildMiss() {
         childRetryCountdown_.store(juce::jmax(8, kChildMissLatchMs / blockMs),
                                    std::memory_order_relaxed);
     }
+}
+
+void PluginHost::noteChildLatency(const PluginProcessHost& host) {
+    // Audio thread: one relaxed load, and a store pair only when the child's
+    // report moved. The child stamps AudioProcessor::getLatencySamples() into
+    // every block header, so a plugin that enables oversampling, lookahead or a
+    // linear-phase mode mid-session is visible here without a reload. Nothing is
+    // rebuilt from the audio thread: bumping the revision is all this does, and
+    // AudioEngine::pollPluginLatencyChanges (250 ms) does the bounded control
+    // query and the plan rebuild on the message thread.
+    const int reported = host.lastFetchLatencySamples();
+    if (reported == childLatencySeen_.load(std::memory_order_relaxed)) return;
+    childLatencySeen_.store(reported, std::memory_order_relaxed);
+    cachedLatencySamples_.store(juce::jmax(0, reported), std::memory_order_relaxed);
+    latencyRevision_.fetch_add(1, std::memory_order_relaxed);
 }
 
 double PluginHost::getSampleRate() const {

@@ -1,7 +1,11 @@
 #include "PluginProcessHost.h"
 
 #include "ParameterMetadata.h"
+#include "RealtimeThread.h"
 
+#include <atomic>
+#include <cmath>
+#include <immintrin.h>
 #include <windows.h>
 
 namespace {
@@ -33,6 +37,8 @@ bool PluginProcessHost::start(const juce::File& file, int pluginUniqueId, double
                                  "(process isolation only; AppContainer launch is not wired up)");
     }
 
+    realtime::disableProcessPowerThrottling();
+    realtime::requestHighResolutionTimer();
     const auto executable = juce::File::getSpecialLocation(juce::File::currentExecutableFile);
     if (!executable.existsAsFile()) {
         error = "The plugin host process is missing. No plugin was loaded.";
@@ -448,6 +454,10 @@ bool PluginProcessHost::submitBlock(const juce::AudioBuffer<float>& input, int n
         }
     }
     block->blockSequence = block->blockSequence + 1; // even: committed
+    // Clear any late response signal left behind by a previously timed-out
+    // block so fetchBlock cannot wake early on a stale event.
+    responseEvent.reset();
+    std::atomic_thread_fence(std::memory_order_release);
     const auto next = previous + 1;
     block->sequence = next;
     lastSubmitted = next;
@@ -463,20 +473,30 @@ bool PluginProcessHost::fetchBlock(juce::AudioBuffer<float>& output, int deadlin
 
     const auto expected = lastSubmitted;
     const auto start = juce::Time::getMillisecondCounterHiRes();
+    // Spin briefly in user space so fast plugins complete without parking the
+    // Pro Audio thread in the kernel and paying a scheduler wakeup on return.
+    const double spinLimit = juce::jmin(0.25, static_cast<double>(deadlineMs));
+    while (block->responseSequence != expected) {
+        if (juce::Time::getMillisecondCounterHiRes() - start >= spinLimit) break;
+        _mm_pause();
+    }
     while (block->responseSequence != expected) {
         const double remaining = deadlineMs - (juce::Time::getMillisecondCounterHiRes() - start);
         if (remaining <= 0.0) return false;
-        if (!responseEvent.wait(static_cast<unsigned long>(juce::jmax(1.0, remaining)))) {
-            if (block->responseSequence == expected) break;
-            return false;
-        }
+        // WaitForSingleObject(handle, 1) can time out on the next 1 ms tick
+        // (< 1 ms elapsed); keep waiting until the real deadline expires.
+        responseEvent.wait(static_cast<unsigned long>(juce::jmax(1.0, std::ceil(remaining))));
     }
 
+    std::atomic_thread_fence(std::memory_order_acquire);
     const auto before = block->blockSequence;
     const int frames = juce::jmin(block->numFrames, pluginHostIpc::kMaxBlockFrames);
     if (output.getNumChannels() < 2 || output.getNumSamples() < frames) {
         return false; // the caller must pre-size this; never reallocate here
     }
+    // Read inside the guard: the child stamps this in the same odd/even window
+    // as the samples, so a torn header can never hand up a half-written latency.
+    const int reportedLatency = block->latencySamples;
     auto* left = output.getWritePointer(0);
     auto* right = output.getWritePointer(1);
     for (int i = 0; i < frames; ++i) {
@@ -485,6 +505,7 @@ bool PluginProcessHost::fetchBlock(juce::AudioBuffer<float>& output, int deadlin
     }
     const auto after = block->blockSequence;
     if (before != after || (before % 2) == 1) return false; // torn read
+    lastFetchLatency_ = reportedLatency;
     return true;
 }
 

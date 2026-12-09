@@ -130,6 +130,9 @@ public:
     // spend half a block and overrun it N times. Without a call, each slot keeps
     // its own per-block deadline.
     static void beginChildBlockBudget(double sampleRate, int frames) noexcept;
+    // Child-fetch wait summed over the current render block, ns. Feeds the
+    // slow-render stage timing in AudioEngine::render.
+    static std::uint64_t childWaitNanosThisBlock() noexcept;
     void prepareToPlay(double sampleRate, int samplesPerBlock);
     void releaseResources();
     // Renders the instance that owns the editor and the parameters the rack
@@ -142,6 +145,13 @@ public:
     // and renders the main stereo block, so the caller can always pass them.
     void processBlock(juce::AudioBuffer<float>& buffer, bool bypassed, const float* sideChainL,
                       const float* sideChainR, int sideChainFrames);
+    // Two-phase child render for parallel wavefront execution across independent
+    // strips. submitChildBlock copies audio and wakes the child without waiting;
+    // when it returns true, the caller must call finishChildBlock with the same
+    // buffer view once sibling strips have submitted. Zero added latency.
+    bool submitChildBlock(juce::AudioBuffer<float>& buffer, bool bypassed, const float* sideChainL,
+                          const float* sideChainR, int sideChainFrames);
+    void finishChildBlock(juce::AudioBuffer<float>& buffer);
 
     // --- Fault containment: child-process DSP ------------------------------
     // Off unless loadChildHost() is called. Once a slot is published its
@@ -349,6 +359,13 @@ private:
     int currentBufferSize = 256;
     bool prepared = false;
     std::atomic<int> cachedLatencySamples_{0};
+    // Last latency the child reported in a fetched block header. The audio
+    // thread compares the header against this and bumps latencyRevision_ on a
+    // change, which is what makes AudioEngine::pollPluginLatencyChanges see a
+    // child slot's live latency change at all (an in-process slot is covered by
+    // audioProcessorChanged). Raw value, not clamped, so a plugin that reports
+    // the same invalid number every block cannot bump the revision each block.
+    std::atomic<int> childLatencySeen_{0};
     // Last parameter list stored by requestParameterInfo, guarded by
     // pluginLock like the instance it describes. parameterInfoLoaded_ is the
     // cache flag: metadata never changes for a loaded instance, so a second
@@ -387,6 +404,7 @@ private:
     // and clicking the level. Audio-thread owned; never resized after the
     // constructor.
     juce::AudioBuffer<float> lastWet_;
+    int lastWetFrames_ = 0;
     std::atomic<bool> hasLastWet_{false};
     std::atomic<int> sideChainChannels_{0};
     std::atomic<double> playSampleRate_{48000.0};
@@ -414,6 +432,11 @@ private:
     static constexpr int kChildBudgetFloorMs = 1;
 
     void noteChildMiss();
+    // Records the latency a just-fetched child block carried. Audio thread:
+    // one relaxed read, and a store plus a revision bump only when the child's
+    // report changed. Keeping childLatencySeen_ raw means a plugin that keeps
+    // reporting an invalid value settles after one bump instead of one per block.
+    void noteChildLatency(const PluginProcessHost& host);
     // Shared publication half of adoptChildHost/adoptPreparedChildHost: reset
     // the miss counters, store the play format and latency, publish the host,
     // set child renderer mode, and arm parameter forwarding. Never blocks.

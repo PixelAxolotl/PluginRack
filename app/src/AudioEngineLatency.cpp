@@ -599,6 +599,37 @@ AudioEngine::FifoDiagnostics AudioEngine::getFifoDiagnostics() const {
     return diagnostics;
 }
 
+AudioEngine::RenderStageSample AudioEngine::consumeRenderStageDiagnostics() {
+    RenderStageSample sample;
+    const juce::ScopedTryLock lock(stateLock);
+    if (!lock.isLocked()) return sample;
+
+    // The publisher stores the peak last, so a peak that stays put across the
+    // loads means the five values and the timestamp are one sample. If a newer
+    // render lands mid-read, drop this attempt instead of mixing two
+    // samples; its peak stays set, so the next read picks it up.
+    const std::uint64_t peak = stagePeakTotalNs_.load(std::memory_order_relaxed);
+    if (peak == 0) return sample;
+    sample.inputNs = stageInputNs_.load(std::memory_order_relaxed);
+    sample.childNs = stageChildNs_.load(std::memory_order_relaxed);
+    sample.dspNs = stageDspNs_.load(std::memory_order_relaxed);
+    sample.mixNs = stageMixNs_.load(std::memory_order_relaxed);
+    sample.otherNs = stageOtherNs_.load(std::memory_order_relaxed);
+    sample.sampleMs = stageSampleMs_.load(std::memory_order_relaxed);
+    if (stagePeakTotalNs_.load(std::memory_order_relaxed) != peak)
+        return RenderStageSample{};
+
+    // Restart the hold: the next render publishes a fresh sample.
+    stageInputNs_.store(0, std::memory_order_relaxed);
+    stageChildNs_.store(0, std::memory_order_relaxed);
+    stageDspNs_.store(0, std::memory_order_relaxed);
+    stageMixNs_.store(0, std::memory_order_relaxed);
+    stageOtherNs_.store(0, std::memory_order_relaxed);
+    stageSampleMs_.store(0, std::memory_order_relaxed);
+    stagePeakTotalNs_.store(0, std::memory_order_relaxed);
+    return sample;
+}
+
 void AudioEngine::startLatencyMeasurement(const juce::String& listenDevice) {
     const juce::ScopedLock lock(stateLock);
     latencyListenDevice_ = listenDevice;

@@ -342,6 +342,9 @@ private:
     int deviceOutputLatency = 0;
     std::atomic<int> latencySamples{0};
     std::atomic<int> fillFrames{0};
+    // Fractional FIFO read position for independent-clock drift correction.
+    // Audio-callback thread only; stays 0.0 on the clock output and exact reads.
+    double resamplePhase_ = 0.0;
     // Set while close() is retiring this stream: its callback may still run
     // until the device thread stops, but it must not read or count a FIFO the
     // engine no longer feeds.

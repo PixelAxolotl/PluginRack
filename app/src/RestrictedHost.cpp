@@ -3,6 +3,7 @@
 #include "PluginHost.h"
 #include "PluginHostIpc.h"
 #include "PluginPrepare.h"
+#include "RealtimeThread.h"
 
 #include <atomic>
 #include <thread>
@@ -458,10 +459,12 @@ int RestrictedHost::runHost(const juce::File& file, int pluginUniqueId,
                 juce::AudioBuffer<float> view(scratch.getArrayOfWritePointers(),
                                               inputChannels, 0, frames);
                 applyParams();
+                const juce::ScopedNoDenormals blockNoDenormals;
                 midi.clear();
                 plugin->processBlock(view, midi);
                 // Write-back with the same guard: mark odd, copy, mark even.
                 block->blockSequence = block->blockSequence + 1;
+                block->latencySamples = plugin->getLatencySamples();
                 for (int i = 0; i < frames; ++i) {
                     block->interleave[i * 2] = scratch.getReadPointer(0)[i];
                     block->interleave[i * 2 + 1] = scratch.getReadPointer(1)[i];
@@ -477,15 +480,24 @@ int RestrictedHost::runHost(const juce::File& file, int pluginUniqueId,
         responseEvent.signal();
     };
 
+    // Match the parent audio callback's scheduling and FP environment so
+    // Windows 11 cannot throttle this windowless process or stall it on
+    // denormals while the parent's Pro Audio thread waits for a block.
+    realtime::disableProcessPowerThrottling();
+    realtime::registerProAudioThread();
+    const juce::ScopedNoDenormals noDenormals;
+
     // One loop, two wake-ups: audio blocks and control requests. Waiting on
     // both handles keeps control off the system timer tick too; the 1 s timeout
     // is only an idle re-check (e.g. after the app stopped feeding).
     HANDLE wakeups[2] = {requestEvent.nativeHandle(), controlRequestEvent.nativeHandle()};
     for (;;) {
         const DWORD signalled = ::WaitForMultipleObjects(2, wakeups, FALSE, 1000);
-        if (signalled == WAIT_OBJECT_0 + 1) {
+        if (signalled == WAIT_OBJECT_0) {
+            processOneBlock();
+        } else if (signalled == WAIT_OBJECT_0 + 1) {
+            processOneBlock();
             serviceControl();
-        } else if (signalled == WAIT_OBJECT_0) {
             processOneBlock();
         }
         // Both set in the same wake-up: the second event stays signalled and

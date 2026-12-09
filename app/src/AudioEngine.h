@@ -523,6 +523,26 @@ public:
         std::uint64_t renderMisses = 0;
     };
 
+    // One render stage sample consumed from the engine's latest publish. Kept
+    // apart from FifoDiagnostics so a caller cannot mistake the other counters
+    // for part of the sample.
+    struct RenderStageSample {
+        // Each value is the part of that render spent in the stage, ns. Every
+        // render publishes; the view shows the latest. dsp covers the
+        // chains plus routing, summing and output inserts, including trim and
+        // tap capture; the child fetch wait is subtracted so it is not
+        // counted twice.
+        std::uint64_t inputNs = 0;
+        std::uint64_t childNs = 0;
+        std::uint64_t dspNs = 0;
+        std::uint64_t mixNs = 0;
+        std::uint64_t otherNs = 0;
+        // steady_clock epoch milliseconds when the engine took the sample, so
+        // the view can always show its age, even after a hidden Settings page
+        // missed the publish.
+        std::uint64_t sampleMs = 0;
+    };
+
     AudioEngine();
     ~AudioEngine();
 
@@ -974,6 +994,9 @@ public:
     LatencyReport getLatencyReport() const;
 
     FifoDiagnostics getFifoDiagnostics() const;
+    // Copies the latest render stage sample and resets the hold. Settings owns
+    // this consume; getFifoDiagnostics does not read the stage hold.
+    RenderStageSample consumeRenderStageDiagnostics();
     // Green/yellow/red per stream, from the same underrun + fill window the
     // strips display. A missing stream reads green so the auto-reload
     // controller falls back to the error path.
@@ -1536,6 +1559,17 @@ private:
     // allocated for. Guarded by stateLock.
     int renderBlockFrames_ = 256;
     std::atomic<std::uint64_t> renderMisses_{0};
+    // Stage timings of the latest render sample, ns, plus the steady-clock
+    // millisecond when it was taken. The audio thread writes the five values
+    // and stageSampleMs_ from one sample and stores the peak total last, so the
+    // peak marks a complete snapshot; consumeRenderStageDiagnostics resets it.
+    std::atomic<std::uint64_t> stagePeakTotalNs_{0};
+    std::atomic<std::uint64_t> stageSampleMs_{0};
+    std::atomic<std::uint64_t> stageInputNs_{0};
+    std::atomic<std::uint64_t> stageChildNs_{0};
+    std::atomic<std::uint64_t> stageDspNs_{0};
+    std::atomic<std::uint64_t> stageMixNs_{0};
+    std::atomic<std::uint64_t> stageOtherNs_{0};
     // Written by the clock callback only, read by the UI. Mutable so the
     // const report getters can summarise it without a lock.
     mutable pluginrack::AudioTelemetry renderTelemetry_;

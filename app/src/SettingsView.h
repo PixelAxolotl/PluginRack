@@ -161,6 +161,12 @@ private:
     // Staged settings: nothing reaches the engine until Apply.
     AudioEngine::DeviceSettings staged_;
     bool dirty_ = false;
+    // The engine resets its render-stage hold on every Settings read, so a
+    // quiet window would blink the stage line out. Keep the last slow sample
+    // here (input/child/dsp/mix/other nanos) plus the engine's steady-clock
+    // millisecond, and always show its age until a newer one replaces it.
+    std::uint64_t lastSlowStagesNs_[5]{};
+    std::uint64_t lastSlowStagesAtMs_ = 0;
     // The latency budget stays collapsed until a clock is open. Once it has
     // been shown, keep the last good readout in place rather than collapsing
     // again when a fresh report has not arrived yet.
