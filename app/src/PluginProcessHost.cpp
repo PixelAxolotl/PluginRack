@@ -494,6 +494,9 @@ bool PluginProcessHost::fetchBlock(juce::AudioBuffer<float>& output, int deadlin
     if (output.getNumChannels() < 2 || output.getNumSamples() < frames) {
         return false; // the caller must pre-size this; never reallocate here
     }
+    // Read inside the guard: the child stamps this in the same odd/even window
+    // as the samples, so a torn header can never hand up a half-written latency.
+    const int reportedLatency = block->latencySamples;
     auto* left = output.getWritePointer(0);
     auto* right = output.getWritePointer(1);
     for (int i = 0; i < frames; ++i) {
@@ -502,6 +505,7 @@ bool PluginProcessHost::fetchBlock(juce::AudioBuffer<float>& output, int deadlin
     }
     const auto after = block->blockSequence;
     if (before != after || (before % 2) == 1) return false; // torn read
+    lastFetchLatency_ = reportedLatency;
     return true;
 }
 

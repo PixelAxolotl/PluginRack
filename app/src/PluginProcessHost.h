@@ -99,6 +99,13 @@ public:
                      int blockSize, const float* keyL = nullptr, const float* keyR = nullptr,
                      int keySamples = 0);
     bool fetchBlock(juce::AudioBuffer<float>& output, int deadlineMs);
+    // Latency the child stamped into the block fetchBlock just returned, in
+    // samples. The child refreshes the field on every processed block from
+    // AudioProcessor::getLatencySamples(), so a plugin that turns oversampling
+    // or lookahead on mid-session reaches the app without a reload. Only the
+    // audio thread calls fetchBlock, so only the audio thread may read this;
+    // it is deliberately not atomic. 0 until the first block is fetched.
+    int lastFetchLatencySamples() const noexcept { return lastFetchLatency_; }
 
     // Message thread. Pushes one parameter edit at the child. The two facts
     // are reported separately: `pushed` says the edit entered the ring (so the
@@ -169,6 +176,9 @@ private:
     pluginHostIpc::NamedEvent controlResponseEvent;
 
     std::uint64_t lastSubmitted = 0;
+    // Audio thread only, written by fetchBlock from the block header inside the
+    // sequence guard (see the accessor). Not atomic on purpose.
+    int lastFetchLatency_ = 0;
     std::uint64_t lastParamGapCount = 0; // setParameter baseline, message thread only
     // Serialises control round trips (request + wait + reply) and guards the
     // state/sequence reads that accompany them. Mutable so the const accessors

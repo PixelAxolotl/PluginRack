@@ -565,6 +565,9 @@ void PluginHost::publishPreparedChildHost(std::shared_ptr<PluginProcessHost> hos
     playSampleRate_.store(sampleRate, std::memory_order_relaxed);
     playBufferSize_.store(bufferSize, std::memory_order_relaxed);
     cachedLatencySamples_.store(juce::jmax(0, latencySamples), std::memory_order_relaxed);
+    // Baseline for noteChildLatency: the worker already asked the child for this
+    // value, so the first fetched block matches and no false revision is raised.
+    childLatencySeen_.store(juce::jmax(0, latencySamples), std::memory_order_relaxed);
     {
         const juce::ScopedLock lock(pluginLock);
         currentSampleRate = sampleRate;
@@ -1737,6 +1740,7 @@ void PluginHost::finishChildBlock(juce::AudioBuffer<float>& buffer) {
         return;
     }
 
+    noteChildLatency(*host);
     const bool recovering =
         childConsecutiveMisses_.load(std::memory_order_relaxed) > 0
         || childFailed_.load(std::memory_order_relaxed);
@@ -1879,6 +1883,7 @@ void PluginHost::processBlock(juce::AudioBuffer<float>& buffer, bool bypassed,
             return;
         }
 
+        noteChildLatency(*host);
         // Healthy block: forget the miss run. A slot that latched during a
         // stall and has been probing since heals the moment a probe lands.
         const bool recovering =
@@ -2014,6 +2019,21 @@ void PluginHost::noteChildMiss() {
         childRetryCountdown_.store(juce::jmax(8, kChildMissLatchMs / blockMs),
                                    std::memory_order_relaxed);
     }
+}
+
+void PluginHost::noteChildLatency(const PluginProcessHost& host) {
+    // Audio thread: one relaxed load, and a store pair only when the child's
+    // report moved. The child stamps AudioProcessor::getLatencySamples() into
+    // every block header, so a plugin that enables oversampling, lookahead or a
+    // linear-phase mode mid-session is visible here without a reload. Nothing is
+    // rebuilt from the audio thread: bumping the revision is all this does, and
+    // AudioEngine::pollPluginLatencyChanges (250 ms) does the bounded control
+    // query and the plan rebuild on the message thread.
+    const int reported = host.lastFetchLatencySamples();
+    if (reported == childLatencySeen_.load(std::memory_order_relaxed)) return;
+    childLatencySeen_.store(reported, std::memory_order_relaxed);
+    cachedLatencySamples_.store(juce::jmax(0, reported), std::memory_order_relaxed);
+    latencyRevision_.fetch_add(1, std::memory_order_relaxed);
 }
 
 double PluginHost::getSampleRate() const {

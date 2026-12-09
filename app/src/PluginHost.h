@@ -359,6 +359,13 @@ private:
     int currentBufferSize = 256;
     bool prepared = false;
     std::atomic<int> cachedLatencySamples_{0};
+    // Last latency the child reported in a fetched block header. The audio
+    // thread compares the header against this and bumps latencyRevision_ on a
+    // change, which is what makes AudioEngine::pollPluginLatencyChanges see a
+    // child slot's live latency change at all (an in-process slot is covered by
+    // audioProcessorChanged). Raw value, not clamped, so a plugin that reports
+    // the same invalid number every block cannot bump the revision each block.
+    std::atomic<int> childLatencySeen_{0};
     // Last parameter list stored by requestParameterInfo, guarded by
     // pluginLock like the instance it describes. parameterInfoLoaded_ is the
     // cache flag: metadata never changes for a loaded instance, so a second
@@ -425,6 +432,11 @@ private:
     static constexpr int kChildBudgetFloorMs = 1;
 
     void noteChildMiss();
+    // Records the latency a just-fetched child block carried. Audio thread:
+    // one relaxed read, and a store plus a revision bump only when the child's
+    // report changed. Keeping childLatencySeen_ raw means a plugin that keeps
+    // reporting an invalid value settles after one bump instead of one per block.
+    void noteChildLatency(const PluginProcessHost& host);
     // Shared publication half of adoptChildHost/adoptPreparedChildHost: reset
     // the miss counters, store the play format and latency, publish the host,
     // set child renderer mode, and arm parameter forwarding. Never blocks.

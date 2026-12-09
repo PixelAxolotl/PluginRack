@@ -309,6 +309,7 @@ public:
             "--test-child-host",
             "--test-child-fault",
             "--test-child-sidechain",
+            "--test-child-latency",
             "--test-child-parameters",
             "--test-child-parameters-many",
             "--test-ui-host-embed",
@@ -419,6 +420,7 @@ public:
                 "--test-add",        "--test-load-save", "--test-crash-report",
                 "--test-child-null", "--test-child-host", "--test-child-fault",
                 "--test-child-sidechain",
+                "--test-child-latency",
                 "--test-child-parameters",
                 "--test-child-parameters-many",
                 "--test-ui-host-embed", "--test-ui-host-param",
@@ -577,6 +579,7 @@ public:
             args.contains("--test-crash-report") || args.contains("--test-child-null")
             || args.contains("--test-child-host") || args.contains("--test-child-fault")
             || args.contains("--test-child-sidechain")
+            || args.contains("--test-child-latency")
             || args.contains("--test-child-parameters")
             || args.contains("--test-child-parameters-many")
             || args.contains("--test-ui-host-embed") || args.contains("--test-ui-host-param")
@@ -926,6 +929,58 @@ public:
                 const auto line = juce::String("SIDECHAIN left=") + juce::String(left)
                     + " right=" + juce::String(right);
                 finish(std::abs(left - 0.75f) < 0.01f && std::abs(right + 0.25f) < 0.01f, line);
+            });
+            return;
+        }
+
+        // Child live-latency diagnostic: the fault plugin's "latency" mode
+        // passes audio and raises its reported latency at the trigger block.
+        // The app must notice through the per-block header and hand up the new
+        // value, without a reload or a control poll of its own.
+        const int latencyTestIndex = args.indexOf("--test-child-latency");
+        if (latencyTestIndex >= 0 && latencyTestIndex + 1 < args.size()) {
+            const juce::File latencyTestFile(args[latencyTestIndex + 1].unquoted());
+            juce::Thread::launch([latencyTestFile] {
+                const auto finish = [](bool passed, const juce::String& result) {
+                    juce::Logger::writeToLog("test-child-latency: " + result);
+                    std::cout << result.toStdString() << "\n";
+                    std::cout.flush();
+                    ::exit(passed ? 0 : 1);
+                };
+
+                PluginHost host;
+                host.prepareToPlay(48000.0, 256);
+                juce::String error;
+                if (!host.loadChildHost(latencyTestFile, 0, {}, 48000.0, 256, 20000, error)) {
+                    finish(false, juce::String("LATENCY child load failed: ") + error);
+                    return;
+                }
+
+                juce::AudioBuffer<float> block(2, 256);
+                // The trigger is block 20 (FaultPlugin default). Render well
+                // past it, then a few extra blocks for the VST3 wrapper to hand
+                // the updated latency back to this process.
+                constexpr int blocks = 40;
+                bool earlyOk = true;
+                for (int i = 0; i < blocks; ++i) {
+                    for (int channel = 0; channel < 2; ++channel)
+                        juce::FloatVectorOperations::fill(block.getWritePointer(channel), 0.5f, 256);
+                    host.processBlock(block, false);
+                    if (i < 10
+                        && (host.getLatencyRevision() != 0 || host.getLatencySamples() != 0))
+                        earlyOk = false;
+                }
+
+                const auto revision = host.getLatencyRevision();
+                const bool refreshed = host.refreshLatencyCache();
+                const int latency = host.getLatencySamples();
+                host.stopChildHost();
+
+                const bool passed = earlyOk && revision > 0 && refreshed && latency == 64;
+                finish(passed, juce::String(passed ? "PASS - " : "FAIL - ")
+                                   + "revision=" + juce::String(static_cast<juce::int64>(revision))
+                                   + " latency=" + juce::String(latency)
+                                   + " early=" + (earlyOk ? "clean" : "changed-too-early"));
             });
             return;
         }
