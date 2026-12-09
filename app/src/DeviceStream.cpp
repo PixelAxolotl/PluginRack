@@ -1818,11 +1818,6 @@ void OutputPlayback::audioDeviceIOCallbackWithContext (const float* const* input
     const bool exactRead = !shortRead && wantExact && sourceFrames == numSamples;
     const int fadeIn = shortRead ? 0 : juce::jmin(deviceFadeInRemaining, numSamples);
     const int fadeDone = kDeclickSamples - deviceFadeInRemaining;
-    const auto sampleAt = [this, start1, start2, b1](int channel, int index) noexcept {
-        return index < b1
-            ? this->storage.getReadPointer(channel)[start1 + index]
-            : this->storage.getReadPointer(channel)[start2 + index - b1];
-    };
     for (int ch = 0; ch < chans; ++ch) {
         float* out = outputChannelData[pairBase + ch];
         if (out == nullptr) continue;
@@ -1837,13 +1832,21 @@ void OutputPlayback::audioDeviceIOCallbackWithContext (const float* const* input
                             sizeof(float) * (std::size_t)b2);
             }
         } else {
+            // Two rows of the same channel, split by the FIFO wrap. Hoisting
+            // them out of the loop keeps per-sample work to the interpolation
+            // itself instead of re-reading the channel pointer each time.
+            const float* firstRow = storage.getReadPointer(ch) + start1;
+            const float* secondRow = storage.getReadPointer(ch) + start2;
+            const auto sampleAt = [b1, firstRow, secondRow](int index) noexcept {
+                return index < b1 ? firstRow[index] : secondRow[index - b1];
+            };
             for (int i = 0; i < produced; ++i) {
                 const double position = resamplePhase_ + (double)i * readRatio;
                 const int base = juce::jmin(static_cast<int>(std::floor(position)), total - 1);
                 const float fraction = static_cast<float>(position - (double)base);
-                const float first = sampleAt(ch, base);
+                const float first = sampleAt(base);
                 out[i] = base + 1 < total
-                    ? first + (sampleAt(ch, base + 1) - first) * fraction
+                    ? first + (sampleAt(base + 1) - first) * fraction
                     : first;
             }
         }
