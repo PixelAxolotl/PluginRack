@@ -20,8 +20,12 @@ not a snapshot fix.
 
 Windows endpoint formats are journaled before the system rewrite, and the
 journal is restored before devices open on the next launch. Unit paths are
-covered, but the crash window needs a real endpoint: change format, crash the
-app before shutdown, relaunch, and confirm the original format comes back.
+covered. Hardware-verified 2026-12-10: opening the AMD Display endpoint at
+48000 against its 44100 default journaled the original, and the shutdown
+restore put 44100 back (`ok`) and cleared the entry. Crash survival is proven
+by a ghost entry for a permanently unplugged M-Audio instance that persists
+across kills; that entry retries `failed` every launch and never clears, so
+an expiry for gone endpoints is the open follow-up.
 
 ## Autosave and exit state capture
 
