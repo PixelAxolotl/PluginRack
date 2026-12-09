@@ -308,6 +308,68 @@ juce::String AudioEngine::setChannelInputDeviceImpl(std::uint32_t channelId, con
         return {};
     }
 
+    // P6: only the buffer changed on the same endpoint and rate. Reconfigure
+    // the live capture instead of the full open below; a refusal falls
+    // through to that open. Runs even under forceReopen: a buffer Apply is
+    // exactly this case.
+    bool installWon = false;
+    std::shared_ptr<InputCapture> bufferOnly;
+    int fastRequested = 0;
+    int fastSettledBlock = 0;
+    {
+        const juce::ScopedLock sl(stateLock);
+        fastRequested = requestedInputBufferSize_.load();
+        fastSettledBlock = maxBlockFrames_;
+        const auto it = inputCaptures_.find(deviceName);
+        if (it != inputCaptures_.end() && it->second.capture != nullptr
+            && it->second.requestedChannels >= needed
+            && fastRequested > 0
+            && it->second.capture->getSampleRate() > 0.0
+            && it->second.capture->getSampleRate() == (engineRate > 0.0 ? engineRate : currentSampleRate)
+            && it->second.capture->getDeviceBufferSize() > 0
+            && it->second.capture->getDeviceBufferSize() != fastRequested) {
+            // Win the install before the destructive restart. From here the
+            // supervisor joins instead of cancelling.
+            if (deadline && !deadline->beginInstall()) return timedOut;
+            installWon = true;
+            bufferOnly = it->second.capture;
+        }
+    }
+    if (bufferOnly != nullptr) {
+        // Off stateLock: the restart hops to the message thread, which may
+        // itself be waiting for it. Shared ownership keeps the capture alive
+        // while its channels keep reading it.
+        const auto inPlaceErr = bufferOnly->applyBufferSize(fastRequested);
+        if (inPlaceErr.isEmpty()) {
+            auto modeName = audioengine_detail::deviceModeName(bufferOnly->getActiveDeviceType());
+            const int availInputs = bufferOnly->availableInputCount();
+            const double rate = bufferOnly->getSampleRate();
+            const int buf = bufferOnly->getDeviceBufferSize();
+            {
+                const juce::ScopedLock sl(stateLock);
+                // Another thread may have replaced the map entry while the
+                // restart ran; only touch what is still ours. The render
+                // thread is excluded here, so the delay plan can re-settle
+                // on the new device size.
+                const auto it = inputCaptures_.find(deviceName);
+                if (it != inputCaptures_.end() && it->second.capture == bufferOnly) {
+                    it->second.requestedBufferSize = fastRequested;
+                    for (auto& c : channels) {
+                        if (c->input == bufferOnly)
+                            c->inputError = bufferOnly->getInputError();
+                    }
+                    bufferOnly->resettleForBufferSize(fastSettledBlock);
+                }
+            }
+            recordDeviceCapabilities(deviceName, true, availInputs, 0, rate, buf,
+                                     0, modeName);
+            if (deadline) deadline->finish();
+            return {};
+        }
+        // Not this case after all: fall through to the full open below,
+        // which already holds the install gate.
+    }
+
     // No usable capture yet (or it is too narrow): open one sized for all
     // channels on this device. On failure every channel keeps its previous
     // capture untouched.
@@ -325,8 +387,9 @@ juce::String AudioEngine::setChannelInputDeviceImpl(std::uint32_t channelId, con
         // destructive step. A cancelled probe fails here and leaves the
         // live capture untouched; from here the supervisor joins instead
         // of cancelling. The close itself runs on the bounded helper below,
-        // so the join never waits on the message thread.
-        if (deadline && !deadline->beginInstall()) return timedOut;
+        // so the join never waits on the message thread. The in-place
+        // buffer path above may already hold the gate.
+        if (deadline && !installWon && !deadline->beginInstall()) return timedOut;
         if (previousCapture != nullptr) {
             inputCaptures_.erase(deviceName);
             for (auto& c : channels) {
@@ -727,6 +790,79 @@ juce::String AudioEngine::setOutputDeviceImpl(std::uint32_t outputId, const juce
             return {};
         }
     }
+    // P6: only the buffer changed on the same endpoint, rate, and pair.
+    // Reconfigure the live stream instead of the full probe below; anything
+    // the in-place restart refuses (growth, duplex, a changed format) falls
+    // through to that probe. Runs even under forceReopen: a buffer Apply is
+    // exactly this case.
+    bool installWon = false;
+    {
+        const juce::ScopedLock sl(stateLock);
+        const bool duplexOurs = duplexActive_.load(std::memory_order_acquire)
+                             && duplexDeviceName_ == deviceName;
+        if (!missing && !duplexOurs && out->output != nullptr && out->outputError.isEmpty()
+            && out->outputDeviceName == deviceName
+            && out->output->getSampleRate() > 0.0
+            && out->output->getSampleRate() == (engineRate > 0.0 ? engineRate : currentSampleRate)
+            && requestedOutputBufferSize_ > 0
+            && out->output->getBufferSize() > 0
+            && out->output->getBufferSize() != requestedOutputBufferSize_
+            && out->output->getNumDeviceOutputChannels()
+                   >= (out->layout == pluginrack::ChannelLayout::Mono ? 1 : 2)
+            && out->output->getFirstChannel() == pairOffset) {
+            // Win the install before the destructive restart. From here the
+            // supervisor joins instead of cancelling.
+            if (deadline && !deadline->beginInstall()) return timedOut;
+            installWon = true;
+            prevOutput = std::move(out->output);
+        }
+    }
+    if (prevOutput != nullptr) {
+        // Off stateLock: the restart hops to the message thread, which may
+        // itself be waiting for it. Moving the stream out keeps render()'s
+        // raw pointer out of the restart window; the published snapshot
+        // still points at it, so audio keeps flowing like in the probe below.
+        const auto inPlaceErr = prevOutput->applyBufferSize(requestedOutputBufferSize_);
+        if (inPlaceErr.isNotEmpty()) {
+            // Not this case after all (growth, a refusal): hand the stream
+            // back and run the full open below.
+            const juce::ScopedLock sl(stateLock);
+            out->output = std::move(prevOutput);
+        } else {
+            const double newRate = prevOutput->getSampleRate();
+            const int newBuf = juce::jmax(1, prevOutput->getBufferSize());
+            auto modeName = audioengine_detail::deviceModeName(prevOutput->getActiveDeviceType());
+            const int numOut = juce::jmax(2, prevOutput->getNumDeviceOutputChannels());
+            {
+                const juce::ScopedLock sl(stateLock);
+                out->output = std::move(prevOutput);
+                if (isClock) {
+                    currentSampleRate = newRate > 0.0 ? newRate : currentSampleRate;
+                    atomicSampleRate_.store(currentSampleRate, std::memory_order_relaxed);
+                    currentBufferSize = newBuf;
+                    clockOutputId = outputId;
+                    clockFailoverActive_ = false;
+                }
+                out->outputError.clear();
+            }
+            if (isClock) {
+                if (isOpeningDevices()) {
+                    auto alive = prepareAliveToken_;
+                    const int block = newBuf;
+                    juce::MessageManager::callAsync([this, alive, block] {
+                        if (!alive->load(std::memory_order_acquire)) return;
+                        prepareToPlayImpl(block, false);
+                    });
+                } else {
+                    prepareToPlayImpl(newBuf, true);
+                }
+            }
+            recordDeviceCapabilities(isSystemDefaultName(deviceName) ? juce::String() : deviceName,
+                                     false, 0, numOut, newRate, newBuf, 0, modeName);
+            if (deadline) deadline->finish();
+            return {};
+        }
+    }
     {
         // Move the live playback under stateLock: render() dereferences
         // out->output while holding it, so handing it off outside the lock
@@ -734,8 +870,9 @@ juce::String AudioEngine::setOutputDeviceImpl(std::uint32_t outputId, const juce
         const juce::ScopedLock sl(stateLock);
         // Gate under stateLock, immediately before the destructive detach. A
         // cancelled probe leaves the live playback in place; once the gate is
-        // won the supervisor joins instead of cancelling.
-        if (deadline && !deadline->beginInstall()) return timedOut;
+        // won the supervisor joins instead of cancelling. The in-place
+        // buffer path above may already hold it.
+        if (deadline && !installWon && !deadline->beginInstall()) return timedOut;
         prevOutput = std::move(out->output);
     }
     // Keep the old clock rendering while the new device opens: stopping it

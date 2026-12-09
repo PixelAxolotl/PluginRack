@@ -937,6 +937,7 @@ juce::String InputCapture::open(const juce::String& preferredDeviceName,
     // the clock's real render block arrives.
     pluginrack::InputDelayPlan::Config planConfig;
     planConfig.readDelayBlocks = juce::jmax(1, readDelayBlocks);
+    readDelayBlocks_ = planConfig.readDelayBlocks;
     delayPlan_.open(deviceBufferSize, renderBlockFrames, planConfig);
     const int delay = juce::jlimit(0, maxDelay, delayPlan_.delay());
     readDelaySamples.store(delay, std::memory_order_relaxed);
@@ -997,7 +998,7 @@ void InputCapture::applyRenderBlockFrames(int blockFrames) {
     // Re-settling would give that safety back and glitch again.
     if (inputUnderruns.load(std::memory_order_relaxed) != 0) return;
 
-    const int maxDelay = juce::jmax(0, capacity - blockFrames - 2);
+    const auto maxDelay = juce::jmax(0, capacity - blockFrames - 2);
     const int delay = juce::jlimit(0, maxDelay, delayPlan_.applyRenderBlock(blockFrames));
     if (delay == readDelaySamples.load(std::memory_order_relaxed)) return;
 
@@ -1010,6 +1011,49 @@ void InputCapture::applyRenderBlockFrames(int blockFrames) {
     config.maxDelaySamples = juce::jmin(maxDelay, blockFrames * 8);
     delayTarget_.configure(config);
     delayTarget_.reset(delay);
+}
+
+juce::String InputCapture::applyBufferSize(int newSize) {
+    if (newSize <= 0) return "Invalid buffer size.";
+    auto* dev = manager.getCurrentAudioDevice();
+    if (dev == nullptr) return "No input device is open.";
+    const int current = dev->getCurrentBufferSizeSamples();
+    if (newSize == current) return {};
+    if (newSize > current) {
+        juce::Logger::writeToLog("device: in-place input buffer refused (grows "
+            + juce::String(current) + " -> " + juce::String(newSize) + ")");
+        return "The new buffer is larger than the running one.";
+    }
+    juce::String setupError;
+    DeviceThreading::runOnMessageThreadAndWait([&] {
+        auto liveSetup = manager.getAudioDeviceSetup();
+        liveSetup.bufferSize = newSize;
+        setupError = manager.setAudioDeviceSetup(liveSetup, true);
+    });
+    if (setupError.isNotEmpty()) {
+        juce::Logger::writeToLog("device: in-place input buffer refused: " + setupError);
+        return setupError;
+    }
+    dev = manager.getCurrentAudioDevice();
+    const int actual = dev != nullptr ? dev->getCurrentBufferSizeSamples() : 0;
+    if (actual <= 0 || actual > current) {
+        juce::Logger::writeToLog("device: in-place input buffer negotiated "
+            + juce::String(actual) + " from " + juce::String(current));
+        return "The device negotiated a larger buffer.";
+    }
+    // audioDeviceAboutToStart already moved deviceBufferSize/latency onto the
+    // new size; the delay plan is re-settled by resettleForBufferSize under
+    // stateLock, where the render thread cannot observe it half-done.
+    juce::Logger::writeToLog("device: in-place input buffer "
+        + juce::String(current) + " -> " + juce::String(actual));
+    return {};
+}
+
+void InputCapture::resettleForBufferSize(int renderBlockFrames) {
+    pluginrack::InputDelayPlan::Config planConfig;
+    planConfig.readDelayBlocks = readDelayBlocks_;
+    delayPlan_.open(deviceBufferSize, renderBlockFrames, planConfig);
+    applyRenderBlockFrames(renderBlockFrames);
 }
 
 bool InputCapture::pull(juce::AudioBuffer<float>& dest, int frames,
@@ -1437,6 +1481,46 @@ void OutputPlayback::setTargetFillBlocks(int blocks) {
     if (wanted == targetFillFrames.load(std::memory_order_relaxed)) return;
     targetFillFrames.store(wanted, std::memory_order_relaxed);
     trimToTarget.store(true, std::memory_order_release);
+}
+
+juce::String OutputPlayback::applyBufferSize(int newSize) {
+    if (newSize <= 0) return "Invalid buffer size.";
+    auto* dev = manager.getCurrentAudioDevice();
+    if (dev == nullptr) return "No output device is open.";
+    const int current = dev->getCurrentBufferSizeSamples();
+    if (newSize == current) return {};
+    if (newSize > current) {
+        juce::Logger::writeToLog("device: in-place output buffer refused (grows "
+            + juce::String(current) + " -> " + juce::String(newSize) + ")");
+        return "The new buffer is larger than the running one.";
+    }
+    // The fill target is stored in frames but sized in blocks; keep the same
+    // block depth across the restart below.
+    const int blocks = current > 0
+        ? targetFillFrames.load(std::memory_order_relaxed) / current : 0;
+    juce::String setupError;
+    DeviceThreading::runOnMessageThreadAndWait([&] {
+        auto liveSetup = manager.getAudioDeviceSetup();
+        liveSetup.bufferSize = newSize;
+        setupError = manager.setAudioDeviceSetup(liveSetup, true);
+    });
+    if (setupError.isNotEmpty()) {
+        juce::Logger::writeToLog("device: in-place output buffer refused: " + setupError);
+        return setupError;
+    }
+    dev = manager.getCurrentAudioDevice();
+    const int actual = dev != nullptr ? dev->getCurrentBufferSizeSamples() : 0;
+    if (actual <= 0 || actual > current) {
+        juce::Logger::writeToLog("device: in-place output buffer negotiated "
+            + juce::String(actual) + " from " + juce::String(current));
+        return "The device negotiated a larger buffer.";
+    }
+    // audioDeviceAboutToStart already moved bufferSize/latency onto the new
+    // size; refit the fill target to the same block depth.
+    setTargetFillBlocks(blocks);
+    juce::Logger::writeToLog("device: in-place output buffer "
+        + juce::String(current) + " -> " + juce::String(actual));
+    return {};
 }
 
 void OutputPlayback::setFirstChannel(int firstChannel) {

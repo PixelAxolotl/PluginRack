@@ -85,6 +85,18 @@ public:
     // once a starvation has taught this device that it needs more.
     void applyRenderBlockFrames(int blockFrames);
 
+    // In-place buffer change without a reopen: restarts the driver on the
+    // same endpoint at newSize and returns an error when the driver refuses.
+    // Shrink-only: the ring was sized for the running buffer, so a larger
+    // size falls back to the caller's full open. Runs the driver call on the
+    // message thread; never hold stateLock across it.
+    juce::String applyBufferSize(int newSize);
+    // stateLock only (the render thread is excluded there): re-settle the
+    // read delay on a device buffer applyBufferSize just changed. Skips the
+    // cursor move once a starvation has taught this device it needs more,
+    // the same rule applyRenderBlockFrames follows.
+    void resettleForBufferSize(int renderBlockFrames);
+
     // Total inputs the device itself provides; may exceed the channels the
     // opener requested. Atomic because the opener writes it on its worker
     // thread while the views read it.
@@ -192,6 +204,9 @@ private:
     std::atomic<bool> inputUnavailable_{false};
     int deviceInputLatency = 0;
     int deviceBufferSize = 0;
+    // Read-delay width open() was asked for (1 = low latency, 2 =
+    // conservative). Reused when resettleForBufferSize rebuilds the plan.
+    int readDelayBlocks_ = 2;
     std::atomic<int> latencySamples{0};
     std::atomic<std::uint64_t> inputOverruns{0};
     std::atomic<std::uint64_t> inputUnderruns{0};
@@ -303,6 +318,13 @@ public:
     // pure latency once rendering starts — this retargets it and lets the
     // device callback discard the stale backlog.
     void setTargetFillBlocks(int blocks);
+    // In-place buffer change without a reopen: restarts the driver on the
+    // same endpoint at newSize and returns an error when the driver refuses.
+    // Shrink-only: the FIFO was sized for the running buffer, so a larger
+    // size falls back to the caller's full open. Refits the fill target to
+    // the same block depth. Runs the driver call on the message thread;
+    // never hold stateLock across it.
+    juce::String applyBufferSize(int newSize);
     // Device channel pair this stream plays on, as a zero-based even offset:
     // 0 = device channels 1/2, 2 = 3/4. Installed before open() starts the
     // device callback (same rule as the render hook): the audio thread only
