@@ -6,6 +6,7 @@
 #include <pluginrack/SceneLimits.h>
 
 #include <algorithm>
+#include <chrono>
 #include <climits>
 #include <cmath>
 #include <cstring>
@@ -1548,6 +1549,9 @@ void PluginHost::adopt(const LoadedPlugin& loaded, const juce::String& stateBase
 // leak between the live device thread and an offline render.
 thread_local bool childBudgetActive = false;
 thread_local std::int64_t childBudgetDeadlineTicks = 0;
+// Child-fetch wait summed over the current render block, ns. Reset by
+// beginChildBlockBudget and read by AudioEngine::render for the stage split.
+thread_local std::uint64_t childWaitNanosThisRenderBlock = 0;
 
 int remainingChildBudgetMs() noexcept {
     if (!childBudgetActive) return -1; // no block budget: keep the per-slot one
@@ -1559,6 +1563,7 @@ int remainingChildBudgetMs() noexcept {
 }
 
 void PluginHost::beginChildBlockBudget(double sampleRate, int frames) noexcept {
+    childWaitNanosThisRenderBlock = 0;
     childBudgetActive = sampleRate > 0.0 && frames > 0;
     if (!childBudgetActive) return;
     const double blockMs = 1000.0 * static_cast<double>(frames) / sampleRate;
@@ -1566,6 +1571,10 @@ void PluginHost::beginChildBlockBudget(double sampleRate, int frames) noexcept {
     childBudgetDeadlineTicks =
         juce::Time::getHighResolutionTicks()
         + juce::Time::secondsToHighResolutionTicks(totalMs / 1000.0);
+}
+
+std::uint64_t PluginHost::childWaitNanosThisBlock() noexcept {
+    return childWaitNanosThisRenderBlock;
 }
 
 void PluginHost::prepareToPlay(double sampleRate, int samplesPerBlock) {
@@ -1704,7 +1713,13 @@ void PluginHost::finishChildBlock(juce::AudioBuffer<float>& buffer) {
     if (const int remaining = remainingChildBudgetMs(); remaining >= 0)
         waitMs = juce::jmin(waitMs, remaining);
     waitMs = juce::jmax(waitMs, kChildBudgetFloorMs);
-    if (!host->fetchBlock(view, waitMs)) {
+    const auto childWaitStart = std::chrono::steady_clock::now();
+    const bool childBlockReady = host->fetchBlock(view, waitMs);
+    childWaitNanosThisRenderBlock += static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - childWaitStart)
+            .count());
+    if (!childBlockReady) {
         noteChildMiss();
         if (childConsecutiveMisses_.load(std::memory_order_relaxed) == 1
             && hasLastWet_.load(std::memory_order_relaxed)
@@ -1838,7 +1853,13 @@ void PluginHost::processBlock(juce::AudioBuffer<float>& buffer, bool bypassed,
         // still give the child a brief floor wait instead of playing dry, so
         // the slot keeps contributing instead of clicking out.
         waitMs = juce::jmax(waitMs, kChildBudgetFloorMs);
-        if (!host->fetchBlock(view, waitMs)) {
+        const auto childWaitStart = std::chrono::steady_clock::now();
+        const bool childBlockReady = host->fetchBlock(view, waitMs);
+        childWaitNanosThisRenderBlock += static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - childWaitStart)
+                .count());
+        if (!childBlockReady) {
             noteChildMiss();
             // Crossfade from the last wet boundary sample into dry on the
             // first miss instead of looping the whole previous block.

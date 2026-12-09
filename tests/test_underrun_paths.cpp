@@ -3092,5 +3092,79 @@ TEST_CASE("no temporary pop probe remains in the shipped sources", "[underrun]")
         contents << in.rdbuf();
         INFO(entry.path().string());
         CHECK_FALSE(contains(contents.str(), "[DEBUG-pop]"));
+        CHECK_FALSE(contains(contents.str(), "[DEBUG-stage]"));
     }
+}
+
+TEST_CASE("the slim render stage diagnostics stay wired to Settings", "[underrun]") {
+    // The permanent diagnostics publish every render's five stages; Settings
+    // is the only consumer and its line carries no debug tag (proved by the
+    // sweep above).
+    const auto header = readSource("app/src/AudioEngine.h");
+    const auto engine = readAudioEngineSource();
+    const auto latency = readSource("app/src/AudioEngineLatency.cpp");
+    const auto settings = readSource("app/src/SettingsView.cpp");
+
+    CHECK(contains(header, "struct RenderStageSample {"));
+    CHECK(contains(header, "std::uint64_t inputNs = 0;"));
+    CHECK(contains(header, "std::uint64_t childNs = 0;"));
+    CHECK(contains(header, "std::uint64_t dspNs = 0;"));
+    CHECK(contains(header, "std::uint64_t mixNs = 0;"));
+    CHECK(contains(header, "std::uint64_t otherNs = 0;"));
+    CHECK(contains(header, "std::uint64_t sampleMs = 0;"));
+    CHECK(contains(header, "std::atomic<std::uint64_t> stagePeakTotalNs_{0};"));
+    CHECK(contains(header, "std::atomic<std::uint64_t> stageSampleMs_{0};"));
+    CHECK(contains(header, "RenderStageSample consumeRenderStageDiagnostics();"));
+
+    // Every render publishes its whole sample; the peak total is stored last
+    // as the commit mark the read side checks around the five loads.
+    CHECK(contains(engine, "pluginrack::deadlineExceededMs("));
+    CHECK(contains(engine, "pluginrack::deadlineBudgetMs(frames, currentSampleRate, 0.8)"));
+    CHECK(contains(engine, "PluginHost::childWaitNanosThisBlock()"));
+    CHECK(contains(engine, "stageSampleMs_.store("));
+    CHECK(contains(engine, "stagePeakTotalNs_.store("));
+    CHECK(contains(latency, "stagePeakTotalNs_.load(std::memory_order_relaxed)"));  // read-side coherence check
+
+    // The consume path resets the hold so each render shows once, and it
+    // is the only writer of zero across the five fields and the timestamp.
+    CHECK(contains(latency, "consumeRenderStageDiagnostics"));
+    CHECK(contains(latency, "stageInputNs_.store(0"));
+    CHECK(contains(latency, "stageChildNs_.store(0"));
+    CHECK(contains(latency, "stageDspNs_.store(0"));
+    CHECK(contains(latency, "stageMixNs_.store(0"));
+    CHECK(contains(latency, "stageOtherNs_.store(0"));
+    CHECK(contains(latency, "stageSampleMs_.store(0"));
+    CHECK(contains(latency, "stagePeakTotalNs_.store(0"));
+    const auto getter =
+        functionBody(latency, "AudioEngine::FifoDiagnostics AudioEngine::getFifoDiagnostics");
+    CHECK_FALSE(contains(getter, "stageInputNs_"));
+
+    // Settings renders the line from the consume, not from getFifoDiagnostics.
+    CHECK(contains(settings, "consumeRenderStageDiagnostics"));
+    CHECK(contains(settings, "Stages ms (in/child/dsp/mix/other)"));
+    CHECK_FALSE(contains(settings, "fifo.stageInputNs"));
+}
+
+TEST_CASE("stage line shows the latest sample and stays aligned", "[underrun]") {
+    const auto view = readSource("app/src/SettingsView.cpp");
+    CHECK(contains(view, "Stages ms (in/child/dsp/mix/other)"));
+    CHECK(contains(view, "lastSlowStages"));
+    // The row always carries its age; a view that has never seen a render
+    // shows no row at all rather than invented zeros.
+    CHECK(contains(view, "s ago"));
+    CHECK(contains(view, "if (lastSlowStagesAtMs_ > 0)"));
+    CHECK(contains(view, "lastSlowStagesAtMs_ = stages.sampleMs"));
+    // The age is shown on every refresh, including the first tick after a
+    // hidden page missed the publish, so a stale sample cannot pass as current.
+    CHECK_FALSE(contains(view, "if (!stageSlow)"));
+    // Each status line gets its own row, so the stage data starts on the shared
+    // inset instead of trailing the counters text, and the fixed card slot has
+    // room for all three rows.
+    CHECK(contains(view, "issueLines.add(stageLine)"));
+    CHECK_FALSE(contains(view, "countedIssues + \"   -   \" + stageLine"));
+    CHECK(contains(view, "constexpr int kStatusLines = 3"));
+    // The wrapped rows are trimmed by the same text inset the juce::Label stat
+    // rows use for their CLOCK/LATENCY/BUFFER captions.
+    CHECK(contains(view, "textInset"));
+    CHECK(contains(view, "withTrimmedLeft(textInset)"));
 }

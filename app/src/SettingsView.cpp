@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <utility>
 
 #include "LevelMeter.h"
@@ -565,22 +566,56 @@ void SettingsView::refresh() {
     if (fifo.outputLowWatermarks > 0 || fifo.renderMisses > 0)
         counterParts.add("Output (low/render) " + juce::String((juce::int64)fifo.outputLowWatermarks)
                          + "/" + juce::String((juce::int64)fifo.renderMisses));
-    const juce::String countedIssues = counterParts.joinIntoString("   -   ");
-
-    juce::String issues;
-    juce::Colour issuesColour = theme::green();
-    if (deviceIssues.isNotEmpty()) {
-        issues = deviceIssues;
-        issuesColour = theme::red();
-        if (countedIssues.isNotEmpty()) issues += "\n" + countedIssues;
-    } else if (countedIssues.isNotEmpty()) {
-        issues = countedIssues;
-        issuesColour = theme::amber();
+    // Stage timings of the latest render, refreshed four times a second. The
+    // age always comes from the engine's own timestamp: a sample captured
+    // while this page was hidden must not pass for current on the first
+    // visible tick. Before the first render there is no sample to show, so
+    // the row stays absent rather than presenting zeros that were never
+    // measured.
+    const auto stages = audioEngine.consumeRenderStageDiagnostics();
+    const std::uint64_t stageNow[5] = { stages.inputNs, stages.childNs,
+                                        stages.dspNs, stages.mixNs,
+                                        stages.otherNs };
+    const bool stageSlow = stageNow[0] != 0 || stageNow[1] != 0 || stageNow[2] != 0
+                           || stageNow[3] != 0 || stageNow[4] != 0;
+    if (stageSlow) {
+        std::copy_n(stageNow, 5, lastSlowStagesNs_);
+        lastSlowStagesAtMs_ = stages.sampleMs;
     }
+    juce::String stageLine;
+    if (lastSlowStagesAtMs_ > 0) {
+        const auto stageMs = [](std::uint64_t ns) { return juce::String(ns / 1.0e6, 2); };
+        stageLine = "Stages ms (in/child/dsp/mix/other) "
+                    + stageMs(lastSlowStagesNs_[0]) + "/" + stageMs(lastSlowStagesNs_[1])
+                    + "/" + stageMs(lastSlowStagesNs_[2]) + "/"
+                    + stageMs(lastSlowStagesNs_[3]) + "/" + stageMs(lastSlowStagesNs_[4]);
+        const auto nowMs = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count());
+        const auto ageS = (int) ((nowMs - lastSlowStagesAtMs_) / 1000);
+        stageLine += "  (" + juce::String(juce::jmax(0, ageS)) + " s ago)";
+    }
+    // Real glitches decide the severity; the stage line is diagnostics and must
+    // not turn a healthy header amber just by being on screen.
+    const juce::String countedIssues = counterParts.joinIntoString("   -   ");
+    // Each kind gets its own row, so every line starts on the card's one left
+    // inset instead of trailing the counters text where it ended.
+    juce::StringArray issueLines;
+    if (deviceIssues.isNotEmpty()) issueLines.add(deviceIssues);
+    if (countedIssues.isNotEmpty()) issueLines.add(countedIssues);
+    if (stageLine.isNotEmpty()) issueLines.add(stageLine);
+    const juce::String issues = issueLines.joinIntoString("\n");
+
+    juce::Colour issuesColour = theme::green();
+    if (deviceIssues.isNotEmpty()) issuesColour = theme::red();
+    else if (countedIssues.isNotEmpty()) issuesColour = theme::amber();
+    else if (stageLine.isNotEmpty()) issuesColour = theme::dim();
     // Say "clean" once, in the header. The status card only carries bad news,
     // so its green line does not duplicate the header on a healthy rig.
-    // Its height is a fixed two-line slot, so live numbers never move the
-    // sections below; unabridged detail stays in the ! dialog on the toolbar.
+    // Its height is a fixed three-line slot (device, counters, stages), so live
+    // numbers never move the sections below; unabridged detail stays in the !
+    // dialog on the toolbar.
     setWrappedText(issuesText, issues, issuesColour);
 
     // The header keeps the answer visible when the body is scrolled down to the
@@ -1049,10 +1084,11 @@ int SettingsView::layoutBody(int width) {
     // AUDIO STATUS
     {
         const int panelTop = startSection(statusCaption, nullptr);
-        // A fixed slot is the point: device errors and glitch counters change
-        // every 250 ms, but the card's height - and therefore every section
-        // below it - must stay put while the user is tuning or scrolling.
-        constexpr int kStatusLines = 2;
+        // A fixed slot is the point: device errors, glitch counters and the
+        // held stage sample change every 250 ms, but the card's height - and
+        // therefore every section below it - must stay put while the user is
+        // tuning or scrolling. Each of the three gets its own row.
+        constexpr int kStatusLines = 3;
         const int lineH = WrappedLabel::heightFor("X", innerW, issuesText.getFont());
         const int issuesSlotH = kStatusLines * lineH;
         const int panelH = pad + kStatH + kRowGap + issuesSlotH + pad;
@@ -1077,7 +1113,14 @@ int SettingsView::layoutBody(int width) {
         placeStat(latencyCell, latencyStatCaption, latencyStatValue);
         placeStat(stats, bufferStatCaption, bufferStatValue);
 
-        issuesText.setBounds(inner.removeFromTop(kRowGap + issuesSlotH).withTrimmedTop(kRowGap));
+        // A WrappedLabel paints at its own left edge, while juce::Label keeps a
+        // small text inset. Trim the same inset so the device/counter/stage
+        // lines start under the CLOCK caption instead of a few pixels left of
+        // it.
+        const int textInset = clockStatCaption.getBorderSize().getLeft();
+        issuesText.setBounds(inner.removeFromTop(kRowGap + issuesSlotH)
+                                 .withTrimmedTop(kRowGap)
+                                 .withTrimmedLeft(textInset));
         endSection(panel);
     }
 

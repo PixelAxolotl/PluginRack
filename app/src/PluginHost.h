@@ -130,6 +130,9 @@ public:
     // spend half a block and overrun it N times. Without a call, each slot keeps
     // its own per-block deadline.
     static void beginChildBlockBudget(double sampleRate, int frames) noexcept;
+    // Child-fetch wait summed over the current render block, ns. Feeds the
+    // slow-render stage timing in AudioEngine::render.
+    static std::uint64_t childWaitNanosThisBlock() noexcept;
     void prepareToPlay(double sampleRate, int samplesPerBlock);
     void releaseResources();
     // Renders the instance that owns the editor and the parameters the rack

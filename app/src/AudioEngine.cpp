@@ -843,6 +843,7 @@ void AudioEngine::render(int frames) {
             channel->input->pull(channel->buffer, frames, channel->inputChannels, epoch);
         }
     }
+    const auto stageDspStart = std::chrono::steady_clock::now();
     // Side-chain pre-insert keys are captured for every channel before any
     // chain runs, so an insert's key never depends on strip order. The trim
     // moves up with the capture: the key is post-trim, as before.
@@ -1504,6 +1505,9 @@ void AudioEngine::render(int frames) {
         }
     }
 
+    const auto stageDspEnd = std::chrono::steady_clock::now();
+    const auto stageMixStart = stageDspEnd;
+
     for (auto& output : outputs) {
         const float outGain = output->muted.get() ? 0.0f : decibelsToGain(output->gainDb.get());
         if (outGain != 1.0f) {
@@ -1586,6 +1590,7 @@ void AudioEngine::render(int frames) {
             output->output->push(output->buffer, frames);
         }
     }
+    const auto stageMixEnd = std::chrono::steady_clock::now();
 
     if (latencyMeasureActive_.load(std::memory_order_relaxed)) {
         InputCapture* hit = nullptr;
@@ -1648,6 +1653,39 @@ void AudioEngine::render(int frames) {
     if (scrubbedThisBlock > 0) {
         renderFlags |= pluginrack::AudioTelemetry::flagNonFiniteScrub;
     }
+    // Permanent diagnostics: publish every block's stage split. The cost is
+    // relaxed atomic stores plus the clock read elapsedNanos() already makes,
+    // so the view tracks the rig live instead of holding one slow render. The
+    // peak total is stored last as the publisher's commit mark. The read side
+    // checks it before and after the five loads, so it never mixes two
+    // samples.
+    const std::uint64_t stageTotalNs = elapsedNanos();
+    const auto stageNanos = [](auto from, auto to) {
+        return static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(to - from).count());
+    };
+    const std::uint64_t stageInputNs = stageNanos(renderStart, stageDspStart);
+    const std::uint64_t stageChildNs = PluginHost::childWaitNanosThisBlock();
+    const std::uint64_t stageDspRawNs = stageNanos(stageDspStart, stageDspEnd);
+    const std::uint64_t stageDspNs =
+        stageDspRawNs > stageChildNs ? stageDspRawNs - stageChildNs : 0;
+    const std::uint64_t stageMixNs = stageNanos(stageMixStart, stageMixEnd);
+    const std::uint64_t stageMeasuredNs =
+        stageInputNs + stageChildNs + stageDspNs + stageMixNs;
+    const std::uint64_t stageOtherNs =
+        stageTotalNs > stageMeasuredNs ? stageTotalNs - stageMeasuredNs : 0;
+    stageInputNs_.store(stageInputNs, std::memory_order_relaxed);
+    stageChildNs_.store(stageChildNs, std::memory_order_relaxed);
+    stageDspNs_.store(stageDspNs, std::memory_order_relaxed);
+    stageMixNs_.store(stageMixNs, std::memory_order_relaxed);
+    stageOtherNs_.store(stageOtherNs, std::memory_order_relaxed);
+    stageSampleMs_.store(
+        static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count()),
+        std::memory_order_relaxed);
+    stagePeakTotalNs_.store(stageTotalNs, std::memory_order_relaxed);
     recordRenderTelemetry(frames, elapsedNanos(), renderFlags, clockFillFrames);
 }
 
