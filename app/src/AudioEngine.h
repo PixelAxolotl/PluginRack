@@ -1011,8 +1011,8 @@ public:
     bool getChildProcessDsp() const { return childProcessDsp_.load(std::memory_order_acquire); }
     // Per-strip recall (--staged-recall, off by default). Crashed with
     // 0xC0000005 on the first headless probe run (fixed 2026-12-01, null
-    // strip placeholders reaching the plan rebuild) and re-measured twice
-    // since: no win at the measured sizes, so the default is unchanged.
+    // strip placeholders reaching the plan rebuild) and re-measured since
+    // (2026-12-10, no win at the measured sizes), so the default is unchanged.
     // See docs/snapshot-open-items.md. Kept as a member so the commit shapes
     // stay testable.
     void setStagedRecall(bool enabled) { stagedRecall_.store(enabled, std::memory_order_release); }
