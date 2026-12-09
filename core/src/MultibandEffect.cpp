@@ -122,6 +122,7 @@ void MultibandProcessor::rebuild() {
     releaseCoef_.resize(count, 0.0f);
     makeupGain_.resize(count, 0.0f);
     rangeClamped_.resize(count, 0.0f);
+    rangeGain_.resize(count, 0.0f);
     grSum_.resize(count, 0.0f);
     holdSamples_.resize(count, 0);
 
@@ -186,6 +187,10 @@ void MultibandProcessor::processChunk(float* left, float* right, int frames) noe
         const float range = std::isfinite(band.rangeDb)
             ? std::clamp(band.rangeDb, kMultibandMinRangeDb, kMultibandMaxRangeDb) : 0.0f;
         rangeClamped_[ub] = range;
+        // The detector works in linear gain, so the range belongs there too:
+        // threshold/level is exactly 10^(over/20) and the dB clamp below is a
+        // clamp between this bound and unity.
+        rangeGain_[ub] = dsp::dbToGain(range);
         thresholdGain_[ub] = dsp::dbToGain(band.thresholdDb);
         attackCoef_[ub] = dsp::smoothingCoeff(sampleRate_, band.attackMs);
         releaseCoef_[ub] = dsp::smoothingCoeff(sampleRate_, std::max(band.releaseMs, 10.0f));
@@ -248,18 +253,25 @@ void MultibandProcessor::processChunk(float* left, float* right, int frames) noe
                 const float range = rangeClamped_[ub];
                 float target = 1.0f;
                 bool engaged = false;
+                // threshold/level is exactly 10^((thresholdDb - levelDb)/20).
+                // Clamping that ratio to [10^(range/20), 1] draws the same curve
+                // as clamping the excess to the range in dB, without a log10 and
+                // a pow per sample. The floor stands in for gainToDb's silence
+                // clamp and keeps a silent block from dividing by zero.
                 if (range < 0.0f) {
                     engaged = env.env > thresholdGain_[ub];
                     if (engaged) {
-                        const float over = dsp::gainToDb(env.env) - band.thresholdDb;
                         // Track the excess, capped at the range (continuous).
-                        target = dsp::dbToGain(-std::min(-range, std::max(0.0f, over)));
+                        const float ratio = thresholdGain_[ub]
+                            / std::max(env.env, dsp::kDenormalFloor);
+                        target = std::clamp(ratio, rangeGain_[ub], 1.0f);
                     }
                 } else if (range > 0.0f) {
                     engaged = env.env < thresholdGain_[ub];
                     if (engaged) {
-                        const float under = band.thresholdDb - dsp::gainToDb(env.env);
-                        target = dsp::dbToGain(std::min(range, std::max(0.0f, under)));
+                        const float ratio = thresholdGain_[ub]
+                            / std::max(env.env, dsp::kDenormalFloor);
+                        target = std::clamp(ratio, 1.0f, rangeGain_[ub]);
                     }
                 }
                 // Hold: once the level leaves the active region, keep the gain

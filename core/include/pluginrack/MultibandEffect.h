@@ -114,6 +114,9 @@ private:
     std::vector<float> releaseCoef_;
     std::vector<float> makeupGain_;
     std::vector<float> rangeClamped_;
+    // rangeClamped_ as a linear ratio: the clamp bounds the threshold/level
+    // ratio directly, so the sample loop never converts through dB.
+    std::vector<float> rangeGain_;
     std::vector<float> grSum_;
     std::vector<int> holdSamples_;
     // One shared stereo input delay for the lookahead; read-before-write gives
