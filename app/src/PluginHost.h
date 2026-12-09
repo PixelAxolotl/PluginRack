@@ -387,6 +387,7 @@ private:
     // and clicking the level. Audio-thread owned; never resized after the
     // constructor.
     juce::AudioBuffer<float> lastWet_;
+    int lastWetFrames_ = 0;
     std::atomic<bool> hasLastWet_{false};
     std::atomic<int> sideChainChannels_{0};
     std::atomic<double> playSampleRate_{48000.0};

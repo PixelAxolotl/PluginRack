@@ -1371,6 +1371,7 @@ juce::String OutputPlayback::open(const juce::String& preferredDeviceName,
     pushFadeInPending = false;
     deviceFadeInRemaining = 0;
     lowWatermarkActive = false;
+    resamplePhase_ = 0.0;
     lastPushedSample[0] = 0.0f;
     lastPushedSample[1] = 0.0f;
     // Prime the FIFO so startup and a single delayed render callback cannot
@@ -1427,6 +1428,7 @@ void OutputPlayback::close() {
     deviceFadeInRemaining = 0;
     pushFadeInPending = false;
     lowWatermarkActive = false;
+    resamplePhase_ = 0.0;
 }
 
 void OutputPlayback::setTargetFillBlocks(int blocks) {
@@ -1622,6 +1624,7 @@ void OutputPlayback::audioDeviceIOCallbackWithContext (const float* const* input
             juce::ignoreUnused(stale);
             deviceFadeInRemaining = kDeclickSamples;
             lowWatermarkActive = false;
+            resamplePhase_ = 0.0;
         }
     }
 
@@ -1661,28 +1664,44 @@ void OutputPlayback::audioDeviceIOCallbackWithContext (const float* const* input
     // Independent output devices do not share a sample clock with the clock
     // output. Nudge the read rate by at most 0.5% according to FIFO fill so a
     // two-buffer low-latency target does not slowly drain or grow over time.
-    // When the fill is on target this remains the old memcpy fast path.
+    // The clock output itself (`rendered == true`) produces and consumes on the
+    // same hardware clock, so it never resamples and stays bit-perfect.
     const int readyBefore = fifo->getNumReady();
     constexpr double kMaxDriftCorrection = 0.005;
     const int targetFill = targetFillFrames.load(std::memory_order_relaxed);
     const int fillScale = juce::jmax(1, juce::jmax(targetFill, bufferSize));
-    const double fillCorrection = targetFill > 0
-        ? std::clamp((double)(readyBefore - targetFill)
-                         / (double)fillScale * kMaxDriftCorrection,
+    const int fillError = readyBefore - targetFill;
+    const int deadband = juce::jmax(2, bufferSize / 8);
+    const double fillCorrection = (!rendered && targetFill > 0 && std::abs(fillError) > deadband)
+        ? std::clamp((double)fillError / (double)fillScale * kMaxDriftCorrection,
                      -kMaxDriftCorrection, kMaxDriftCorrection)
         : 0.0;
     const double readRatio = 1.0 + fillCorrection;
-    const int requestedSourceFrames = static_cast<int>(std::ceil(
-        (double)juce::jmax(0, numSamples - 1) * readRatio)) + 1;
-    const int sourceFrames = juce::jlimit(1, juce::jmax(1, capacity),
-                                          requestedSourceFrames);
-    auto readHandle = fifo->read(sourceFrames);
-    const int b1 = readHandle.blockSize1;
-    const int b2 = readHandle.blockSize2;
+    if (rendered) resamplePhase_ = 0.0;
+    const bool wantExact = std::abs(readRatio - 1.0) < 1.0e-12 && resamplePhase_ < 1.0e-6;
+    if (wantExact) resamplePhase_ = 0.0;
+    const double nextPhase = resamplePhase_ + (double)numSamples * readRatio;
+    const int consumeFrames = wantExact
+        ? juce::jlimit(1, juce::jmax(1, capacity), numSamples)
+        : juce::jlimit(1, juce::jmax(1, capacity), static_cast<int>(std::floor(nextPhase)));
+    // Non-exact reads peek one lookahead sample past consumeFrames - 1 without
+    // consuming it, keeping fractional interpolation continuous across blocks.
+    const int sourceFrames = wantExact
+        ? consumeFrames
+        : juce::jlimit(1, juce::jmax(1, capacity), consumeFrames + 1);
+    int start1 = 0;
+    int b1 = 0;
+    int start2 = 0;
+    int b2 = 0;
+    fifo->prepareToRead(sourceFrames, start1, b1, start2, b2);
     const int total = b1 + b2;
     const bool shortRead = total < sourceFrames;
     const int produced = total > 0
-        ? juce::jmin(numSamples, static_cast<int>(std::ceil((double)total / readRatio)))
+        ? (shortRead
+               ? juce::jlimit(0, numSamples,
+                              static_cast<int>(std::floor(
+                                  ((double)total - resamplePhase_) / readRatio)))
+               : numSamples)
         : 0;
     if (shortRead) {
         outputUnderruns.fetch_add(1, std::memory_order_relaxed);
@@ -1702,14 +1721,13 @@ void OutputPlayback::audioDeviceIOCallbackWithContext (const float* const* input
 
     const int pairBase = effectivePairOffset(numOutputChannels);
     const int chans = juce::jmin(2, numOutputChannels - pairBase);
-    const bool exactRead = !shortRead && std::abs(readRatio - 1.0) < 1.0e-12
-                        && sourceFrames == numSamples;
+    const bool exactRead = !shortRead && wantExact && sourceFrames == numSamples;
     const int fadeIn = shortRead ? 0 : juce::jmin(deviceFadeInRemaining, numSamples);
     const int fadeDone = kDeclickSamples - deviceFadeInRemaining;
-    const auto sampleAt = [this, &readHandle, b1](int channel, int index) noexcept {
+    const auto sampleAt = [this, start1, start2, b1](int channel, int index) noexcept {
         return index < b1
-            ? this->storage.getReadPointer(channel)[readHandle.startIndex1 + index]
-            : this->storage.getReadPointer(channel)[readHandle.startIndex2 + index - b1];
+            ? this->storage.getReadPointer(channel)[start1 + index]
+            : this->storage.getReadPointer(channel)[start2 + index - b1];
     };
     for (int ch = 0; ch < chans; ++ch) {
         float* out = outputChannelData[pairBase + ch];
@@ -1717,17 +1735,17 @@ void OutputPlayback::audioDeviceIOCallbackWithContext (const float* const* input
         if (exactRead) {
             const float* src = storage.getReadPointer(ch);
             if (b1 > 0) {
-                std::memcpy(out, src + readHandle.startIndex1,
+                std::memcpy(out, src + start1,
                             sizeof(float) * (std::size_t)b1);
             }
             if (b2 > 0) {
-                std::memcpy(out + b1, src + readHandle.startIndex2,
+                std::memcpy(out + b1, src + start2,
                             sizeof(float) * (std::size_t)b2);
             }
         } else {
             for (int i = 0; i < produced; ++i) {
-                const double position = (double)i * readRatio;
-                const int base = static_cast<int>(std::floor(position));
+                const double position = resamplePhase_ + (double)i * readRatio;
+                const int base = juce::jmin(static_cast<int>(std::floor(position)), total - 1);
                 const float fraction = static_cast<float>(position - (double)base);
                 const float first = sampleAt(ch, base);
                 out[i] = base + 1 < total
@@ -1748,6 +1766,14 @@ void OutputPlayback::audioDeviceIOCallbackWithContext (const float* const* input
                 out[i] *= fadeInGain(fadeDone + i, kDeclickSamples);
             }
         }
+    }
+
+    if (shortRead) {
+        fifo->finishedRead(total);
+        resamplePhase_ = 0.0;
+    } else {
+        fifo->finishedRead(consumeFrames);
+        resamplePhase_ = wantExact ? 0.0 : (nextPhase - (double)consumeFrames);
     }
 
     if (!shortRead && deviceFadeInRemaining > 0)

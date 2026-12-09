@@ -1,7 +1,9 @@
 #include "PluginProcessHost.h"
 
 #include "ParameterMetadata.h"
+#include "RealtimeThread.h"
 
+#include <atomic>
 #include <windows.h>
 
 namespace {
@@ -33,6 +35,8 @@ bool PluginProcessHost::start(const juce::File& file, int pluginUniqueId, double
                                  "(process isolation only; AppContainer launch is not wired up)");
     }
 
+    realtime::disableProcessPowerThrottling();
+    realtime::requestHighResolutionTimer();
     const auto executable = juce::File::getSpecialLocation(juce::File::currentExecutableFile);
     if (!executable.existsAsFile()) {
         error = "The plugin host process is missing. No plugin was loaded.";
@@ -448,6 +452,10 @@ bool PluginProcessHost::submitBlock(const juce::AudioBuffer<float>& input, int n
         }
     }
     block->blockSequence = block->blockSequence + 1; // even: committed
+    // Clear any late response signal left behind by a previously timed-out
+    // block so fetchBlock cannot wake early on a stale event.
+    responseEvent.reset();
+    std::atomic_thread_fence(std::memory_order_release);
     const auto next = previous + 1;
     block->sequence = next;
     lastSubmitted = next;
@@ -472,6 +480,7 @@ bool PluginProcessHost::fetchBlock(juce::AudioBuffer<float>& output, int deadlin
         }
     }
 
+    std::atomic_thread_fence(std::memory_order_acquire);
     const auto before = block->blockSequence;
     const int frames = juce::jmin(block->numFrames, pluginHostIpc::kMaxBlockFrames);
     if (output.getNumChannels() < 2 || output.getNumSamples() < frames) {

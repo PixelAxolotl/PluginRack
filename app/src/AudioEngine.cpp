@@ -986,12 +986,16 @@ void AudioEngine::render(int frames) {
                     } else if (step.type == pluginrack::ChainItemType::Insert) {
                         auto* insert = step.insert;
                         if (insert != nullptr) {
+                            const bool hasSideChain =
+                                insert->sideChainSource != pluginrack::SideChainSource::None
+                                && insert->sideChainSourceId != 0;
                             fillSideChain(*insert, start, count);
                             crash_context::setCurrentRender(insert->crashLabel);
                             insert->pluginHost.processBlock(
                                 block, insert->bypassed.get(),
-                                insert->sideChainBuffer.getReadPointer(0) + start,
-                                insert->sideChainBuffer.getReadPointer(1) + start, count);
+                                hasSideChain ? insert->sideChainBuffer.getReadPointer(0) + start : nullptr,
+                                hasSideChain ? insert->sideChainBuffer.getReadPointer(1) + start : nullptr,
+                                hasSideChain ? count : 0);
                             crash_context::clearCurrentRender();
                             // Fault containment: mirror the child's death/wedge
                             // into the slot so the UI and reload path can see it.
@@ -1202,12 +1206,16 @@ void AudioEngine::render(int frames) {
             } else if (step.type == pluginrack::ChainItemType::Insert) {
                 auto* insert = step.insert;
                 if (insert != nullptr) {
+                    const bool hasSideChain =
+                        insert->sideChainSource != pluginrack::SideChainSource::None
+                        && insert->sideChainSourceId != 0;
                     fillSideChain(*insert, start, count);
                     crash_context::setCurrentRender(insert->crashLabel);
                     insert->pluginHost.processBlock(
                         block, insert->bypassed.get(),
-                        insert->sideChainBuffer.getReadPointer(0) + start,
-                        insert->sideChainBuffer.getReadPointer(1) + start, count);
+                        hasSideChain ? insert->sideChainBuffer.getReadPointer(0) + start : nullptr,
+                        hasSideChain ? insert->sideChainBuffer.getReadPointer(1) + start : nullptr,
+                        hasSideChain ? count : 0);
                     crash_context::clearCurrentRender();
                     const auto status = insert->pluginHost.childHostStatus();
                     if (status.enabled && status.failed) {

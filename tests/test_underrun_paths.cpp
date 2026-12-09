@@ -230,9 +230,13 @@ TEST_CASE("output FIFO follows the clock block and corrects independent clocks",
     const auto callback = functionBody(
         device, "void OutputPlayback::audioDeviceIOCallbackWithContext");
     CHECK(contains(header, "int renderBlockFrames = 0"));
+    CHECK(contains(header, "double resamplePhase_ = 0.0"));
     CHECK(contains(open, "renderBlockFrames_ * 2"));
     CHECK(contains(callback, "kMaxDriftCorrection"));
-    CHECK(contains(callback, "fifo->read(sourceFrames)"));
+    CHECK(contains(callback, "fifo->prepareToRead(sourceFrames"));
+    CHECK(contains(callback, "fifo->finishedRead(consumeFrames)"));
+    CHECK(contains(callback, "!rendered && targetFill > 0"));
+    CHECK(contains(callback, "resamplePhase_"));
     CHECK(contains(callback, "exactRead"));
 }
 
@@ -3010,6 +3014,43 @@ TEST_CASE("a spent child budget still renders the slot instead of playing dry",
     const auto submitMiss = body.substr(submitPos, submitReturn - submitPos);
     CHECK(contains(submitMiss, "lastWet_"));
     CHECK(contains(submitMiss, "childConsecutiveMisses_"));
+    // Crossfade from the last wet boundary sample instead of looping the whole
+    // previous block, and crossfade back into wet on recovery.
+    CHECK(contains(fetchMiss, "lastWetFrames_ - 1"));
+    CHECK(contains(submitMiss, "lastWetFrames_ - 1"));
+    CHECK(contains(body, "const bool recovering ="));
+}
+
+TEST_CASE("child DSP host runs with Pro Audio MMCSS, no EcoQoS throttling, and FTZ/DAZ",
+          "[underrun][rt]") {
+    const auto child = readSource("app/src/RestrictedHost.cpp");
+    const auto run = functionBody(child, "int RestrictedHost::runHost");
+    CHECK(contains(run, "realtime::disableProcessPowerThrottling()"));
+    CHECK(contains(run, "realtime::registerProAudioThread()"));
+    CHECK(contains(run, "juce::ScopedNoDenormals"));
+
+    const auto helper = readSource("app/src/RealtimeThread.h");
+    CHECK(contains(helper, "ProcessPowerThrottling"));
+    CHECK(contains(helper, "timeBeginPeriod(1)"));
+}
+
+TEST_CASE("child-only prepareToPlay preserves child latency and marks prepared",
+          "[underrun][latency]") {
+    const auto host = readSource("app/src/PluginHost.cpp");
+    const auto prep = functionBody(host, "void PluginHost::prepareToPlay");
+    CHECK(contains(prep, "else if (host != nullptr)"));
+    CHECK(contains(prep, "if (host != nullptr)"));
+    CHECK(contains(prep, "if (childLatency >= 0)"));
+
+    const auto pub = functionBody(host, "void PluginHost::publishPreparedChildHost");
+    CHECK(contains(pub, "prepared = true;"));
+}
+
+TEST_CASE("render skips side-chain key pointers when no side-chain is active",
+          "[underrun][ipc]") {
+    const auto render = functionBody(readAudioEngineSource(), "void AudioEngine::render(int frames)");
+    CHECK(countOccurrences(render, "const bool hasSideChain =") >= 2);
+    CHECK(contains(render, "hasSideChain ? count : 0"));
 }
 
 TEST_CASE("no temporary pop probe remains in the shipped sources", "[underrun]") {

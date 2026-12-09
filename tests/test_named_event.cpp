@@ -147,6 +147,8 @@ TEST_CASE("the plugin host audio loop is woken by events, not a timer tick",
     // instead of spinning on the audio thread.
     const auto submit = functionBody(app, "bool PluginProcessHost::submitBlock");
     CHECK(contains(submit, "requestEvent.signal()"));
+    CHECK(contains(submit, "responseEvent.reset()"));
+    CHECK(submit.find("responseEvent.reset()") < submit.find("requestEvent.signal()"));
     const auto fetch = functionBody(app, "bool PluginProcessHost::fetchBlock");
     CHECK(contains(fetch, "responseEvent.wait("));
     CHECK_FALSE(contains(fetch, "juce::Thread::yield()"));
