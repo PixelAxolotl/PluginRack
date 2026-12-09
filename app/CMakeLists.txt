@@ -194,6 +194,20 @@ if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
     target_sources(pluginrack_app_tests PRIVATE
         tests/test_level_meter.cpp
         tests/test_parameter_metadata.cpp
+        tests/test_staged_commit.cpp
+        src/AudioEngine.cpp
+        src/AudioEngineInternal.cpp
+        src/AudioEngineScene.cpp
+        src/AudioEngineDevices.cpp
+        src/AudioEngineLatency.cpp
+        src/DeviceStream.cpp
+        src/PluginHost.cpp
+        src/PluginProcessHost.cpp
+        src/PluginUiHostClient.cpp
+        src/RestrictedHost.cpp
+        src/PluginLibrary.cpp
+        src/WasapiLoopbackCapture.cpp
+        src/WindowsEndpointFormat.cpp
         src/LevelMeter.cpp
         src/MeterTicker.cpp
         src/ParameterMetadata.cpp)
@@ -202,10 +216,24 @@ if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
     target_include_directories(pluginrack_app_tests PRIVATE src)
     target_compile_definitions(pluginrack_app_tests PRIVATE
         JUCE_STANDALONE_APPLICATION=1
+        JUCE_MODAL_LOOPS_PERMITTED=1
+        JUCE_PLUGINHOST_VST3=1
+        JUCE_VST3_HOST_CROSS_PLATFORM_UID=1
         JUCE_USE_CURL=0
         JUCE_WEB_BROWSER=0)
+    if(EXISTS "${JUCE_DIR}/modules/juce_audio_devices/native/asio/iasiodrv.h")
+        target_compile_definitions(pluginrack_app_tests PRIVATE JUCE_ASIO=1)
+    endif()
     target_link_libraries(pluginrack_app_tests PRIVATE
+        pluginrack_core
+        juce::juce_audio_basics
+        juce::juce_audio_devices
+        juce::juce_audio_formats
+        juce::juce_audio_processors
+        juce::juce_audio_utils
         juce::juce_core
+        juce::juce_data_structures
+        juce::juce_dsp
         juce::juce_events
         juce::juce_graphics
         juce::juce_gui_basics
@@ -215,6 +243,7 @@ if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
 
     if(MSVC)
         target_compile_options(pluginrack_app_tests PRIVATE /W4 /WX /utf-8)
+        target_link_libraries(pluginrack_app_tests PRIVATE userenv psapi)
     endif()
 
     # A single ctest entry: one command that runs every app behaviour test, so
