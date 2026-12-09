@@ -20,6 +20,7 @@
 #include <pluginrack/SceneLimits.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -913,134 +914,194 @@ void AudioEngine::render(int frames) {
         anySolo = anySolo || channel->soloed.get();
     }
 
-    for (auto& channel : channels) {
+    const auto recordChildFaultIfFailed = [&](InsertSlot& insert) {
+        const auto status = insert.pluginHost.childHostStatus();
+        if (status.enabled && status.failed) {
+            insert.failed = true;
+            insert.failExitCode = status.exitCode;
+            // faults.json is disk I/O: reportChildFault only bounds a record
+            // for the message thread, which performs the write.
+            reportChildFault(insert, status.exitCode);
+        }
+    };
+
+    const auto pushChannelStepTap = [&](Channel* channel, const RenderStep& step,
+                                        const juce::AudioBuffer<float>& block, int count) {
+        if (step.tapOwned) {
+            pluginrack::Tap stepTap;
+            stepTap.kind = pluginrack::Tap::Kind::Item;
+            stepTap.itemId = step.itemId;
+            stepTap.hasItemType = true;
+            stepTap.itemType = step.type;
+            if (auto* point = findTapPoint(*channel, stepTap)) {
+                point->ring.push(block.getReadPointer(0), block.getReadPointer(1), count);
+            }
+        }
+    };
+
+    const auto runChannelNonChildStep = [&](Channel* channel, const RenderStep& step,
+                                            juce::AudioBuffer<float>& block, int start, int count) {
+        if (step.type == pluginrack::ChainItemType::Eq) {
+            channel->eqTap.writeTap(false, block.getReadPointer(0), block.getReadPointer(1), count);
+            if (!channel->eqBypassed.get())
+                channel->eq.process(block.getWritePointer(0), block.getWritePointer(1), count);
+            channel->eqTap.writeTap(true, block.getReadPointer(0), block.getReadPointer(1), count);
+        } else if (step.type == pluginrack::ChainItemType::Dynamics) {
+            channel->dynamicsTap.writeTap(false, block.getReadPointer(0), block.getReadPointer(1), count);
+            if (step.index < channel->effectProcessors.size())
+                channel->effectProcessors[step.index].process(
+                    block.getWritePointer(0), block.getWritePointer(1), count);
+            channel->dynamicsTap.writeTap(true, block.getReadPointer(0), block.getReadPointer(1), count);
+        } else if (step.type == pluginrack::ChainItemType::Multiband) {
+            channel->multibandTap.writeTap(false, block.getReadPointer(0), block.getReadPointer(1), count);
+            if (step.index < channel->multibandProcessors.size())
+                channel->multibandProcessors[step.index].process(block.getWritePointer(0), block.getWritePointer(1), count);
+            channel->multibandTap.writeTap(true, block.getReadPointer(0), block.getReadPointer(1), count);
+        } else if (step.type == pluginrack::ChainItemType::DeEsser) {
+            channel->deEsserTap.writeTap(false, block.getReadPointer(0), block.getReadPointer(1), count);
+            if (step.index < channel->deEsserProcessors.size())
+                channel->deEsserProcessors[step.index].process(block.getWritePointer(0), block.getWritePointer(1), count);
+            channel->deEsserTap.writeTap(true, block.getReadPointer(0), block.getReadPointer(1), count);
+        } else if (step.type == pluginrack::ChainItemType::Limiter) {
+            channel->limiterTap.writeTap(false, block.getReadPointer(0), block.getReadPointer(1), count);
+            if (step.index < channel->limiterProcessors.size())
+                channel->limiterProcessors[step.index].process(block.getWritePointer(0), block.getWritePointer(1), count);
+            channel->limiterTap.writeTap(true, block.getReadPointer(0), block.getReadPointer(1), count);
+        } else if (step.type == pluginrack::ChainItemType::FeedbackSuppressor) {
+            channel->feedbackTap.writeTap(false, block.getReadPointer(0), block.getReadPointer(1), count);
+            if (step.index < channel->feedbackSuppressorProcessors.size())
+                channel->feedbackSuppressorProcessors[step.index].process(block.getWritePointer(0), block.getWritePointer(1), count);
+            channel->feedbackTap.writeTap(true, block.getReadPointer(0), block.getReadPointer(1), count);
+        } else if (step.type == pluginrack::ChainItemType::SpectralDenoiser) {
+            if (step.index < channel->spectralDenoiserProcessors.size())
+                channel->spectralDenoiserProcessors[step.index].process(block.getWritePointer(0), block.getWritePointer(1), count);
+        } else if (step.type == pluginrack::ChainItemType::Insert) {
+            auto* insert = step.insert;
+            if (insert != nullptr) {
+                const bool hasSideChain =
+                    insert->sideChainSource != pluginrack::SideChainSource::None
+                    && insert->sideChainSourceId != 0;
+                fillSideChain(*insert, start, count);
+                crash_context::setCurrentRender(insert->crashLabel);
+                insert->pluginHost.processBlock(
+                    block, insert->bypassed.get(),
+                    hasSideChain ? insert->sideChainBuffer.getReadPointer(0) + start : nullptr,
+                    hasSideChain ? insert->sideChainBuffer.getReadPointer(1) + start : nullptr,
+                    hasSideChain ? count : 0);
+                crash_context::clearCurrentRender();
+                recordChildFaultIfFailed(*insert);
+            }
+        }
+        scrubRange(channel->buffer, start, count);
+        pushChannelStepTap(channel, step, block, count);
+    };
+
+    // Parallel wavefront across all channels: independent child-DSP inserts
+    // submit together so their child processes run concurrently across cores
+    // instead of serializing N IPC round trips on the audio thread.
+    constexpr std::size_t kMaxWavefrontStrips = pluginrack::kMaxChannels;
+    if (!channels.empty()) {
         if (partial) {
-            // The deadline was already spent by an earlier strip: write
-            // silence for the rest of this block, without touching stateful
-            // processors (which would only widen the overrun).
-            channel->buffer.clear(0, frames);
+            for (auto& channel : channels) channel->buffer.clear(0, frames);
         } else {
             for (int slice = 0; slice < slices.count; ++slice) {
                 const int start = slices.offsetAt(slice);
                 const int count = slices.framesAt(slice);
                 if (budgetSpent()) {
-                    channel->buffer.clear(start, frames - start);
+                    for (auto& channel : channels) channel->buffer.clear(start, frames - start);
                     partial = true;
                     break;
                 }
-                juce::AudioBuffer<float> block(
-                    channel->buffer.getArrayOfWritePointers(), 2, start, count);
-                // One tap per built-in, written right after that plugin runs,
-                // so each RTA sees *that plugin's* output — not the strip end,
-                // and not a later plugin's effect. The order below only
-                // decides WHERE each snapshot falls; the chain loop decides
-                // the signal flow.
-                if (auto* point = findTapPoint(
-                        *channel, pluginrack::Tap{pluginrack::Tap::Kind::Input, 0})) {
-                    point->ring.push(block.getReadPointer(0), block.getReadPointer(1), count);
+                const std::size_t n = std::min(channels.size(), kMaxWavefrontStrips);
+                std::array<std::size_t, kMaxWavefrontStrips> stepIdx{};
+                std::array<InsertSlot*, kMaxWavefrontStrips> pending{};
+                std::array<bool, kMaxWavefrontStrips> done{};
+                for (std::size_t s = 0; s < n; ++s) {
+                    auto& channel = *channels[s];
+                    juce::AudioBuffer<float> block(
+                        channel.buffer.getArrayOfWritePointers(), 2, start, count);
+                    if (auto* point = findTapPoint(
+                            channel, pluginrack::Tap{pluginrack::Tap::Kind::Input, 0})) {
+                        point->ring.push(block.getReadPointer(0), block.getReadPointer(1), count);
+                    }
+                    channel.analyzerTap.writeTap(false, block.getReadPointer(0), block.getReadPointer(1), count);
                 }
-                channel->analyzerTap.writeTap(false, block.getReadPointer(0), block.getReadPointer(1), count);
-                for (const auto& step : channel->renderSteps) {
-                    if (step.type == pluginrack::ChainItemType::Eq) {
-                        // EQWindow's Pre mode reads the input side, so the pre
-                        // ring is written before process() and the post ring
-                        // after - the same rule as every other built-in tap.
-                        channel->eqTap.writeTap(false, block.getReadPointer(0), block.getReadPointer(1), count);
-                        if (!channel->eqBypassed.get())
-                            channel->eq.process(block.getWritePointer(0), block.getWritePointer(1), count);
-                        channel->eqTap.writeTap(true, block.getReadPointer(0), block.getReadPointer(1), count);
-                    } else if (step.type == pluginrack::ChainItemType::Dynamics) {
-                        // Detector taps: the pre ring is written immediately
-                        // before the effect runs so the panel's dot and GR
-                        // meter model the true input level; the post ring
-                        // keeps the output for anything that wants it.
-                        channel->dynamicsTap.writeTap(false, block.getReadPointer(0), block.getReadPointer(1), count);
-                        if (step.index < channel->effectProcessors.size())
-                            channel->effectProcessors[step.index].process(
-                                block.getWritePointer(0), block.getWritePointer(1), count);
-                        channel->dynamicsTap.writeTap(true, block.getReadPointer(0), block.getReadPointer(1), count);
-                    } else if (step.type == pluginrack::ChainItemType::Multiband) {
-                        channel->multibandTap.writeTap(false, block.getReadPointer(0), block.getReadPointer(1), count);
-                        if (step.index < channel->multibandProcessors.size()) channel->multibandProcessors[step.index].process(block.getWritePointer(0), block.getWritePointer(1), count);
-                        channel->multibandTap.writeTap(true, block.getReadPointer(0), block.getReadPointer(1), count);
-                    } else if (step.type == pluginrack::ChainItemType::DeEsser) {
-                        channel->deEsserTap.writeTap(false, block.getReadPointer(0), block.getReadPointer(1), count);
-                        if (step.index < channel->deEsserProcessors.size()) channel->deEsserProcessors[step.index].process(block.getWritePointer(0), block.getWritePointer(1), count);
-                        channel->deEsserTap.writeTap(true, block.getReadPointer(0), block.getReadPointer(1), count);
-                    } else if (step.type == pluginrack::ChainItemType::Limiter) {
-                        // LimiterWindow derives its GR trace from inputDb minus
-                        // outputDb across both rings: without the pre write the
-                        // input side is stale and GR reads zero forever.
-                        channel->limiterTap.writeTap(false, block.getReadPointer(0), block.getReadPointer(1), count);
-                        if (step.index < channel->limiterProcessors.size()) channel->limiterProcessors[step.index].process(block.getWritePointer(0), block.getWritePointer(1), count);
-                        channel->limiterTap.writeTap(true, block.getReadPointer(0), block.getReadPointer(1), count);
-                    } else if (step.type == pluginrack::ChainItemType::FeedbackSuppressor) {
-                        // The feedback editor's IN/OUT meters must show this
-                        // plugin, not the whole strip. Snapshot immediately
-                        // before and after the suppressor runs.
-                        channel->feedbackTap.writeTap(false, block.getReadPointer(0), block.getReadPointer(1), count);
-                        if (step.index < channel->feedbackSuppressorProcessors.size()) channel->feedbackSuppressorProcessors[step.index].process(block.getWritePointer(0), block.getWritePointer(1), count);
-                        channel->feedbackTap.writeTap(true, block.getReadPointer(0), block.getReadPointer(1), count);
-                    } else if (step.type == pluginrack::ChainItemType::SpectralDenoiser) {
-                        if (step.index < channel->spectralDenoiserProcessors.size()) channel->spectralDenoiserProcessors[step.index].process(block.getWritePointer(0), block.getWritePointer(1), count);
-                    } else if (step.type == pluginrack::ChainItemType::Insert) {
-                        auto* insert = step.insert;
-                        if (insert != nullptr) {
-                            const bool hasSideChain =
-                                insert->sideChainSource != pluginrack::SideChainSource::None
-                                && insert->sideChainSourceId != 0;
-                            fillSideChain(*insert, start, count);
-                            crash_context::setCurrentRender(insert->crashLabel);
-                            insert->pluginHost.processBlock(
-                                block, insert->bypassed.get(),
-                                hasSideChain ? insert->sideChainBuffer.getReadPointer(0) + start : nullptr,
-                                hasSideChain ? insert->sideChainBuffer.getReadPointer(1) + start : nullptr,
-                                hasSideChain ? count : 0);
-                            crash_context::clearCurrentRender();
-                            // Fault containment: mirror the child's death/wedge
-                            // into the slot so the UI and reload path can see it.
-                            const auto status = insert->pluginHost.childHostStatus();
-                            if (status.enabled && status.failed) {
-                                insert->failed = true;
-                                insert->failExitCode = status.exitCode;
-                                // faults.json is disk I/O: reportChildFault
-                                // only bounds a record for the message
-                                // thread, which performs the write.
-                                reportChildFault(*insert, status.exitCode);
+                for (;;) {
+                    bool anyPending = false;
+                    bool anyRemaining = false;
+                    for (std::size_t s = 0; s < n; ++s) {
+                        if (done[s]) continue;
+                        auto* channel = channels[s].get();
+                        juce::AudioBuffer<float> block(
+                            channel->buffer.getArrayOfWritePointers(), 2, start, count);
+                        while (stepIdx[s] < channel->renderSteps.size()) {
+                            const auto& step = channel->renderSteps[stepIdx[s]];
+                            if (step.type == pluginrack::ChainItemType::Insert
+                                && step.insert != nullptr
+                                && !step.insert->bypassed.get()
+                                && step.insert->pluginHost.rendererMode() == 1) {
+                                auto* insert = step.insert;
+                                const bool hasSideChain =
+                                    insert->sideChainSource != pluginrack::SideChainSource::None
+                                    && insert->sideChainSourceId != 0;
+                                fillSideChain(*insert, start, count);
+                                if (insert->pluginHost.submitChildBlock(
+                                        block, false,
+                                        hasSideChain ? insert->sideChainBuffer.getReadPointer(0) + start : nullptr,
+                                        hasSideChain ? insert->sideChainBuffer.getReadPointer(1) + start : nullptr,
+                                        hasSideChain ? count : 0)) {
+                                    pending[s] = insert;
+                                    anyPending = true;
+                                    anyRemaining = true;
+                                    break;
+                                }
+                                recordChildFaultIfFailed(*insert);
+                                scrubRange(channel->buffer, start, count);
+                                pushChannelStepTap(channel, step, block, count);
+                                ++stepIdx[s];
+                                continue;
                             }
+                            runChannelNonChildStep(channel, step, block, start, count);
+                            ++stepIdx[s];
+                        }
+                        if (pending[s] == nullptr && stepIdx[s] >= channel->renderSteps.size()) {
+                            audioengine_detail::runFallbackSteps(*channel, channel->fallbackSteps,
+                                block.getWritePointer(0), block.getWritePointer(1), count);
+                            channel->analyzerTap.writeTap(true, block.getReadPointer(0), block.getReadPointer(1), count);
+                            scrubRange(channel->buffer, start, count);
+                            done[s] = true;
                         }
                     }
-                    // Every insert boundary is a quarantine point: a NaN that
-                    // escaped one plugin must not reach the next one's state or
-                    // the mix bus.
-                    scrubRange(channel->buffer, start, count);
-                    // The plan put the Item tap on the row carrying this step's
-                    // (id, type) (Scene.h firstChainItemIndex), the same row
-                    // tapLatencySamples measures. Built-in families mint ids
-                    // independently, so a Gate row and a Feedback Suppressor row
-                    // can both be id 1; the type is what keeps their taps (and
-                    // their latency) on the right row.
-                    if (step.tapOwned) {
-                        pluginrack::Tap stepTap;
-                        stepTap.kind = pluginrack::Tap::Kind::Item;
-                        stepTap.itemId = step.itemId;
-                        stepTap.hasItemType = true;
-                        stepTap.itemType = step.type;
-                        if (auto* point = findTapPoint(*channel, stepTap)) {
-                            point->ring.push(block.getReadPointer(0), block.getReadPointer(1), count);
+                    if (!anyPending) break;
+                    for (std::size_t s = 0; s < n; ++s) {
+                        if (pending[s] == nullptr) continue;
+                        auto* channel = channels[s].get();
+                        auto* insert = pending[s];
+                        pending[s] = nullptr;
+                        juce::AudioBuffer<float> block(
+                            channel->buffer.getArrayOfWritePointers(), 2, start, count);
+                        insert->pluginHost.finishChildBlock(block);
+                        recordChildFaultIfFailed(*insert);
+                        scrubRange(channel->buffer, start, count);
+                        pushChannelStepTap(channel, channel->renderSteps[stepIdx[s]], block, count);
+                        ++stepIdx[s];
+                        if (stepIdx[s] >= channel->renderSteps.size()) {
+                            audioengine_detail::runFallbackSteps(*channel, channel->fallbackSteps,
+                                block.getWritePointer(0), block.getWritePointer(1), count);
+                            channel->analyzerTap.writeTap(true, block.getReadPointer(0), block.getReadPointer(1), count);
+                            scrubRange(channel->buffer, start, count);
+                            done[s] = true;
+                        } else {
+                            anyRemaining = true;
                         }
                     }
+                    if (!anyRemaining) break;
                 }
-                // Older scenes can have effects without their dynamics chain
-                // entries. Keep those effects live instead of showing a working
-                // but inaudible UI; the unchained EQ runs last in the same pass.
-                audioengine_detail::runFallbackSteps(*channel, channel->fallbackSteps,
-                                 block.getWritePointer(0), block.getWritePointer(1), count);
-                channel->analyzerTap.writeTap(true, block.getReadPointer(0), block.getReadPointer(1), count);
-                scrubRange(channel->buffer, start, count);
             }
         }
+    }
 
+    for (auto& channel : channels) {
         const bool silent = channel->muted.get() || (anySolo && !channel->soloed.get());
         const float gain = silent ? 0.0f : decibelsToGain(channel->gainDb.get());
         const float theta = (channel->pan.get() + 1.0f) * juce::MathConstants<float>::pi / 4.0f;
@@ -1161,83 +1222,158 @@ void AudioEngine::render(int frames) {
         }
     }
 
-    // One strip chain, shared by outputs and buses so the two cannot drift.
-    const auto processChain = [&](Output* strip, int start, int count) {
-        juce::AudioBuffer<float> block(
-            strip->buffer.getArrayOfWritePointers(), 2, start, count);
-        // Same per-plugin taps as Channel: each built-in's RTA reads
-        // its own output, so the EQ's curve never leaks into a later
-        // plugin's RTA and each preview is the plugin's own signal.
-        // preInsertTap was captured for the whole block before any chain ran.
-        strip->analyzerTap.writeTap(false, block.getReadPointer(0), block.getReadPointer(1), count);
-        for (const auto& step : strip->renderSteps) {
-            if (step.type == pluginrack::ChainItemType::Eq) {
-                strip->eqTap.writeTap(false, block.getReadPointer(0), block.getReadPointer(1), count);
-                if (!strip->eqBypassed.get())
-                    strip->eq.process(block.getWritePointer(0), block.getWritePointer(1), count);
-                strip->eqTap.writeTap(true, block.getReadPointer(0), block.getReadPointer(1), count);
-            } else if (step.type == pluginrack::ChainItemType::Dynamics) {
-                // Detector taps: pre ring written immediately before the
-                // effect (panel dot/GR model the true input), post ring
-                // after. Same rule as the channel chain above.
-                strip->dynamicsTap.writeTap(false, block.getReadPointer(0), block.getReadPointer(1), count);
-                if (step.index < strip->effectProcessors.size())
-                    strip->effectProcessors[step.index].process(
-                        block.getWritePointer(0), block.getWritePointer(1), count);
-                strip->dynamicsTap.writeTap(true, block.getReadPointer(0), block.getReadPointer(1), count);
-            } else if (step.type == pluginrack::ChainItemType::Multiband) {
-                strip->multibandTap.writeTap(false, block.getReadPointer(0), block.getReadPointer(1), count);
-                if (step.index < strip->multibandProcessors.size()) strip->multibandProcessors[step.index].process(block.getWritePointer(0), block.getWritePointer(1), count);
-                strip->multibandTap.writeTap(true, block.getReadPointer(0), block.getReadPointer(1), count);
-            } else if (step.type == pluginrack::ChainItemType::DeEsser) {
-                strip->deEsserTap.writeTap(false, block.getReadPointer(0), block.getReadPointer(1), count);
-                if (step.index < strip->deEsserProcessors.size()) strip->deEsserProcessors[step.index].process(block.getWritePointer(0), block.getWritePointer(1), count);
-                strip->deEsserTap.writeTap(true, block.getReadPointer(0), block.getReadPointer(1), count);
-            } else if (step.type == pluginrack::ChainItemType::Limiter) {
-                strip->limiterTap.writeTap(false, block.getReadPointer(0), block.getReadPointer(1), count);
-                if (step.index < strip->limiterProcessors.size()) strip->limiterProcessors[step.index].process(block.getWritePointer(0), block.getWritePointer(1), count);
-                strip->limiterTap.writeTap(true, block.getReadPointer(0), block.getReadPointer(1), count);
-            } else if (step.type == pluginrack::ChainItemType::FeedbackSuppressor) {
-                strip->feedbackTap.writeTap(false, block.getReadPointer(0), block.getReadPointer(1), count);
-                if (step.index < strip->feedbackSuppressorProcessors.size()) strip->feedbackSuppressorProcessors[step.index].process(block.getWritePointer(0), block.getWritePointer(1), count);
-                strip->feedbackTap.writeTap(true, block.getReadPointer(0), block.getReadPointer(1), count);
-            } else if (step.type == pluginrack::ChainItemType::SpectralDenoiser) {
-                if (step.index < strip->spectralDenoiserProcessors.size()) strip->spectralDenoiserProcessors[step.index].process(block.getWritePointer(0), block.getWritePointer(1), count);
-            } else if (step.type == pluginrack::ChainItemType::Insert) {
-                auto* insert = step.insert;
-                if (insert != nullptr) {
-                    const bool hasSideChain =
-                        insert->sideChainSource != pluginrack::SideChainSource::None
-                        && insert->sideChainSourceId != 0;
-                    fillSideChain(*insert, start, count);
-                    crash_context::setCurrentRender(insert->crashLabel);
-                    insert->pluginHost.processBlock(
-                        block, insert->bypassed.get(),
-                        hasSideChain ? insert->sideChainBuffer.getReadPointer(0) + start : nullptr,
-                        hasSideChain ? insert->sideChainBuffer.getReadPointer(1) + start : nullptr,
-                        hasSideChain ? count : 0);
-                    crash_context::clearCurrentRender();
-                    const auto status = insert->pluginHost.childHostStatus();
-                    if (status.enabled && status.failed) {
-                        insert->failed = true;
-                        insert->failExitCode = status.exitCode;
-                        // Same bounded hop as the channel pass: no disk I/O
-                        // and no message allocation on the audio thread.
-                        reportChildFault(*insert, status.exitCode);
-                    }
-                }
+    // One strip step helper and parallel wavefront, shared by outputs and buses.
+    const auto runOutputNonChildStep = [&](Output* strip, const RenderStep& step,
+                                           juce::AudioBuffer<float>& block, int start, int count) {
+        if (step.type == pluginrack::ChainItemType::Eq) {
+            strip->eqTap.writeTap(false, block.getReadPointer(0), block.getReadPointer(1), count);
+            if (!strip->eqBypassed.get())
+                strip->eq.process(block.getWritePointer(0), block.getWritePointer(1), count);
+            strip->eqTap.writeTap(true, block.getReadPointer(0), block.getReadPointer(1), count);
+        } else if (step.type == pluginrack::ChainItemType::Dynamics) {
+            strip->dynamicsTap.writeTap(false, block.getReadPointer(0), block.getReadPointer(1), count);
+            if (step.index < strip->effectProcessors.size())
+                strip->effectProcessors[step.index].process(
+                    block.getWritePointer(0), block.getWritePointer(1), count);
+            strip->dynamicsTap.writeTap(true, block.getReadPointer(0), block.getReadPointer(1), count);
+        } else if (step.type == pluginrack::ChainItemType::Multiband) {
+            strip->multibandTap.writeTap(false, block.getReadPointer(0), block.getReadPointer(1), count);
+            if (step.index < strip->multibandProcessors.size())
+                strip->multibandProcessors[step.index].process(block.getWritePointer(0), block.getWritePointer(1), count);
+            strip->multibandTap.writeTap(true, block.getReadPointer(0), block.getReadPointer(1), count);
+        } else if (step.type == pluginrack::ChainItemType::DeEsser) {
+            strip->deEsserTap.writeTap(false, block.getReadPointer(0), block.getReadPointer(1), count);
+            if (step.index < strip->deEsserProcessors.size())
+                strip->deEsserProcessors[step.index].process(block.getWritePointer(0), block.getWritePointer(1), count);
+            strip->deEsserTap.writeTap(true, block.getReadPointer(0), block.getReadPointer(1), count);
+        } else if (step.type == pluginrack::ChainItemType::Limiter) {
+            strip->limiterTap.writeTap(false, block.getReadPointer(0), block.getReadPointer(1), count);
+            if (step.index < strip->limiterProcessors.size())
+                strip->limiterProcessors[step.index].process(block.getWritePointer(0), block.getWritePointer(1), count);
+            strip->limiterTap.writeTap(true, block.getReadPointer(0), block.getReadPointer(1), count);
+        } else if (step.type == pluginrack::ChainItemType::FeedbackSuppressor) {
+            strip->feedbackTap.writeTap(false, block.getReadPointer(0), block.getReadPointer(1), count);
+            if (step.index < strip->feedbackSuppressorProcessors.size())
+                strip->feedbackSuppressorProcessors[step.index].process(block.getWritePointer(0), block.getWritePointer(1), count);
+            strip->feedbackTap.writeTap(true, block.getReadPointer(0), block.getReadPointer(1), count);
+        } else if (step.type == pluginrack::ChainItemType::SpectralDenoiser) {
+            if (step.index < strip->spectralDenoiserProcessors.size())
+                strip->spectralDenoiserProcessors[step.index].process(block.getWritePointer(0), block.getWritePointer(1), count);
+        } else if (step.type == pluginrack::ChainItemType::Insert) {
+            auto* insert = step.insert;
+            if (insert != nullptr) {
+                const bool hasSideChain =
+                    insert->sideChainSource != pluginrack::SideChainSource::None
+                    && insert->sideChainSourceId != 0;
+                fillSideChain(*insert, start, count);
+                crash_context::setCurrentRender(insert->crashLabel);
+                insert->pluginHost.processBlock(
+                    block, insert->bypassed.get(),
+                    hasSideChain ? insert->sideChainBuffer.getReadPointer(0) + start : nullptr,
+                    hasSideChain ? insert->sideChainBuffer.getReadPointer(1) + start : nullptr,
+                    hasSideChain ? count : 0);
+                crash_context::clearCurrentRender();
+                recordChildFaultIfFailed(*insert);
             }
-            scrubRange(strip->buffer, start, count);
         }
-        // Older scenes can have effects without their dynamics chain entries.
-        // Same plan-driven fallback as the channel pass, with the unchained EQ
-        // last so both engines apply and bill it at the same position.
-        audioengine_detail::runFallbackSteps(*strip, strip->fallbackSteps,
-                         block.getWritePointer(0), block.getWritePointer(1), count);
-        strip->analyzerTap.writeTap(true, block.getReadPointer(0), block.getReadPointer(1), count);
         scrubRange(strip->buffer, start, count);
     };
 
+    const auto processOutputStage = [&](auto& strips) {
+        if (strips.empty()) return;
+        if (partial) {
+            for (auto& strip : strips) strip->buffer.clear(0, frames);
+            return;
+        }
+        for (int slice = 0; slice < slices.count; ++slice) {
+            const int start = slices.offsetAt(slice);
+            const int count = slices.framesAt(slice);
+            if (budgetSpent()) {
+                for (auto& strip : strips) strip->buffer.clear(start, frames - start);
+                partial = true;
+                break;
+            }
+            const std::size_t n = std::min(strips.size(), kMaxWavefrontStrips);
+            std::array<std::size_t, kMaxWavefrontStrips> stepIdx{};
+            std::array<InsertSlot*, kMaxWavefrontStrips> pending{};
+            std::array<bool, kMaxWavefrontStrips> done{};
+            for (std::size_t s = 0; s < n; ++s) {
+                auto& strip = *strips[s];
+                juce::AudioBuffer<float> block(
+                    strip.buffer.getArrayOfWritePointers(), 2, start, count);
+                strip.analyzerTap.writeTap(false, block.getReadPointer(0), block.getReadPointer(1), count);
+            }
+            for (;;) {
+                bool anyPending = false;
+                bool anyRemaining = false;
+                for (std::size_t s = 0; s < n; ++s) {
+                    if (done[s]) continue;
+                    auto* strip = strips[s].get();
+                    juce::AudioBuffer<float> block(
+                        strip->buffer.getArrayOfWritePointers(), 2, start, count);
+                    while (stepIdx[s] < strip->renderSteps.size()) {
+                        const auto& step = strip->renderSteps[stepIdx[s]];
+                        if (step.type == pluginrack::ChainItemType::Insert
+                            && step.insert != nullptr
+                            && !step.insert->bypassed.get()
+                            && step.insert->pluginHost.rendererMode() == 1) {
+                            auto* insert = step.insert;
+                            const bool hasSideChain =
+                                insert->sideChainSource != pluginrack::SideChainSource::None
+                                && insert->sideChainSourceId != 0;
+                            fillSideChain(*insert, start, count);
+                            if (insert->pluginHost.submitChildBlock(
+                                    block, false,
+                                    hasSideChain ? insert->sideChainBuffer.getReadPointer(0) + start : nullptr,
+                                    hasSideChain ? insert->sideChainBuffer.getReadPointer(1) + start : nullptr,
+                                    hasSideChain ? count : 0)) {
+                                pending[s] = insert;
+                                anyPending = true;
+                                anyRemaining = true;
+                                break;
+                            }
+                            recordChildFaultIfFailed(*insert);
+                            scrubRange(strip->buffer, start, count);
+                            ++stepIdx[s];
+                            continue;
+                        }
+                        runOutputNonChildStep(strip, step, block, start, count);
+                        ++stepIdx[s];
+                    }
+                    if (pending[s] == nullptr && stepIdx[s] >= strip->renderSteps.size()) {
+                        audioengine_detail::runFallbackSteps(*strip, strip->fallbackSteps,
+                            block.getWritePointer(0), block.getWritePointer(1), count);
+                        strip->analyzerTap.writeTap(true, block.getReadPointer(0), block.getReadPointer(1), count);
+                        scrubRange(strip->buffer, start, count);
+                        done[s] = true;
+                    }
+                }
+                if (!anyPending) break;
+                for (std::size_t s = 0; s < n; ++s) {
+                    if (pending[s] == nullptr) continue;
+                    auto* strip = strips[s].get();
+                    auto* insert = pending[s];
+                    pending[s] = nullptr;
+                    juce::AudioBuffer<float> block(
+                        strip->buffer.getArrayOfWritePointers(), 2, start, count);
+                    insert->pluginHost.finishChildBlock(block);
+                    recordChildFaultIfFailed(*insert);
+                    scrubRange(strip->buffer, start, count);
+                    ++stepIdx[s];
+                    if (stepIdx[s] >= strip->renderSteps.size()) {
+                        audioengine_detail::runFallbackSteps(*strip, strip->fallbackSteps,
+                            block.getWritePointer(0), block.getWritePointer(1), count);
+                        strip->analyzerTap.writeTap(true, block.getReadPointer(0), block.getReadPointer(1), count);
+                        scrubRange(strip->buffer, start, count);
+                        done[s] = true;
+                    } else {
+                        anyRemaining = true;
+                    }
+                }
+                if (!anyRemaining) break;
+            }
+        }
+    };
 
     // Buses run after the channels so their chain input is settled. Their
     // pre-insert key was captured from the trimmed send sum before this loop,
@@ -1250,20 +1386,9 @@ void AudioEngine::render(int frames) {
             bus->postFaderTap.copyFrom(0, 0, bus->buffer, 0, 0, frames);
             bus->postFaderTap.copyFrom(1, 0, bus->buffer, 1, 0, frames);
         }
-        if (partial) {
-            bus->buffer.clear(0, frames);
-        } else {
-            for (int slice = 0; slice < slices.count; ++slice) {
-                const int start = slices.offsetAt(slice);
-                const int count = slices.framesAt(slice);
-                if (budgetSpent()) {
-                    bus->buffer.clear(start, frames - start);
-                    partial = true;
-                    break;
-                }
-                processChain(bus.get(), start, count);
-            }
-        }
+    }
+    processOutputStage(buses);
+    for (auto& bus : buses) {
         const float busGain = bus->muted.get() ? 0.0f : decibelsToGain(bus->gainDb.get());
         if (busGain != 1.0f) {
             bus->buffer.applyGain(0, 0, frames, busGain);
@@ -1361,21 +1486,8 @@ void AudioEngine::render(int frames) {
         }
     }
 
+    processOutputStage(outputs);
     for (auto& output : outputs) {
-        if (partial) {
-            output->buffer.clear(0, frames);
-        } else {
-            for (int slice = 0; slice < slices.count; ++slice) {
-                const int start = slices.offsetAt(slice);
-                const int count = slices.framesAt(slice);
-                if (budgetSpent()) {
-                    output->buffer.clear(start, frames - start);
-                    partial = true;
-                    break;
-                }
-                processChain(output.get(), start, count);
-            }
-        }
         if (output->flipped.get()) {
             for (int i = 0; i < frames; ++i) {
                 const float l = output->buffer.getSample(0, i);

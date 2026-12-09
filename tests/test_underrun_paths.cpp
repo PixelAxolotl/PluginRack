@@ -3053,6 +3053,19 @@ TEST_CASE("render skips side-chain key pointers when no side-chain is active",
     CHECK(contains(render, "hasSideChain ? count : 0"));
 }
 
+TEST_CASE("render submits independent child inserts in parallel per stage",
+          "[underrun][ipc][rt]") {
+    const auto render = functionBody(readAudioEngineSource(), "void AudioEngine::render(int frames)");
+    CHECK(contains(render, "submitChildBlock("));
+    CHECK(contains(render, "finishChildBlock("));
+    CHECK(contains(render, "processOutputStage(buses)"));
+    CHECK(contains(render, "processOutputStage(outputs)"));
+
+    const auto host = readSource("app/src/PluginHost.cpp");
+    const auto budget = functionBody(host, "void PluginHost::beginChildBlockBudget");
+    CHECK(contains(budget, "blockMs * 0.75"));
+}
+
 TEST_CASE("no temporary pop probe remains in the shipped sources", "[underrun]") {
     for (const char* path : {"app/src/PluginHost.cpp", "app/src/PluginHost.h",
                              "app/src/AudioEngine.h", "app/src/SettingsView.cpp"}) {

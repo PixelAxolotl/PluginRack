@@ -151,6 +151,8 @@ TEST_CASE("the plugin host audio loop is woken by events, not a timer tick",
     CHECK(submit.find("responseEvent.reset()") < submit.find("requestEvent.signal()"));
     const auto fetch = functionBody(app, "bool PluginProcessHost::fetchBlock");
     CHECK(contains(fetch, "responseEvent.wait("));
+    CHECK(contains(fetch, "_mm_pause()"));
+    CHECK(contains(fetch, "std::ceil(remaining)"));
     CHECK_FALSE(contains(fetch, "juce::Thread::yield()"));
 
     // Both sides must create/open the same channels before a host is usable.

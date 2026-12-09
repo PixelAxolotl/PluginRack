@@ -4,6 +4,8 @@
 #include "RealtimeThread.h"
 
 #include <atomic>
+#include <cmath>
+#include <immintrin.h>
 #include <windows.h>
 
 namespace {
@@ -471,13 +473,19 @@ bool PluginProcessHost::fetchBlock(juce::AudioBuffer<float>& output, int deadlin
 
     const auto expected = lastSubmitted;
     const auto start = juce::Time::getMillisecondCounterHiRes();
+    // Spin briefly in user space so fast plugins complete without parking the
+    // Pro Audio thread in the kernel and paying a scheduler wakeup on return.
+    const double spinLimit = juce::jmin(0.25, static_cast<double>(deadlineMs));
+    while (block->responseSequence != expected) {
+        if (juce::Time::getMillisecondCounterHiRes() - start >= spinLimit) break;
+        _mm_pause();
+    }
     while (block->responseSequence != expected) {
         const double remaining = deadlineMs - (juce::Time::getMillisecondCounterHiRes() - start);
         if (remaining <= 0.0) return false;
-        if (!responseEvent.wait(static_cast<unsigned long>(juce::jmax(1.0, remaining)))) {
-            if (block->responseSequence == expected) break;
-            return false;
-        }
+        // WaitForSingleObject(handle, 1) can time out on the next 1 ms tick
+        // (< 1 ms elapsed); keep waiting until the real deadline expires.
+        responseEvent.wait(static_cast<unsigned long>(juce::jmax(1.0, std::ceil(remaining))));
     }
 
     std::atomic_thread_fence(std::memory_order_acquire);

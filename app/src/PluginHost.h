@@ -142,6 +142,13 @@ public:
     // and renders the main stereo block, so the caller can always pass them.
     void processBlock(juce::AudioBuffer<float>& buffer, bool bypassed, const float* sideChainL,
                       const float* sideChainR, int sideChainFrames);
+    // Two-phase child render for parallel wavefront execution across independent
+    // strips. submitChildBlock copies audio and wakes the child without waiting;
+    // when it returns true, the caller must call finishChildBlock with the same
+    // buffer view once sibling strips have submitted. Zero added latency.
+    bool submitChildBlock(juce::AudioBuffer<float>& buffer, bool bypassed, const float* sideChainL,
+                          const float* sideChainR, int sideChainFrames);
+    void finishChildBlock(juce::AudioBuffer<float>& buffer);
 
     // --- Fault containment: child-process DSP ------------------------------
     // Off unless loadChildHost() is called. Once a slot is published its

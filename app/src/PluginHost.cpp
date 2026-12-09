@@ -1562,21 +1562,21 @@ void PluginHost::beginChildBlockBudget(double sampleRate, int frames) noexcept {
     childBudgetActive = sampleRate > 0.0 && frames > 0;
     if (!childBudgetActive) return;
     const double blockMs = 1000.0 * static_cast<double>(frames) / sampleRate;
-    const double totalMs = juce::jlimit(1.0, 20.0, blockMs * 0.5);
+    const double totalMs = juce::jlimit(1.0, 20.0, blockMs * 0.75);
     childBudgetDeadlineTicks =
         juce::Time::getHighResolutionTicks()
         + juce::Time::secondsToHighResolutionTicks(totalMs / 1000.0);
 }
 
 void PluginHost::prepareToPlay(double sampleRate, int samplesPerBlock) {
-    // Audio-thread-visible format, plus the per-block IPC deadline from the
-    // fault containment spec (IPC-3): half a block, clamped to 1..20 ms. A
-    // child that cannot answer inside that gets a dry block, never a stall.
+    // Audio-thread-visible format, plus the per-block IPC deadline: 75% of a
+    // block, clamped to 1..20 ms, so multi-insert chains have headroom without
+    // stalling past the hardware callback period.
     playSampleRate_.store(sampleRate, std::memory_order_relaxed);
     playBufferSize_.store(samplesPerBlock, std::memory_order_relaxed);
     if (sampleRate > 0.0 && samplesPerBlock > 0) {
         const double blockMs = 1000.0 * static_cast<double>(samplesPerBlock) / sampleRate;
-        const double deadline = juce::jlimit(1.0, 20.0, blockMs * 0.5);
+        const double deadline = juce::jlimit(1.0, 20.0, blockMs * 0.75);
         childBlockDeadlineMs_.store(static_cast<int>(deadline + 0.5), std::memory_order_relaxed);
     }
     // The constructor sizes the scratch to kMaxBlockFrames. If a device ever
@@ -1636,6 +1636,123 @@ void PluginHost::releaseResources() {
 
 void PluginHost::processBlock(juce::AudioBuffer<float>& buffer, bool bypassed) {
     processBlock(buffer, bypassed, nullptr, nullptr, 0);
+}
+
+bool PluginHost::submitChildBlock(juce::AudioBuffer<float>& buffer, bool bypassed,
+                                  const float* sideChainL, const float* sideChainR,
+                                  int sideChainFrames) {
+    if (bypassed || rendererMode_.load(std::memory_order_acquire) != 1) return false;
+    auto host = childHost_.load(std::memory_order_acquire);
+    if (host == nullptr || !host->isAlive()) return false;
+    if (childFailed_.load(std::memory_order_acquire)) {
+        const auto countdown = childRetryCountdown_.load(std::memory_order_relaxed);
+        if (countdown > 0) {
+            childRetryCountdown_.store(countdown - 1, std::memory_order_relaxed);
+            return false;
+        }
+    }
+
+    const int frames = buffer.getNumSamples();
+    const int channels = buffer.getNumChannels();
+    if (frames <= 0 || channels <= 0 || childScratch_.getNumSamples() < frames) return false;
+
+    const int sourceChannels = juce::jmin(channels, 2);
+    for (int channel = 0; channel < 2; ++channel) {
+        const int source = juce::jmin(channel, sourceChannels - 1);
+        childScratch_.copyFrom(channel, 0, buffer, source, 0, frames);
+    }
+
+    if (auto* client = uiAudioClient_.load(std::memory_order_acquire))
+        client->publishAudio(childScratch_, frames,
+                             playSampleRate_.load(std::memory_order_relaxed),
+                             playBufferSize_.load(std::memory_order_relaxed));
+
+    const bool hasKey = sideChainL != nullptr && sideChainR != nullptr
+        && sideChainFrames >= frames;
+    if (!host->submitBlock(childScratch_, frames, playSampleRate_.load(std::memory_order_relaxed),
+                           playBufferSize_.load(std::memory_order_relaxed),
+                           hasKey ? sideChainL : nullptr, hasKey ? sideChainR : nullptr,
+                           hasKey ? sideChainFrames : 0)) {
+        noteChildMiss();
+        if (childConsecutiveMisses_.load(std::memory_order_relaxed) == 1
+            && hasLastWet_.load(std::memory_order_relaxed)
+            && lastWetFrames_ > 0 && lastWetFrames_ <= lastWet_.getNumSamples()) {
+            const int fade = juce::jmin(64, frames);
+            for (int channel = 0; channel < channels; ++channel) {
+                const float prev = lastWet_.getSample(juce::jmin(channel, 1), lastWetFrames_ - 1);
+                float* dst = buffer.getWritePointer(channel);
+                for (int i = 0; i < fade; ++i) {
+                    const float t = static_cast<float>(i + 1) / static_cast<float>(fade + 1);
+                    dst[i] = prev * (1.0f - t) + dst[i] * t;
+                }
+            }
+        }
+        return false;
+    }
+    return true;
+}
+
+void PluginHost::finishChildBlock(juce::AudioBuffer<float>& buffer) {
+    auto host = childHost_.load(std::memory_order_acquire);
+    if (host == nullptr) return;
+    const int frames = buffer.getNumSamples();
+    const int channels = buffer.getNumChannels();
+    if (frames <= 0 || channels <= 0 || childScratch_.getNumSamples() < frames) return;
+
+    juce::AudioBuffer<float> view(childScratch_.getArrayOfWritePointers(), 2, 0, frames);
+    int waitMs = childBlockDeadlineMs_.load(std::memory_order_relaxed);
+    if (const int remaining = remainingChildBudgetMs(); remaining >= 0)
+        waitMs = juce::jmin(waitMs, remaining);
+    waitMs = juce::jmax(waitMs, kChildBudgetFloorMs);
+    if (!host->fetchBlock(view, waitMs)) {
+        noteChildMiss();
+        if (childConsecutiveMisses_.load(std::memory_order_relaxed) == 1
+            && hasLastWet_.load(std::memory_order_relaxed)
+            && lastWetFrames_ > 0 && lastWetFrames_ <= lastWet_.getNumSamples()) {
+            const int fade = juce::jmin(64, frames);
+            for (int channel = 0; channel < channels; ++channel) {
+                const float prev = lastWet_.getSample(juce::jmin(channel, 1), lastWetFrames_ - 1);
+                float* dst = buffer.getWritePointer(channel);
+                for (int i = 0; i < fade; ++i) {
+                    const float t = static_cast<float>(i + 1) / static_cast<float>(fade + 1);
+                    dst[i] = prev * (1.0f - t) + dst[i] * t;
+                }
+            }
+        }
+        return;
+    }
+
+    const bool recovering =
+        childConsecutiveMisses_.load(std::memory_order_relaxed) > 0
+        || childFailed_.load(std::memory_order_relaxed);
+    childConsecutiveMisses_.store(0, std::memory_order_relaxed);
+    childMissRunMs_.store(0, std::memory_order_relaxed);
+    if (childFailed_.load(std::memory_order_relaxed)) {
+        childFailed_.store(false, std::memory_order_release);
+        childRetryCountdown_.store(0, std::memory_order_relaxed);
+    }
+    const int fade = recovering ? juce::jmin(64, frames) : 0;
+    for (int channel = 0; channel < channels; ++channel) {
+        const int srcCh = juce::jmin(channel, 1);
+        if (fade > 0) {
+            float* dst = buffer.getWritePointer(channel);
+            const float* wet = childScratch_.getReadPointer(srcCh);
+            for (int i = 0; i < fade; ++i) {
+                const float t = static_cast<float>(i + 1) / static_cast<float>(fade + 1);
+                dst[i] = dst[i] * (1.0f - t) + wet[i] * t;
+            }
+            if (frames > fade)
+                buffer.copyFrom(channel, fade, childScratch_, srcCh, fade, frames - fade);
+        } else {
+            buffer.copyFrom(channel, 0, childScratch_, srcCh, 0, frames);
+        }
+    }
+    if (frames > 0 && channels > 0 && lastWet_.getNumSamples() >= frames) {
+        for (int channel = 0; channel < 2; ++channel)
+            lastWet_.copyFrom(channel, 0, childScratch_, juce::jmin(channel, 1), 0, frames);
+        lastWetFrames_ = frames;
+        hasLastWet_.store(true, std::memory_order_relaxed);
+    }
 }
 
 void PluginHost::processBlock(juce::AudioBuffer<float>& buffer, bool bypassed,
