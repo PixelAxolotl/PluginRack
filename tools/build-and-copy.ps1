@@ -1,11 +1,24 @@
 $ErrorActionPreference = "Stop"
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$cmake = "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe"
-$vcVars = "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
+# Locate Visual Studio via vswhere so the script survives major-version bumps.
+# Fall back to the last known install path when vswhere itself is missing.
+$vsFallback = "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools"
+$vsRoot = $null
+$vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+if (Test-Path $vswhere) {
+    $vsRoot = (& $vswhere -latest -products * -property installationPath) | Select-Object -First 1
+    if ($vsRoot) { $vsRoot = $vsRoot.Trim() }
+}
+if (-not $vsRoot) { $vsRoot = $vsFallback }
+$cmake = Join-Path $vsRoot "Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe"
+$vcVars = Join-Path $vsRoot "VC\Auxiliary\Build\vcvars64.bat"
 $builtExe = Join-Path $repoRoot "build\dev\app\pluginrack_app_artefacts\Release\PluginRack.exe"
 $rootExe = Join-Path $repoRoot "PluginRack.exe"
 
+if (-not (Test-Path $vsRoot)) {
+    throw "Visual Studio installation was not found (vswhere reported nothing and the fallback $vsFallback is missing)"
+}
 if (-not (Test-Path $cmake)) {
     throw "CMake was not found at $cmake"
 }
@@ -94,9 +107,15 @@ if (Test-Path $cacheFile) {
         & $cmake "-DJUCE_DIR=$juceDir" `
                  "-DPATCH_FILE=$repoRoot\tools\juce-patches\0001-wasapi-probe-cap.patch" `
                  -P "$repoRoot\tools\juce-patches\apply-wasapi-probe-cap.cmake"
+        if ($LASTEXITCODE -ne 0) {
+            throw "JUCE patch failed: 0001-wasapi-probe-cap.patch"
+        }
         & $cmake "-DJUCE_DIR=$juceDir" `
                  "-DPATCH_FILE=$repoRoot\tools\juce-patches\0002-vst3-manifest-custom-sdk.patch" `
                  -P "$repoRoot\tools\juce-patches\apply-wasapi-probe-cap.cmake"
+        if ($LASTEXITCODE -ne 0) {
+            throw "JUCE patch failed: 0002-vst3-manifest-custom-sdk.patch"
+        }
     }
 }
 
