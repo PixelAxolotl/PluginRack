@@ -94,6 +94,11 @@ std::optional<pluginrack::Scene> loadValidatedScene(const juce::File& file,
                                                     juce::String& errorMessage) {
     auto document = loadValidatedDocument(file, errorMessage, false);
     if (!document.has_value()) return std::nullopt;
+    // Trust contract: loadValidatedDocument already validated the merged scene
+    // (validateDocument checks every scene mixed with the base), so the raw
+    // applySceneMix below replays a known-good mix without a second pass. A
+    // caller that bypasses loadValidatedDocument must validate the merged
+    // scene itself, as tryApplySceneMix does.
     if (document->activeScene >= 0 &&
         document->activeScene < static_cast<int>(document->scenes.size())) {
         return pluginrack::applySceneMix(
