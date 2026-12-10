@@ -1586,23 +1586,26 @@ void AudioEngine::render(int frames) {
     const auto stageDspEnd = std::chrono::steady_clock::now();
     const auto stageMixStart = stageDspEnd;
 
+    // The scene-swap fade ramps every output from the same gain on the same
+    // sample: load the counter once before the loop and store the decremented
+    // count once after, so one output cannot consume the whole fade.
+    const int fadeTotal = sceneSwapFadeTotal_.load(std::memory_order_relaxed);
+    const int fadeRemaining = sceneSwapFadeRemaining_.load(std::memory_order_acquire);
+    const int fadeFrames = (fadeRemaining > 0 && fadeTotal > 0)
+                               ? juce::jmin(frames, fadeRemaining)
+                               : 0;
+
     for (auto& output : outputs) {
         const float outGain = output->muted.get() ? 0.0f : decibelsToGain(output->gainDb.get());
         if (outGain != 1.0f) {
             output->buffer.applyGain(0, 0, frames, outGain);
             output->buffer.applyGain(1, 0, frames, outGain);
         }
-        const int fadeTotal = sceneSwapFadeTotal_.load(std::memory_order_relaxed);
-        const int fadeRemaining = sceneSwapFadeRemaining_.load(std::memory_order_acquire);
-        if (fadeRemaining > 0 && fadeTotal > 0) {
-            const int n = juce::jmin(frames, fadeRemaining);
-            for (int i = 0; i < n; ++i) {
-                const float gain = static_cast<float>(fadeTotal - fadeRemaining + i)
-                                   / static_cast<float>(fadeTotal);
-                output->buffer.setSample(0, i, output->buffer.getSample(0, i) * gain);
-                output->buffer.setSample(1, i, output->buffer.getSample(1, i) * gain);
-            }
-            sceneSwapFadeRemaining_.store(fadeRemaining - n, std::memory_order_release);
+        for (int i = 0; i < fadeFrames; ++i) {
+            const float gain = static_cast<float>(fadeTotal - fadeRemaining + i)
+                               / static_cast<float>(fadeTotal);
+            output->buffer.setSample(0, i, output->buffer.getSample(0, i) * gain);
+            output->buffer.setSample(1, i, output->buffer.getSample(1, i) * gain);
         }
         if (output->postFaderTap.getNumSamples() >= frames) {
             output->postFaderTap.copyFrom(0, 0, output->buffer, 0, 0, frames);
@@ -1615,6 +1618,10 @@ void AudioEngine::render(int frames) {
         output->peakR = meter.peakR;
         output->rmsL = meter.rmsL;
         output->rmsR = meter.rmsR;
+    }
+    if (fadeFrames > 0) {
+        sceneSwapFadeRemaining_.store(fadeRemaining - fadeFrames,
+                                      std::memory_order_release);
     }
 
     // Publish the finished post-fader taps for the next block: every
