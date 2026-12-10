@@ -410,21 +410,27 @@ const juce::AudioBuffer<float>* AudioEngine::resolveSideChainSource(
     if (insert.sideChainSource == pluginrack::SideChainSource::Channel) {
         for (const auto& channel : channels) {
             if (channel != nullptr && channel->id == insert.sideChainSourceId) {
-                mono = channel->layout == pluginrack::ChannelLayout::Mono;
+                // A post-fader key reads the panned strip (true stereo after
+                // the mono upmix); only pre-insert keys duplicate ch0 for
+                // mono sources.
+                mono = preInsert
+                    && channel->layout == pluginrack::ChannelLayout::Mono;
                 return preInsert ? &channel->preInsertTap : &channel->sideChainPostTap;
             }
         }
     } else if (insert.sideChainSource == pluginrack::SideChainSource::Output) {
         for (const auto& output : outputs) {
             if (output != nullptr && output->id == insert.sideChainSourceId) {
-                mono = output->layout == pluginrack::ChannelLayout::Mono;
+                mono = preInsert
+                    && output->layout == pluginrack::ChannelLayout::Mono;
                 return preInsert ? &output->preInsertTap : &output->sideChainPostTap;
             }
         }
     } else if (insert.sideChainSource == pluginrack::SideChainSource::Bus) {
         for (const auto& bus : buses) {
             if (bus != nullptr && bus->id == insert.sideChainSourceId) {
-                mono = bus->layout == pluginrack::ChannelLayout::Mono;
+                mono = preInsert
+                    && bus->layout == pluginrack::ChannelLayout::Mono;
                 return preInsert ? &bus->preInsertTap : &bus->sideChainPostTap;
             }
         }
@@ -776,6 +782,47 @@ void AudioEngine::setTestInputFeed(TestInputFeed feed) {
     testInputFeed_ = std::move(feed);
 }
 
+std::uint32_t AudioEngine::addTestSideChainProbe(
+    std::uint32_t channelId, pluginrack::SideChainSource source,
+    std::uint32_t sourceId, pluginrack::SideChainTap tap) {
+    JUCE_ASSERT_MESSAGE_THREAD;
+    const juce::ScopedLock lock(stateLock);
+    auto* channel = findChannel(channelId);
+    if (channel == nullptr) return 0;
+    std::uint32_t insertId = 1;
+    for (const auto& insert : channel->inserts)
+        insertId = juce::jmax(insertId, insert->id + 1);
+    auto insert = std::make_unique<InsertSlot>();
+    insert->id = insertId;
+    insert->bypassed = true;
+    insert->sideChainSource = source;
+    insert->sideChainSourceId = sourceId;
+    insert->sideChainTap = tap;
+    insert->sideChainBuffer.setSize(2, juce::jmax(1, maxBlockFrames_), false, true, true);
+    insert->sideChainBuffer.clear();
+    insert->crashLabel = "test-sidechain-probe";
+    insert->pluginHost.prepareToPlay(currentSampleRate, currentBufferSize);
+    channel->inserts.push_back(std::move(insert));
+    channel->chain.push_back({pluginrack::ChainItemType::Insert, insertId});
+    rebuildRenderPlan(*channel, currentSampleRate);
+    refreshAllSideChainCachesLocked();
+    bumpStructureRevision();
+    return insertId;
+}
+
+const juce::AudioBuffer<float>* AudioEngine::channelSideChainKey(
+    std::uint32_t channelId, std::uint32_t insertId) const {
+    const juce::ScopedLock lock(stateLock);
+    for (const auto& channel : channels) {
+        if (channel == nullptr || channel->id != channelId) continue;
+        for (const auto& insert : channel->inserts) {
+            if (insert != nullptr && insert->id == insertId)
+                return &insert->sideChainBuffer;
+        }
+    }
+    return nullptr;
+}
+
 void AudioEngine::startSceneFade(int totalFrames) {
     const int frames = juce::jmax(0, totalFrames);
     sceneSwapFadeTotal_.store(frames, std::memory_order_relaxed);
@@ -911,8 +958,9 @@ void AudioEngine::render(int frames) {
         if (source == nullptr || source->getNumSamples() < start + count) return;
         const float gain = decibelsToGain(insert.sideChainGainDb.get());
         insert.sideChainBuffer.copyFrom(0, start, *source, 0, start, count);
-        // A mono source feeds both side-chain legs; that is the documented
-        // behaviour for mono strips and mono aux sources.
+        // A mono pre-insert key feeds both side-chain legs from ch0; a
+        // post-fader key from a mono strip is already stereo (mono upmix +
+        // pan), so mono is false there and ch1 carries the true right leg.
         insert.sideChainBuffer.copyFrom(1, start, *source, mono ? 0 : 1, start, count);
         if (gain != 1.0f) {
             insert.sideChainBuffer.applyGain(0, start, count, gain);

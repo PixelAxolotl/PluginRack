@@ -106,6 +106,22 @@ struct EngineHarness {
         engine_.startSceneFade(totalFrames);
     }
 
+    // Attaches a plugin-free side-chain probe insert to a channel (see
+    // AudioEngine::addTestSideChainProbe) and returns its insert id.
+    std::uint32_t addSideChainProbe(std::uint32_t channelId,
+                                    pluginrack::SideChainSource source,
+                                    std::uint32_t sourceId,
+                                    pluginrack::SideChainTap tap) {
+        return engine_.addTestSideChainProbe(channelId, source, sourceId, tap);
+    }
+
+    // The key buffer a probe insert filled on the last render(), or nullptr
+    // when the channel/insert is unknown. Read between blocks.
+    const juce::AudioBuffer<float>* insertKey(std::uint32_t channelId,
+                                             std::uint32_t insertId) const {
+        return engine_.channelSideChainKey(channelId, insertId);
+    }
+
 private:
     AudioEngine engine_;
     int blockFrames_;

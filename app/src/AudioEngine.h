@@ -691,6 +691,25 @@ public:
     // constructor and only renders on its own thread afterwards.
     using TestInputFeed = std::function<void(Channel&, int)>;
     void setTestInputFeed(TestInputFeed feed);
+    // Device-free render tests only: attaches a plugin-free insert row to a
+    // channel and keys its side chain from a strip, so tests can observe the
+    // filled key buffer without loading a plugin. The insert stays bypassed
+    // (processBlock is a no-op) while render() fills its sideChainBuffer from
+    // the selected source every block. Returns the probe insert id, or 0 when
+    // the channel does not exist. Message thread only, before rendering (the
+    // same single-threaded contract as setTestInputFeed): takes stateLock and
+    // refreshes the render plan and side-chain caches like any structural
+    // edit. Read the key back with channelSideChainKey().
+    std::uint32_t addTestSideChainProbe(std::uint32_t channelId,
+                                        pluginrack::SideChainSource source,
+                                        std::uint32_t sourceId,
+                                        pluginrack::SideChainTap tap);
+    // Device-free render tests only: the key buffer addTestSideChainProbe's
+    // insert filled on the last render(), or nullptr when the channel/insert
+    // is unknown. Call between blocks on the render thread, like the
+    // EngineHarness buffer readers.
+    const juce::AudioBuffer<float>* channelSideChainKey(std::uint32_t channelId,
+                                                        std::uint32_t insertId) const;
     // Arms the scene-swap fade render() applies to every output: the next
     // totalFrames samples ramp from silence. Non-positive clears it. Atomics
     // only: safe to call from any thread, including while render() runs.

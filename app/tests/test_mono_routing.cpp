@@ -130,3 +130,71 @@ TEST_CASE("stereo pan 0 passes both legs unchanged") {
     checkLegs(harness.bus(0), centre, 0.25f * centre);
     checkLegs(harness.output(0), centre, 0.25f * centre);
 }
+
+// Fix round 1: a post-fader side-chain key from a mono strip carries the
+// panned stereo signal, while a pre-insert key keeps the ch0 duplication.
+TEST_CASE("post-fader mono side-chain key keeps the panned stereo image") {
+    pluginrack::Scene scene;
+    pluginrack::Channel source;
+    source.id = 1;
+    source.name = "mono";
+    source.layout = pluginrack::ChannelLayout::Mono;
+    source.inputChannels = {0};
+    source.pan = 1.0f;
+    scene.channels.push_back(source);
+    pluginrack::Channel host;
+    host.id = 2;
+    host.name = "keyed";
+    host.layout = pluginrack::ChannelLayout::Stereo;
+    host.inputChannels = {0, 1};
+    scene.channels.push_back(host);
+    pluginrack::Output output;
+    output.id = 1;
+    output.name = "A1";
+    scene.outputs.push_back(output);
+
+    EngineHarness harness(scene, kFrames);
+    const std::uint32_t probe = harness.addSideChainProbe(
+        2, pluginrack::SideChainSource::Channel, 1, pluginrack::SideChainTap::PostFader);
+    REQUIRE(probe != 0);
+    // Post-fader keys read the previous block, so the first render only arms
+    // the published tap; the key lands on the second.
+    harness.renderBlock({monoFeed(), {std::vector<float>(kFrames, 0.0f),
+                                       std::vector<float>(kFrames, 0.0f)}});
+    harness.renderBlock({monoFeed(), {std::vector<float>(kFrames, 0.0f),
+                                       std::vector<float>(kFrames, 0.0f)}});
+    const auto* key = harness.insertKey(2, probe);
+    REQUIRE(key != nullptr);
+    checkLegs(*key, 0.0f, 1.0f);
+}
+
+TEST_CASE("pre-insert mono side-chain key still duplicates ch0") {
+    pluginrack::Scene scene;
+    pluginrack::Channel source;
+    source.id = 1;
+    source.name = "mono";
+    source.layout = pluginrack::ChannelLayout::Mono;
+    source.inputChannels = {0};
+    source.pan = 1.0f;
+    scene.channels.push_back(source);
+    pluginrack::Channel host;
+    host.id = 2;
+    host.name = "keyed";
+    host.layout = pluginrack::ChannelLayout::Stereo;
+    host.inputChannels = {0, 1};
+    scene.channels.push_back(host);
+    pluginrack::Output output;
+    output.id = 1;
+    output.name = "A1";
+    scene.outputs.push_back(output);
+
+    EngineHarness harness(scene, kFrames);
+    const std::uint32_t probe = harness.addSideChainProbe(
+        2, pluginrack::SideChainSource::Channel, 1, pluginrack::SideChainTap::PreInsert);
+    REQUIRE(probe != 0);
+    harness.renderBlock({monoFeed(), {std::vector<float>(kFrames, 0.0f),
+                                       std::vector<float>(kFrames, 0.0f)}});
+    const auto* key = harness.insertKey(2, probe);
+    REQUIRE(key != nullptr);
+    checkLegs(*key, 1.0f, 1.0f);
+}
