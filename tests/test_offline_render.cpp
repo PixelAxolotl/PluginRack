@@ -1,5 +1,6 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_approx.hpp>
+#include <catch2/matchers/catch_matchers_exception.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <algorithm>
@@ -348,6 +349,9 @@ TEST_CASE("offline render fails when factory cannot create") {
     addInsert(scene, 1);
 
     pluginrack::test::FailingFactory factory;
-    REQUIRE_THROWS(pluginrack::renderSine(scene, allAvailable(scene), 440.0f, 1.0f,
-                                          512, &factory));
+    REQUIRE_THROWS_MATCHES(pluginrack::renderSine(scene, allAvailable(scene), 440.0f, 1.0f,
+                                                  512, &factory),
+                           std::runtime_error,
+                           Catch::Matchers::MessageMatches(Catch::Matchers::StartsWith(
+                               "renderSine: plugin factory failed to create")));
 }
