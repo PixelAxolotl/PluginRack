@@ -48,6 +48,57 @@ namespace DeviceStream {
 void restoreOriginalEndpointFormats() noexcept;
 }
 
+// Pure sizing rules the stream opens share with their unit tests. Message
+// thread and tests only; the audio thread never calls these.
+
+// Shared verdict both applyBufferSize bodies reach after asking the driver
+// to restart at the new size: the driver must report exactly the requested
+// size. Anything else (including a driver that silently keeps the running
+// size, so actual == the old current) must take the caller's full-open
+// path, which negotiates properly and reports a real refusal.
+inline bool bufferRestartNeedsFullOpen(int newSize, int actual) {
+    return actual != newSize;
+}
+
+struct OutputFifoLayout {
+    int targetFrames = 0;
+    int renderHeadroom = 0;
+    int capacity = 0;
+    int primeFrames = 0;
+};
+
+// FIFO depth for OutputPlayback::open: targetFillBlocks device buffers of
+// headroom, room for a whole render block (the clock block can be larger
+// than a non-clock buffer), and a primed start so a delayed first callback
+// never exposes an empty FIFO. primeBlocks < 0 means "same as the target".
+inline OutputFifoLayout outputFifoLayout(int bufferSize, int targetFillBlocks,
+                                         int primeBlocks, int renderBlockFrames) {
+    OutputFifoLayout layout;
+    const int renderBlock = renderBlockFrames > 0 ? renderBlockFrames : bufferSize;
+    layout.targetFrames = bufferSize * juce::jmax(0, targetFillBlocks);
+    layout.renderHeadroom = juce::jmax(bufferSize, renderBlock * 2);
+    layout.capacity = juce::jmax(layout.targetFrames + layout.renderHeadroom,
+                                 juce::jmin(juce::jmax(bufferSize * 8, renderBlock * 2),
+                                            65536));
+    const int prime = primeBlocks >= 0 ? primeBlocks : targetFillBlocks;
+    layout.primeFrames = juce::jlimit(0, juce::jmax(0, layout.capacity - bufferSize),
+                                      bufferSize * juce::jmax(0, prime));
+    return layout;
+}
+
+// Ring depth for InputCapture::open. blockFrames covers the larger of the
+// device and render blocks; the probe reserve only sizes the ring and must
+// never reach the read delay, which stays tied to the real render block.
+inline int inputRingBlockFrames(int deviceBufferSize, int renderBlockFrames) {
+    return juce::jmax(deviceBufferSize,
+                      renderBlockFrames > 0 ? renderBlockFrames : deviceBufferSize);
+}
+
+inline int inputRingCapacity(int blockFrames, int capacityReserveFrames) {
+    const int capacityUnit = juce::jmax(blockFrames, capacityReserveFrames);
+    return juce::jmax(capacityUnit * 4, juce::jmin(capacityUnit * 8, 65536));
+}
+
 class InputCapture : public juce::AudioIODeviceCallback {
 public:
     InputCapture();

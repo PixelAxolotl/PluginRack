@@ -915,14 +915,11 @@ juce::String InputCapture::open(const juce::String& preferredDeviceName,
     // buffer settings). Size the history for the larger of the two so a
     // 32-sample input feeding a 4096-sample render block still has a full
     // window to read.
-    const int blockFrames = juce::jmax(
-        deviceBufferSize, renderBlockFrames > 0 ? renderBlockFrames : deviceBufferSize);
+    const int blockFrames = inputRingBlockFrames(deviceBufferSize, renderBlockFrames);
     // The reserve only sizes the ring. Keeping it out of blockFrames matters:
     // the read delay below is derived from blockFrames, so a reserve sized for
     // a probe that has not finished yet would become ~85 ms of real latency.
-    const int capacityUnit = juce::jmax(blockFrames, capacityReserveFrames);
-    capacity = juce::jmax(capacityUnit * 4,
-                          juce::jmin(capacityUnit * 8, 65536));
+    capacity = inputRingCapacity(blockFrames, capacityReserveFrames);
     storage.setSize(inputChannelCount_, capacity);
     storage.clear();
     writePos = 0;
@@ -1036,7 +1033,7 @@ juce::String InputCapture::applyBufferSize(int newSize) {
     }
     dev = manager.getCurrentAudioDevice();
     const int actual = dev != nullptr ? dev->getCurrentBufferSizeSamples() : 0;
-    if (actual != newSize) {
+    if (bufferRestartNeedsFullOpen(newSize, actual)) {
         // The driver kept something else (shared-mode endpoints can refuse
         // without an error). Claiming success would wedge the caller: it
         // records the asked size while the device runs another, and every
@@ -1403,17 +1400,15 @@ juce::String OutputPlayback::open(const juce::String& preferredDeviceName,
     // spare blocks for bursts. The old fixed 16384 cap could make the ring
     // smaller than the priming target at large device buffer sizes, so the
     // first push was always dropped.
-    const int targetFrames = bufferSize * juce::jmax(0, targetFillBlocks);
+    const auto layout = outputFifoLayout(bufferSize, targetFillBlocks, primeBlocks,
+                                         renderBlockFrames);
+    const int targetFrames = layout.targetFrames;
     targetFillFrames.store(targetFrames, std::memory_order_relaxed);
     // The render block belongs to the clock output and can differ from this
     // device's callback size. Reserve enough room for a complete render block
     // as well as the normal device-buffer headroom; otherwise a small
     // non-clock buffer rejects every push from a larger clock block.
-    const int renderHeadroom = juce::jmax(bufferSize, renderBlockFrames_ * 2);
-    capacity = juce::jmax(targetFrames + renderHeadroom,
-                          juce::jmin(juce::jmax(bufferSize * 8,
-                                               renderBlockFrames_ * 2),
-                                     65536));
+    capacity = layout.capacity;
     fifo = std::make_unique<juce::AbstractFifo>(capacity);
     storage.setSize(2, capacity);
     storage.clear();
@@ -1428,9 +1423,7 @@ juce::String OutputPlayback::open(const juce::String& preferredDeviceName,
     // so the first push is never dropped. primeBlocks = 0 is used by the
     // minimal-latency clock: the render/drain happen in the same callback, so
     // a primed block would only add latency there.
-    const int prime = primeBlocks >= 0 ? primeBlocks : targetFillBlocks;
-    const int primeFrames = juce::jlimit(0, juce::jmax(0, capacity - bufferSize),
-                                         bufferSize * juce::jmax(0, prime));
+    const int primeFrames = layout.primeFrames;
     if (primeFrames > 0) {
         fifo->write(primeFrames);
     }
@@ -1515,7 +1508,7 @@ juce::String OutputPlayback::applyBufferSize(int newSize) {
     }
     dev = manager.getCurrentAudioDevice();
     const int actual = dev != nullptr ? dev->getCurrentBufferSizeSamples() : 0;
-    if (actual != newSize) {
+    if (bufferRestartNeedsFullOpen(newSize, actual)) {
         // The driver kept something else (shared-mode endpoints can refuse
         // without an error). Claiming success would wedge the caller: it
         // records the asked size while the device runs another, and every
