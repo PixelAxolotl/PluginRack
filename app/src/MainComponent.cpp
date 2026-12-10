@@ -1681,9 +1681,17 @@ juce::String MainComponent::recallSceneAt(int index, std::function<void(const ju
     }
     // Device fields come from the live rig at this moment, never from the
     // stored scene, so recall cannot change a device, input mapping, sample
-    // rate or buffer.
+    // rate or buffer. A layout the live mapping cannot feed is refused here,
+    // before anything audible changes, so the next save still validates.
     const auto current = audioEngine.makeScene();
-    auto target = pluginrack::applySceneMix(current, scenes_[static_cast<std::size_t>(index)]);
+    auto mergeResult = pluginrack::tryApplySceneMix(
+        current, scenes_[static_cast<std::size_t>(index)]);
+    if (!mergeResult.errors.empty()) {
+        return "Scene \"" + juce::String(scenes_[static_cast<std::size_t>(index)].name) +
+               "\" was not recalled: " +
+               juce::String(mergeResult.errors.front().message);
+    }
+    auto target = std::move(*mergeResult.scene);
     const auto diff = pluginrack::diffSceneMix(current, target);
     if (!diff.structural && !diff.valuesChanged) {
         // No audible difference: selecting the scene must not rebuild plugins.
@@ -1942,11 +1950,24 @@ juce::String MainComponent::recallSavedScene(const juce::String& saveName, int s
 
     // Another save: bring its base strips in, then put the chosen snapshot on
     // top. The live device selection wins, so this still cannot stop a stream.
-    auto target = pluginrack::applySceneMix(document->base,
-                                            document->scenes[static_cast<std::size_t>(sceneIndex)]);
+    // The live mapping can still mismatch the recalled layout, so the merged
+    // scene is validated after the carry and refused before anything changes.
+    auto mergeResult = pluginrack::tryApplySceneMix(
+        document->base, document->scenes[static_cast<std::size_t>(sceneIndex)]);
+    const auto sceneName = document->scenes[static_cast<std::size_t>(sceneIndex)].name;
+    if (!mergeResult.errors.empty()) {
+        return "Scene \"" + juce::String(sceneName) +
+               "\" was not recalled: " +
+               juce::String(mergeResult.errors.front().message);
+    }
+    auto target = std::move(*mergeResult.scene);
     auto live = audioEngine.makeScene();
     carryLiveDevices(target, live);
-    const auto sceneName = document->scenes[static_cast<std::size_t>(sceneIndex)].name;
+    const auto liveErrors = pluginrack::validate(target);
+    if (!liveErrors.empty()) {
+        return "Scene \"" + juce::String(sceneName) +
+               "\" was not recalled: " + juce::String(liveErrors.front().message);
+    }
     juce::Component::SafePointer<MainComponent> safe(this);
     recallInProgress_.store(true);
     toolbar.setRestoreActive(true);

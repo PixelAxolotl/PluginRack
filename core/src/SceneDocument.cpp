@@ -363,6 +363,14 @@ Scene applySceneMix(const Scene& session, const Scene& mix) {
     return result;
 }
 
+SceneMixResult tryApplySceneMix(const Scene& session, const Scene& mix) {
+    SceneMixResult result;
+    Scene merged = applySceneMix(session, mix);
+    result.errors = validate(merged);
+    if (result.errors.empty()) result.scene = std::move(merged);
+    return result;
+}
+
 bool sameMix(const Scene& left, const Scene& right) {
     Scene a = left;
     Scene b = right;

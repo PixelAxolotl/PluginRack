@@ -58,6 +58,17 @@ Scene captureSceneMix(const Scene& session, std::string name);
 // added after the scene was captured still reaches its outputs and buses.
 Scene applySceneMix(const Scene& session, const Scene& mix);
 
+// Merge plus validation: the merged scene is returned only when `validate()`
+// accepts it. A recall whose layout no longer matches the live input mapping
+// (for example a stereo scene on a strip that is now mono with one channel)
+// is refused here instead of silencing a channel and breaking the next save.
+struct SceneMixResult {
+    std::optional<Scene> scene; // engaged only when errors is empty
+    std::vector<SceneError> errors;
+};
+
+SceneMixResult tryApplySceneMix(const Scene& session, const Scene& mix);
+
 // True when two scenes produce the same mix: every field copyStripMix moves,
 // routing and the bus set. Name, device fields, sample rate, buffer, audio
 // tuning, strip names and colour are ignored. Used to skip a recall that would

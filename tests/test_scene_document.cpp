@@ -244,6 +244,22 @@ TEST_CASE("a scene drops strips and routing the session no longer has") {
     REQUIRE(pluginrack::validate(merged).empty());
 }
 
+TEST_CASE("recall widening a mono strip with a one-channel mapping is refused") {
+    auto session = makeSession();
+    REQUIRE(session.channels[0].layout == pluginrack::ChannelLayout::Mono);
+
+    auto mix = pluginrack::captureSceneMix(session, "Wide");
+    mix.channels[0].layout = pluginrack::ChannelLayout::Stereo;
+
+    const auto result = pluginrack::tryApplySceneMix(session, mix);
+    REQUIRE(!result.errors.empty());
+    REQUIRE(!result.scene.has_value());
+    REQUIRE(result.errors.front().message.find("inputChannels") != std::string::npos);
+    // The live session is untouched, so the next save still validates.
+    REQUIRE(session.channels[0].layout == pluginrack::ChannelLayout::Mono);
+    REQUIRE(pluginrack::validate(session).empty());
+}
+
 TEST_CASE("document validator rejects a scene that names an unknown strip") {
     pluginrack::SceneDocument document;
     document.base = makeSession();
