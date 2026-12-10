@@ -1211,20 +1211,30 @@ void AudioEngine::render(int frames) {
     // alignment delay.
     const bool compensate = latencyCompensation_.load();
 
+    // A tap read is either a pre-pan ring/scratch buffer (Input taps and the
+    // ring of a found Item tap point) or the post-pan stereo signal (Output
+    // taps, and the post-fader fallback for an Item tap whose row left the
+    // chain). Only the first kind keeps the mono ch0 convention; the post-pan
+    // buffer carries true L/R after the mono upmix, so its right leg is ch1.
+    struct TapRead {
+        const juce::AudioBuffer<float>* buffer = nullptr;
+        bool postPan = false;
+    };
+
     const auto tapSource = [&](Channel& channel, const pluginrack::Tap& tap,
-                               int delay) -> const juce::AudioBuffer<float>* {
+                               int delay) -> TapRead {
         if (tap.kind == pluginrack::Tap::Kind::Output) {
-            if (delay <= 0) return &channel.postFaderTap;
+            if (delay <= 0) return {&channel.postFaderTap, true};
             channel.outputTapRing.read(delay, tapScratch.getWritePointer(0),
                                        tapScratch.getWritePointer(1), frames);
-            return &tapScratch;
+            return {&tapScratch, true};
         }
         if (const auto* point = findTapPoint(channel, tap)) {
             point->ring.read(delay, tapScratch.getWritePointer(0),
                              tapScratch.getWritePointer(1), frames);
-            return &tapScratch;
+            return {&tapScratch, false};
         }
-        return &channel.postFaderTap;
+        return {&channel.postFaderTap, true};
     };
 
     // How much of the strip's chain latency sits at or before this tap. The
@@ -1271,12 +1281,13 @@ void AudioEngine::render(int frames) {
                                            - tapLatencyFor(sourceChannel, send->tap))
                              + sendExtra)
             : 0;
-        const auto* source = tapSource(sourceChannel, send->tap, delay);
+        const auto read = tapSource(sourceChannel, send->tap, delay);
+        const auto* source = read.buffer;
         if (source->getNumSamples() < frames) continue;
-        // A mono Output tap reads the post-pan upmix (true R on ch1); any other
-        // mono tap still reads ch0, keeping pre-pan semantics untouched.
+        // A mono post-pan tap reads the upmix (true R on ch1); only
+        // pre-pan ring/scratch taps keep reading ch0.
         const int rightTap = (sourceChannel.layout == pluginrack::ChannelLayout::Mono
-                              && send->tap.kind != pluginrack::Tap::Kind::Output)
+                              && !read.postPan)
                                  ? 0
                                  : 1;
         if (sendGainL != 0.0f) busStrip.buffer.addFrom(0, 0, *source, 0, 0, frames, sendGainL);
@@ -1541,11 +1552,12 @@ void AudioEngine::render(int frames) {
                                            - tapLatencyFor(sourceChannel, route->tap))
                              + routeExtra)
             : 0;
-        const auto* source = tapSource(sourceChannel, route->tap, delay);
-        // As in the bus-send loop: only a mono Output tap reads the post-pan
-        // upmix on ch1; other mono taps keep reading ch0.
+        const auto read = tapSource(sourceChannel, route->tap, delay);
+        const auto* source = read.buffer;
+        // As in the bus-send loop: only a pre-pan mono tap reads ch0; the
+        // post-pan fallback and Output taps read the upmixed ch1.
         const int rightTap = (sourceChannel.layout == pluginrack::ChannelLayout::Mono
-                              && route->tap.kind != pluginrack::Tap::Kind::Output)
+                              && !read.postPan)
                                  ? 0
                                  : 1;
         if (sendGainL != 0.0f) {

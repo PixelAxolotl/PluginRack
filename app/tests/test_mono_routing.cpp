@@ -168,8 +168,7 @@ TEST_CASE("post-fader mono side-chain key keeps the panned stereo image") {
     checkLegs(*key, 0.0f, 1.0f);
 }
 
-TEST_CASE("pre-insert mono side-chain key still duplicates ch0") {
-    pluginrack::Scene scene;
+TEST_CASE("pre-insert mono side-chain key still duplicates ch0") {    pluginrack::Scene scene;
     pluginrack::Channel source;
     source.id = 1;
     source.name = "mono";
@@ -197,4 +196,54 @@ TEST_CASE("pre-insert mono side-chain key still duplicates ch0") {
     const auto* key = harness.insertKey(2, probe);
     REQUIRE(key != nullptr);
     checkLegs(*key, 1.0f, 1.0f);
+}
+
+// A route/bus-send Item tap whose row left the chain falls back to the
+// post-fader (post-pan) buffer, so a mono strip panned hard right must still
+// reach the right leg. Reached through a legacy id-only tap: it is ensured
+// against the first row carrying the id (Dynamics 7), then that row is
+// removed, so the resolve moves to the surviving Multiband 7 row while the
+// stored ring still names Dynamics 7 and the lookup misses.
+TEST_CASE("mono item-tap fallback reads the post-pan leg") {
+    pluginrack::Scene scene;
+    pluginrack::Channel channel;
+    channel.id = 1;
+    channel.name = "mono";
+    channel.layout = pluginrack::ChannelLayout::Mono;
+    channel.inputChannels = {0};
+    channel.pan = 1.0f;
+    channel.chain = {{pluginrack::ChainItemType::Dynamics, 7},
+                     {pluginrack::ChainItemType::Multiband, 7}};
+    scene.channels.push_back(channel);
+    pluginrack::Output output;
+    output.id = 1;
+    output.name = "A1";
+    scene.outputs.push_back(output);
+    pluginrack::Bus bus;
+    bus.id = 2;
+    bus.name = "Bus";
+    scene.buses.push_back(bus);
+    pluginrack::Tap stale;
+    stale.kind = pluginrack::Tap::Kind::Item;
+    stale.itemId = 7;
+    pluginrack::Route route;
+    route.channelId = 1;
+    route.outputId = 1;
+    route.sendGainDb = 0.0f;
+    route.tap = stale;
+    scene.routes.push_back(route);
+    pluginrack::BusSend send;
+    send.channelId = 1;
+    send.busId = 2;
+    send.sendGainDb = 0.0f;
+    send.tap = stale;
+    scene.busSends.push_back(send);
+
+    EngineHarness harness(scene, kFrames);
+    harness.engine().removeChannelChainItem(
+        1, pluginrack::ChainItem{pluginrack::ChainItemType::Dynamics, 7});
+    harness.renderBlock({monoFeed()});
+    REQUIRE(harness.numBuses() == 1);
+    checkLegs(harness.bus(0), 0.0f, 1.0f);
+    checkLegs(harness.output(0), 0.0f, 1.0f);
 }
