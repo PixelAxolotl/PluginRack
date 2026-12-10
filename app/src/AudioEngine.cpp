@@ -1567,18 +1567,18 @@ void AudioEngine::render(int frames) {
 
     processOutputStage(outputs);
     for (auto& output : outputs) {
+        if (output->layout == pluginrack::ChannelLayout::Mono) {
+            for (int i = 0; i < frames; ++i) {
+                const float v = output->buffer.getSample(0, i);
+                output->buffer.setSample(1, i, v);
+            }
+        }
         if (output->flipped.get()) {
             for (int i = 0; i < frames; ++i) {
                 const float l = output->buffer.getSample(0, i);
                 const float r = output->buffer.getSample(1, i);
                 output->buffer.setSample(0, i, r);
                 output->buffer.setSample(1, i, l);
-            }
-        }
-        if (output->layout == pluginrack::ChannelLayout::Mono) {
-            for (int i = 0; i < frames; ++i) {
-                const float v = output->buffer.getSample(0, i);
-                output->buffer.setSample(1, i, v);
             }
         }
     }
