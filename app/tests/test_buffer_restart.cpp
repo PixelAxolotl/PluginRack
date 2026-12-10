@@ -42,3 +42,26 @@ TEST_CASE("input and output buffer sizes are independently configurable") {
     CHECK(settings.inputBuffer == 128);
     CHECK(settings.outputBuffer == 512);
 }
+
+TEST_CASE("applyBufferSize reports a driver that keeps the old size") {
+    // The 0d107dc call-site shape: shrink from 480 to 256, the stub driver
+    // silently keeps 480. Both bodies must reach bufferRestartNeedsFullOpen
+    // and take the refusal path, not claim success.
+    InputCapture capture;
+    capture.setTestDriverStub(TestDriverStub{480, 480});
+    CHECK(capture.applyBufferSize(256) == "The device kept its current buffer size.");
+
+    OutputPlayback playback;
+    playback.setTestDriverStub(TestDriverStub{480, 480});
+    CHECK(playback.applyBufferSize(256) == "The device kept its current buffer size.");
+}
+
+TEST_CASE("applyBufferSize accepts a driver that reports the new size") {
+    InputCapture capture;
+    capture.setTestDriverStub(TestDriverStub{480, 256});
+    CHECK(capture.applyBufferSize(256).isEmpty());
+
+    OutputPlayback playback;
+    playback.setTestDriverStub(TestDriverStub{480, 256});
+    CHECK(playback.applyBufferSize(256).isEmpty());
+}

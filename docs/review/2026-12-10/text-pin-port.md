@@ -151,11 +151,42 @@ L1442, L1517, L1758, L2439, L2466, L2491, L3101, plus the 0d107dc
 applyBufferSize regression which has no pin and closes a coverage gap);
 dropped 110.
 
+Fix round (review 2026-12-10): three more source-text pins lived outside
+the deleted file and are handled here, so `rg readSource tests/` is now
+empty (no helper, no include, no case remains):
+- PORT tests/test_crash_context.cpp:77-94 ("audio path publishes a label
+  around every plugin render") -> app/tests/test_crash_labels.cpp: both
+  halves observed behaviourally. makeCrashLabel text + registry stability
+  at creation (incl. the empty-strip "output" fallback); a stale label is
+  cleared by one device-free harness render with a probe insert (set/clear
+  pair runs per render site). The output render site shares the identical
+  set/clear shape but has no output-probe seam, so it is not independently
+  pinned.
+- PORT tests/test_named_event.cpp:172-181 ("child submit copies the key
+  bus") -> tests/test_named_event.cpp "submit packs the key bus when the
+  key is complete": the copy logic moved verbatim into
+  pluginHostIpc::packKeyBus (PluginIpcLayout.h, header-only so core tests
+  reach it) and submitBlock delegates to it. The test drives packKeyBus on
+  a stack SharedAudioBlock (complete / missing / short key).
+- DROP tests/test_named_event.cpp:129-170 (event wiring across child and
+  app): needs child processes.
+- DROP tests/test_insert_scrubber.cpp:171-186 (ScopedNoDenormals in the
+  device callback): needs a device callback.
+- PORT the restart call sites (Finding 2): both applyBufferSize bodies
+  gained a TestDriverStub seam (DeviceStream.h; message-thread only, unset
+  in production). A stub reporting stale actual == current takes the
+  "The device kept its current buffer size." refusal path; a stub reporting
+  the new size succeeds. This pins the 0d107dc call sites, not just the
+  helper truth table.
+- NOTE tests/test_stream_sizing.cpp: outputFifoLayout is likewise
+  helper-not-callsite: open() needs devices, so the open call sites stay
+  unpinned by necessity (reviewer-rated Minor).
+
 Port plan (each asserts on buffers or state, never source text):
 - tests/test_device_open_gate.cpp: L736 moved verbatim; registered in tests/CMakeLists.txt.
 - tests/test_tap_delay.cpp (core, no JUCE): DelayRing helper + 2 cases (L452 ring half).
 - app/tests/test_buffer_restart.cpp: DeviceStream.h seam
-  bufferRestartRefusal(requested, actual) used by both applyBufferSize
+  bufferRestartNeedsFullOpen(requested, actual) used by both applyBufferSize
   bodies + member invalid/no-device rails + setInput/OutputBufferSize
   independence (L945) + the 0d107dc regression (actual == current but !=
   requested takes the full-open path, proved through the helper truth
@@ -178,6 +209,18 @@ Port plan (each asserts on buffers or state, never source text):
   checkSaveName reserved/64-char rules (L1245, L1258 file half, L1270).
 - app/tests/test_scene_chain.cpp: dangling chain row heals to a default
   effect through restoreScene + makeScene (L529).
+- app/tests/test_crash_labels.cpp (fix round): makeCrashLabel text +
+  registry stability; a stale label is cleared by one harness render with a
+  probe insert (crash_context.cpp:77-94 pin port).
+- tests/test_named_event.cpp "submit packs the key bus" (fix round): drives
+  pluginHostIpc::packKeyBus on a stack block; submitBlock delegates to it
+  (key-bus pin port; event-wiring case dropped: needs child processes;
+  denormals case in test_insert_scrubber.cpp dropped: needs device
+  callback).
+- app/tests/test_buffer_restart.cpp call-site cases (fix round): both
+  applyBufferSize bodies through the TestDriverStub seam, stale actual
+  takes the refusal path, fresh actual succeeds (0d107dc at the call
+  sites, not just the helper).
 
 Step 3 revert log (every ported test FAILED with its guarded line reverted
 and PASSED restored):
@@ -187,14 +230,11 @@ and PASSED restored):
 - [x] buffer_restart refusal table: `return actual != newSize` -> `return
   false` in bufferRestartNeedsFullOpen FAILED (all mismatch rows false);
   restored PASS.
-- [ ] guards: ...
 - [x] buffer_restart guards: both `if (newSize <= 0)` lines removed
   FAILED (got "No ... device is open."); restored PASS.
-- [ ] independence: ...
 - [x] buffer_restart independence: `settings.outputBuffer =
   requestedOutputBufferSize_` -> `requestedInputBufferSize_` FAILED (128
   == 512); restored PASS.
-- [ ] stream_sizing: ...
 - [x] stream_sizing prime: `: targetFillBlocks` -> `: 0` FAILED
   (primeFrames 0 == target 3840); restored PASS.
 - [x] stream_sizing retarget: removed setTargetFillBlocks store FAILED
@@ -215,6 +255,18 @@ and PASSED restored):
   (wide doc loaded); restored PASS.
 - [x] scene_bridge names: removed `isWindowsReservedName` check FAILED
   (com1 accepted); restored PASS.
-- [ ] scene_bridge: ...
 - [x] scene_chain: disabled `healDanglingChainRows` call FAILED
   (!healed); restored PASS.
+- [x] buffer_restart call sites: `bufferRestartNeedsFullOpen(newSize,
+  actual)` -> never-true in both applyBufferSize bodies FAILED (got {} not
+  the refusal); restored PASS. The TestDriverStub seam ({480, 480})
+  exercises the real call path without hardware.
+- [x] crash label text: `" insert "` -> `" slot "` in makeCrashLabel
+  FAILED ("Vox slot 9 ..." != "Vox insert 9 ..."); restored PASS.
+- [x] crash clear: removed both `clearCurrentRender()` calls in render
+  FAILED (stale label survived); restored PASS. The harness probe hits the
+  channel site; the output site shares the shape but has no probe seam.
+- [x] key bus: `keyL[i]` -> `0.0f` in packKeyBus FAILED (0.0f == 0.25f x64);
+  restored PASS. Call-site deletion in submitBlock is not independently
+  executable without a child process; the test pins the exact logic
+  submitBlock delegates to.

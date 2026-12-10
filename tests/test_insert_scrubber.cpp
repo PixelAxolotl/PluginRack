@@ -2,10 +2,8 @@
 
 #include <cmath>
 #include <cstdint>
-#include <fstream>
 #include <limits>
 #include <memory>
-#include <sstream>
 #include <string>
 #include <vector>
 
@@ -76,15 +74,6 @@ struct StereoBuffer {
 
     AudioBlock block() { return AudioBlock{ptrs, 2, static_cast<int>(left.size())}; }
 };
-
-std::string readSource(const char* relativePath) {
-    const std::string path = std::string(PLUGINRACK_SOURCE_DIR) + "/" + relativePath;
-    std::ifstream in(path, std::ios::binary);
-    REQUIRE(in.is_open());
-    std::ostringstream contents;
-    contents << in.rdbuf();
-    return contents.str();
-}
 
 } // namespace
 
@@ -166,21 +155,4 @@ TEST_CASE("the mixer engine scrubs insert output before the mix bus",
     CHECK(engine.scrubbedSamples() > 0);
     for (float sample : outLeft) CHECK(std::isfinite(sample));
     for (float sample : outRight) CHECK(std::isfinite(sample));
-}
-
-TEST_CASE("audio callbacks run with flush-to-zero and denormals-are-zero",
-          "[sample][scrub][rt]") {
-    // juce::ScopedNoDenormals sets both FTZ and DAZ for the duration of each
-    // device callback, which is the render thread.
-    const auto device = readSource("app/src/DeviceStream.cpp");
-    const auto inputStart = device.find("void InputCapture::audioDeviceIOCallbackWithContext");
-    const auto outputStart = device.find("void OutputPlayback::audioDeviceIOCallbackWithContext");
-    REQUIRE(inputStart != std::string::npos);
-    REQUIRE(outputStart != std::string::npos);
-    INFO("input callback disables denormals");
-    const auto inputLimit = outputStart > inputStart ? static_cast<std::size_t>(outputStart)
-                                                     : std::string::npos;
-    CHECK(device.find("juce::ScopedNoDenormals", inputStart) < inputLimit);
-    INFO("output callback disables denormals");
-    CHECK(device.find("juce::ScopedNoDenormals", outputStart) != std::string::npos);
 }

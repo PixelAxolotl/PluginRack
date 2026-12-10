@@ -2,34 +2,8 @@
 
 #include "CrashContext.h"
 
-#include <fstream>
-#include <sstream>
 #include <string>
 #include <thread>
-
-namespace {
-
-std::string readSource(const char* relativePath) {
-    const std::string path = std::string(PLUGINRACK_SOURCE_DIR) + "/" + relativePath;
-    std::ifstream in(path, std::ios::binary);
-    if (!in.is_open()) {
-        FAIL("cannot open " << path);
-    }
-    std::ostringstream contents;
-    contents << in.rdbuf();
-    return contents.str();
-}
-
-int countOf(const std::string& haystack, const std::string& needle) {
-    int count = 0;
-    for (auto pos = haystack.find(needle); pos != std::string::npos;
-         pos = haystack.find(needle, pos + needle.size())) {
-        ++count;
-    }
-    return count;
-}
-
-} // namespace
 
 TEST_CASE("crash label for the same insert text is stable and stored once") {
     const auto before = crash_context::labelCount();
@@ -72,24 +46,4 @@ TEST_CASE("the render label is per thread") {
     CHECK(workerSawEmpty);
     CHECK(workerRoundTripped);
     CHECK(crash_context::currentRender().empty());
-}
-
-TEST_CASE("the audio path publishes a label around every plugin render",
-          "[plugin][crash][rt]") {
-    const auto engine = readSource("app/src/AudioEngine.cpp");
-    const auto main = readSource("app/src/Main.cpp");
-
-    const int renders = countOf(engine, "pluginHost.processBlock(");
-    CHECK(renders >= 2); // channel inserts and output inserts
-    // One set/clear pair per render site. Missing one leaves that strip's
-    // crashes unattributed, which is exactly what this is for.
-    CHECK(countOf(engine, "crash_context::setCurrentRender(") == renders);
-    CHECK(countOf(engine, "crash_context::clearCurrentRender()") == renders);
-
-    // Every insert creation path assigns a label, or the pointer stays null and
-    // the report says nothing useful.
-    CHECK(countOf(engine, "makeCrashLabel(") >= 4);
-
-    CHECK(main.find("crash_context::currentRenderLabel()") != std::string::npos);
-    CHECK(main.find("\"rendering: \"") != std::string::npos);
 }

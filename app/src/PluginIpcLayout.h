@@ -135,6 +135,21 @@ struct SharedAudioBlock {
     float key[kMaxBlockFrames * 2] = {};
 };
 
+// Copies the side-chain key bus into the shared block when the caller passed
+// a complete one. Only the submit path writes here (audio thread); the child
+// reads keyChannels to decide whether block->key holds this block's key.
+inline void packKeyBus(SharedAudioBlock& block, const float* keyL, const float* keyR,
+                       int keySamples, int numSamples, int frames) {
+    const bool hasKey = keyL != nullptr && keyR != nullptr && keySamples >= numSamples;
+    block.keyChannels = hasKey ? 2u : 0u;
+    if (hasKey) {
+        for (int i = 0; i < frames; ++i) {
+            block.key[i * 2] = keyL[i];
+            block.key[i * 2 + 1] = keyR[i];
+        }
+    }
+}
+
 // --- Parameter ring -------------------------------------------------------
 
 constexpr std::uint32_t kParamFlagGestureActive = 1u << 0; // live edit in progress

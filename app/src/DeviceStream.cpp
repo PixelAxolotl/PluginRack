@@ -1012,27 +1012,37 @@ void InputCapture::applyRenderBlockFrames(int blockFrames) {
 
 juce::String InputCapture::applyBufferSize(int newSize) {
     if (newSize <= 0) return "Invalid buffer size.";
-    auto* dev = manager.getCurrentAudioDevice();
-    if (dev == nullptr) return "No input device is open.";
-    const int current = dev->getCurrentBufferSizeSamples();
+    int current = 0;
+    if (testDriverStub_.has_value()) {
+        current = testDriverStub_->current;
+    } else {
+        auto* dev = manager.getCurrentAudioDevice();
+        if (dev == nullptr) return "No input device is open.";
+        current = dev->getCurrentBufferSizeSamples();
+    }
     if (newSize == current) return {};
     if (newSize > current) {
         juce::Logger::writeToLog("device: in-place input buffer refused (grows "
             + juce::String(current) + " -> " + juce::String(newSize) + ")");
         return "The new buffer is larger than the running one.";
     }
-    juce::String setupError;
-    DeviceThreading::runOnMessageThreadAndWait([&] {
-        auto liveSetup = manager.getAudioDeviceSetup();
-        liveSetup.bufferSize = newSize;
-        setupError = manager.setAudioDeviceSetup(liveSetup, true);
-    });
-    if (setupError.isNotEmpty()) {
-        juce::Logger::writeToLog("device: in-place input buffer refused: " + setupError);
-        return setupError;
+    int actual = 0;
+    if (testDriverStub_.has_value()) {
+        actual = testDriverStub_->afterRestart;
+    } else {
+        juce::String setupError;
+        DeviceThreading::runOnMessageThreadAndWait([&] {
+            auto liveSetup = manager.getAudioDeviceSetup();
+            liveSetup.bufferSize = newSize;
+            setupError = manager.setAudioDeviceSetup(liveSetup, true);
+        });
+        if (setupError.isNotEmpty()) {
+            juce::Logger::writeToLog("device: in-place input buffer refused: " + setupError);
+            return setupError;
+        }
+        auto* restarted = manager.getCurrentAudioDevice();
+        actual = restarted != nullptr ? restarted->getCurrentBufferSizeSamples() : 0;
     }
-    dev = manager.getCurrentAudioDevice();
-    const int actual = dev != nullptr ? dev->getCurrentBufferSizeSamples() : 0;
     if (bufferRestartNeedsFullOpen(newSize, actual)) {
         // The driver kept something else (shared-mode endpoints can refuse
         // without an error). Claiming success would wedge the caller: it
@@ -1483,9 +1493,14 @@ void OutputPlayback::setTargetFillBlocks(int blocks) {
 
 juce::String OutputPlayback::applyBufferSize(int newSize) {
     if (newSize <= 0) return "Invalid buffer size.";
-    auto* dev = manager.getCurrentAudioDevice();
-    if (dev == nullptr) return "No output device is open.";
-    const int current = dev->getCurrentBufferSizeSamples();
+    int current = 0;
+    if (testDriverStub_.has_value()) {
+        current = testDriverStub_->current;
+    } else {
+        auto* dev = manager.getCurrentAudioDevice();
+        if (dev == nullptr) return "No output device is open.";
+        current = dev->getCurrentBufferSizeSamples();
+    }
     if (newSize == current) return {};
     if (newSize > current) {
         juce::Logger::writeToLog("device: in-place output buffer refused (grows "
@@ -1496,18 +1511,23 @@ juce::String OutputPlayback::applyBufferSize(int newSize) {
     // block depth across the restart below.
     const int blocks = current > 0
         ? targetFillFrames.load(std::memory_order_relaxed) / current : 0;
-    juce::String setupError;
-    DeviceThreading::runOnMessageThreadAndWait([&] {
-        auto liveSetup = manager.getAudioDeviceSetup();
-        liveSetup.bufferSize = newSize;
-        setupError = manager.setAudioDeviceSetup(liveSetup, true);
-    });
-    if (setupError.isNotEmpty()) {
-        juce::Logger::writeToLog("device: in-place output buffer refused: " + setupError);
-        return setupError;
+    int actual = 0;
+    if (testDriverStub_.has_value()) {
+        actual = testDriverStub_->afterRestart;
+    } else {
+        juce::String setupError;
+        DeviceThreading::runOnMessageThreadAndWait([&] {
+            auto liveSetup = manager.getAudioDeviceSetup();
+            liveSetup.bufferSize = newSize;
+            setupError = manager.setAudioDeviceSetup(liveSetup, true);
+        });
+        if (setupError.isNotEmpty()) {
+            juce::Logger::writeToLog("device: in-place output buffer refused: " + setupError);
+            return setupError;
+        }
+        auto* restarted = manager.getCurrentAudioDevice();
+        actual = restarted != nullptr ? restarted->getCurrentBufferSizeSamples() : 0;
     }
-    dev = manager.getCurrentAudioDevice();
-    const int actual = dev != nullptr ? dev->getCurrentBufferSizeSamples() : 0;
     if (bufferRestartNeedsFullOpen(newSize, actual)) {
         // The driver kept something else (shared-mode endpoints can refuse
         // without an error). Claiming success would wedge the caller: it

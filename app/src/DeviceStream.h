@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace DeviceEnumeration {
@@ -99,6 +100,16 @@ inline int inputRingCapacity(int blockFrames, int capacityReserveFrames) {
     return juce::jmax(capacityUnit * 4, juce::jmin(capacityUnit * 8, 65536));
 }
 
+// Test seam for both applyBufferSize bodies (message thread only; unset in
+// production). `current` is the size the driver runs now, `afterRestart`
+// what it reports after the restart request, so the call site is testable
+// without hardware: a stub that keeps the old size must take the refusal
+// path, one that reports the new size the success path.
+struct TestDriverStub {
+    int current = 0;
+    int afterRestart = 0;
+};
+
 class InputCapture : public juce::AudioIODeviceCallback {
 public:
     InputCapture();
@@ -147,6 +158,9 @@ public:
     // cursor move once a starvation has taught this device it needs more,
     // the same rule applyRenderBlockFrames follows.
     void resettleForBufferSize(int renderBlockFrames);
+    // Test seam, message thread only: stub the driver side of applyBufferSize
+    // (see TestDriverStub). Unset in production.
+    void setTestDriverStub(std::optional<TestDriverStub> stub) { testDriverStub_ = stub; }
 
     // Total inputs the device itself provides; may exceed the channels the
     // opener requested. Atomic because the opener writes it on its worker
@@ -221,6 +235,8 @@ private:
     }
 
     juce::AudioDeviceManager manager;
+    // Test stub for the driver side of applyBufferSize (see setTestDriverStub).
+    std::optional<TestDriverStub> testDriverStub_;
     juce::AudioBuffer<float> storage;
     int capacity = 0;
     // Producer state (input device callback only).
@@ -376,6 +392,9 @@ public:
     // the same block depth. Runs the driver call on the message thread;
     // never hold stateLock across it.
     juce::String applyBufferSize(int newSize);
+    // Test seam, message thread only: stub the driver side of applyBufferSize
+    // (see TestDriverStub). Unset in production.
+    void setTestDriverStub(std::optional<TestDriverStub> stub) { testDriverStub_ = stub; }
     // Device channel pair this stream plays on, as a zero-based even offset:
     // 0 = device channels 1/2, 2 = 3/4. Installed before open() starts the
     // device callback (same rule as the render hook): the audio thread only
@@ -398,6 +417,8 @@ public:
 
 private:
     juce::AudioDeviceManager manager;
+    // Test stub for the driver side of applyBufferSize (see setTestDriverStub).
+    std::optional<TestDriverStub> testDriverStub_;
     // Guards fifo/storage against close() racing a push from the clock
     // device's render thread. push() only tries the lock and drops the block
     // when contended; the audio thread never blocks.

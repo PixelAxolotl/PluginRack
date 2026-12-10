@@ -1,14 +1,13 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <atomic>
-#include <fstream>
-#include <sstream>
 #include <string>
 #include <thread>
 
 #ifdef _WIN32
 
 #include "NamedEvent.h"
+#include "PluginIpcLayout.h"
 
 namespace {
 
@@ -86,96 +85,31 @@ TEST_CASE("opening an event that was never created reports file not found") {
 
 namespace {
 
-std::string readSource(const char* relativePath) {
-    const std::string path = std::string(PLUGINRACK_SOURCE_DIR) + "/" + relativePath;
-    std::ifstream in(path, std::ios::binary);
-    if (!in.is_open()) {
-        FAIL("cannot open " << path);
-    }
-    std::ostringstream contents;
-    contents << in.rdbuf();
-    return contents.str();
-}
-
-// Same brace-depth extractor used by the underrun tests: the targeted source
-// keeps braces out of string literals and comments.
-std::string functionBody(const std::string& source, const std::string& signature) {
-    const auto start = source.find(signature);
-    if (start == std::string::npos) {
-        FAIL("missing definition: " << signature);
-    }
-    const auto brace = source.find('{', start);
-    if (brace == std::string::npos) {
-        FAIL("missing body for: " << signature);
-    }
-    int depth = 0;
-    for (auto i = brace; i < source.size(); ++i) {
-        if (source[i] == '{') ++depth;
-        if (source[i] == '}') {
-            --depth;
-            if (depth == 0) return source.substr(brace, i - brace + 1);
-        }
-    }
-    FAIL("unbalanced braces in: " << signature);
-    return {};
-}
-
-bool contains(const std::string& haystack, const std::string& needle) {
-    return haystack.find(needle) != std::string::npos;
-}
-
 } // namespace
 
-TEST_CASE("the plugin host audio loop is woken by events, not a timer tick",
-          "[plugin][ipc][rt]") {
-    const auto child = readSource("app/src/RestrictedHost.cpp");
-    const auto app = readSource("app/src/PluginProcessHost.cpp");
+TEST_CASE("submit packs the key bus when the key is complete") {
+    // No child process: packKeyBus is the exact logic submitBlock runs on a
+    // live shared block, exercised here on a stack block instead.
+    pluginHostIpc::SharedAudioBlock block;
+    constexpr int kFrames = 64;
+    float keyL[kFrames];
+    float keyR[kFrames];
+    for (int i = 0; i < kFrames; ++i) {
+        keyL[i] = 0.25f;
+        keyR[i] = -0.5f;
+    }
+    pluginHostIpc::packKeyBus(block, keyL, keyR, kFrames, kFrames, kFrames);
+    CHECK(block.keyChannels == 2u);
+    for (int i = 0; i < kFrames; ++i) {
+        CHECK(block.key[i * 2] == 0.25f);
+        CHECK(block.key[i * 2 + 1] == -0.5f);
+    }
 
-    // The child waits on the audio and control events together and acks on the
-    // response event. WaitForMultipleObjects keeps the control channel off the
-    // system timer tick as well, which a polled control request would not.
-    const auto host = functionBody(child, "int RestrictedHost::runHost");
-    CHECK(contains(host, "WaitForMultipleObjects"));
-    CHECK(contains(host, "requestEvent.nativeHandle()"));
-    CHECK(contains(host, "responseEvent.signal()"));
-    // A 1 ms sleep is a timer-tick wait. Windows 11 ignores the process's
-    // timer-resolution request in the background, which is exactly what made
-    // the audio stutter when the window was covered.
-    CHECK_FALSE(contains(host, "juce::Thread::sleep(1)"));
-
-    // The app signals the request after publishing and waits on the response
-    // instead of spinning on the audio thread.
-    const auto submit = functionBody(app, "bool PluginProcessHost::submitBlock");
-    CHECK(contains(submit, "requestEvent.signal()"));
-    CHECK(contains(submit, "responseEvent.reset()"));
-    CHECK(submit.find("responseEvent.reset()") < submit.find("requestEvent.signal()"));
-    const auto fetch = functionBody(app, "bool PluginProcessHost::fetchBlock");
-    CHECK(contains(fetch, "responseEvent.wait("));
-    CHECK(contains(fetch, "_mm_pause()"));
-    CHECK(contains(fetch, "std::ceil(remaining)"));
-    CHECK_FALSE(contains(fetch, "juce::Thread::yield()"));
-
-    // Both sides must create/open the same channels before a host is usable.
-    const auto open = functionBody(app, "bool PluginProcessHost::openChannel");
-    CHECK(contains(open, "requestEvent.create("));
-    CHECK(contains(open, "responseEvent.create("));
-    CHECK(contains(host, "requestEvent.open("));
-    CHECK(contains(host, "responseEvent.open("));
-
-    const auto names = readSource("app/src/PluginHostIpc.h");
-    CHECK(contains(names, "requestEventNameFor("));
-    CHECK(contains(names, "responseEventNameFor("));
-    CHECK(contains(names, "controlRequestEventNameFor("));
-    CHECK(contains(names, "controlResponseEventNameFor("));
-}
-
-TEST_CASE("child submit copies the key bus when present") {
-    const auto source = readSource("app/src/PluginProcessHost.cpp");
-    const auto body = functionBody(source, "bool PluginProcessHost::submitBlock");
-    CHECK(contains(body, "keyChannels"));
-    CHECK(contains(body, "block->key"));
-    CHECK(contains(body, "keyL"));
-    CHECK(contains(body, "keyR"));
-    CHECK(contains(body, "keySamples >= numSamples"));
-    CHECK(contains(body, "i < frames"));
+    // A missing or short key rides no bus: the child renders main-only.
+    pluginHostIpc::SharedAudioBlock noKey;
+    pluginHostIpc::packKeyBus(noKey, nullptr, nullptr, 0, kFrames, kFrames);
+    CHECK(noKey.keyChannels == 0u);
+    pluginHostIpc::SharedAudioBlock shortKey;
+    pluginHostIpc::packKeyBus(shortKey, keyL, keyR, kFrames - 1, kFrames, kFrames);
+    CHECK(shortKey.keyChannels == 0u);
 }

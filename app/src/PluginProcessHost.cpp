@@ -445,14 +445,7 @@ bool PluginProcessHost::submitBlock(const juce::AudioBuffer<float>& input, int n
         block->interleave[i * 2] = left[i];
         block->interleave[i * 2 + 1] = right[i];
     }
-    const bool hasKey = keyL != nullptr && keyR != nullptr && keySamples >= numSamples;
-    block->keyChannels = hasKey ? 2u : 0u;
-    if (hasKey) {
-        for (int i = 0; i < frames; ++i) {
-            block->key[i * 2] = keyL[i];
-            block->key[i * 2 + 1] = keyR[i];
-        }
-    }
+    pluginHostIpc::packKeyBus(*block, keyL, keyR, keySamples, numSamples, frames);
     block->blockSequence = block->blockSequence + 1; // even: committed
     // Clear any late response signal left behind by a previously timed-out
     // block so fetchBlock cannot wake early on a stale event.
