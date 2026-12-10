@@ -1777,7 +1777,9 @@ TEST_CASE("device teardown and reopen happen on the message thread",
     CHECK(countOccurrences(open, "DeviceThreading::runOnMessageThreadAndWait") == 3);
     CHECK(contains(open, "setupError = manager.setAudioDeviceSetup(liveSetup, true)"));
     CHECK(contains(open, "if (setupError.isEmpty())"));
-    CHECK(countOccurrences(device, "DeviceThreading::runOnMessageThreadAndWait(") == 5);
+    CHECK(countOccurrences(device, "DeviceThreading::runOnMessageThreadAndWait(") == 7);
+    // 3 in openWithPreferredType, 1 each in the two close()s, and 1 each in
+    // the two in-place applyBufferSize() restarts (P6).
 
     // Quitting must not block the message thread on a worker that is waiting
     // for that same thread to run its close.

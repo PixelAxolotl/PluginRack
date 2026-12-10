@@ -20,8 +20,12 @@ not a snapshot fix.
 
 Windows endpoint formats are journaled before the system rewrite, and the
 journal is restored before devices open on the next launch. Unit paths are
-covered, but the crash window needs a real endpoint: change format, crash the
-app before shutdown, relaunch, and confirm the original format comes back.
+covered. Hardware-verified 2026-12-10: opening the AMD Display endpoint at
+48000 against its 44100 default journaled the original, and the shutdown
+restore put 44100 back (`ok`) and cleared the entry. Crash survival is proven
+by a ghost entry for a permanently unplugged M-Audio instance that persists
+across kills; that entry retries `failed` every launch and never clears, so
+an expiry for gone endpoints is the open follow-up.
 
 ## Autosave and exit state capture
 
@@ -98,9 +102,33 @@ also guards against the insert silently replaying stale wet audio.
 
 Changed strips are rebuilt in one staged pass. Exact-match strips are reused, and
 value-only changes never rebuild plugins. The plan's one-strip-at-a-time shadow
-swap is still not implemented. That shadow swap should only be built after
-measuring peak memory, recall time, and render misses for large changed scenes;
-the present all-or-nothing commit keeps cancel semantics simple (F12).
+swap is still not implemented.
+
+Measured 2026-12-10, headless `--recall-probe` on "Staged recall test" scene 1
+over scene 0 (ch0 loses Waveform Compressor — structural; ch1 plus 2 carried
+strips value-only), same live clock (System Default) both ways, three runs
+each, alternating flag:
+
+| | elapsed (ms) | peak working set | render p99 | render misses | underruns |
+| --- | --- | --- | --- | --- | --- |
+| wholesale (flag off) | 6699.9 / 6595.0 / 6563.9 | 122 / 124 / 123 MB | 0.10-0.26 ms | 0 | 0 |
+| per-strip (`--staged-recall`) | 6622.5 / 6697.5 / 6696.2 | 123 / 123 / 125 MB | 0.16-0.25 ms | 0 | 0 |
+
+Verdict: **no-go** — per-strip staging shows no memory or time bound at this
+size (+0.8% elapsed, inside run-to-run noise; peak working set identical). Both
+shapes instantiate the same plugins; the commit mechanics are noise next to
+that. F12 stays will-not-do unless a larger structural recall shows otherwise.
+
+Notes: (1) the 8-channel saves (`recall-8ch-heavy/test`) are value-only pairs
+per `diffSceneMix` (insert identity is id+path+uid; `pluginState` is a value),
+so a same-save recall takes the value-push path and never reaches either
+commit — they cannot gate F12. A derived 8-channel structural save
+(`recall-8ch-structural`, 4 of 8 strips swap plugin) exists in the scenes dir
+for any retry. (2) The probe wedges (no output; process must be killed) when
+the clock switches mid-run (System Default -> Realtek ~21-34 s after start);
+all clean runs finished inside ~22 s wall. That is the
+clock-reopen-mid-recall risk the plan already flags — worth a look before any
+re-measurement.
 
 ## Observed hangs (2026-12-01, live session)
 
