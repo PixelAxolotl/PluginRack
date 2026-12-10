@@ -45,15 +45,17 @@
 - [ ] Step 2: Build `pluginrack_app_tests` with `-DPLUGINRACK_BUILD_APP_TESTS=ON`, run it, and expect PASS (11 cases).
 - [ ] Step 3: Commit `test(app): add a device-free AudioEngine render harness`.
 
-### Task 1: 09-R1 — mono sends and routes take the pre-pan signal
+### Task 1: 09-R1 — mono strips are upmixed before pan (pan applies everywhere)
 
-**Files:** Modify `app/src/AudioEngine.cpp:1207-1209` (bus sends) and `:1471-1477` (output routes), plus the tap that both of them read. Test: `app/tests/test_mono_routing.cpp`.
+Built as the review's original fix, after the "direct path only" reading was found to have no direct path to apply to. See Global Constraints.
 
-- [ ] Step 1: Write `mono pan +1 reaches bus and output`. Use a mono channel with a 0 dBFS DC input of 1.0, `pan=+1`, one bus send at 0 dB, and one output route at 0 dB. Assert that bus ch0 and ch1 are ≈1.0 and output ch0 and ch1 are ≈1.0 (tolerance 1e-4). Add `mono pan -1` and `mono pan 0` with the same assertions. Pre-pan means level is independent of pan.
-- [ ] Step 2: Run it. It should FAIL, because `pan=+1` produces ≈0.
-- [ ] Step 3: For `ChannelLayout::Mono` sources, read the send/route tap from the pre-pan mono signal on both legs. `rightTap` stays `0`, but the tap buffer must not have the pan gain applied. The pan law stays on the channel's direct (own) output path only.
-- [ ] Step 4: Run it and expect PASS. Run the full core and app suites and expect them green.
-- [ ] Step 5: Run build-and-copy, then commit `fix(engine): feed mono sends and routes pre-pan`.
+**Files:** Modify `app/src/AudioEngine.cpp` (the build-up stage before pan, plus the post-fader side-chain key resolver). Test: `app/tests/test_mono_routing.cpp`.
+
+- [ ] Step 1: Write the mono routing cases with a DC input of 1.0, one bus send and one output route at 0 dB (tolerance 1e-4): `pan=+1` gives L≈0 and R≈1.0 at both; `pan=-1` is the mirror; `pan=0` gives L≈R≈0.7071. Add a stereo case that proves stereo is unchanged.
+- [ ] Step 2: Run them. The `pan=+1` right legs must FAIL (≈0) before the fix.
+- [ ] Step 3: For `ChannelLayout::Mono` sources, copy ch0 to ch1 before the pan gain is applied, so sends and routes carry true L/R and read ch1 for the right leg (`rightTap` = 1). Pre-pan taps (pre-fader, pre-insert, item taps before the chain) keep their existing ch0-copy semantics. Post-fader mono side-chain keys must be marked stereo (they read the panned signal); pre-insert keys keep the duplication.
+- [ ] Step 4: Run them and expect PASS. Run the full core and app suites and expect them green.
+- [ ] Step 5: Run build-and-copy, then commit `fix(engine): upmix mono strips before pan`.
 
 ### Task 2: 09-R2 — scene fade applies to every output
 
