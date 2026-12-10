@@ -1120,6 +1120,12 @@ void AudioEngine::render(int frames) {
         const bool silent = channel->muted.get() || (anySolo && !channel->soloed.get());
         const float gain = silent ? 0.0f : decibelsToGain(channel->gainDb.get());
         const float theta = (channel->pan.get() + 1.0f) * juce::MathConstants<float>::pi / 4.0f;
+        // PAN EVERYWHERE (09-R1): a mono strip is upmixed to dual-mono before
+        // the pan law, so every post-pan tap (bus sends, output routes) carries
+        // true L and R. Pre-pan taps were already pushed during the chain run.
+        if (channel->layout == pluginrack::ChannelLayout::Mono) {
+            channel->buffer.copyFrom(1, 0, channel->buffer, 0, 0, frames);
+        }
         channel->buffer.applyGain(0, 0, frames, gain * std::cos(theta));
         channel->buffer.applyGain(1, 0, frames, gain * std::sin(theta));
         if (channel->postFaderTap.getNumSamples() >= frames) {
@@ -1219,7 +1225,12 @@ void AudioEngine::render(int frames) {
             : 0;
         const auto* source = tapSource(sourceChannel, send->tap, delay);
         if (source->getNumSamples() < frames) continue;
-        const int rightTap = sourceChannel.layout == pluginrack::ChannelLayout::Mono ? 0 : 1;
+        // A mono Output tap reads the post-pan upmix (true R on ch1); any other
+        // mono tap still reads ch0, keeping pre-pan semantics untouched.
+        const int rightTap = (sourceChannel.layout == pluginrack::ChannelLayout::Mono
+                              && send->tap.kind != pluginrack::Tap::Kind::Output)
+                                 ? 0
+                                 : 1;
         if (sendGainL != 0.0f) busStrip.buffer.addFrom(0, 0, *source, 0, 0, frames, sendGainL);
         if (sendGainR != 0.0f) busStrip.buffer.addFrom(1, 0, *source, rightTap, 0, frames, sendGainR);
     }
@@ -1483,7 +1494,12 @@ void AudioEngine::render(int frames) {
                              + routeExtra)
             : 0;
         const auto* source = tapSource(sourceChannel, route->tap, delay);
-        const int rightTap = sourceChannel.layout == pluginrack::ChannelLayout::Mono ? 0 : 1;
+        // As in the bus-send loop: only a mono Output tap reads the post-pan
+        // upmix on ch1; other mono taps keep reading ch0.
+        const int rightTap = (sourceChannel.layout == pluginrack::ChannelLayout::Mono
+                              && route->tap.kind != pluginrack::Tap::Kind::Output)
+                                 ? 0
+                                 : 1;
         if (sendGainL != 0.0f) {
             outputStrip.buffer.addFrom(0, 0, *source, 0, 0, frames, sendGainL);
         }

@@ -1,0 +1,132 @@
+// Task 1 (09-R1, PAN EVERYWHERE): mono strips are upmixed to stereo before
+// the pan law, so every post-pan tap (bus sends, output routes) carries true
+// L and R. Uses the device-free EngineHarness: no devices, no inserts.
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <cmath>
+#include <vector>
+
+#include <JuceHeader.h>
+
+#include "support/EngineHarness.h"
+
+#include <pluginrack/Scene.h>
+
+namespace {
+
+constexpr int kFrames = 256;
+constexpr float kTol = 1e-4f;
+constexpr float kHalfPi = juce::MathConstants<float>::pi / 4.0f;
+
+pluginrack::Scene monoPanScene(float pan) {
+    pluginrack::Scene scene;
+    pluginrack::Channel channel;
+    channel.id = 1;
+    channel.name = "mono";
+    channel.layout = pluginrack::ChannelLayout::Mono;
+    channel.inputChannels = {0};
+    channel.pan = pan;
+    scene.channels.push_back(channel);
+    pluginrack::Output output;
+    output.id = 1;
+    output.name = "A1";
+    scene.outputs.push_back(output);
+    pluginrack::Bus bus;
+    bus.id = 2;
+    bus.name = "Bus";
+    scene.buses.push_back(bus);
+    pluginrack::Route route;
+    route.channelId = 1;
+    route.outputId = 1;
+    route.sendGainDb = 0.0f;
+    scene.routes.push_back(route);
+    pluginrack::BusSend send;
+    send.channelId = 1;
+    send.busId = 2;
+    send.sendGainDb = 0.0f;
+    scene.busSends.push_back(send);
+    return scene;
+}
+
+// Mono hardware only fills ch0; ch1 stays cleared. The harness copies both
+// legs, so feed silence on the right to mimic the device path: a missing
+// upmix must read as silence, not as leaked feed.
+std::array<std::vector<float>, 2> monoFeed() {
+    return {std::vector<float>(kFrames, 1.0f), std::vector<float>(kFrames, 0.0f)};
+}
+
+float legMean(const juce::AudioBuffer<float>& buffer, int leg) {
+    double sum = 0.0;
+    for (int i = 0; i < kFrames; ++i) sum += buffer.getSample(leg, i);
+    return static_cast<float>(sum / kFrames);
+}
+
+void checkLegs(const juce::AudioBuffer<float>& buffer, float expectedL, float expectedR) {
+    REQUIRE(std::abs(legMean(buffer, 0) - expectedL) <= kTol);
+    REQUIRE(std::abs(legMean(buffer, 1) - expectedR) <= kTol);
+}
+
+} // namespace
+
+TEST_CASE("mono pan +1 reaches bus and output on the right leg") {
+    EngineHarness harness(monoPanScene(1.0f), kFrames);
+    harness.renderBlock({monoFeed()});
+    REQUIRE(harness.numBuses() == 1);
+    checkLegs(harness.bus(0), 0.0f, 1.0f);
+    checkLegs(harness.output(0), 0.0f, 1.0f);
+}
+
+TEST_CASE("mono pan -1 reaches bus and output on the left leg") {
+    EngineHarness harness(monoPanScene(-1.0f), kFrames);
+    harness.renderBlock({monoFeed()});
+    REQUIRE(harness.numBuses() == 1);
+    checkLegs(harness.bus(0), 1.0f, 0.0f);
+    checkLegs(harness.output(0), 1.0f, 0.0f);
+}
+
+TEST_CASE("mono pan 0 keeps the equal-power law") {
+    EngineHarness harness(monoPanScene(0.0f), kFrames);
+    harness.renderBlock({monoFeed()});
+    const float centre = std::cos(kHalfPi);
+    REQUIRE(harness.numBuses() == 1);
+    checkLegs(harness.bus(0), centre, centre);
+    checkLegs(harness.output(0), centre, centre);
+}
+
+TEST_CASE("stereo pan 0 passes both legs unchanged") {
+    pluginrack::Scene scene;
+    pluginrack::Channel channel;
+    channel.id = 1;
+    channel.name = "stereo";
+    channel.layout = pluginrack::ChannelLayout::Stereo;
+    channel.inputChannels = {0, 1};
+    channel.pan = 0.0f;
+    scene.channels.push_back(channel);
+    pluginrack::Output output;
+    output.id = 1;
+    output.name = "A1";
+    scene.outputs.push_back(output);
+    pluginrack::Bus bus;
+    bus.id = 2;
+    bus.name = "Bus";
+    scene.buses.push_back(bus);
+    pluginrack::Route route;
+    route.channelId = 1;
+    route.outputId = 1;
+    route.sendGainDb = 0.0f;
+    scene.routes.push_back(route);
+    pluginrack::BusSend send;
+    send.channelId = 1;
+    send.busId = 2;
+    send.sendGainDb = 0.0f;
+    scene.busSends.push_back(send);
+
+    EngineHarness harness(scene, kFrames);
+    harness.renderBlock(
+        {{std::vector<float>(kFrames, 1.0f), std::vector<float>(kFrames, 0.25f)}});
+    const float centre = std::cos(kHalfPi);
+    REQUIRE(harness.numBuses() == 1);
+    checkLegs(harness.bus(0), centre, 0.25f * centre);
+    checkLegs(harness.output(0), centre, 0.25f * centre);
+}
