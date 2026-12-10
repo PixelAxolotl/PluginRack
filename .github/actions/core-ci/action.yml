@@ -10,6 +10,10 @@ inputs:
     description: CMAKE_BUILD_TYPE for the configure step.
     required: false
     default: Release
+  build-app:
+    description: PLUGINRACK_BUILD_APP for the configure step.
+    required: false
+    default: "OFF"
   configure-args:
     description: Extra arguments appended to the configure command.
     required: false
@@ -23,11 +27,11 @@ runs:
       run: >
         cmake -B ${{ inputs.build-dir }}
         -DCMAKE_BUILD_TYPE=${{ inputs.build-type }}
-        -DPLUGINRACK_BUILD_APP=OFF
+        -DPLUGINRACK_BUILD_APP=${{ inputs.build-app }}
         ${{ inputs.configure-args }}
     - name: Build core and tests
       shell: bash
       run: cmake --build ${{ inputs.build-dir }} --parallel 4
     - name: Run tests
       shell: bash
-      run: ctest --test-dir ${{ inputs.build-dir }} --output-on-failure
+      run: ctest --test-dir ${{ inputs.build-dir }} --output-on-failure --no-tests=error --timeout 300
