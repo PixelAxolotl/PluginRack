@@ -192,6 +192,7 @@ if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
     juce_generate_juce_header(pluginrack_app_tests)
 
     target_sources(pluginrack_app_tests PRIVATE
+        tests/test_engine_harness.cpp
         tests/test_level_meter.cpp
         tests/test_parameter_metadata.cpp
         tests/test_staged_commit.cpp

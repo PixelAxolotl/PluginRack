@@ -770,6 +770,22 @@ void AudioEngine::handleAsyncUpdate() {
     drainChildFaults();
 }
 
+void AudioEngine::setTestInputFeed(TestInputFeed feed) {
+    const juce::ScopedLock lock(stateLock);
+    testInputFeed_ = std::move(feed);
+}
+
+void AudioEngine::startSceneFade(int totalFrames) {
+    const int frames = juce::jmax(0, totalFrames);
+    sceneSwapFadeTotal_.store(frames, std::memory_order_relaxed);
+    sceneSwapFadeRemaining_.store(frames, std::memory_order_release);
+}
+
+void AudioEngine::refreshRoutingForTest() {
+    const juce::ScopedLock lock(stateLock);
+    refreshLatencyAlignmentLocked();
+}
+
 void AudioEngine::render(int frames) {
     if (frames <= 0) return;
 
@@ -837,7 +853,9 @@ void AudioEngine::render(int frames) {
     // buffers are preallocated in prepareToPlay; clear used range only.
     for (auto& channel : channels) {
         channel->buffer.clear(0, frames);
-        if (channel->duplexInput.get()) {
+        if (testInputFeed_) {
+            testInputFeed_(*channel, frames);
+        } else if (channel->duplexInput.get()) {
             pullDuplexInput(*channel, frames);
         } else if (channel->input) {
             channel->input->pull(channel->buffer, frames, channel->inputChannels, epoch);

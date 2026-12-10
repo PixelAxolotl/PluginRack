@@ -674,6 +674,25 @@ public:
     void reloadDevicesAsync(const std::vector<ReloadableDevice>& devices);
     void render(int frames);
     void releaseResources();
+    // Device-free render tests only (app/tests/support/EngineHarness). The
+    // app never sets these: without a device every channel reads silence,
+    // and the scene-swap fade is armed by the restore commit. Tests drive
+    // render() directly, so they need a way to feed channel inputs, arm the
+    // fade, and resolve the cached route/send indexes a restored scene leaves
+    // at their defaults (the commit path never calls
+    // refreshLatencyAlignmentLocked; the app's edits do it instead).
+    // Per-block input feed, keyed by strip position in getChannels().
+    // render() calls it in place of the device captures when set; an unset
+    // channel keeps the silence render() cleared into its buffer.
+    using TestInputFeed = std::function<void(Channel&, int)>;
+    void setTestInputFeed(TestInputFeed feed);
+    // Arms the scene-swap fade render() applies to every output: the next
+    // totalFrames samples ramp from silence. Non-positive clears it.
+    void startSceneFade(int totalFrames);
+    // Resolves every route/send cached strip index against the live graph.
+    // Requires nothing but the message thread; render() must not run
+    // concurrently (it never does in these tests).
+    void refreshRoutingForTest();
     // Ensures every channel with an assigned input device shares one capture
     // opened wide enough for the highest physical index it maps. Callers that
     // change inputChannels/layout must re-assign the device or call this.
@@ -1660,6 +1679,9 @@ private:
     juce::String duplexDeviceName_;
     const float* const* duplexInputBuffers_ = nullptr;
     int duplexInputBufferCount_ = 0;
+    // Device-free render tests only (see setTestInputFeed). Written on the
+    // message thread before render() runs; read by render() under stateLock.
+    TestInputFeed testInputFeed_;
     std::atomic<bool> autoReloadDevices_{false};
     std::atomic<bool> slicedRender_{false};
     std::atomic<bool> nonFiniteScrub_{false};
