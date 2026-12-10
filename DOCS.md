@@ -1,0 +1,400 @@
+# PluginRack Documentation
+
+Complete user reference, troubleshooting guide, and developer documentation for **PluginRack** (Windows x64).
+
+---
+
+## Table of Contents
+
+- [Part 1 — User Reference](#part-1--user-reference)
+  - [1.1 Launching, Single Instance & System Tray](#11-launching-single-instance--system-tray)
+  - [1.2 Workspace Views](#12-workspace-views)
+  - [1.3 Channels, Buses, Outputs & Routing](#13-channels-buses-outputs--routing)
+  - [1.4 VST3 Plugins, Isolation & The Plugin Library](#14-vst3-plugins-isolation--the-plugin-library)
+  - [1.5 Built-In Effects](#15-built-in-effects)
+  - [1.6 Side-Chaining & Aux Buses](#16-side-chaining--aux-buses)
+  - [1.7 Audio Devices, Loopback, Virtual Cables & Clocking](#17-audio-devices-loopback-virtual-cables--clocking)
+  - [1.8 Settings, Latency Tuning, ASIO & Round-Trip Measurement](#18-settings-latency-tuning-asio--round-trip-measurement)
+  - [1.9 Saves, Mix Snapshots & Crash Recovery](#19-saves-mix-snapshots--crash-recovery)
+  - [1.10 Command-Line Utilities & Data Locations](#110-command-line-utilities--data-locations)
+- [Part 2 — Troubleshooting & Diagnostics](#part-2--troubleshooting--diagnostics)
+- [Part 3 — Developer & Build Guide](#part-3--developer--build-guide)
+  - [3.1 Requirements & Supported Versions](#31-requirements--supported-versions)
+  - [3.2 Building PluginRack](#32-building-pluginrack)
+  - [3.3 Headless Rendering (`pluginrack-render`)](#33-headless-rendering-pluginrack-render)
+  - [3.4 Running Tests](#34-running-tests)
+  - [3.5 Project Layout](#35-project-layout)
+  - [3.6 WASAPI Probe Cap & JUCE Patches](#36-wasapi-probe-cap--juce-patches)
+  - [3.7 Engineering Invariants & Notes](#37-engineering-invariants--notes)
+  - [3.8 Internal Design & Status Documents](#38-internal-design--status-documents)
+- [Part 4 — License](#part-4--license)
+
+---
+
+# Part 1 — User Reference
+
+## 1.1 Launching, Single Instance & System Tray
+
+Launch `PluginRack.exe`. Audio devices probe and open on a background thread so the window becomes responsive immediately; the top toolbar displays `Starting audio...` with progress while drivers initialize.
+
+- **Single-instance behavior:** Only one interactive GUI session runs at a time. Launching `PluginRack.exe` again brings the running window to the front (restoring it from the tray or minimized state).
+- **Helper child processes:** Short-lived and background helper modes (`--screenshot`, `--list-devices`, `--list-plugins`, `--scan-plugin`, `--plugin-host`, `--plugin-ui-host`, `--recall-probe`, and gated `--test-*` diagnostics) run as separate processes launched by the app or CLI.
+- **Close to tray:** By default, clicking the window close button hides PluginRack to the Windows notification area (system tray) while audio continues running; nothing is saved on hide. To save the exit autosave and quit completely, right-click the tray icon and choose **Quit**, or disable **Minimize to system tray when closed** in **Settings**.
+
+---
+
+## 1.2 Workspace Views
+
+The top toolbar switches between six views and hosts **Snapshot**, the **Scenes** selector, **Save**, **Menu**, live clock status, latency readout, and the audio error indicator (`!`):
+
+- **Racks** — Detailed per-strip workspace with four columns:
+  1. Strip controls (name, device selector, input mapping, trim, pan, gain fader, meter, mute/solo).
+  2. Insert chain (EQ, built-in effects, and up to 64 VST3 inserts per strip). Every filled card shows a live read-only thumbnail: EQ shows its curve and spectrum, Dynamics shows both transfer curves and gain-reduction bar, Multiband Comp and De-esser show spectrum traces, Limiter shows its ceiling line and GR bar, and VST3 cards show a scaled capture of their editor. Drag any card's six-dot grip to reorder the chain (a cyan bar marks the drop target).
+  3. Docked editor bay (plus the **Side chain** bar above it when a VST3 insert is focused). Clicking a card opens it in this bay—the only place an insert can be edited. For VST3 plugins that support host content scaling, the bay scales the UI proportionally to fit without cropping; plugins without scaling support stay at their native size and center in the bay.
+  4. Output routing toggles/send controls plus the **TOUCH SLIDE** bar, which automatically tracks the last-touched rotary dial for smooth vertical dragging, mouse-wheel nudging, or double-click reset.
+- **Mixer** — All Input channels, Aux Buses, and Output strips side by side with add/remove buttons (`+ Ch`, `+ Out`, `+ Bus`), faders, meters, mute/solo, and per-cell send chips. Drag a strip's six-dot grip to reorder strips in its row. Double-click a strip to jump to its **Racks** page.
+- **Patches** — Visual signal-flow canvas with Inputs on the left, Aux Buses in the middle, and Outputs on the right:
+  - Dashed curved cables represent active sends (gain above `-60 dB`).
+  - Click a node to isolate and highlight only its connections; click an input node to expand its card and reveal individual **tap points** (`Input`, each effect/VST3 row in its chain, and `Output`).
+  - Drag from any socket onto a bus or output to create a connection at that tap point.
+  - Drag bus pills vertically to arrange the canvas; right-click any cable to delete that send.
+- **I/O** — Same strips as the Mixer, split across **Inputs**, **Outputs**, and **Buses** tabs so large rigs can be patched cleanly one side at a time. On the **Outputs** tab, **From** chooses which physical device channel starts a stereo output pair (e.g., `3/4` or `4/5` instead of `1/2`).
+- **Saves** — Manage named saves, load the autosave/last-session row, rename (**F2**), delete (**Delete**/**Backspace**), load (**Return**), set the startup default (**DEF**), and inspect or manage mix snapshots inside the active save.
+- **Settings** — Audio status summary, staged buffer sizes, **Round-Trip Latency** budget & measurement, **Latency Tuning**, stream hardening toggles, **Force ASIO**, **Find low-latency setting**, meter modes, **Clear Fault Quarantine**, and device reload/watchdog controls.
+
+---
+
+## 1.3 Channels, Buses, Outputs & Routing
+
+- **Capacity limits:** Up to **64 input channels**, **32 outputs**, **16 aux buses**, **1,024 channel-to-output routes**, **1,024 bus sends**, and **512 bus-to-output routes**.
+- **Channel strips:** Input trim (`-12` to `+12 dB`), gain fader (`-60` to `+12 dB`), pan, mute, solo, peak + RMS/LUFS metering, and **MONO** / **ST** layout (mono inputs are upmixed to stereo for processing).
+- **Physical input mapping & splitting:** Click a channel strip's input chip to change its physical input channel(s) or switch between `MONO` and `ST`. Use the split button on a strip to split multi-channel physical inputs into individual mono channel strips.
+- **Renaming & color-coding:** Right-click a strip header to rename it and choose its accent hue.
+- **Many-to-many routing:** Every channel can feed any output or aux bus with an independent per-send level, adjustable from strip send chips or wired visually in **Patches**. Because an empty scene is invalid, the last remaining channel strip cannot be removed.
+
+---
+
+## 1.4 VST3 Plugins, Isolation & The Plugin Library
+
+### Plugin Trust & Process Isolation
+- **Child-process DSP (default):** Each VST3 insert renders audio in a restricted child process (`--plugin-host`), with side-chain keys carried over IPC in the same audio block. If a plugin's audio callback crashes or stalls, that slot falls back to dry audio and reports the error while the rest of your session keeps playing. When a child fails to start, no in-process fallback is attempted; the slot stays dry and reports the error.
+- **Isolated per-slot UI host:** Opening a VST3 editor starts a per-slot UI host process (`--plugin-ui-host`) docked in the **Racks** editor bay. If an editor crashes or hangs at startup (5 s timeout), the UI host is terminated and the bay displays the error without interrupting audio.
+- **Isolated editor audio visualization:** The UI host receives a copy of the insert's input signal and runs a local editor instance so built-in scopes, meters, and gain-reduction displays animate in response to live audio. Closing or hiding the editor stops this feed. Note that editor visuals are indicative rather than sample-accurate monitoring (mono input is duplicated to both channels; MIDI and side-chain keys are not sent to the visual-only UI instance; visual frames drop under load rather than delaying audio).
+- **In-process fallback (`--in-process-dsp`):** Launch with `--in-process-dsp` to run VST3 DSP and editors directly inside the main process for comparison/debugging. In this mode a plugin fault can terminate the entire app.
+- **Live latency realignment:** If a VST3 plugin changes its reported latency mid-session (e.g., enabling look-ahead, oversampling, or linear-phase mode), PluginRack detects the change on its ~250 ms poll and realigns the path automatically without reloading the plugin.
+
+### The Plugin Library & Slot Menu
+Click an empty insert slot in **Racks** or **Mixer** to open the **ADD PLUGIN** menu:
+- **Built-In effects** submenu at the top.
+- Installed VST3 plugins grouped as **VST3 ▸ vendor ▸ plugin**, cached in:
+  ```text
+  %APPDATA%\PluginRack\plugins\plugin-library.xml
+  ```
+- **Add plugin folder...** — add a custom directory to scan.
+- **Rescan plugin folders** — re-walk folders (only bundles with changed timestamps are re-scanned, each in a short-lived `--scan-plugin` child process).
+- **Browse...** — pick a `.vst3` bundle manually by path.
+
+Multi-class `.vst3` bundles record the exact `pluginUniqueId` chosen so saving and reloading restores the specific plugin class rather than only the bundle's first class.
+
+Left-click a filled card to focus its editor in **Racks**; right-click for bypass/remove/reload options. Rack cards display the latency (in samples/ms) reported by each plugin.
+
+---
+
+## 1.5 Built-In Effects
+
+All built-in effects can be added and reordered alongside VST3 plugins on channels, buses, and outputs (via **Built-In effects** in the add menu, or strip buttons):
+
+| Effect | Highlights |
+| --- | --- |
+| **EQ** | 6-band parametric EQ with 12, 24, or 48 dB/oct high/low-pass slopes, live spectrum analyzer, and post-EQ delay. |
+| **Comp/Gate (Dynamics)** | Compressor and Noise Gate combined in one editor panel with independent **Enable** switches (and individual `C` / `G` toggles on the Dynamics rack card). Gate starts bypassed by default and includes **Threshold**, **Range**, **Attack**, **Release**, **Hold**, **Hyst** (hysteresis), and **SC Hz** (detector high-pass). Compressor includes **Input**, **Output** makeup, **Threshold**, **Ratio**, **Knee**, **Attack**, **Release**, **RMS** detector toggle, and **Mix**. |
+| **Multiband Comp** | Multi-band dynamic processor with interactive frequency/spectrum graph, per-band **Freq**, **Q**, **Threshold**, **Range**, **Attack**, **Release**, **Hold**, **Solo**/**Mute**, **+ Band** / **- Band**, **Auto Makeup**, **Lookahead**, **Input**/**Output**, and **Dry/Wet**. |
+| **De-esser** | Targeted sibilance processor with **Split** / **Wide** mode toggle, **Freq**, **Q**, **Threshold**, **Range**, **Attack**, **Release**, presets, and live spectrum/gain-reduction trace. |
+| **Limiter** | True/inter-sample peak limiter with **Input Gain**, **Ceiling**, **Lookahead**, **Release**, presets, and live input/reduction/output history graph. |
+| **Feedback Suppressor** | Automatic narrow-notch feedback hunter with **Cuts** (strength), **Attenuation**, **GR Mult**, **Input Sens**, **Detector HPF**/**LPF**, **Attack**, **Hold**, **Release**, **Confirm**, live IN/OUT meters, and RTA trace with **Z/A/C** weighting. |
+| **Spectral Denoiser** | FFT-based noise reduction supporting **512**, **1024**, **2048**, or **4096**-sample FFT sizes. |
+
+---
+
+## 1.6 Side-Chaining & Aux Buses
+
+When a VST3 insert's editor is focused in **Racks**, the **Side chain** bar appears above the editor bay:
+- **Source type:** `None`, `Channel`, `Output`, or `Bus`.
+- **Source strip:** Picks the specific channel, output, or aux bus feeding the key input.
+- **Tap point:** **Pre-insert** (captured at the start of the audio block before the source strip's chain) or **Post-fader** (reads the source's processed output from the previous block, adding one block of key delay so timing never depends on strip order).
+- **Trim & Key readout:** Adjusts key gain from `-60` to `+12 dB`, with a live **Key** peak level readout so quiet or mis-tapped keys are easy to spot.
+- **+ Bus & Sources:** Creates a dedicated aux bus directly from the side-chain bar; **Sources** chooses which channels feed that aux bus. Aux buses also appear in **Mixer**, **I/O**, and **Patches**, and are saved with the scene.
+
+---
+
+## 1.7 Audio Devices, Loopback, Virtual Cables & Clocking
+
+- **Device menus:** Every strip lists **System Default**, **None - silent**, available **WASAPI** and **ASIO** devices, and strip backend tags (`ASIO`, `WASAPI`, `WASAPI LL`, `WASAPI excl`).
+- **Clock ownership:** The first live output strip (left to right) with a real device owns the engine clock; its sample rate and render block drive the entire engine, and its strip displays a blue status dot (red on error). Reordering output strips only moves the clock after clicking **Reload All Audio Devices**. Individual non-clock devices can use different driver buffer sizes, bridged by bounded FIFOs.
+- **Shared inputs:** Multiple channel strips can capture from the same input endpoint.
+- **System loopback (WASAPI):** Captures whatever Windows' default playback endpoint is playing (shared mode, matching engine rate) without a physical cable. Capture-only (never owns the clock), limited to one active loopback device at a time, and only hears audio sent to the Windows default playback device (playback routed directly to another endpoint such as a virtual cable will read silence on loopback).
+- **Virtual audio cables:** PluginRack does not install its own kernel audio driver (`VirtualInput`/`VirtualOutput` scene kinds remain reserved and rejected by the validator until a signed driver ships). To feed Discord, OBS, or another app, pick a third-party virtual cable (such as **VB-CABLE**) as an output strip and capture from its paired input in the other application.
+- **Clock failover & auto-reclaim:** If the clock output is unplugged, disabled, or stops delivering callbacks, the engine promotes the next live output at the same sample rate—or switches to an internal clock at the last live rate so remaining outputs keep playing. When the original clock endpoint returns (provided it was selected explicitly by device name rather than **System Default**), PluginRack automatically reopens it at the session's sample rate and reclaims the clock role once live.
+- **Windows endpoint format restore:** Opening a shared-mode WASAPI endpoint at the engine's sample rate may temporarily update that endpoint's Windows default format. PluginRack journals the original format and restores it on clean exit (or at next launch if the previous run crashed).
+
+---
+
+## 1.8 Settings, Latency Tuning, ASIO & Round-Trip Measurement
+
+Buffer sizes and tuning switches in **Settings** are **staged**—nothing restarts until you click **Apply** (or **Revert** to discard). Settings travel with saved scenes (scenes saved before schema v5 keep tuning switches off unless opted in).
+
+### Buffer Size & Latency Budget
+- **Input / Output buffer:** `Auto (driver default)` or an explicit sample count. Under `Auto`, PluginRack requests the smallest buffer advertised by each output endpoint (remembered per device) and matches the clock's block on inputs. Shared-mode WASAPI typically runs ~10–20 ms per direction (`480` or `960` frames at 48 kHz); lower buffers require **Exclusive WASAPI** or **ASIO**.
+- **Find low-latency setting:** Steps the buffer down one size at a time (~45 s listening window per step) and reverts to your starting size on the first detected glitch or refused size.
+- **Latency budget:** Breaks down predicted latency stage by stage (*input device*, *capture read delay*, *plugin chain*, *clock FIFO*, *output device*, *output buffer*), compares predicted vs measured round-trip, shows any **unexplained** external buffering, and displays **Render p99** (how much of a render block the CPU actually spends).
+
+### Latency Tuning & Hardening Toggles *(BETA / Opt-In)*
+- **Low-latency input (1-block read delay):** Starts capture at 1 block of read delay (~10 ms) instead of 2, adapting upward on starvation and gradually reclaiming margin during calm runs. (On by default since schema v5 for new sessions.)
+- **Low-latency outputs (2-block FIFO):** Non-clock monitor outputs hold 2 device buffers instead of 4 (~20 ms saved) with bounded drift correction. (On by default since schema v5 for new sessions.)
+- **Prefer exclusive mode:** Attempts exclusive WASAPI for the standalone clock output (other streams stay in shared mode).
+- **Minimal clock FIFO:** Opens the clock without a primed FIFO (changes device hand-off behavior).
+- **Same-device input (one-block start):** When input and clock output share the same endpoint, starts with one block of read delay—and on ASIO, opens full-duplex in a single driver callback with zero capture ring and zero clock FIFO (falls back to output-only if refused).
+- **Cap WASAPI channel probe:** Caps JUCE's channel-count probing (`2–64`, default `8`) to dramatically cut slow USB driver startup times without limiting endpoints whose Windows default is already wider.
+- **Deadline-aware sliced rendering:** Splits clock callbacks into quarter-block slices with a deadline so a stalling plugin drops at most one slice instead of the whole block.
+- **Scrub non-finite samples at inserts:** Replaces `NaN`/`Inf` samples with silence after inserts and at the mix bus.
+- **Reload streams that stay yellow/red:** Automatically reopens streams that remain unhealthy in telemetry (configurable **Health sensitivity**: *Relaxed*, *Default*, *Aggressive*).
+
+### ASIO & Force ASIO
+- Every ASIO driver appears in device menus alongside Windows Audio endpoints.
+- **Force ASIO** matches the current clock output's Windows endpoint name to its ASIO driver (e.g., `Speakers (Focusrite USB Audio)` → `Focusrite USB ASIO`), switches the clock to ASIO, arms duplex input, and automatically feeds matching input strips from the ASIO callback. If refused, previous inputs are restored unchanged.
+
+### Round-Trip Measurement, Meters & Device Reloading
+- **Measure Round-Trip:** Injects a single-sample impulse on the clock output and measures elapsed samples returning through the input selected in **Listen on** (*Any open input* accepts the first return). Requires a physical cable from that output to that input; cleared whenever devices or buffers change.
+- **Latency compensation:** Aligns mid-chain tap paths at outputs by delaying shorter paths to match the longest path (capped at `kMaxTapDelaySamples`; Settings tooltip warns if a path exceeds the cap).
+- **Meters & App preferences:** Switch second meter readout between **RMS** and momentary **LUFS** (K-weighted, 400 ms), set **Peak hold** duration, choose **Rack thumbnails** refresh rate (`5–30 fps`), toggle **Minimize to system tray when closed**, or click **Clear Fault Quarantine**.
+- **Reload All Audio Devices & Watchdog:** Manually reopen all streams (up to 3 retries; old stream stays alive if open fails). Check devices in the **AUDIO DEVICES** list and enable **Auto-reload checked devices on error** to automatically attempt recovery (3 rounds, 5 s apart) on device errors.
+
+---
+
+## 1.9 Saves, Mix Snapshots & Crash Recovery
+
+- **Storage location:** Named saves and autosaves are JSON documents stored under:
+  ```text
+  %APPDATA%\PluginRack\scenes
+  ```
+- **Named saves & Snapshots:** Each named save stores the rig's devices/inputs once plus up to **32 mix scenes (snapshots)** (`Default` plus user snapshots).
+  - **Snapshot** captures the current mix (levels, pan, mute/solo, layouts, routing, buses, EQ, built-in FX, and VST3 plugin states) without touching devices, sample rate, or buffer size.
+  - Selecting a snapshot in the toolbar dropdown or **Saves** recalls only the mix. Value-only recalls skip rebuilding plugins so audio tails stay intact; structural recalls reuse matching strips and crossfade outputs over 3 ms in a staged pass (with a **Cancel** button in the toolbar).
+  - `Default` can be replaced but not renamed, moved, or deleted; other snapshots support Rename, Dup, Up, Down, and **DEF** (startup scene).
+- **Validation & schema compatibility:** Current builds write **schema 19** (documents **schema 18**) and migrate versions **1–19** on load while rejecting files from newer builds or invalid edits before they reach the mixer. Each insert records `stale`, `unavailable`, and `captured-at` metadata for safe state capture.
+- **Autosave & crash recovery:** Edits debounce to an autosave (`last.json`) and are written on clean quit (`scenes/clean-exit.txt` is stamped last). If PluginRack previously terminated abnormally, the next launch prompts once to restore the interrupted session.
+
+---
+
+## 1.10 Command-Line Utilities & Data Locations
+
+### User Data Folders
+| Path | Contents |
+| --- | --- |
+| `%APPDATA%\PluginRack\scenes` | Named save files, `last.json` autosave, `clean-exit.txt` |
+| `%APPDATA%\PluginRack\plugins\plugin-library.xml` | Cached VST3 scan catalog and extra plugin folders |
+| `%APPDATA%\PluginRack\plugins\blocked-plugin-loads.txt` | Plugins quarantined after crashing during scan/load |
+| `%APPDATA%\PluginRack\logs` | `PluginRack.log` timestamped session log and `crash-<time>.txt` reports |
+
+### Command-Line Flags
+- `--list-devices` — Print enumerated input and output devices and exit.
+- `--list-plugins` — Scan/read the plugin catalog grouped by vendor and exit.
+- `--clear-blocked-plugins` — Clear all entries from `blocked-plugin-loads.txt` and exit.
+- `--in-process-dsp` — Run VST3 DSP and editors in-process instead of isolated child processes.
+- `--staged-recall` — Opt into per-strip staged structural snapshot recall.
+- `--screenshot <out.png> [width height] [rack|mixer|patches|io|saves|settings] [multiband|deesser|limiter|spectral|feedback]` — Capture a headless UI screenshot and exit.
+- `--recall-probe "<saveName>" <sceneIndex>` — Headlessly measure a scene recall and exit.
+- **Diagnostic/fault-injection switches** (`--test-plugin "<path>"`, `--test-add`, `--test-load-save`, `--test-crash-report`, `--test-child-*`, `--test-ui-host-*`) — Require `PLUGINRACK_ENABLE_DIAGNOSTICS=1` in the environment; otherwise the app prints an error and exits with code `2`.
+
+---
+
+# Part 2 — Troubleshooting & Diagnostics
+
+| Symptom | Cause & Resolution |
+| --- | --- |
+| **Toolbar says `Starting audio...` for a long time** | Opening a WASAPI device probes channel counts (up to 64 down to 2) and sample rates; slow USB drivers can take ~12–16 s. Independent streams open concurrently, and every probe times out at **20 s** (`Timed out`) so the rest of the rig opens. Enable **Cap WASAPI channel probe** (default `8 ch`) in **Settings** and click **Apply** to speed up slow USB probes. |
+| **A device is silent or disappeared** | Check **Settings** → **AUDIO DEVICES**, check the affected device(s), and click **Reload All Audio Devices**. Enable **Auto-reload checked devices on error** to recover automatically (3 rounds, 5 s apart). |
+| **New buffer size is rejected** | The device keeps its previous working stream and an alert displays the driver's error. Shared WASAPI does not support very small buffers; use **Force ASIO** or **Prefer exclusive mode**. |
+| **Exclusive mode fails or glitches** | Turn **Prefer exclusive mode** off and click **Apply**. Shared WASAPI is the stable default. |
+| **Round-trip measurement says "No return"** | Connect a physical cable from the clock output to the input selected in **Listen on**. |
+| **Multiple `PluginRack.exe` processes appear** | Normal: VST3 scans run in short-lived `--scan-plugin` processes, each active VST3 insert runs in a `--plugin-host` DSP child process, and each open VST3 editor runs in a `--plugin-ui-host` child process. |
+| **Opening an editor pauses the UI briefly** | Opening a VST3 UI host has a **5 s** startup timeout on the message thread. If a plugin wedges while opening its editor, the UI host is killed and the editor bay reports the error while audio keeps playing. |
+| **A plugin is refused after a crash** | Plugins that fault during scanning or loading are quarantined in `%APPDATA%\PluginRack\plugins\blocked-plugin-loads.txt`. Click **Clear Fault Quarantine** in **Settings**, delete the line in that file, or run `PluginRack.exe --clear-blocked-plugins`. |
+| **Suspect a specific `.vst3` plugin crashes** | Run with `PLUGINRACK_ENABLE_DIAGNOSTICS=1`: `PluginRack.exe --test-plugin "<path to .vst3>"` to test loading that single plugin and log the result. |
+| **App crashed (`crash-<time>.txt`)** | Check `%APPDATA%\PluginRack\logs\PluginRack.log` and `crash-<time>.txt` (which includes fault address, rendering insert label, loading plugin path, and stack backtrace). With `PluginRack.pdb` beside `PluginRack.exe`, run `llvm-symbolizer --obj=PluginRack.exe 0x<address>` to resolve source file and line numbers. |
+| **Quitting exits without running plugin DLL destructors** | Intentional: after saving `last.json` and writing `clean-exit.txt`, `shutdown()` terminates immediately so third-party VST3 DLL teardown bugs cannot hang or crash on exit. |
+
+---
+
+# Part 3 — Developer & Build Guide
+
+## 3.1 Requirements & Supported Versions
+
+| Requirement | Notes |
+| --- | --- |
+| **Windows 10/11 x64** | Only tested desktop target today (architecture keeps macOS/Linux core builds working). |
+| **CMake ≥ 3.28** | `CMakePresets.json` uses the `Ninja` generator. |
+| **Ninja** | Ensure `ninja` is on `PATH` (or select another CMake generator). |
+| **MSVC (C++20)** | Visual Studio 2022+ or Build Tools; run from Developer PowerShell / after `vcvars64.bat`. |
+| **JUCE source tree** | Tested against **JUCE 9.0.4** (commit `454fe891acc8204f99f4ef1e3a28c84b1a4da145`). |
+| **VST3 SDK** | Used strictly for hosting (no VST3 binaries bundled). Tested against **VST3 SDK 3.8.1** (commit `3cdf9ca5d1f5b1b21e0a86832aa4abe55607bd96`). |
+| **Fetched dependencies** | Pinned in CMake: `nlohmann/json` (`9cca280a4d0ccf0c08f47a99aa71d1b0e52f8d03`, tag `v3.11.3`) and `Catch2` (`9827c148c397289df17d3967692619a198032a24`, tag `v3.7.1`). |
+| **ASIO (optional)** | Enabled automatically when `JUCE_DIR/modules/juce_audio_devices/native/asio/iasiodrv.h` is present. |
+
+---
+
+## 3.2 Building PluginRack
+
+`JUCE_DIR` and `VST3_SDK_DIR` are read from environment variables or passed via CMake `-D` arguments. If either SDK path is missing, CMake warns and builds only `core`, `tools`, and `tests`.
+
+```powershell
+# Release build from a Visual Studio Developer PowerShell / after vcvars64.bat
+cmake -B build/dev -G Ninja `
+  -DCMAKE_BUILD_TYPE=Release `
+  -DJUCE_DIR="C:/path/to/JUCE" `
+  -DVST3_SDK_DIR="C:/path/to/vst3sdk"
+
+cmake --build build/dev --target pluginrack_app
+```
+
+Or use the checked-in preset (`Debug` build):
+
+```powershell
+cmake --preset dev
+cmake --build --preset dev --target pluginrack_app
+```
+
+Output binary path:
+```text
+build/dev/app/pluginrack_app_artefacts/Release/PluginRack.exe   # or Debug/
+```
+
+To build and copy `PluginRack.exe` (and `PluginRack.pdb`) directly to the repository root (stopping any running instance if needed):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\tools\build-and-copy.ps1
+```
+
+---
+
+## 3.3 Headless Rendering (`pluginrack-render`)
+
+Built alongside `core` (no JUCE or VST3 SDK required) from `tools/render_cli`, `pluginrack-render` exercises the same core mixer offline to render scenes to WAV files:
+
+```powershell
+pluginrack-render <scene.json> <outDir> [--scene <name|index>] [--tone <hz>] [--seconds <n>] [--require-signal]
+```
+
+- `scene.json` — single scene or multi-scene document.
+- `outDir` — created if missing; writes one WAV file per output.
+- `--scene <name|index>` — selects a scene in a document by name or zero-based index (defaults to the document's default scene).
+- `--tone <hz>` — sine input tone frequency in Hz (default `440`).
+- `--seconds <n>` — duration to render (default `2`).
+- `--require-signal` — exits non-zero without writing WAVs if any output is silent, non-finite, or clips (`peak > 1.0`).
+
+CI runs three 10 s soak tests via `--require-signal`: `pluginrack_render_soak_unity-440`, `pluginrack_render_soak_soak-bus`, and `pluginrack_render_soak_soak-chain`.
+
+---
+
+## 3.4 Running Tests
+
+### Core & Source-Invariant Tests
+```powershell
+# With existing build/dev:
+ctest --test-dir build/dev --output-on-failure
+# or directly:
+cmake --build build/dev --target pluginrack_tests
+build/dev/tests/pluginrack_tests.exe
+
+# Core-only build (no JUCE / VST3 SDK needed):
+cmake -B build/core -G Ninja -DCMAKE_BUILD_TYPE=Release -DPLUGINRACK_BUILD_APP=OFF
+cmake --build build/core --parallel
+build/core/tests/pluginrack_tests.exe
+```
+
+### App-Level Isolation & Host Tests
+Disabled by default because they configure an additional VST3 target and JUCE test app:
+
+```powershell
+cmake -B build/dev -DPLUGINRACK_BUILD_APP_TESTS=ON ...
+cmake --build build/dev --target pluginrack_app_tests
+ctest --test-dir build/dev -R "pluginrack_app_tests|pluginrack_child|pluginrack_ui_host" --output-on-failure
+```
+
+Covers:
+- `pluginrack_app_tests` (metering and headless staged scene-restore commit)
+- `pluginrack_child_fault_crash` & `pluginrack_child_fault_hang` (DSP child fault containment)
+- `pluginrack_child_parameters` & `pluginrack_child_sidechain` (child parameter metadata & IPC side-chain routing)
+- `pluginrack_ui_host_embed`, `pluginrack_ui_host_param`, `pluginrack_ui_host_audio`, and `pluginrack_ui_host_fault_editor_*` (isolated UI host embedding, parameter round-trip, audio feed, crash/hang survival)
+
+CI also runs the core suite under AddressSanitizer and UBSan with Clang on Linux (`core-sanitizers` job).
+
+---
+
+## 3.5 Project Layout
+
+```text
+app/     JUCE GUI application (AudioEngine, DeviceStream, VST3 host/IPC, UI views)
+  src/
+    AudioEngine.cpp           Constructor, render(), prepareToPlayImpl, output publication, analyzer taps, strip edits
+    AudioEngineScene.cpp      makeScene(), applySceneValues(), staged restore & commit
+    AudioEngineDevices.cpp    Device open/reload, clock failover/reclaim, health, device settings
+    AudioEngineLatency.cpp    Latency profile & report, plugin latency polling, alignment & plan rebuilds
+    AudioEngineInternal.*     Shared helpers in namespace audioengine_detail
+    MainComponent.*, RackView.*, MixerComponent.*, PatchesView.*, IoView.*, SavesView.*, SettingsView.*
+    PluginHost.*, PluginProcessHost.*, RestrictedHost.*, PluginUiHost.*, PluginUiHostClient.*, PluginLibrary.*, PluginMenu.*
+core/    Platform-independent C++20 audio/routing core (no JUCE dependency)
+  include/pluginrack/         Scene, SceneDocument, SceneCodec, SceneValidator, SceneLimits, MixerEngine,
+                              EqEngine, DynamicsEffect, MultibandEffect, DeEsserEffect, LimiterEffect,
+                              FeedbackSuppressorEffect, SpectralDenoiserEffect, Meters, LoudnessMeter,
+                              OfflineRenderer, WavWriter, ClockFailover, LatencyProfile, etc.
+  src/
+tests/   Catch2 tests for core DSP/scenes/routing and source-level audio-path invariants (test_underrun_paths.cpp)
+tools/   render_cli (pluginrack-render), build-and-copy.ps1, juce-patches/
+docs/    Design specs, implementation plans, codebase reviews, and status handoff
+```
+
+---
+
+## 3.6 WASAPI Probe Cap & JUCE Patches
+
+CMake (`PLUGINRACK_PATCH_JUCE_WASAPI_PROBE=ON`, default) idempotently applies two patches to `JUCE_DIR` at configure time:
+1. `tools/juce-patches/0001-wasapi-probe-cap.patch` — Adds opt-in `PLUGINRACK_WASAPI_MAX_PROBE_CHANNELS` support to cap `queryMaxNumChannels` when **Cap WASAPI channel probe** is enabled in Settings.
+2. `tools/juce-patches/0002-vst3-manifest-custom-sdk.patch` — Resolves JUCE's VST3 manifest helper includes against the external `VST3_SDK_DIR` to avoid header redefinition failures.
+
+To reverse the probe patch manually:
+```powershell
+git -C "$JUCE_DIR" apply -R tools/juce-patches/0001-wasapi-probe-cap.patch
+```
+
+---
+
+## 3.7 Engineering Invariants & Notes
+
+- **Audio thread safety:** Never allocate, lock for unbounded time, or block on `render()`. Meter and analyzer taps use lock-free structures; structural mutations acquire `AudioEngine::stateLock`.
+- **UI non-blocking & `openingDevices_`:** Device opens run asynchronously (`openStripsDevicesAsync` / `applyDeviceSettings`) guarded by `openingDevices_`. Structural mutators must respect that guard.
+- **Locked device-state snapshots:** Never read `inputDeviceName`, `outputDeviceName`, `inputError`, or `outputError` directly from views; worker threads reassign those `juce::String`s. Always use `getChannelDeviceState()`, `getOutputDeviceState()`, `getDeviceErrors()`, and `getAssignedInputDeviceNames()`.
+- **Safe stream replacement:** Device streams are swapped only after a successful open; failed opens preserve the active configuration.
+- **Lock-free `makeScene()` state capture:** Copy strip state under `stateLock`, then release the lock before calling `getStateAsBase64()` on plugins so slow plugins never starve `render()`.
+- **Compiler warnings & symbols:** MSVC builds compile with `/W4 /WX` and emit `PluginRack.pdb` alongside `PluginRack.exe`.
+- **Source-pin tests:** `tests/test_underrun_paths.cpp` inspects engine sources (`readAudioEngineSource()`) to preserve real-time and lifecycle invariants.
+- **UI consistency:** Use `theme::ui` (`app/src/Theme.h`), `PageHeader`, and `ConsoleLookAndFeel` for new UI surfaces, size input menus dynamically from `DeviceState::availableInputs`, and keep **Reset to Defaults** complete for all strip/effect/chain/routing state.
+
+---
+
+## 3.8 Internal Design & Status Documents
+
+- [PRODUCT.md](PRODUCT.md) — Product definition, target users, and principles.
+- [docs/superpowers/specs/2026-10-28-pluginrack-design.md](docs/superpowers/specs/2026-10-28-pluginrack-design.md) — Approved architecture & design specification.
+- [docs/superpowers/HANDOFF.md](docs/superpowers/HANDOFF.md) — Current implementation status and hardware verification notes.
+- [docs/superpowers/plans/2026-11-30-repo-audit.md](docs/superpowers/plans/2026-11-30-repo-audit.md) — Repository audit tracker.
+
+---
+
+# Part 4 — License
+
+PluginRack is free software: you can redistribute it and/or modify it under the terms of the **GNU Affero General Public License, version 3 (AGPL-3.0)**, as published by the Free Software Foundation. See [LICENSE](LICENSE) for full text and [NOTICE](NOTICE) for third-party component notices. There is no warranty.
+
+If you distribute a binary, the AGPL requires offering the corresponding source (including any modifications) to its recipients; the public repository at the release tag serves as that source offer.
+
+JUCE is used under its AGPL-3.0 option; this project does not hold a commercial JUCE license. VST is a trademark of Steinberg Media Technologies GmbH.
