@@ -1,0 +1,67 @@
+// Task 6 port of the scene-guard pins: value recall must pass the EQ
+// bypassed polarity through (not store it inverted), illegal slopes snap to
+// the legal set at the engine boundary, strips stop at the scene caps, and
+// the last channel cannot be removed.
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <string>
+#include <vector>
+
+#include <JuceHeader.h>
+
+#include "AudioEngine.h"
+
+#include <pluginrack/EqEngine.h>
+#include <pluginrack/Scene.h>
+
+TEST_CASE("value recall passes the EQ bypassed polarity") {
+    AudioEngine engine;
+
+    auto live = engine.makeScene();
+
+    // Disabling a live EQ recalls as disabled, on channels and outputs.
+    auto muted = live;
+    muted.channels[0].eqEnabled = false;
+    muted.outputs[0].eqEnabled = false;
+    REQUIRE(engine.applySceneValues(muted, live).isEmpty());
+    CHECK_FALSE(engine.makeScene().channels[0].eqEnabled);
+    CHECK_FALSE(engine.makeScene().outputs[0].eqEnabled);
+
+    // And re-enabling recalls as enabled again.
+    live = engine.makeScene();
+    auto unmuted = live;
+    unmuted.channels[0].eqEnabled = true;
+    unmuted.outputs[0].eqEnabled = true;
+    REQUIRE(engine.applySceneValues(unmuted, live).isEmpty());
+    CHECK(engine.makeScene().channels[0].eqEnabled);
+    CHECK(engine.makeScene().outputs[0].eqEnabled);
+}
+
+TEST_CASE("the engine snaps illegal EQ slopes to the legal set") {
+    AudioEngine engine;
+    const auto chId = engine.getChannels().front()->id;
+
+    auto bands = pluginrack::defaultEqBands();
+    REQUIRE_FALSE(bands.empty());
+    bands[0].slopeDbPerOct = 36; // the value that once slipped out of the UI
+    engine.setChannelEq(chId, bands);
+
+    const auto recalled = engine.makeScene().channels[0].eqBands;
+    REQUIRE(recalled.size() == bands.size());
+    CHECK(recalled[0].slopeDbPerOct == 48);
+}
+
+TEST_CASE("the engine refuses strips past the scene caps and keeps the last channel") {
+    AudioEngine engine;
+    for (int i = 0; i < 70; ++i) engine.addChannel();
+    CHECK(static_cast<int>(engine.getChannels().size()) == 64);
+    for (int i = 0; i < 40; ++i) engine.addOutput();
+    CHECK(static_cast<int>(engine.getOutputs().size()) == 32);
+
+    AudioEngine single;
+    const auto lastId = single.getChannels().front()->id;
+    const auto error = single.removeChannel(lastId);
+    CHECK(error.contains("At least one channel"));
+    CHECK(single.getChannels().size() == 1);
+}

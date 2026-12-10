@@ -122,6 +122,11 @@ struct EngineHarness {
         return engine_.channelSideChainKey(channelId, insertId);
     }
 
+    // Test-only access to the live engine for state assertions (telemetry,
+    // stage diagnostics, makeScene) between blocks.
+    AudioEngine& engine() { return engine_; }
+    const AudioEngine& engine() const { return engine_; }
+
 private:
     AudioEngine engine_;
     int blockFrames_;
