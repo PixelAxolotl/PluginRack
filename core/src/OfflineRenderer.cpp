@@ -4,6 +4,7 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <stdexcept>
 #include <string>
 
@@ -17,16 +18,47 @@ namespace {
 constexpr int kBlockFrames = 256;
 constexpr double kTwoPi = 6.28318530717958647692;
 
+// An insert the factory would have to instantiate: bypassed slots never
+// reach the factory (InsertChain skips them), so they render identically
+// with or without one.
+bool hasActiveInserts(const Scene& scene) {
+    const auto has = [](const auto& strips) {
+        for (const auto& strip : strips) {
+            for (const InsertSlot& slot : strip.inserts) {
+                if (!slot.bypassed) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+    return has(scene.channels) || has(scene.outputs) || has(scene.buses);
+}
+
 } // namespace
 
 std::vector<std::vector<float>> renderSine(const Scene& scene,
                                            const SceneAvailability& availability,
                                            float toneHz, float amplitude,
-                                           int numFrames) {
+                                           int numFrames, IPluginFactory* factory) {
     MixerEngine engine;
+    if (factory != nullptr) {
+        engine.setPluginFactory(factory);
+    } else if (hasActiveInserts(scene)) {
+        throw std::runtime_error("renderSine: scene has inserts but no plugin factory");
+    }
     std::string error;
     if (!engine.prepare(scene, availability, kBlockFrames, &error)) {
         throw std::runtime_error("renderSine: " + error);
+    }
+    if (const std::vector<std::uint32_t> failed = engine.failedPluginSlots();
+        !failed.empty()) {
+        std::string message = "renderSine: plugin factory failed to create " +
+                              std::to_string(failed.size()) + " insert(s) (slot ids:";
+        for (const std::uint32_t id : failed) {
+            message += " " + std::to_string(id);
+        }
+        throw std::runtime_error(message + ")");
     }
     const std::size_t numChannels = scene.channels.size();
     const std::size_t numOutputs = scene.outputs.size();

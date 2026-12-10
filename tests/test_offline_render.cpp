@@ -1,5 +1,6 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_approx.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -14,8 +15,11 @@
 #include "pluginrack/DeviceRegistry.h"
 #include "pluginrack/LimiterEffect.h"
 #include "pluginrack/OfflineRenderer.h"
+#include "pluginrack/PluginHost.h"
 #include "pluginrack/SceneAvailability.h"
 #include "pluginrack/WavWriter.h"
+
+#include "support/TestPlugins.h"
 
 namespace {
 
@@ -62,6 +66,23 @@ void addRoute(pluginrack::Scene& scene, std::uint32_t channelId, std::uint32_t o
 pluginrack::SceneAvailability allAvailable(const pluginrack::Scene& scene) {
     const AllPresent registry;
     return pluginrack::resolveAvailability(scene, registry);
+}
+
+void addInsert(pluginrack::Scene& scene, std::uint32_t slotId) {
+    pluginrack::InsertSlot slot;
+    slot.id = slotId;
+    slot.pluginPath = "/halve";
+    slot.pluginName = "test-plugin";
+    scene.channels[0].inserts.push_back(slot);
+    scene.channels[0].chain.push_back({pluginrack::ChainItemType::Insert, slotId});
+}
+
+float bufferPeak(const std::vector<std::vector<float>>& result) {
+    float peak = 0.0f;
+    for (const float sample : result[0]) {
+        peak = std::max(peak, std::fabs(sample));
+    }
+    return peak;
 }
 
 } // namespace
@@ -279,4 +300,54 @@ TEST_CASE("wav writer rejects incomplete frames") {
     std::filesystem::remove(path, ec);
     REQUIRE_FALSE(pluginrack::writeWav(path, samples, 2, 48000));
     REQUIRE_FALSE(std::filesystem::exists(path));
+}
+
+TEST_CASE("offline render runs inserts through the factory") {
+    pluginrack::Scene scene = makeScene();
+    addChannel(scene, 1);
+    addOutput(scene, 1);
+    addRoute(scene, 1, 1);
+    addInsert(scene, 1);
+
+    constexpr int kFrames = 48000;
+    pluginrack::test::HalfFactory factory;
+    const std::vector<std::vector<float>> withInsert = pluginrack::renderSine(
+        scene, allAvailable(scene), 440.0f, 1.0f, kFrames, &factory);
+    REQUIRE(withInsert.size() == 1);
+
+    pluginrack::Scene plain = scene;
+    plain.channels[0].inserts.clear();
+    plain.channels[0].chain.clear();
+    const std::vector<std::vector<float>> withoutInsert = pluginrack::renderSine(
+        plain, allAvailable(plain), 440.0f, 1.0f, kFrames, &factory);
+    REQUIRE(withoutInsert.size() == 1);
+
+    // HalvePlugin multiplies by 0.5, so the insert peak is half the dry peak.
+    REQUIRE(bufferPeak(withoutInsert) > 0.1f);
+    REQUIRE(bufferPeak(withInsert) ==
+            Catch::Approx(bufferPeak(withoutInsert) * 0.5f).epsilon(0.01f));
+}
+
+TEST_CASE("offline render throws without factory when inserts exist") {
+    pluginrack::Scene scene = makeScene();
+    addChannel(scene, 1);
+    addOutput(scene, 1);
+    addRoute(scene, 1, 1);
+    addInsert(scene, 1);
+
+    REQUIRE_THROWS_WITH(pluginrack::renderSine(scene, allAvailable(scene), 440.0f, 1.0f,
+                                               512),
+                        "renderSine: scene has inserts but no plugin factory");
+}
+
+TEST_CASE("offline render fails when factory cannot create") {
+    pluginrack::Scene scene = makeScene();
+    addChannel(scene, 1);
+    addOutput(scene, 1);
+    addRoute(scene, 1, 1);
+    addInsert(scene, 1);
+
+    pluginrack::test::FailingFactory factory;
+    REQUIRE_THROWS(pluginrack::renderSine(scene, allAvailable(scene), 440.0f, 1.0f,
+                                          512, &factory));
 }
