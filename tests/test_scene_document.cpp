@@ -260,6 +260,31 @@ TEST_CASE("recall widening a mono strip with a one-channel mapping is refused") 
     REQUIRE(pluginrack::validate(session).empty());
 }
 
+TEST_CASE("a legal widen with a two-channel mapping is applied") {
+    auto session = makeSession();
+    session.channels[0].inputChannels = {0, 1};
+
+    auto mix = pluginrack::captureSceneMix(session, "Wide");
+    mix.channels[0].layout = pluginrack::ChannelLayout::Stereo;
+
+    const auto result = pluginrack::tryApplySceneMix(session, mix);
+    REQUIRE(result.errors.empty());
+    REQUIRE(result.scene.has_value());
+    REQUIRE(result.scene->channels[0].layout == pluginrack::ChannelLayout::Stereo);
+}
+
+TEST_CASE("a value-only recall through tryApplySceneMix applies the value") {
+    auto session = makeSession();
+
+    auto mix = pluginrack::captureSceneMix(session, "Louder");
+    mix.channels[0].gainDb = -6.0f;
+
+    const auto result = pluginrack::tryApplySceneMix(session, mix);
+    REQUIRE(result.errors.empty());
+    REQUIRE(result.scene.has_value());
+    REQUIRE(result.scene->channels[0].gainDb == -6.0f);
+}
+
 TEST_CASE("document validator rejects a scene that names an unknown strip") {
     pluginrack::SceneDocument document;
     document.base = makeSession();
