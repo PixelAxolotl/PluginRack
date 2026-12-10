@@ -6,7 +6,9 @@
 // engine), feeds per-channel stereo input through the engine's test input
 // feed, renders one block per renderBlock call, and exposes the finished
 // output/bus buffers render() leaves behind. No device is opened and no
-// window or message loop is needed.
+// window or message loop is needed. No routing workaround is needed either:
+// the restore commit resolves cached route/send indexes itself
+// (rebuildRenderPlan refreshes the alignment under stateLock after the swap).
 //
 // Channel indexing: inputs[i] feeds channels[i] in getChannels() order.
 // Short legs leave the rest of the block silent; missing entries feed
@@ -34,10 +36,10 @@ struct EngineHarness {
             throw std::runtime_error("EngineHarness: restoreScene failed: "
                                      + error.toStdString());
         engine_.prepareToPlay(blockFrames_);
-        // A restored scene leaves every route/send cached index at its
-        // default, so render() would skip any strip past index 0 (its id
-        // guard fails). The app's edits resolve them; tests do it here.
-        engine_.refreshRoutingForTest();
+        // No routing fix-up here: the restore commit resolves every cached
+        // route/send index itself (rebuildRenderPlan refreshes the alignment
+        // under stateLock after the strip swap), proven by the
+        // "restored routes reach strips past index 0" test below.
         silent_.setSize(2, blockFrames_);
         silent_.clear();
         engine_.setTestInputFeed([this](AudioEngine::Channel& channel, int frames) {

@@ -5,6 +5,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
+
 #include <JuceHeader.h>
 
 #include "support/EngineHarness.h"
@@ -31,4 +33,68 @@ TEST_CASE("harness renders silence for an empty scene") {
             CHECK(buffer.getSample(channel, i) == 0.0f);
         }
     }
+}
+
+// Fix-round probe for review issue #1: restores a scene with a route to
+// output index 1 and a bus send to bus index 0 through the real restore
+// entry point, with NO refresh workaround and NO prepareToPlay (whose own
+// plan rebuilds would also resolve the indexes and mask a commit-path bug).
+// A silent output 1 / bus means the restore commit leaves cached indexes
+// stale; signal means the commit path resolves them itself.
+TEST_CASE("restored routes reach strips past index 0") {
+    pluginrack::Scene scene;
+    pluginrack::Channel channel;
+    channel.id = 1;
+    channel.name = "ch";
+    channel.layout = pluginrack::ChannelLayout::Stereo;
+    scene.channels.push_back(channel);
+    pluginrack::Output first;
+    first.id = 1;
+    first.name = "A1";
+    scene.outputs.push_back(first);
+    pluginrack::Output second;
+    second.id = 2;
+    second.name = "A2";
+    scene.outputs.push_back(second);
+    pluginrack::Bus bus;
+    bus.id = 3;
+    bus.name = "Bus";
+    scene.buses.push_back(bus);
+    pluginrack::Route route;
+    route.channelId = 1;
+    route.outputId = 2;
+    route.sendGainDb = 0.0f;
+    scene.routes.push_back(route);
+    pluginrack::BusSend send;
+    send.channelId = 1;
+    send.busId = 3;
+    send.sendGainDb = 0.0f;
+    scene.busSends.push_back(send);
+    pluginrack::BusRoute busRoute;
+    busRoute.busId = 3;
+    busRoute.outputId = 2;
+    busRoute.sendGainDb = 0.0f;
+    scene.busRoutes.push_back(busRoute);
+
+    AudioEngine engine;
+    REQUIRE(engine.restoreScene(scene, false).isEmpty());
+    engine.setTestInputFeed([](AudioEngine::Channel& strip, int frames) {
+        const int n = juce::jmin(frames, strip.buffer.getNumSamples());
+        for (int ch = 0; ch < 2; ++ch) {
+            std::fill_n(strip.buffer.getWritePointer(ch), n, 0.25f);
+        }
+    });
+    engine.render(256);
+
+    const auto& unrouted = engine.getOutputs()[0]->buffer;
+    for (int ch = 0; ch < 2; ++ch)
+        CHECK(unrouted.getMagnitude(ch, 0, 256) == 0.0f);
+    // Direct route (0.25) plus bus route (0.25) land on output index 1.
+    const auto& routed = engine.getOutputs()[1]->buffer;
+    for (int ch = 0; ch < 2; ++ch)
+        CHECK(routed.getMagnitude(ch, 0, 256) > 0.1f);
+    REQUIRE(engine.getBuses().size() == 1);
+    const auto& busBuffer = engine.getBuses()[0]->buffer;
+    for (int ch = 0; ch < 2; ++ch)
+        CHECK(busBuffer.getMagnitude(ch, 0, 256) > 0.1f);
 }

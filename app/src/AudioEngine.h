@@ -677,22 +677,24 @@ public:
     // Device-free render tests only (app/tests/support/EngineHarness). The
     // app never sets these: without a device every channel reads silence,
     // and the scene-swap fade is armed by the restore commit. Tests drive
-    // render() directly, so they need a way to feed channel inputs, arm the
-    // fade, and resolve the cached route/send indexes a restored scene leaves
-    // at their defaults (the commit path never calls
-    // refreshLatencyAlignmentLocked; the app's edits do it instead).
+    // render() directly, so they need a way to feed channel inputs and arm
+    // the fade. (The restore commit resolves cached route/send indexes
+    // itself via rebuildRenderPlan, so no routing workaround is needed.)
     // Per-block input feed, keyed by strip position in getChannels().
     // render() calls it in place of the device captures when set; an unset
-    // channel keeps the silence render() cleared into its buffer.
+    // channel keeps the silence render() cleared into its buffer. Single
+    // threaded by construction: install once from the message thread before
+    // the first render and never replace it while render() can run. The
+    // setter takes stateLock, so a concurrent render either sees the old
+    // feed, the new one, or takes the render-miss silence path — never a
+    // torn read. EngineHarness upholds this: it installs the feed in its
+    // constructor and only renders on its own thread afterwards.
     using TestInputFeed = std::function<void(Channel&, int)>;
     void setTestInputFeed(TestInputFeed feed);
     // Arms the scene-swap fade render() applies to every output: the next
-    // totalFrames samples ramp from silence. Non-positive clears it.
+    // totalFrames samples ramp from silence. Non-positive clears it. Atomics
+    // only: safe to call from any thread, including while render() runs.
     void startSceneFade(int totalFrames);
-    // Resolves every route/send cached strip index against the live graph.
-    // Requires nothing but the message thread; render() must not run
-    // concurrently (it never does in these tests).
-    void refreshRoutingForTest();
     // Ensures every channel with an assigned input device shares one capture
     // opened wide enough for the highest physical index it maps. Callers that
     // change inputChannels/layout must re-assign the device or call this.

@@ -771,6 +771,7 @@ void AudioEngine::handleAsyncUpdate() {
 }
 
 void AudioEngine::setTestInputFeed(TestInputFeed feed) {
+    JUCE_ASSERT_MESSAGE_THREAD;
     const juce::ScopedLock lock(stateLock);
     testInputFeed_ = std::move(feed);
 }
@@ -779,11 +780,6 @@ void AudioEngine::startSceneFade(int totalFrames) {
     const int frames = juce::jmax(0, totalFrames);
     sceneSwapFadeTotal_.store(frames, std::memory_order_relaxed);
     sceneSwapFadeRemaining_.store(frames, std::memory_order_release);
-}
-
-void AudioEngine::refreshRoutingForTest() {
-    const juce::ScopedLock lock(stateLock);
-    refreshLatencyAlignmentLocked();
 }
 
 void AudioEngine::render(int frames) {
