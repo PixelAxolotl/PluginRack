@@ -196,6 +196,13 @@ if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
         tests/test_mono_output.cpp
         tests/test_mono_routing.cpp
         tests/test_scene_fade.cpp
+        tests/test_buffer_restart.cpp
+        tests/test_stream_sizing.cpp
+        tests/test_device_threading.cpp
+        tests/test_render_stages.cpp
+        tests/test_scene_guards.cpp
+        tests/test_scene_bridge.cpp
+        tests/test_scene_chain.cpp
         tests/test_level_meter.cpp
         tests/test_parameter_metadata.cpp
         tests/test_staged_commit.cpp
@@ -205,6 +212,7 @@ if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
         src/AudioEngineDevices.cpp
         src/AudioEngineLatency.cpp
         src/DeviceStream.cpp
+        src/SceneBridge.cpp
         src/PluginHost.cpp
         src/PluginProcessHost.cpp
         src/PluginUiHostClient.cpp

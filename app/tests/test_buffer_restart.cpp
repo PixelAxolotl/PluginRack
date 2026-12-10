@@ -1,0 +1,44 @@
+// Task 6 port of the buffer-restart pins. The two applyBufferSize bodies in
+// app/src/DeviceStream.cpp share one verdict helper: the driver must report
+// exactly the requested size, or the caller's full-open path takes over.
+// A driver that silently keeps the running size (actual == the old current,
+// requested == something else) must NOT be claimed as success.
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <JuceHeader.h>
+
+#include "AudioEngine.h"
+#include "DeviceStream.h"
+
+TEST_CASE("an in-place buffer restart is refused unless the driver reports the requested size") {
+    // Accepted: the driver reports exactly what was asked.
+    CHECK_FALSE(bufferRestartNeedsFullOpen(256, 256));
+    CHECK_FALSE(bufferRestartNeedsFullOpen(128, 128));
+    // The 0d107dc regression: the driver silently kept the running size, and
+    // the old shortcut read that as success. Both cases need the full open.
+    CHECK(bufferRestartNeedsFullOpen(128, 256));
+    CHECK(bufferRestartNeedsFullOpen(256, 128));
+    CHECK(bufferRestartNeedsFullOpen(480, 0));
+}
+
+TEST_CASE("applyBufferSize guards reject bad sizes and missing devices") {
+    InputCapture capture;
+    CHECK(capture.applyBufferSize(0) == "Invalid buffer size.");
+    CHECK(capture.applyBufferSize(-64) == "Invalid buffer size.");
+    CHECK(capture.applyBufferSize(128) == "No input device is open.");
+
+    OutputPlayback playback;
+    CHECK(playback.applyBufferSize(0) == "Invalid buffer size.");
+    CHECK(playback.applyBufferSize(-64) == "Invalid buffer size.");
+    CHECK(playback.applyBufferSize(128) == "No output device is open.");
+}
+
+TEST_CASE("input and output buffer sizes are independently configurable") {
+    AudioEngine engine;
+    REQUIRE(engine.setInputBufferSize(128).isEmpty());
+    REQUIRE(engine.setOutputBufferSize(512).isEmpty());
+    const auto settings = engine.getDeviceSettings();
+    CHECK(settings.inputBuffer == 128);
+    CHECK(settings.outputBuffer == 512);
+}
