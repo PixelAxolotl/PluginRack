@@ -1036,10 +1036,15 @@ juce::String InputCapture::applyBufferSize(int newSize) {
     }
     dev = manager.getCurrentAudioDevice();
     const int actual = dev != nullptr ? dev->getCurrentBufferSizeSamples() : 0;
-    if (actual <= 0 || actual > current) {
-        juce::Logger::writeToLog("device: in-place input buffer negotiated "
-            + juce::String(actual) + " from " + juce::String(current));
-        return "The device negotiated a larger buffer.";
+    if (actual != newSize) {
+        // The driver kept something else (shared-mode endpoints can refuse
+        // without an error). Claiming success would wedge the caller: it
+        // records the asked size while the device runs another, and every
+        // later pass retries. Fall back to the full open, which negotiates
+        // properly and reports a real refusal.
+        juce::Logger::writeToLog("device: in-place input buffer kept "
+            + juce::String(actual) + ", wanted " + juce::String(newSize));
+        return "The device kept its current buffer size.";
     }
     // audioDeviceAboutToStart already moved deviceBufferSize/latency onto the
     // new size; the delay plan is re-settled by resettleForBufferSize under
@@ -1510,10 +1515,15 @@ juce::String OutputPlayback::applyBufferSize(int newSize) {
     }
     dev = manager.getCurrentAudioDevice();
     const int actual = dev != nullptr ? dev->getCurrentBufferSizeSamples() : 0;
-    if (actual <= 0 || actual > current) {
-        juce::Logger::writeToLog("device: in-place output buffer negotiated "
-            + juce::String(actual) + " from " + juce::String(current));
-        return "The device negotiated a larger buffer.";
+    if (actual != newSize) {
+        // The driver kept something else (shared-mode endpoints can refuse
+        // without an error). Claiming success would wedge the caller: it
+        // records the asked size while the device runs another, and every
+        // later pass retries. Fall back to the full open, which negotiates
+        // properly and reports a real refusal.
+        juce::Logger::writeToLog("device: in-place output buffer kept "
+            + juce::String(actual) + ", wanted " + juce::String(newSize));
+        return "The device kept its current buffer size.";
     }
     // audioDeviceAboutToStart already moved bufferSize/latency onto the new
     // size; refit the fill target to the same block depth.
