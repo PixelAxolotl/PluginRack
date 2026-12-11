@@ -1,6 +1,6 @@
 # Tests, CI and tooling
 
-Scope: `tests/**`, `app/tests/**`, `tools/**`, every `CMakeLists.txt`, `.github/**`. Base HEAD `39f6959` (re-reviewed from `09c804f`). Measured on current main: `build\dev\tests\pluginrack_tests.exe` → 621 cases, 800,007 assertions, **0 failures**, exit 0, 2.8 s (`docs/review/2026-12-10/test-run-39f6959.txt`). Suite is green again — `60187b3` fixed the red pin (see T11). The app suite (`pluginrack_app_tests`) is not part of that binary; it builds only with `-DPLUGINRACK_BUILD_APP_TESTS=ON` (CI does set it).
+Scope: `tests/**`, `app/tests/**`, `tools/**`, every `CMakeLists.txt`, `.github/**`. Base: code @ `39f6959` (`HEAD` `01cb62d` is docs only). Measured on current main: `build\dev\tests\pluginrack_tests.exe` → 621 cases, 800,007 assertions, **0 failures**, exit 0, 2.8 s (`docs/review/2026-12-10/test-run-39f6959.txt`). Suite is green again — `60187b3` fixed the red pin (see T11). The app suite (`pluginrack_app_tests`, 10 cases) is not part of that binary; it builds only with `-DPLUGINRACK_BUILD_APP_TESTS=ON` (CI does set it), and was run separately in this pass: all pass.
 
 ## Bugs
 
@@ -24,7 +24,7 @@ Scope: `tests/**`, `app/tests/**`, `tools/**`, every `CMakeLists.txt`, `.github/
 
 [T10] Medium | tests/CMakeLists.txt:4 | Single `add_executable` over 47 files, no warnings; core gets `/W4 /WX` (core/CMakeLists.txt:11), non-MSVC only `-Wall -Wextra` without `-Werror`. | Test code is the largest unit and the only one exempt. | Test-only UB accumulates. | Reuse the core warning interface. | S | high
 
-[T11] Medium | tests/test_underrun_paths.cpp:1780 | Pins `countOccurrences(device, "…runOnMessageThreadAndWait(") == 5`; `DeviceStream.cpp` now has 7. | `09c804f` added the two `applyBufferSize` calls and did not update the pin, so the suite has been red on main since that commit — not an uncommitted local edit. | The single failing case of 621; the "fix" is editing a magic number, which proves nothing. | See T1. | S | high
+[T11] **Fixed** (`60187b3`) | tests/test_underrun_paths.cpp:1780 | Pinned `countOccurrences(device, "…runOnMessageThreadAndWait(") == 5`; `09c804f` left 7, so the suite was red on main from that commit until `60187b3` bumped it to 7 and named the callers in a comment. | Was the single failing case of 621; now 0 failures, exit 0, verified on `39f6959`. | Bumping the number was the right immediate call (unblocks CI, hides nothing) — but it is also the failure mode T1 predicts: a call count with no behavioural anchor, corrected by hand after the code moved. | See T1. | S | high
 
 [T12] Low | tests/test_offline_render.cpp:40-60 | Fixed temp names in `temp_directory_path()`. | `ctest -j` can share them. | Rare flake. | `TemporaryFile`. | S | high
 
@@ -36,9 +36,9 @@ Scope: `tests/**`, `app/tests/**`, `tools/**`, every `CMakeLists.txt`, `.github/
 
 | Suite | Cases | Behavioural | Notes |
 |---|---|---|---|
-| `pluginrack_tests` | 621 | — | 800,007 assertions, 2.8 s, **1 fail** |
+| `pluginrack_tests` | 621 | - | 800,007 assertions, 2.8 s, **0 fail** (`39f6959`) |
 | `test_underrun_paths.cpp` | 129 | 1 | 128 text pins; 183 `readSource` calls in 102 cases |
-| `pluginrack_app_tests` | 4 | 4 | staged-restore commit, real engine, headless; not in the 621 |
+| `pluginrack_app_tests` | 10 | 10 | 64 assertions, all pass; `test_staged_commit` (4), `test_parameter_metadata` (4), `test_level_meter` (2); not in the 621 |
 | Crash/named-event/scrubber | 14 | mixed | 10 source reads, some behavioural checks |
 | Fault plugin modes | 12 | 11 | `hang-load` missing |
 | `render_cli` exit paths | 8 | 1 | soak `WILL_FAIL` only |
@@ -55,10 +55,12 @@ Scope: `tests/**`, `app/tests/**`, `tools/**`, every `CMakeLists.txt`, `.github/
 
 ## Checked and sound
 
-`catch_discover_tests` for the core suite; `TIMEOUT 60/120` on fault and soak tests; `WILL_FAIL` silence test; ASAN options deliberate (`detect_leaks=0` avoids JUCE singleton noise). The new `app/tests/test_staged_commit.cpp` (`a6ea128`) is real executed coverage of the staged/wholesale commit, including the strip-identity reuse the rack relies on; it is wired as `pluginrack_app_tests` and CI runs it.
+`catch_discover_tests` for the core suite; `TIMEOUT 60/120` on fault and soak tests; `WILL_FAIL` silence test; ASAN options deliberate (`detect_leaks=0` avoids JUCE singleton noise). The `pluginrack_app_tests` target is 10 executed cases / 64 assertions across three files — `test_staged_commit.cpp` (4, added `a6ea128`: staged/wholesale commit and strip-identity reuse), `test_parameter_metadata.cpp` (4: child reply parsing), `test_level_meter.cpp` (2). Run in this pass: all pass. It is the only executed coverage of app code; CI runs it.
 
 ## Open questions
 
 - `hang-load` unwired by intent? Should offline render be the PDC oracle?
 - App tests off by default locally: build cost, or accident? They are the only executed coverage of the scene commit.
-- Should the one failing pin be fixed to 7 now (unblocks CI, hides nothing) or should `test_underrun_paths.cpp` be deleted as T1 recommends? Fixing it alone leaves the class of breakage intact.
+- The red pin is settled (`60187b3` bumped it to 7), so the remaining question is T1: delete
+  `test_underrun_paths.cpp` and port the ~12 behaviours, or keep patching call counts. The
+  `0d107dc` buffer-negotiation bug is the argument for deleting it.

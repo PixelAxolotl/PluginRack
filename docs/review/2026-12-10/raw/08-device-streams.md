@@ -2,7 +2,7 @@
 
 Scope: `DeviceStream.h/.cpp` (392/1797), `AudioEngineDevices.cpp` (2534), `WasapiLoopbackCapture.h/.cpp` (80/769), `WindowsEndpointFormat.h/.cpp` (17/276), `DeviceOpenGate.h`, `DeviceBackend.h`, `DeviceControl.h/.cpp`, `DeviceMenu.h/.cpp`, `DeviceNames.h`, `RealtimeThread.h`, `AudioEngineLatency.cpp` (831 -> 862 after 26ca9c4, stage timings only), plus the five device/stream tests. Core policy headers only at the call sites.
 
-Base: HEAD `39f6959` (re-reviewed from `09c804f`). A1/A2 anchors re-read and confirmed on current code; `09c804f` (`perf(audio): in-place buffer reconfigure on Apply`, +85 lines in `DeviceStream.cpp`, +145 in `AudioEngineDevices.cpp`) was reviewed separately and its consequences are folded into A7/A8 and D2/D4 below. `0d107dc` and `39f6959` touched this file after that; see *Fixed after this review*.
+Base: code @ `39f6959` (re-reviewed from `09c804f`; `HEAD` `01cb62d` is docs only). A1/A2 anchors re-read and confirmed on current code; `09c804f` (`perf(audio): in-place buffer reconfigure on Apply`, +85 lines in `DeviceStream.cpp`, +145 in `AudioEngineDevices.cpp`) was reviewed separately and its consequences are folded into A7/A8 and D2/D4 below. `0d107dc` and `39f6959` touched this file after that; see *Fixed after this review*.
 
 ## Bugs
 
@@ -41,7 +41,7 @@ Base: HEAD `39f6959` (re-reviewed from `09c804f`). A1/A2 anchors re-read and con
 - Output FIFO: SPSC, +-0.5 % drift cap, interpolation gated before the producer's slot, short-read fade with a ramped recovery.
 - Bounded open: the helper owns the stream and the caller touches nothing after a timeout; clock retry keeps a successful reopen and reports the original error only on failure.
 - Loopback pump handles SILENT packets and joins before close; the endpoint rewrite is read back; the journal write is atomic. DeviceOpenGate/Control/Menu/Names/RealtimeThread: clean.
-- `09c804f` in-place reconfigure: shrink-only by construction (growth is refused and falls through to the full open, which closes the old capture first), the install gate is won before the destructive restart, the map entry is re-checked on return so a replacement capture is never touched, and the capture is kept alive by shared ownership while channels still read it.
+- `09c804f` in-place reconfigure: shrink-only by construction (growth is refused and falls through to the full open, which closes the old capture first), the install gate is won before the destructive restart, the map entry is re-checked on return so a replacement capture is never touched, and the capture is kept alive by shared ownership while channels still read it. `0d107dc` then required `actual == newSize` exactly, so a refused or short negotiation also falls through instead of being recorded as success.
 
 ## Open questions
 

@@ -1,21 +1,77 @@
 # PluginRack — full codebase review
 
-Baseline: `main` @ `09c804f` (2026-12-10 02:14). 11 domain reviews, every in-scope file read in full.
+Baseline: code @ `main` `39f6959` (re-reviewed; first pass was @ `09c804f`); `HEAD` `01cb62d` is the
+docs commit that added this review and changed no code. 11 domain reviews, every in-scope file read in
+full, then the seven later commits re-read on top of them.
 Raw evidence: `docs/review/2026-12-10/raw/01…11-*.md` (prefix in the ID column below = that file).
-Test baseline on this tree: **621 cases / 800,007 assertions / 1 failure**, exit 42
-(`docs/review/2026-12-10/test-run.txt`), plus 4 app cases not in that binary.
+Test baseline on this tree: **621 cases / 800,007 assertions / 0 failures**, exit 0
+(`docs/review/2026-12-10/test-run-39f6959.txt`), plus a separate **10-case app suite** (64 assertions,
+all passing) that is not in that binary.
 
 ## Method
 
 Each domain was assigned to one reviewer that read every file in it, end to end, and wrote a report
 with file:line anchors and a confidence rating. I then re-verified the top findings in source myself,
 re-ran the suite, and re-anchored app-side findings to the three commits that landed during the
-review (`a6ea128`, `e46178d`, `09c804f`). `core/` was untouched by those commits, so core anchors are
-stable; app anchors were re-read. Where a reviewer's claim did not survive my check it is listed
-under **Refuted on re-check** rather than silently dropped.
+review (`a6ea128`, `e46178d`, `09c804f`). Seven further commits then landed; the pass was repeated on
+the changed surface only (see *Re-review @ 39f6959*). Where a reviewer's claim did not survive my
+check it is listed under **Refuted on re-check** rather than silently dropped.
 
 Limits: no hardware was exercised for this pass; device/loopback claims are code-derived unless the
 raw report says otherwise. The app was rebuilt at the end of the pass (see *Verification status*).
+
+## Re-review @ `39f6959`
+
+Seven commits landed after the first pass. All of them were read; four touch code, three are docs.
+No finding changed severity except `11-T11`, which these commits fixed — but `0d107dc` also **fixed a
+defect the first pass missed**, and the two performance rewrites were checked for equivalence.
+
+| Commit | Touches | Verdict |
+|---|---|---|
+| `0d107dc` | `DeviceStream.cpp` | **Fixes a missed bug.** Correct; closes a silent-refusal wedge. |
+| `60187b3` | `tests/test_underrun_paths.cpp` | Fixes the red pin (`5` → `7`, callers named). Suite green. Caveat under `11-T11`. |
+| `1c41732` | `MultibandEffect.cpp/.h` | Detector clamp moved to linear gain. **Verified equivalent**; ~2.6× faster. |
+| `39f6959` | `DeviceStream.cpp` | FIFO rows hoisted out of the resampler loop. **Verified byte-identical.** |
+| `8b65acc`,`8c66c31`,`b7bb0b7` | `docs/`, `AudioEngine.h` | F12 measurement gate → **no-go**. Docs only; see *Plan status*. |
+
+**The missed defect, now fixed** — worth recording because of what it says about the suite. At
+`09c804f`, `applyBufferSize` returned success whenever `actual <= current`. On a shared-mode endpoint
+that silently ignores the requested size, `actual == current`, so the call reported `{}`; the caller
+then stored the *asked* size at `AudioEngineDevices.cpp:356` while the device ran a different one, and
+every later Apply retried the same no-op. A driver handing back something *smaller* than asked was
+accepted too. `0d107dc` falls back to the full open on any `actual != newSize`, which is right. This
+shipped and broke with **no test failure** — the closest thing to coverage was a call-count pin. That
+is the concrete cost of `11-T1`.
+
+**Check on the two perf commits.** `1c41732` replaces `gainToDb`/`dbToGain` with
+`thresholdGain/max(env, kDenormalFloor)` clamped to `[rangeGain, 1]`. Both forms reduce to
+`10^(-min(over, -range)/20)` when compressing and `10^(min(under, range)/20)` when expanding, and both
+saturate at the same bound once the level is under `kDenormalFloor` (the old `gainToDb` silence clamp
+is now the divisor floor). No behaviour change found, and the ~102.5 → 38.7 µs figure is consistent
+with removing a `log10` and a `pow` per sample per band. `39f6959` is a pure pointer hoist:
+`total == b1 + b2`, the `index < b1` split and both `start` offsets are unchanged, and the exact-read
+`memcpy` branch is untouched.
+
+**Not re-reviewed:** the merge `97ba1c3` also deleted four unused root icon files. No code impact.
+
+## Plan status
+
+`docs/superpowers/plans/2026-12-10-shadow-swap.md` (F12, one-strip shadow swap) is **closed as
+no-go**, and the plan file now says so. Its Task 1 gate ran on 2026-12-10: wholesale 6.56-6.70 s /
+122-124 MB, per-strip 6.62-6.70 s / 123-125 MB, 0 render misses and 0 underruns both ways. +0.8 %
+elapsed is inside run-to-run noise and peak working set is identical, because both shapes instantiate
+the same plugins. Tasks 2-4 are design records only; Task 5's comment fix landed with the verdict.
+
+Two things in that write-up are worth keeping visible, because they are live risks rather than
+measurement notes:
+
+- The `--recall-probe` **wedges** (no output, process must be killed) when the clock switches
+  mid-run — System Default → Realtek at ~21-34 s. Every clean run finished inside ~22 s. This is a
+  reproducible hang in a diagnostic path, and it sits next to `04-D6`/`08-A8` (clock reopen and ring
+  re-plan) as the same class of problem.
+- The `recall-8ch-heavy` / `test` saves are **value-only** pairs per `diffSceneMix`, so a same-save
+  recall never reaches either commit and cannot gate F12. A derived structural save exists for any
+  retry.
 
 ## Bottom line
 
@@ -29,8 +85,8 @@ raw report says otherwise. The app was rebuilt at the end of the pass (see *Veri
    `test_underrun_paths.cpp` cases assert on source text; exactly one (a two-thread `DeviceOpenGate`
    CAS test) executes product code (`11-T1`, `09-R7`). Render order, the scene fade, the mono fold,
    mono sends and FIFO behaviour pass by construction.
-4. `main` is **red**: `test_underrun_paths.cpp:1780` pins 5 calls where `09c804f` left 7. It has been
-   red since that commit, not because of local edits.
+4. ~~`main` is **red**~~ — **fixed** in `60187b3`; the suite is green on `39f6959` (621 / 800,007 / 0).
+   The pin had been red since `09c804f`, not from local edits.
 5. **Recall can brick saving.** A scene whose strip layout no longer matches its input mapping is
    applied anyway; the right channel goes silent and the next save is rejected by the validator
    (`05-S1`).
@@ -212,7 +268,7 @@ second stamp check).
 | T8 | Med | `FaultPlugin.cpp:78` | `hang-load` is never registered as a test |
 | T9 | Med | `app/CMakeLists.txt:186` | app tests default-off and outside the sanitizer job |
 | T10 | Med | `tests/CMakeLists.txt:4` | the test target has no `/W4 /WX` |
-| T11 | Med | `test_underrun_paths.cpp:1780` | the suite is red: pins 5 calls, tree has 7 |
+| T11 | Fixed | `test_underrun_paths.cpp:1780` | the red pin (`5` → `7`) was fixed in `60187b3`; suite green |
 | T12 | Low | `test_offline_render.cpp:40-60` | fixed temp names in the system temp dir |
 | T13 | Low | `commit-message-check.yml` | rejects any `Co-authored-by`, including humans |
 | T14 | Low | `tests/support/AllocCounter.h` | no allocation assertion on any callback path |
@@ -282,13 +338,16 @@ Claims from earlier passes (or from a reviewer in this pass) that do **not** rep
 
 ## What the tests actually protect
 
-- `pluginrack_tests`: 621 cases, 800,007 assertions, 2.8 s, **1 failing** (`test_underrun_paths.cpp:1780`).
+- `pluginrack_tests`: 621 cases, 800,007 assertions, 2.8 s, **0 failing** on `39f6959`.
 - `test_underrun_paths.cpp`: 129 cases, **1 behavioural** (a 500-run two-thread `DeviceOpenGate` CAS
   test), 128 source-text cases, 183 `readSource` calls. Unprotected by construction: render order,
   scene-swap fade, mono fold, mono sends, FIFO depth, loopback/latency probe arithmetic, device
-  close/open threading.
-- `pluginrack_app_tests`: 4 real cases (`a6ea128`, `app/tests/test_staged_commit.cpp`) covering the
-  staged/wholesale commit, including strip-identity reuse. Not in the local 621; CI builds it.
+  close/open threading — and the in-place buffer negotiation bug `0d107dc` had to fix.
+- `pluginrack_app_tests`: **10 executed cases** / 64 assertions, all passing on `39f6959`. Three files:
+  `test_staged_commit.cpp` (4 — staged/wholesale commit, incl. strip-identity reuse),
+  `test_parameter_metadata.cpp` (4 — child reply parsing), `test_level_meter.cpp` (2). Not in the local
+  621; default-off locally, CI builds it. The first pass undercounted this as "4 cases" by reading only
+  `test_staged_commit.cpp`.
 - Offline render: no insert can load (`06-T1`), neither test covers latency or tail, both skip 250 ms.
 - Fault modes: 11 of 12 wired; `hang-load` is not.
 - `render_cli`: 8 exit paths, none tested.
@@ -296,14 +355,17 @@ Claims from earlier passes (or from a reviewer in this pass) that do **not** rep
 
 ## Verification status
 
-- **No source or configuration was modified by this review.** Nothing here is a fix; the reports are
-  read-only.
-- The test target was rebuilt and run on `09c804f` (that is where the 621/800,007/1 numbers come from).
-  `main` is red for the pin alone; the other 620 cases pass.
-- `tools/build-and-copy.ps1` was run after the review: exit 0, "ninja: no work to do", root
-  `PluginRack.exe` and `.pdb` refreshed from the `Release` artefact. The app therefore **does** compile
-  on current `main`, and the root artefact is no longer older than HEAD. The script's remaining gap is
-  its unchecked JUCE patch step (`11-T4`), not a stale-exe risk.
+- **No product source or configuration was modified by this review.** The only files written are the
+  review itself and the F12 plan's status/gate checkboxes. Nothing in the *Fix first* table is applied.
+- Re-review on `39f6959`: `tools/build-and-copy.ps1` exited 0 and did a real compile this time (101
+  ninja steps — the first pass's run was "no work to do"), so the perf commits and the merge are
+  compiled, and root `PluginRack.exe` + `.pdb` are current.
+- The suite was rebuilt and run on `39f6959`: 621 cases / 800,007 assertions / **0 failures** / exit 0
+  (`docs/review/2026-12-10/test-run-39f6959.txt`). The earlier `09c804f` run, with its 1 failure,
+  remains in `test-run.txt` as the record of the red window.
+- `pluginrack_app_tests` was built and **run** in this pass: 10 cases / 64 assertions / all passed /
+  exit 0. (That suite is default-off locally, so this needed an explicit `cmake --build --target
+  pluginrack_app_tests`.)
 - The app was running throughout most of the review and is now closed; no system input was sent.
 
 ## Open questions
@@ -324,11 +386,17 @@ Claims from earlier passes (or from a reviewer in this pass) that do **not** rep
 ## Suggested order
 
 1. Stop the bleeding: `09-R1`, `09-R2`, `09-R3`, `06-T1`, `05-S1` (all small, all audible/data-losing).
-2. Make the suite honest: fix or delete the red pin, then replace the text pins with the ~12 real
-   behaviours (`11-T1`). Everything else stays invisible until this is done.
+   None of these are touched by the seven new commits.
+2. Make the suite honest: replace the text pins with the ~12 real behaviours (`11-T1`). The red pin is
+   already fixed (`60187b3`), so this is now the whole job — and `0d107dc` is a fresh example of a real
+   bug that shipped green through those pins. Everything else stays invisible until this is done.
 3. Close the build/CI holes: `11-T3` (`ctest --no-tests=error`), the unchecked patch step (`11-T4`),
    app tests in CI and under sanitizers (`11-T9`).
 4. Offline parity and IO: `03-M1…M3`, `06-T2`, `06-T3`.
-5. Device robustness: `04-D1`, `04-D2`, `08-A1`, `08-A2`.
+5. Device robustness: `04-D1`, `04-D2`, `08-A1`, `08-A2`. The `--recall-probe` wedge on a mid-run clock
+   switch belongs here too — same clock-reopen class as `04-D6`.
 6. Core DSP: `01-E1`, `01-E2`, `02-C1`, then the medium set.
 7. UI polish: `10-U1` (UB first), then the rest.
+
+Closed since the first pass: `11-T11` (red pin), and F12 (one-strip shadow swap) is now formally
+no-go — do not schedule Tasks 2-4 of `docs/superpowers/plans/2026-12-10-shadow-swap.md`.

@@ -2,7 +2,7 @@
 
 Scope: the six effect headers+sources (Eq, Dynamics, Limiter, Multiband, DeEsser, SpectralDenoiser: 1157 h + 1751 cpp), DspMath.h 260, six matching tests (2759). ~5.5k lines. Cross-checked MixerEngine.cpp:662-681,840 and InsertChain::latencySamples. E1/E2 re-measured with throw-away harnesses (MSVC /O2, shipped sources).
 
-Base: reviewed against `core/` as of HEAD `39f6959`; no core change landed between `cdd6d8e` and `39f6959` except the multiband detector rewrite `1c41732` (verified equivalent, see O2).
+Base: reviewed against `core/` as of code `39f6959` (`HEAD` `01cb62d` is docs only); no core change landed between `cdd6d8e` and `39f6959` except the multiband detector rewrite `1c41732` (verified equivalent, see O2).
 
 ## Bugs
 
