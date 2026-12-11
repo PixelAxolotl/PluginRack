@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstddef>
@@ -69,7 +70,11 @@ std::string fileKey(const std::string& fileName) {
 
 void usage() {
     std::cerr << "usage: pluginrack-render <scene.json> <outDir>"
-                 " [--scene <name|index>] [--tone <hz>] [--seconds <n>] [--require-signal]\n";
+                 " [--scene <name|index>] [--tone <hz>] [--seconds <n>]"
+                 " [--require-signal] [--ignore-inserts]\n"
+                 "  --ignore-inserts: render without inserts. The CLI cannot host"
+                 " plugins, so a scene with active inserts refuses to render"
+                 " unless this switch makes the bypass explicit.\n";
 }
 
 } // namespace
@@ -85,12 +90,17 @@ int main(int argc, char** argv) {
     double seconds = 2.0;
     std::string sceneChoice;
     bool requireSignal = false;
+    bool ignoreInserts = false;
     for (int i = 3; i < argc; ++i) {
         const std::string arg = argv[i];
         double* destination = nullptr;
         std::string value;
         if (arg == "--require-signal") {
             requireSignal = true;
+            continue;
+        }
+        if (arg == "--ignore-inserts") {
+            ignoreInserts = true;
             continue;
         }
         if (arg == "--scene" && i + 1 < argc) {
@@ -191,6 +201,24 @@ int main(int argc, char** argv) {
     if (!errors.empty()) {
         std::cerr << "error: " << errors.front().message << "\n";
         return 1;
+    }
+
+    if (ignoreInserts) {
+        // Explicit opt-out, never a silent fallback: the caller asked for the
+        // dry mix because this tool has no plugin host behind it.
+        std::cerr << "note: --ignore-inserts: inserts are left out of the render\n";
+        const auto dropInserts = [](auto& strip) {
+            strip.inserts.clear();
+            strip.chain.erase(
+                std::remove_if(strip.chain.begin(), strip.chain.end(),
+                               [](const auto& item) {
+                                   return item.type == pluginrack::ChainItemType::Insert;
+                               }),
+                strip.chain.end());
+        };
+        for (auto& channel : scene.channels) dropInserts(channel);
+        for (auto& output : scene.outputs) dropInserts(output);
+        for (auto& bus : scene.buses) dropInserts(bus);
     }
 
     const AllDevicesPresent registry;

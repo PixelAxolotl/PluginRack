@@ -113,6 +113,18 @@ std::vector<std::vector<float>> renderSine(const Scene& scene,
         }
         rendered += blockFrames;
     }
+    // A slot can fail only once it is processing (a host that died mid-render,
+    // for example). Checking after the arrange loop keeps renderSine from
+    // returning a dry bounce as if the insert had rendered.
+    if (const std::vector<std::uint32_t> failed = engine.failedPluginSlots();
+        !failed.empty()) {
+        std::string message =
+            "renderSine: an insert failed while rendering (slot ids:";
+        for (const std::uint32_t id : failed) {
+            message += " " + std::to_string(id);
+        }
+        throw std::runtime_error(message + ")");
+    }
     return result;
 }
 

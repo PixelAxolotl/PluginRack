@@ -366,6 +366,15 @@ Scene applySceneMix(const Scene& session, const Scene& mix) {
 SceneMixResult tryApplySceneMix(const Scene& session, const Scene& mix) {
     SceneMixResult result;
     Scene merged = applySceneMix(session, mix);
+    // A snapshot that narrows a strip to mono carries the mapping it was saved
+    // with, which can name two inputs the live session still has. Those extra
+    // entries are dead for a mono strip; truncating before validation keeps the
+    // legal narrowing from being refused as an illegal widen.
+    for (Channel& channel : merged.channels) {
+        if (channel.layout == ChannelLayout::Mono && channel.inputChannels.size() > 1) {
+            channel.inputChannels.resize(1);
+        }
+    }
     result.errors = validate(merged);
     if (result.errors.empty()) result.scene = std::move(merged);
     return result;

@@ -273,6 +273,24 @@ TEST_CASE("a legal widen with a two-channel mapping is applied") {
     REQUIRE(result.scene->channels[0].layout == pluginrack::ChannelLayout::Stereo);
 }
 
+TEST_CASE("recall narrowing a stereo strip keeps the first input") {
+    auto session = makeSession();
+    session.channels[0].layout = pluginrack::ChannelLayout::Stereo;
+    session.channels[0].inputChannels = {0, 1};
+
+    // The saved snapshot still names both inputs; the layout it carries is
+    // mono, so recall must truncate instead of refusing the legal narrowing.
+    auto mix = pluginrack::captureSceneMix(session, "Narrow");
+    mix.channels[0].layout = pluginrack::ChannelLayout::Mono;
+
+    const auto result = pluginrack::tryApplySceneMix(session, mix);
+    REQUIRE(result.errors.empty());
+    REQUIRE(result.scene.has_value());
+    REQUIRE(result.scene->channels[0].layout == pluginrack::ChannelLayout::Mono);
+    REQUIRE(result.scene->channels[0].inputChannels ==
+            std::vector<int>{0});
+}
+
 TEST_CASE("a value-only recall through tryApplySceneMix applies the value") {
     auto session = makeSession();
 

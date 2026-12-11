@@ -282,15 +282,18 @@ powershell -ExecutionPolicy Bypass -File .\tools\build-and-copy.ps1
 Built alongside `core` (no JUCE or VST3 SDK required) from `tools/render_cli`, `pluginrack-render` exercises the same core mixer offline to render scenes to WAV files:
 
 ```powershell
-pluginrack-render <scene.json> <outDir> [--scene <name|index>] [--tone <hz>] [--seconds <n>] [--require-signal]
+pluginrack-render <scene.json> <outDir> [--scene <name|index>] [--tone <hz>] [--seconds <n>] [--require-signal] [--ignore-inserts]
 ```
 
-- `scene.json` — single scene or multi-scene document.
-- `outDir` — created if missing; writes one WAV file per output.
-- `--scene <name|index>` — selects a scene in a document by name or zero-based index (defaults to the document's default scene).
-- `--tone <hz>` — sine input tone frequency in Hz (default `440`).
-- `--seconds <n>` — duration to render (default `2`).
-- `--require-signal` — exits non-zero without writing WAVs if any output is silent, non-finite, or clips (`peak > 1.0`).
+- `scene.json` - single scene or multi-scene document.
+- `outDir` - created if missing; writes one WAV file per output.
+- `--scene <name|index>` - selects a scene in a document by name or zero-based index (defaults to the document's default scene).
+- `--tone <hz>` - sine input tone frequency in Hz (default `440`).
+- `--seconds <n>` - duration to render (default `2`).
+- `--require-signal` - exits non-zero without writing WAVs if any output is silent, non-finite, or clips (`peak > 1.0`).
+- `--ignore-inserts` - renders the dry mix with every insert slot left out. The tool has no plugin host, so a scene with active inserts fails with an explicit error instead of silently bouncing dry; this switch makes the bypass a deliberate choice. Bypassed slots need no switch, since they never reach a plugin.
+
+Headless renders never load plugins. Use the app for a mix that depends on insert processing.
 
 CI runs three 10 s soak tests via `--require-signal`: `pluginrack_render_soak_unity-440`, `pluginrack_render_soak_soak-bus`, and `pluginrack_render_soak_soak-chain`.
 

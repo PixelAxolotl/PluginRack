@@ -30,6 +30,26 @@ public:
     bool hasOutput(const std::string&) const override { return true; }
 };
 
+class FailProcessPlugin : public pluginrack::IPluginInstance {
+public:
+    void prepare(double /*sampleRate*/, int /*maxBlockFrames*/) override {}
+    pluginrack::ProcessResult process(pluginrack::AudioBlock& /*block*/) noexcept override {
+        return pluginrack::ProcessResult::Failed;
+    }
+    void reset() noexcept override {}
+};
+
+class FailProcessFactory : public pluginrack::IPluginFactory {
+public:
+    std::unique_ptr<pluginrack::IPluginInstance> create(
+        const std::string& /*pluginPath*/, std::string* error) override {
+        if (error != nullptr) {
+            error->clear();
+        }
+        return std::make_unique<FailProcessPlugin>();
+    }
+};
+
 pluginrack::Scene makeScene() {
     pluginrack::Scene scene;
     scene.schemaVersion = 1;
@@ -354,4 +374,19 @@ TEST_CASE("offline render fails when factory cannot create") {
                            std::runtime_error,
                            Catch::Matchers::MessageMatches(Catch::Matchers::StartsWith(
                                "renderSine: plugin factory failed to create")));
+}
+
+TEST_CASE("offline render fails when an insert fails mid-render") {
+    pluginrack::Scene scene = makeScene();
+    addChannel(scene, 1);
+    addOutput(scene, 1);
+    addRoute(scene, 1, 1);
+    addInsert(scene, 1);
+
+    FailProcessFactory factory;
+    REQUIRE_THROWS_MATCHES(pluginrack::renderSine(scene, allAvailable(scene), 440.0f, 1.0f,
+                                                  512, &factory),
+                           std::runtime_error,
+                           Catch::Matchers::MessageMatches(Catch::Matchers::StartsWith(
+                               "renderSine: an insert failed while rendering")));
 }
