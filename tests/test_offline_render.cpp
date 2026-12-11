@@ -376,6 +376,37 @@ TEST_CASE("offline render fails when factory cannot create") {
                                "renderSine: plugin factory failed to create")));
 }
 
+TEST_CASE("offline render feeds an item tap on a bypassed insert") {
+    pluginrack::Scene scene = makeScene();
+    addChannel(scene, 1);
+    addOutput(scene, 1);
+    addOutput(scene, 2);
+    addRoute(scene, 1, 1);
+    addInsert(scene, 1);
+    scene.channels[0].inserts[0].bypassed = true;
+
+    pluginrack::Route tapped;
+    tapped.channelId = 1;
+    tapped.outputId = 2;
+    tapped.tap.kind = pluginrack::Tap::Kind::Item;
+    tapped.tap.itemId = 1;
+    tapped.tap.hasItemType = true;
+    tapped.tap.itemType = pluginrack::ChainItemType::Insert;
+    scene.routes.push_back(tapped);
+
+    // This factory can never create a plugin, so a successful render proves
+    // the bypassed slot never reached it. The tapped output must still carry
+    // the dry pre-fader signal (the unit sine at full amplitude) instead of
+    // the silence an unbuilt InsertChain would feed it.
+    pluginrack::test::FailingFactory factory;
+    const auto rendered = pluginrack::renderSine(scene, allAvailable(scene), 440.0f, 1.0f,
+                                                  48000, &factory);
+    REQUIRE(rendered.size() == 2);
+    const std::vector<std::vector<float>> tappedOnly{rendered[1]};
+    REQUIRE(bufferPeak(tappedOnly) == Catch::Approx(1.0f).epsilon(0.02f));
+    REQUIRE(bufferPeak(rendered) > 0.1f);
+}
+
 TEST_CASE("offline render fails when an insert fails mid-render") {
     pluginrack::Scene scene = makeScene();
     addChannel(scene, 1);

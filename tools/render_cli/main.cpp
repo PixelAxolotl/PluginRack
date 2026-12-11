@@ -6,6 +6,7 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <unordered_set>
@@ -15,6 +16,7 @@
 
 #include "pluginrack/DeviceRegistry.h"
 #include "pluginrack/OfflineRenderer.h"
+#include "pluginrack/PluginHost.h"
 #include "pluginrack/SceneAvailability.h"
 #include "pluginrack/SceneCodec.h"
 #include "pluginrack/SceneDocument.h"
@@ -27,6 +29,22 @@ class AllDevicesPresent : public pluginrack::DeviceRegistry {
 public:
     bool hasInput(const std::string&) const override { return true; }
     bool hasOutput(const std::string&) const override { return true; }
+};
+
+// Passed to renderSine only on the --ignore-inserts path, where main() has
+// bypassed every slot first: bypassed slots never reach create(), but the
+// engine only builds InsertChains (and therefore only feeds item taps) when a
+// factory exists. create() failing loudly keeps a missed bypass from silently
+// rendering without its plugins.
+class BypassedInsertsFactory : public pluginrack::IPluginFactory {
+public:
+    std::unique_ptr<pluginrack::IPluginInstance> create(const std::string&,
+                                                         std::string* error) override {
+        if (error != nullptr) {
+            *error = "pluginrack-render has no plugin host";
+        }
+        return nullptr;
+    }
 };
 
 bool parsePositiveFinite(const std::string& text, double* value) {
@@ -231,10 +249,13 @@ int main(int argc, char** argv) {
         return 1;
     }
     const int numFrames = static_cast<int>(frameCount);
+    BypassedInsertsFactory bypassedFactory;
+    pluginrack::IPluginFactory* factory =
+        ignoreInserts ? static_cast<pluginrack::IPluginFactory*>(&bypassedFactory) : nullptr;
     std::vector<std::vector<float>> buffers;
     try {
         buffers = pluginrack::renderSine(scene, availability,
-                                         static_cast<float>(toneHz), 1.0f, numFrames);
+                                         static_cast<float>(toneHz), 1.0f, numFrames, factory);
     } catch (const std::exception& e) {
         std::cerr << "error: " << e.what() << "\n";
         return 1;

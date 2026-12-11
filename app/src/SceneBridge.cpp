@@ -439,8 +439,23 @@ juce::File SceneBridge::quarantineCrashedAutosave() {
         if (!file.existsAsFile()) continue;
         auto target = getScenesDirectory().getChildFile(
             "last-crashed-" + stamp + "-" + file.getFileName());
-        if (!file.moveFileTo(target) && file.copyFileTo(target)) {
+        bool moved = file.moveFileTo(target);
+        if (!moved && file.copyFileTo(target)) {
             file.deleteFile();
+            moved = true;
+        }
+        if (!moved && file.existsAsFile()) {
+            // Last resort: move and copy both failed. Rename the file out of
+            // the candidate list (preserving it when the rename works), and
+            // delete it only when even that fails, so a disk error cannot
+            // resurrect the crash loop on the next launch.
+            auto renamed = getScenesDirectory().getChildFile(
+                "quarantined-" + stamp + "-" + file.getFileName());
+            if (file.moveFileTo(renamed)) {
+                target = renamed;
+            } else {
+                file.deleteFile();
+            }
         }
         if (!primary.existsAsFile() && target.existsAsFile()) {
             primary = target;
