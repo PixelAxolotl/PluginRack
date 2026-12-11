@@ -60,6 +60,17 @@ public:
     static juce::File getCleanExitMarkerFile();
     static void writeCleanExitMarker();
     static bool hasUncleanAutosave();
+    // Restore-attempted marker: written before a crash restore starts and
+    // removed on the next clean exit. Still being present at launch means the
+    // restored session itself probably crashed the app, so the autosave is set
+    // aside instead of being restored into a crash loop.
+    static juce::File getRestoreAttemptMarkerFile();
+    static void writeRestoreAttemptMarker();
+    static void clearRestoreAttemptMarker();
+    static bool hasRestoreAttemptMarker();
+    // Moves the crash autosave out of the way (last-crashed.json) and returns
+    // the new file. The session is preserved for manual recovery, not deleted.
+    static juce::File quarantineCrashedAutosave();
 
     static std::optional<pluginrack::Scene> load(juce::String& errorMessage);
     static std::optional<pluginrack::Scene> load(const juce::File& file, juce::String& errorMessage);

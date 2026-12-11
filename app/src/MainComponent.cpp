@@ -2339,10 +2339,25 @@ void MainComponent::initialiseAudio() {
     // Crash recovery: the last scene is newer than the clean-exit marker, so
     // the previous run died without reaching shutdown(). Restore it without
     // asking: the owner asked for restore-always, and a refused restore would
-    // only ever lose the session they wanted back. The marker is rewritten
-    // first so a crash during the restore cannot loop, and a corrupt autosave
-    // is reported by restoreCrashedSession itself.
+    // only ever lose the session they wanted back. A corrupt autosave is
+    // reported by restoreCrashedSession itself.
     if (SceneBridge::hasUncleanAutosave()) {
+        // A restore that began on the previous launch and never reached a clean
+        // exit may be what killed the app. Set the autosave aside once instead
+        // of restoring into the same crash every launch.
+        if (SceneBridge::hasRestoreAttemptMarker()) {
+            const auto quarantined = SceneBridge::quarantineCrashedAutosave();
+            SceneBridge::clearRestoreAttemptMarker();
+            SceneBridge::writeCleanExitMarker();
+            startNormalSession();
+            juce::AlertWindow::showMessageBoxAsync(
+                juce::MessageBoxIconType::WarningIcon, "Session set aside",
+                "Restoring the previous session did not reach a clean exit, so it "
+                "was moved to " + quarantined.getFileName() +
+                    " instead of being restored again. The last saved mix is loaded.");
+            return;
+        }
+        SceneBridge::writeRestoreAttemptMarker();
         SceneBridge::writeCleanExitMarker();
         restoreCrashedSession();
         return;
@@ -2353,13 +2368,27 @@ void MainComponent::initialiseAudio() {
 void MainComponent::restoreCrashedSession() {
     juce::String error;
     juce::String sourceSave;
-    if (const auto crashed = SceneBridge::loadDocumentLast(error);
-        crashed.has_value() && !crashed->sourceSave.empty()) {
-        sourceSave = juce::String::fromUTF8(crashed->sourceSave.c_str());
+    auto crashedDocument = SceneBridge::loadDocumentLast(error);
+    if (crashedDocument.has_value() && !crashedDocument->sourceSave.empty()) {
+        sourceSave = juce::String::fromUTF8(crashedDocument->sourceSave.c_str());
         if (!SceneBridge::getSaveFile(sourceSave).existsAsFile()) sourceSave.clear();
     }
     error.clear();
     auto saved = SceneBridge::load(SceneBridge::getLastSceneFile(), error);
+    if (!saved.has_value() && crashedDocument.has_value() &&
+        !crashedDocument->scenes.empty()) {
+        // last.json can be damaged while the .bak or the document's scene list
+        // is still readable. Restore the scene that was current there rather
+        // than dropping the whole session.
+        const int index =
+            crashedDocument->defaultScene >= 0 &&
+                    crashedDocument->defaultScene <
+                        static_cast<int>(crashedDocument->scenes.size())
+                ? crashedDocument->defaultScene
+                : 0;
+        saved = crashedDocument->scenes[static_cast<std::size_t>(index)];
+        error.clear();
+    }
     if (error.isNotEmpty()) {
         showError(error);
         audioEngine.openDefaultDevicesAsync();

@@ -1881,8 +1881,11 @@ public:
         // Crash-recovery marker, written after the exit autosave and the
         // endpoint restore, immediately before the process ends. A crash or a
         // kill skips it by definition, so a newer last-scene file on the next
-        // launch means the exit was unclean.
+        // launch means the exit was unclean. The restore-attempted marker is
+        // cleared here too: a restore that survived to a clean exit is no
+        // longer a suspect.
         SceneBridge::writeCleanExitMarker();
+        SceneBridge::clearRestoreAttemptMarker();
 #if JUCE_WINDOWS
         ::TerminateProcess(::GetCurrentProcess(), 0);
 #else

@@ -401,7 +401,7 @@ void SceneBridge::writeCleanExitMarker() {
 
 bool SceneBridge::hasUncleanAutosave() {
     // No marker (first run, or an install from before the marker existed) is
-    // treated as a clean state: assuming a crash there would prompt on every
+    // treated as a clean state: assuming a crash there would restore on every
     // upgrade. The only cost is a crash before the first clean exit on the new
     // version restores silently.
     const auto marker = getCleanExitMarkerFile();
@@ -409,6 +409,36 @@ bool SceneBridge::hasUncleanAutosave() {
     const auto last = getLastSceneFile();
     if (!last.existsAsFile()) return false;
     return last.getLastModificationTime() > marker.getLastModificationTime();
+}
+
+juce::File SceneBridge::getRestoreAttemptMarkerFile() {
+    return getScenesDirectory().getChildFile("restore-attempted.txt");
+}
+
+void SceneBridge::writeRestoreAttemptMarker() {
+    const auto directoryResult = getScenesDirectory().createDirectory();
+    if (directoryResult.failed()) return;
+    getRestoreAttemptMarkerFile().replaceWithText("restore in progress");
+}
+
+void SceneBridge::clearRestoreAttemptMarker() {
+    getRestoreAttemptMarkerFile().deleteFile();
+}
+
+bool SceneBridge::hasRestoreAttemptMarker() {
+    return getRestoreAttemptMarkerFile().existsAsFile();
+}
+
+juce::File SceneBridge::quarantineCrashedAutosave() {
+    const auto last = getLastSceneFile();
+    auto target = getScenesDirectory().getChildFile("last-crashed.json");
+    target.deleteFile();
+    if (!last.moveFileTo(target)) {
+        // Even a failed move must break the loop: an unreadable autosave is not
+        // worth a launch that crashes every time.
+        last.deleteFile();
+    }
+    return target;
 }
 
 std::optional<pluginrack::Scene> SceneBridge::load(juce::String& errorMessage) {
