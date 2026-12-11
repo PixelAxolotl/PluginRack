@@ -83,6 +83,11 @@ TEST_CASE("opening an event that was never created reports file not found") {
 
 #endif // _WIN32
 
+// PluginIpcLayout.h is JUCE-free and portable by design, and the packKeyBus
+// case below is not Windows-only: keep its include outside the guard so the
+// Linux core and sanitizer jobs compile (and cover) it too.
+#include "PluginIpcLayout.h"
+
 namespace {
 
 } // namespace
