@@ -132,6 +132,9 @@ private:
     // Shows the side-chain strip for the focused VST insert, or hides it when
     // a built-in panel owns the bay.
     void updateSideChainBar();
+    // Positions the strip, the viewport and the holder in one place so a show
+    // uses the same bay a resize would, instead of refitting mid-paint.
+    void layoutEditorBay(const juce::Rectangle<int>& fullBay);
     // Scales the docked plugin editor to fit the bay and centres it in it.
     void layoutDockedEditor();
     // Scales the docked editor so one axis fills the bay and the other fits,
@@ -353,6 +356,13 @@ private:
     // only when it changed and the host is still running, so a steady layout
     // costs no IPC and a failed start keeps its placeholder.
     juce::Rectangle<int> lastRemoteBayBounds;
+    // The host that bay was sent to: a new plugin starts its own host, and the
+    // bounds from the previous one must not read as "already positioned".
+    PluginHost* lastRemoteBayHost = nullptr;
+    // The bay rectangle before the side-chain strip is cut from it, as laid out
+    // by the last resize. A dock show re-runs layoutEditorBay from this so the
+    // editor lands where the strip leaves it.
+    juce::Rectangle<int> editorBayFullArea;
     // When the isolated editor was last re-fitted from a plugin-driven resize.
     // A plugin that animates its own size must not cost a show round trip per
     // frame, so drift-triggered re-fits are rate limited.

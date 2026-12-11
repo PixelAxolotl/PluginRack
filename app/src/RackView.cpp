@@ -1404,6 +1404,7 @@ void RackView::releaseEditorsNow() {
         dockedEditorScale = 1.0f;
         applyingDockedEditorScale = false;
         lastRemoteBayBounds = {};
+        lastRemoteBayHost = nullptr;
         return;
     }
     if (dockedEditor == nullptr) {
@@ -1590,8 +1591,10 @@ void RackView::refreshEditor() {
     auto* previousEditor = dockedEditor;
     auto* previousHost = dockedHost;
     double swapPhaseStart = juce::Time::getMillisecondCounterHiRes();
-    if (previousEditor != nullptr) {
-        previousEditor->removeComponentListener(this);
+    if (previousEditor != nullptr
+        || (focus->pluginHost.hasRemoteEditor() && previousHost != nullptr
+            && previousHost->hasRemoteEditor() && isShowing())) {
+        if (previousEditor != nullptr) previousEditor->removeComponentListener(this);
         // Freeze what is on screen right now. Both native editors are hidden
         // for the rest of the swap, so this still frame is what keeps the bay
         // looking unchanged instead of flashing black or showing two UIs.
@@ -1715,6 +1718,11 @@ void RackView::refreshEditor() {
     dockedHost = nextHost;
     dockedHost->closeFloatingEditor();
     if (dockedHost->hasRemoteEditor()) {
+        const auto clearFrozenFrame = [this] {
+            frozenOverlay.reset();
+            frozenBayActive = false;
+            frozenBayImage = {};
+        };
         dockedEditor = nullptr;
         retirePrevious();
         swappingEditor = false;
@@ -1724,12 +1732,27 @@ void RackView::refreshEditor() {
         // to the rack starts it via showDockedEditor, so no frame ever lands
         // over Saves/Mixer.
         if (!isShowing()) {
+            clearFrozenFrame();
             lastRemoteBayBounds = {};
+            lastRemoteBayHost = nullptr;
             resized();
             return;
         }
+        // Lay the bay out first so the show lands where the side-chain strip
+        // leaves it. Showing from the stale bay made the resized() below move
+        // the editor 44px and refit while the host painted its first frame.
+        if (!editorBayFullArea.isEmpty()) {
+            layoutEditorBay(editorBayFullArea);
+        }
         const auto bounds = editorHolder.getScreenBounds();
         void* parent = getPeer() != nullptr ? getPeer()->getNativeHandle() : nullptr;
+        if (!frozenBayActive) {
+            noEditorLabel.setText("Loading plugin editor...", juce::dontSendNotification);
+            noEditorLabel.setVisible(true);
+            noEditorBypass.setVisible(false);
+            noEditorLabel.repaint();
+            if (auto* peer = getPeer()) peer->performAnyPendingRepaintsNow();
+        }
         // Start first: the host publishes the editor's natural size, and the
         // fitted rectangle below needs it before the first show. Starting and
         // showing in one call would place the editor at full bay size.
@@ -1737,7 +1760,9 @@ void RackView::refreshEditor() {
             juce::String error;
             if (!dockedHost->startUiHost(dockedHost->getStateAsBase64(), parent, 5000,
                                          error)) {
+                clearFrozenFrame();
                 lastRemoteBayBounds = {};
+                lastRemoteBayHost = nullptr;
                 noEditorLabel.setText("Editor unavailable: " + dockedHost->remoteEditorError(),
                                       juce::dontSendNotification);
                 noEditorLabel.setVisible(true);
@@ -1746,16 +1771,26 @@ void RackView::refreshEditor() {
             }
         }
         const auto client = remoteEditorClientRect(bounds);
-        if (dockedHost->showEditorInBay(parent, client.getX(), client.getY(),
-                                        client.getWidth(), client.getHeight())) {
+        // A second refresh for the same click (focus callback plus activation)
+        // would re-send show at the same bay; the host is already there, and a
+        // refit during its paint is what used to time out and kill the editor.
+        const bool alreadyPositioned = dockedHost->remoteEditorRunning()
+                                       && dockedHost == lastRemoteBayHost
+                                       && bounds == lastRemoteBayBounds;
+        if (alreadyPositioned || dockedHost->showEditorInBay(parent, client.getX(), client.getY(),
+                                                             client.getWidth(), client.getHeight())) {
             dockedEditorNaturalSize = { dockedHost->remoteEditorWidth(),
                                         dockedHost->remoteEditorHeight() };
             lastRemoteBayBounds = bounds;
+            lastRemoteBayHost = dockedHost;
+            clearFrozenFrame();
             noEditorLabel.setVisible(false);
             noEditorBypass.setVisible(false);
             armRemoteKnobWatcher(dockedHost);
         } else {
+            clearFrozenFrame();
             lastRemoteBayBounds = {};
+            lastRemoteBayHost = nullptr;
             noEditorLabel.setText("Editor unavailable: " + dockedHost->remoteEditorError(),
                                   juce::dontSendNotification);
             noEditorLabel.setVisible(true);
@@ -2135,6 +2170,25 @@ void RackView::updateSideChainBar() {
     sideChainBar.setTarget(focus, ownerKind, static_cast<std::uint32_t>(selectedId));
 }
 
+void RackView::layoutEditorBay(const juce::Rectangle<int>& fullBay) {
+    // One geometry for both paths: a show computed before this ran used the
+    // taller pre-strip bay, and the next resize moved it 44px while the host
+    // was painting the plugin's first frame (that refit timed out and killed
+    // the editor).
+    editorBayFullArea = fullBay;
+    auto area = fullBay;
+    updateSideChainBar();
+    if (sideChainBarVisible) {
+        sideChainBar.setBounds(area.removeFromTop(SideChainBar::kHeight));
+        area.removeFromTop(theme::ui::kSpace1);
+    }
+    editorViewport.setBounds(area);
+    editorHolder.setSize(juce::jmax(0, editorViewport.getWidth()),
+                         juce::jmax(0, editorViewport.getHeight()));
+    editorHolder.setTopLeftPosition(0, 0);
+}
+
+
 void RackView::maskIncomingWindow() {
     if (!swappingEditor || swapOutgoing == nullptr || dockedEditor == nullptr)
         return;
@@ -2402,6 +2456,7 @@ void RackView::closeDockedEditor() {
         dockedEditorScale = 1.0f;
         applyingDockedEditorScale = false;
         lastRemoteBayBounds = {};
+        lastRemoteBayHost = nullptr;
         return;
     }
     if (dockedEditor == nullptr) {
@@ -2519,6 +2574,7 @@ void RackView::refreshRemoteEditorLayout() {
                                     client.getWidth(), client.getHeight())) {
         dockedEditorNaturalSize = { natural.x, natural.y };
         lastRemoteBayBounds = bounds;
+        lastRemoteBayHost = dockedHost;
         if (drifted) {
             lastRemoteRefitMs = now;
             juce::Logger::writeToLog("rack: remote editor re-fit " + juce::String(natural.x)
@@ -2575,6 +2631,7 @@ void RackView::showDockedEditor() {
         if (dockedHost->showEditorInBay(parent, client.getX(), client.getY(),
                                        client.getWidth(), client.getHeight())) {
             lastRemoteBayBounds = bounds;
+            lastRemoteBayHost = dockedHost;
             dockedEditorNaturalSize = { dockedHost->remoteEditorWidth(),
                                         dockedHost->remoteEditorHeight() };
         }
@@ -3655,33 +3712,13 @@ void RackView::resized() {
     // its child editors paint opaque surfaces, so using the panel bounds
     // directly would cover the panel outline. A focused VST insert also gets
     // the side-chain strip pinned above its editor.
-    updateSideChainBar();
-    auto editorArea = centerArea.reduced(theme::ui::kTightGap);
-    if (sideChainBarVisible) {
-        sideChainBar.setBounds(editorArea.removeFromTop(SideChainBar::kHeight));
-        editorArea.removeFromTop(theme::ui::kSpace1);
-    }
-    editorViewport.setBounds(editorArea);
-    const int vw = juce::jmax(0, editorViewport.getWidth());
-    const int vh = juce::jmax(0, editorViewport.getHeight());
-    // Every built-in window is one panel that fills the bay. Sizing the holder
-    // to the panel's design size and centring it inside the bay put the extra
-    // width and height *outside* the editor viewport, and since the window was
-    // then given the holder bounds, the right and bottom of the panel (the
-    // header's preset/enable controls, the knob row) were clipped away. Fill
-    // the bay instead: the panels lay themselves out from their bounds.
-    auto fillBay = [&] {
-        editorHolder.setSize(juce::jmax(0, vw), juce::jmax(0, vh));
-        editorHolder.setTopLeftPosition(0, 0);
-    };
+    layoutEditorBay(centerArea.reduced(theme::ui::kTightGap));
     if (eqFocused && eqWindow != nullptr) {
-        fillBay();
         eqWindow->setBounds(editorHolder.getLocalBounds());
         noEditorLabel.setVisible(false);
         noEditorBypass.setVisible(false);
     }
     if (dynamicsFocused && dynamicsWindow != nullptr) {
-        fillBay();
         dynamicsWindow->setBounds(editorHolder.getLocalBounds());
         noEditorLabel.setVisible(false);
         noEditorBypass.setVisible(false);
@@ -3690,7 +3727,6 @@ void RackView::resized() {
         // Same bay fill for the Multiband/De-esser/Limiter/Feedback/Denoiser
         // panels: their graphs and knob rows stretch to the whole bay instead
         // of a fixed 860px holder with dead space on the right.
-        fillBay();
         focusedEffectWindow->setBounds(editorHolder.getLocalBounds());
         noEditorLabel.setVisible(false);
         noEditorBypass.setVisible(false);
@@ -3713,7 +3749,6 @@ void RackView::resized() {
         // placeholder label sized to the bay for the unavailable case.
         // A failed start leaves lastRemoteBayBounds empty: without the running
         // guard every layout would retry the 5 s blocking start.
-        editorHolder.setSize(juce::jmax(0, vw), juce::jmax(0, vh));
         const auto bounds = editorHolder.getScreenBounds();
         if (dockedHost->remoteEditorRunning() && bounds != lastRemoteBayBounds) {
             // Layouts run while hidden: never position the foreign window
@@ -3726,6 +3761,7 @@ void RackView::resized() {
                 if (dockedHost->showEditorInBay(parent, client.getX(), client.getY(),
                                                 client.getWidth(), client.getHeight())) {
                     lastRemoteBayBounds = bounds;
+                    lastRemoteBayHost = dockedHost;
                     // Keep the fit baseline on the size the host just used, so
                     // refreshRemoteEditorLayout() only reacts to a real change.
                     dockedEditorNaturalSize = { dockedHost->remoteEditorWidth(),
@@ -3747,11 +3783,9 @@ void RackView::resized() {
     } else if (dockedEditor != nullptr && focusedEffectWindow == nullptr) {
         // The bay is the allocation: keep the holder at the visible size; the
         // layout scales the plugin to fit that whole area.
-        editorHolder.setSize(juce::jmax(0, vw), juce::jmax(0, vh));
         layoutDockedEditor();
         noEditorLabel.setBounds(editorHolder.getLocalBounds());
     } else if (focusedEffectWindow == nullptr) {
-        editorHolder.setSize(juce::jmax(0, vw), juce::jmax(0, vh));
         auto noArea = editorHolder.getLocalBounds();
         if (noEditorBypass.isVisible()) {
             noEditorBypass.setBounds(noArea.removeFromTop(24).removeFromRight(100));

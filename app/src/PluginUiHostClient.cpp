@@ -19,6 +19,19 @@ bool payloadFits(const char* text, std::size_t length) {
     return text != nullptr && length <= sizeof(pluginHostIpc::UiSection::payload) - 1;
 }
 
+const char* uiOperationName(pluginHostIpc::UiOp op) {
+    switch (op) {
+        case pluginHostIpc::UiOp::show: return "show";
+        case pluginHostIpc::UiOp::hide: return "hide";
+        case pluginHostIpc::UiOp::setState: return "setState";
+        case pluginHostIpc::UiOp::close: return "close";
+        case pluginHostIpc::UiOp::ping: return "ping";
+        case pluginHostIpc::UiOp::getState: return "getState";
+        case pluginHostIpc::UiOp::none: return "none";
+    }
+    return "unknown";
+}
+
 } // namespace
 
 PluginUiHostClient::~PluginUiHostClient() {
@@ -306,7 +319,8 @@ bool PluginUiHostClient::uiCall(pluginHostIpc::UiOp op, int timeoutMs, juce::Str
         }
         const double remaining = deadline - juce::Time::getMillisecondCounterHiRes();
         if (remaining <= 0.0) {
-            error = "The plugin editor did not answer in time.";
+            error = "The plugin editor did not answer '"
+                + juce::String(uiOperationName(op)) + "' in time.";
             abort();
             return false;
         }
@@ -314,7 +328,8 @@ bool PluginUiHostClient::uiCall(pluginHostIpc::UiOp op, int timeoutMs, juce::Str
     }
 
     if (ui->responseSeq.load(std::memory_order_acquire) != next) {
-        error = "The plugin editor did not answer in time.";
+        error = "The plugin editor did not answer '"
+            + juce::String(uiOperationName(op)) + "' in time.";
         return false;
     }
     if (ui->status.load(std::memory_order_acquire)
