@@ -5,6 +5,7 @@
 #include "PluginHost.h"
 
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <iostream>
 #include <memory>
@@ -83,6 +84,14 @@ struct UiHostState {
     HWND editorHwnd = nullptr;
     HWND requestedParent = nullptr;
     bool steadyChecked = false;
+    // The editor's size at scale 1.0, captured before any host scaling: once a
+    // scale is applied the component reports its scaled size, so the natural
+    // size the fit is measured from has to be kept separately.
+    int naturalEditorWidth = 0;
+    int naturalEditorHeight = 0;
+    // The last content scale handed to the editor (0 = never applied): repeated
+    // shows at the same fit would otherwise re-scale on every bay move.
+    float appliedEditorScale = 0.0f;
     pluginHostIpc::UiSection* ui = nullptr;
     pluginHostIpc::UiParamSection* params = nullptr;
     pluginHostIpc::NamedEvent* responseEvent = nullptr;
@@ -237,10 +246,54 @@ void serviceUiCommand(UiHostState& state) {
             int h = ui->height.load(std::memory_order_acquire);
             if (w <= 0) w = state.editor->getWidth();
             if (h <= 0) h = state.editor->getHeight();
+            const int reqX = ui->x.load(std::memory_order_acquire);
+            const int reqY = ui->y.load(std::memory_order_acquire);
+            int embedX = reqX;
+            int embedY = reqY;
+            int embedW = w;
+            int embedH = h;
+            // Resizing the window alone does not scale a plugin's content:
+            // JUCE-based editors only re-render at a new size when the host
+            // sets the content scale factor, which is exactly what the
+            // in-process rack dock does (RackView::applyDockedEditorFit).
+            // Apply the same fit here, inside the process that owns the
+            // editor, then centre whatever size the editor actually came
+            // back at: a fixed-size plugin ignores the scale and keeps its
+            // natural size, so the centring is measured from the real
+            // visual size, not the requested one.
+            if (state.naturalEditorWidth > 0 && state.naturalEditorHeight > 0 && w > 0 && h > 0) {
+                const auto* peer = state.editor->getPeer();
+                const float uiScale = peer != nullptr
+                    ? static_cast<float>(peer->getPlatformScaleFactor()) : 1.0f;
+                if (uiScale > 0.0f) {
+                    const float fit = juce::jmin(
+                        static_cast<float>(w) / (static_cast<float>(state.naturalEditorWidth) * uiScale),
+                        static_cast<float>(h) / (static_cast<float>(state.naturalEditorHeight) * uiScale));
+                    if (fit > 0.0f && std::abs(fit - state.appliedEditorScale) >= 0.01f) {
+                        state.editor->setScaleFactor(fit);
+                        state.appliedEditorScale = fit;
+                    }
+                    // Same visual-bounds measure as the in-process dock: a
+                    // content-scaled editor reports its scaled bounds, a
+                    // transform-scaled one reports width * transform.
+                    const auto& transform = state.editor->getTransform();
+                    const int visualW = juce::roundToInt(
+                        static_cast<float>(state.editor->getWidth()) * transform.mat00);
+                    const int visualH = juce::roundToInt(
+                        static_cast<float>(state.editor->getHeight()) * transform.mat11);
+                    const int actualW = juce::roundToInt(static_cast<float>(visualW) * uiScale);
+                    const int actualH = juce::roundToInt(static_cast<float>(visualH) * uiScale);
+                    if (actualW > 0 && actualH > 0) {
+                        embedW = actualW;
+                        embedH = actualH;
+                        embedX = reqX + juce::jmax(0, (w - actualW) / 2);
+                        embedY = reqY + juce::jmax(0, (h - actualH) / 2);
+                    }
+                }
+            }
             DWORD setError = 0;
             const BOOL setOk = embedEditor(state.editorHwnd, parent,
-                                           ui->x.load(std::memory_order_acquire),
-                                           ui->y.load(std::memory_order_acquire), w, h, setError);
+                                           embedX, embedY, embedW, embedH, setError);
             const HWND gotParent = ::GetAncestor(state.editorHwnd, GA_PARENT);
             if (!setOk || gotParent != parent) {
                 status = pluginHostIpc::ControlStatus::failed;
@@ -582,6 +635,8 @@ int PluginUiHost::run(const pluginHostIpc::UiLaunch& launch) {
     state.plugin = state.audioHost->getInstance();
     state.editor = editor.get();
     state.editorHwnd = editorHwnd;
+    state.naturalEditorWidth = editor->getWidth();
+    state.naturalEditorHeight = editor->getHeight();
     state.requestedParent =
         launch.parentHwnd != nullptr ? static_cast<HWND>(launch.parentHwnd) : nullptr;
     state.ui = ui;

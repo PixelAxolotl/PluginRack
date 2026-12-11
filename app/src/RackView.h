@@ -153,7 +153,9 @@ private:
     // peer->globalToLocal, then scaled. SetParent parents in client pixels.
     juce::Rectangle<int> remoteBayClientRect(const juce::Rectangle<int>& screenBounds);
     // The remote editor's fitted rectangle inside the bay: natural physical
-    // size, never enlarged, scaled down by the tighter axis and centred.
+    // size scaled by the tighter axis (up or down) and centred. The UI host
+    // applies that fit as a content scale and centres the editor's actual
+    // visual size in this rectangle.
     juce::Rectangle<int> remoteEditorClientRect(const juce::Rectangle<int>& screenBounds);
     // Arms the touch strip for an isolated editor: builds the watcher's remote
     // dials from the child's parameter metadata and routes strip moves to the
