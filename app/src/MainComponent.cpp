@@ -2337,21 +2337,14 @@ juce::String MainComponent::applyScene(const pluginrack::Scene& scene, bool open
 
 void MainComponent::initialiseAudio() {
     // Crash recovery: the last scene is newer than the clean-exit marker, so
-    // the previous run died without reaching shutdown(). Ask once, non-
-    // blocking, now the window is up; answering either way rewrites the
-    // marker, so this fires once per crash.
+    // the previous run died without reaching shutdown(). Restore it without
+    // asking: the owner asked for restore-always, and a refused restore would
+    // only ever lose the session they wanted back. The marker is rewritten
+    // first so a crash during the restore cannot loop, and a corrupt autosave
+    // is reported by restoreCrashedSession itself.
     if (SceneBridge::hasUncleanAutosave()) {
-        juce::Component::SafePointer<MainComponent> safe(this);
-        juce::AlertWindow::showOkCancelBox(
-            juce::MessageBoxIconType::QuestionIcon, "PluginRack",
-            "PluginRack closed unexpectedly. Restore the session from before the crash?",
-            "Restore", "Continue Normally", nullptr,
-            juce::ModalCallbackFunction::create([safe](int result) {
-                SceneBridge::writeCleanExitMarker();
-                if (safe == nullptr) return;
-                if (result == 1) safe->restoreCrashedSession();
-                else safe->startNormalSession();
-            }));
+        SceneBridge::writeCleanExitMarker();
+        restoreCrashedSession();
         return;
     }
     startNormalSession();
