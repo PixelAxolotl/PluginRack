@@ -987,6 +987,9 @@ void RackView::timerCallback() {
     // JUCE re-syncs a plugin's native window whenever the plugin resizes itself;
     // keep it parked inside the bay.
     if (dockedEditor != nullptr) layoutDockedEditor();
+    // Same for an isolated editor: the plugin can resize its own UI between
+    // layout passes, and only a fresh show puts it back inside the bay.
+    refreshRemoteEditorLayout();
     // For a couple of seconds after an editor change, a plugin may create a
     // natural-size window parked above the app; hide it before the OS paints
     // its white surface over the top bar.
@@ -2479,6 +2482,53 @@ juce::Rectangle<int> RackView::remoteEditorClientRect(
              client.getY() + (client.getHeight() - height) / 2, width, height };
 }
 
+void RackView::refreshRemoteEditorLayout() {
+    if (dockedHost == nullptr || dockedEditor != nullptr) return;
+    if (!dockedHost->hasRemoteEditor() || !dockedHost->remoteEditorRunning()) return;
+    // Layouts run while hidden: never position the foreign window over the
+    // Saves/Mixer pages. The return to the rack re-shows it.
+    if (!isShowing()) return;
+    // A built-in panel owns the bay; the editor is hidden behind it.
+    if (eqFocused || dynamicsFocused || focusedEffectWindow != nullptr) return;
+    const auto bounds = editorHolder.getScreenBounds();
+    if (bounds.isEmpty()) return;
+
+    // The UI host publishes the editor's size at scale 1.0 whenever the plugin
+    // resizes its own UI. Move the fit baseline with it, exactly like
+    // componentMovedOrResized() does for the in-process editor: otherwise the
+    // bay keeps fitting the size the plugin had when it was docked and the
+    // editor ends up larger than the bay, over the neighbouring columns.
+    const juce::Point<int> natural(dockedHost->remoteEditorWidth(),
+                                   dockedHost->remoteEditorHeight());
+    if (natural.x <= 0 || natural.y <= 0) return;
+    const auto drifted =
+        std::abs(natural.x - dockedEditorNaturalSize.getWidth())
+            > juce::jmax(2, dockedEditorNaturalSize.getWidth() / 50)
+        || std::abs(natural.y - dockedEditorNaturalSize.getHeight())
+               > juce::jmax(2, dockedEditorNaturalSize.getHeight() / 50);
+    if (!drifted && bounds == lastRemoteBayBounds) return;
+
+    // Rate limit only the drift path: a bay move is user-driven and rare, a
+    // plugin that animates its size can resize on every frame.
+    const double now = juce::Time::getMillisecondCounterHiRes();
+    if (drifted && now - lastRemoteRefitMs < 250.0) return;
+
+    const auto client = remoteEditorClientRect(bounds);
+    void* parent = getPeer() != nullptr ? getPeer()->getNativeHandle() : nullptr;
+    if (dockedHost->showEditorInBay(parent, client.getX(), client.getY(),
+                                    client.getWidth(), client.getHeight())) {
+        dockedEditorNaturalSize = { natural.x, natural.y };
+        lastRemoteBayBounds = bounds;
+        if (drifted) {
+            lastRemoteRefitMs = now;
+            juce::Logger::writeToLog("rack: remote editor re-fit " + juce::String(natural.x)
+                                     + "x" + juce::String(natural.y) + " in "
+                                     + juce::String(client.getWidth()) + "x"
+                                     + juce::String(client.getHeight()));
+        }
+    }
+}
+
 void RackView::armRemoteKnobWatcher(PluginHost* host) {
     if (host == nullptr || !host->hasRemoteEditor()) return;
     // The touch strip follows the isolated editor. There is no in-process
@@ -2523,8 +2573,11 @@ void RackView::showDockedEditor() {
         const auto client = remoteBayClientRect(bounds);
         void* parent = getPeer() != nullptr ? getPeer()->getNativeHandle() : nullptr;
         if (dockedHost->showEditorInBay(parent, client.getX(), client.getY(),
-                                       client.getWidth(), client.getHeight()))
+                                       client.getWidth(), client.getHeight())) {
             lastRemoteBayBounds = bounds;
+            dockedEditorNaturalSize = { dockedHost->remoteEditorWidth(),
+                                        dockedHost->remoteEditorHeight() };
+        }
         resized();
         return;
     }
@@ -3671,8 +3724,13 @@ void RackView::resized() {
                 const auto client = remoteEditorClientRect(bounds);
                 void* parent = getPeer() != nullptr ? getPeer()->getNativeHandle() : nullptr;
                 if (dockedHost->showEditorInBay(parent, client.getX(), client.getY(),
-                                                client.getWidth(), client.getHeight()))
+                                                client.getWidth(), client.getHeight())) {
                     lastRemoteBayBounds = bounds;
+                    // Keep the fit baseline on the size the host just used, so
+                    // refreshRemoteEditorLayout() only reacts to a real change.
+                    dockedEditorNaturalSize = { dockedHost->remoteEditorWidth(),
+                                                dockedHost->remoteEditorHeight() };
+                }
             }
         }
         if (dockedHost->remoteEditorRunning()) {

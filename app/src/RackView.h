@@ -157,6 +157,11 @@ private:
     // applies that fit as a content scale and centres the editor's actual
     // visual size in this rectangle.
     juce::Rectangle<int> remoteEditorClientRect(const juce::Rectangle<int>& screenBounds);
+    // Re-fits a running isolated editor when the plugin changed its own UI
+    // size, or when the bay moved under it. The UI host republishes the
+    // natural size on every plugin-driven resize; without this the bay keeps
+    // fitting the stale baseline and the editor grows out of the bay.
+    void refreshRemoteEditorLayout();
     // Arms the touch strip for an isolated editor: builds the watcher's remote
     // dials from the child's parameter metadata and routes strip moves to the
     // DSP child and the UI host. Editor edits flow back through the host's
@@ -348,6 +353,10 @@ private:
     // only when it changed and the host is still running, so a steady layout
     // costs no IPC and a failed start keeps its placeholder.
     juce::Rectangle<int> lastRemoteBayBounds;
+    // When the isolated editor was last re-fitted from a plugin-driven resize.
+    // A plugin that animates its own size must not cost a show round trip per
+    // frame, so drift-triggered re-fits are rate limited.
+    double lastRemoteRefitMs = 0.0;
     // The plugin's own UI size at scale 1, measured when it was docked. The bay
     // fits the editor to itself from this size (see applyDockedEditorFit), so a
     // plugin that resizes its UI on its own moves this baseline with it.

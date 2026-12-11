@@ -90,12 +90,132 @@ struct UiHostState {
     int naturalEditorWidth = 0;
     int naturalEditorHeight = 0;
     // The last content scale handed to the editor (0 = never applied): repeated
-    // shows at the same fit would otherwise re-scale on every bay move.
+    // shows at the same fit would otherwise re-scale on every bay move. This is
+    // the scale we asked for, and a VST3 view adopts the size it is given, so
+    // it is also what the plugin's reported size is measured against.
     float appliedEditorScale = 0.0f;
+    // Set while this host sizes the editor (content scale + embed). Every
+    // resize that lands in that window is the host's own, so the size watcher
+    // must not report it as the plugin choosing a new UI size.
+    bool applyingEditorLayout = false;
+    // The client rect the editor is meant to occupy inside its parent, in the
+    // parent's physical pixels: what the last show asked for. Re-applied every
+    // tick, because a plugin can resize or move its own window after the show
+    // and nothing else would put it back inside the bay.
+    HWND embedParent = nullptr;
+    RECT embedRect{};
+    bool editorShown = false;
     pluginHostIpc::UiSection* ui = nullptr;
     pluginHostIpc::UiParamSection* params = nullptr;
     pluginHostIpc::NamedEvent* responseEvent = nullptr;
     bool closeRequested = false;
+};
+
+// What the editor actually shows: a content-scaled editor reports its scaled
+// size, a transform-scaled (software-drawn) one scales through its transform.
+// Same measure as RackView::dockedEditorVisualBounds on the in-process side.
+void visualEditorSize(const UiHostState& state, int& width, int& height) {
+    width = 0;
+    height = 0;
+    if (state.editor == nullptr) return;
+    const auto& transform = state.editor->getTransform();
+    width = juce::roundToInt(static_cast<float>(state.editor->getWidth()) * transform.mat00);
+    height = juce::roundToInt(static_cast<float>(state.editor->getHeight()) * transform.mat11);
+}
+
+// Republishes the editor's size at scale 1.0 after the plugin changed its own
+// UI. The app re-fits the bay from this value, so a wall of published sizes is
+// useless noise: only a real change is stored.
+//
+// The comparison is against the size the host itself expects (natural * the
+// scale it asked for), never against a freshly measured "is it bigger now"
+// test: a VST3 view adopts the size the host gives it, so any rule that reads
+// the current size back as if the plugin chose it drifts a step per round
+// trip. That is what made a docked editor creep out of the bay.
+void publishNaturalEditorSize(UiHostState& state) {
+    // Our own scale change or embed re-sizes the plugin synchronously; that is
+    // not the plugin choosing a size (the in-process dock applies the same
+    // rule through layingOutDockedEditor / applyingDockedEditorScale).
+    if (state.applyingEditorLayout || state.ui == nullptr) return;
+    if (state.editor == nullptr) return;
+    int visualW = 0;
+    int visualH = 0;
+    visualEditorSize(state, visualW, visualH);
+    if (visualW <= 0 || visualH <= 0) return;
+    const float scale = state.appliedEditorScale > 0.0f ? state.appliedEditorScale : 1.0f;
+    // The size this host expects to see if the plugin has not changed its own
+    // UI: its natural size at the scale the host applied.
+    const int expectedW = juce::roundToInt(static_cast<float>(state.naturalEditorWidth) * scale);
+    const int expectedH = juce::roundToInt(static_cast<float>(state.naturalEditorHeight) * scale);
+    // A plugin that honours the content scale sits exactly here: nothing new.
+    if (std::abs(visualW - expectedW) <= juce::jmax(2, expectedW / 50)
+        && std::abs(visualH - expectedH) <= juce::jmax(2, expectedH / 50))
+        return;
+    // A plugin that ignores content scaling never leaves its natural size, so
+    // this is not a new size either: drop the remembered scale, exactly like
+    // RackView::applyDockedEditorFit does when setScaleFactor() changes
+    // nothing. Without this, a non-scaling editor would have the bay's fit
+    // divided out of a size that never included it and would walk out of the
+    // bay one round trip at a time.
+    if (scale > 0.0f
+        && std::abs(visualW - state.naturalEditorWidth) <= juce::jmax(2, state.naturalEditorWidth / 50)
+        && std::abs(visualH - state.naturalEditorHeight) <= juce::jmax(2, state.naturalEditorHeight / 50)) {
+        state.appliedEditorScale = 1.0f;
+        return;
+    }
+    const int width = juce::jmax(1, juce::roundToInt(static_cast<float>(visualW) / scale));
+    const int height = juce::jmax(1, juce::roundToInt(static_cast<float>(visualH) / scale));
+    if (std::abs(width - state.naturalEditorWidth) <= 1
+        && std::abs(height - state.naturalEditorHeight) <= 1)
+        return;
+    state.naturalEditorWidth = width;
+    state.naturalEditorHeight = height;
+    state.ui->editorWidth.store(width, std::memory_order_release);
+    state.ui->editorHeight.store(height, std::memory_order_release);
+}
+
+// Puts the embedded editor back on the rect the last show asked for. A plugin
+// may resize or move its own window at any time (it owns the HWND once
+// embedded), and nothing else would pull it back inside the bay: the app only
+// re-sends show when its own bay moves. Cheap enough for every timer tick -
+// one GetWindowRect against a cached RECT, and a SetWindowPos only on drift.
+void enforceEmbeddedBounds(UiHostState& state) {
+    if (!state.editorShown || state.editorHwnd == nullptr || state.embedParent == nullptr)
+        return;
+    if (::GetParent(state.editorHwnd) != state.embedParent) return;
+    RECT current{};
+    if (::GetWindowRect(state.editorHwnd, &current) == FALSE) return;
+    ::MapWindowPoints(HWND_DESKTOP, state.embedParent,
+                      reinterpret_cast<LPPOINT>(&current), 2);
+    if (current.left == state.embedRect.left && current.top == state.embedRect.top
+        && current.right == state.embedRect.right && current.bottom == state.embedRect.bottom)
+        return;
+    ::SetWindowPos(state.editorHwnd, nullptr, state.embedRect.left, state.embedRect.top,
+                   state.embedRect.right - state.embedRect.left,
+                   state.embedRect.bottom - state.embedRect.top,
+                   SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+// Mirrors RackView's component listener on the in-process editor: a plugin is
+// free to pick a new UI size once it is on screen, and the app has to be told
+// or the bay keeps fitting the stale baseline and the editor grows out of it.
+class EditorSizeWatcher final : private juce::ComponentListener {
+public:
+    explicit EditorSizeWatcher(UiHostState& target) : state(target) {}
+
+    void attach(juce::AudioProcessorEditor* editor) {
+        if (editor != nullptr) editor->addComponentListener(this);
+    }
+    void detach(juce::AudioProcessorEditor* editor) {
+        if (editor != nullptr) editor->removeComponentListener(this);
+    }
+
+private:
+    void componentMovedOrResized(juce::Component&, bool, bool wasResized) override {
+        if (wasResized) publishNaturalEditorSize(state);
+    }
+
+    UiHostState& state;
 };
 
 // Forwards every editor-side parameter edit to the app. The listener may fire
@@ -252,6 +372,10 @@ void serviceUiCommand(UiHostState& state) {
             int embedY = reqY;
             int embedW = w;
             int embedH = h;
+            // Everything from here to the embed is this host sizing the editor.
+            // The size watcher must not read those resizes back as the plugin
+            // choosing a new UI size (see publishNaturalEditorSize).
+            const juce::ScopedValueSetter<bool> layoutGuard(state.applyingEditorLayout, true);
             // Resizing the window alone does not scale a plugin's content:
             // JUCE-based editors only re-render at a new size when the host
             // sets the content scale factor, which is exactly what the
@@ -269,25 +393,34 @@ void serviceUiCommand(UiHostState& state) {
                     const float fit = juce::jmin(
                         static_cast<float>(w) / (static_cast<float>(state.naturalEditorWidth) * uiScale),
                         static_cast<float>(h) / (static_cast<float>(state.naturalEditorHeight) * uiScale));
-                    if (fit > 0.0f && std::abs(fit - state.appliedEditorScale) >= 0.01f) {
+                    const bool applyNow = fit > 0.0f
+                        && std::abs(fit - state.appliedEditorScale) >= 0.01f;
+                    if (applyNow) {
+                        // The plugin re-sizes itself inside this call, and that
+                        // resize must not be republished as its own new size
+                        // (applyingEditorLayout covers the whole show).
                         state.editor->setScaleFactor(fit);
+                        // Remember the scale that was asked for, not whether the
+                        // size changed: a VST3 view applies the scale through an
+                        // asynchronous onSize, and calling that "no rescale"
+                        // would divide the next reported size by the wrong
+                        // factor and drift the baseline out of the bay.
                         state.appliedEditorScale = fit;
                     }
-                    // Same visual-bounds measure as the in-process dock: a
-                    // content-scaled editor reports its scaled bounds, a
-                    // transform-scaled one reports width * transform.
-                    const auto& transform = state.editor->getTransform();
-                    const int visualW = juce::roundToInt(
-                        static_cast<float>(state.editor->getWidth()) * transform.mat00);
-                    const int visualH = juce::roundToInt(
-                        static_cast<float>(state.editor->getHeight()) * transform.mat11);
+                    int visualW = 0;
+                    int visualH = 0;
+                    visualEditorSize(state, visualW, visualH);
                     const int actualW = juce::roundToInt(static_cast<float>(visualW) * uiScale);
                     const int actualH = juce::roundToInt(static_cast<float>(visualH) * uiScale);
                     if (actualW > 0 && actualH > 0) {
-                        embedW = actualW;
-                        embedH = actualH;
-                        embedX = reqX + juce::jmax(0, (w - actualW) / 2);
-                        embedY = reqY + juce::jmax(0, (h - actualH) / 2);
+                        // Never embed wider than the rect the bay asked for: a
+                        // plugin that refuses to scale would otherwise spill
+                        // over the neighbouring columns. The in-process dock
+                        // clamps the same way (min(visual, bay), centred).
+                        embedW = juce::jmin(actualW, w);
+                        embedH = juce::jmin(actualH, h);
+                        embedX = reqX + juce::jmax(0, (w - embedW) / 2);
+                        embedY = reqY + juce::jmax(0, (h - embedH) / 2);
                     }
                 }
             }
@@ -304,6 +437,13 @@ void serviceUiCommand(UiHostState& state) {
                                     + " got=" + hwndText(gotParent));
                 break;
             }
+            // The rect the editor belongs on. A plugin that resizes or moves its
+            // own window afterwards is put back here every timer tick
+            // (enforceEmbeddedBounds), which is what keeps a docked UI inside
+            // the bay no matter what the plugin does to its window.
+            state.embedParent = parent;
+            state.embedRect = { embedX, embedY, embedX + embedW, embedY + embedH };
+            state.editorShown = true;
             // Feed only while shown: start the render worker once a successful
             // embed makes the editor visible. A repeated show reuses it.
             if (state.audioWorker == nullptr) {
@@ -321,6 +461,9 @@ void serviceUiCommand(UiHostState& state) {
             // Stop the renderer before hiding: no processBlock may overlap the
             // hide or the repaints around it.
             stopAudioWorker(state);
+            // The clamp must not fight the hide: it parks the window off screen
+            // and is only re-applied by the next show.
+            state.editorShown = false;
             // Hide by moving offscreen, never ShowWindow(SW_HIDE): some editor
             // windows fault on WM_SHOWWINDOW once they have rendered
             // (Waveform: 0xC0000005 in its D3D teardown on hide). The next
@@ -421,6 +564,10 @@ public:
             if (auto* mm = juce::MessageManager::getInstance()) mm->stopDispatchLoop();
             return;
         }
+        // Keep the editor on the rect the bay gave it. A plugin can resize or
+        // move its own window between shows, and only this loop notices; the
+        // in-process rack does the same on its own timer.
+        enforceEmbeddedBounds(state_);
         // One-shot steady check on the first tick after ready: if the peer
         // recreated or unparented the window behind the startup embed, put it
         // back once and say so in ui->error for the diagnostic. Never spams:
@@ -649,6 +796,11 @@ int PluginUiHost::run(const pluginHostIpc::UiLaunch& launch) {
     for (auto* parameter : state.plugin->getParameters())
         if (parameter != nullptr) parameter->addListener(&paramListener);
 
+    // A plugin that resizes its own UI after it is on screen publishes the new
+    // size here; the app re-fits the bay from it (see publishNaturalEditorSize).
+    EditorSizeWatcher sizeWatcher(state);
+    sizeWatcher.attach(state.editor);
+
     UiCommandTimer timer(state);
     timer.startTimer(30);
     if (auto* mm = juce::MessageManager::getInstance()) mm->runDispatchLoop();
@@ -662,6 +814,7 @@ int PluginUiHost::run(const pluginHostIpc::UiLaunch& launch) {
 
     // The instance dies below: a stale listener firing into this stack frame
     // would fault the host on its way out.
+    sizeWatcher.detach(state.editor);
     for (auto* parameter : state.plugin->getParameters())
         if (parameter != nullptr) parameter->removeListener(&paramListener);
 
