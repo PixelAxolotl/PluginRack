@@ -48,7 +48,7 @@ void detachEditor(HWND editorHwnd) {
 // it; without that flag the old frame sticks around a child window. Returns
 // the SetParent result and its error for the caller to report.
 BOOL embedEditor(HWND editorHwnd, HWND parent, int x, int y, int w, int h,
-                 DWORD& setError) {
+                 DWORD& setError, bool showWindow = true) {
     auto style = ::GetWindowLongPtrW(editorHwnd, GWL_STYLE);
     style &= ~static_cast<LONG_PTR>(WS_POPUP);
     style |= WS_CHILD;
@@ -60,7 +60,8 @@ BOOL embedEditor(HWND editorHwnd, HWND parent, int x, int y, int w, int h,
     const HWND previous = ::SetParent(editorHwnd, parent);
     setError = ::GetLastError();
     ::SetWindowPos(editorHwnd, nullptr, x, y, w, h,
-                   SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+                   SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED
+                       | (showWindow ? SWP_SHOWWINDOW : 0));
     return previous != nullptr || setError == 0;
 }
 
@@ -343,10 +344,11 @@ void stopAudioWorker(UiHostState& state) {
     state.audioWorker.reset();
 }
 
-void serviceUiCommand(UiHostState& state) {
+bool serviceUiCommand(UiHostState& state) {
     auto* ui = state.ui;
     const auto op = static_cast<pluginHostIpc::UiOp>(ui->op.load(std::memory_order_acquire));
     auto status = pluginHostIpc::ControlStatus::ok;
+    bool revealEditor = false;
 
     switch (op) {
         case pluginHostIpc::UiOp::show: {
@@ -426,7 +428,7 @@ void serviceUiCommand(UiHostState& state) {
             }
             DWORD setError = 0;
             const BOOL setOk = embedEditor(state.editorHwnd, parent,
-                                           embedX, embedY, embedW, embedH, setError);
+                                           embedX, embedY, embedW, embedH, setError, false);
             const HWND gotParent = ::GetAncestor(state.editorHwnd, GA_PARENT);
             if (!setOk || gotParent != parent) {
                 status = pluginHostIpc::ControlStatus::failed;
@@ -441,6 +443,8 @@ void serviceUiCommand(UiHostState& state) {
             // own window afterwards is put back here every timer tick
             // (enforceEmbeddedBounds), which is what keeps a docked UI inside
             // the bay no matter what the plugin does to its window.
+            revealEditor = true;
+            state.requestedParent = parent;
             state.embedParent = parent;
             state.embedRect = { embedX, embedY, embedX + embedW, embedY + embedH };
             state.editorShown = true;
@@ -467,7 +471,7 @@ void serviceUiCommand(UiHostState& state) {
             // Hide by moving offscreen, never ShowWindow(SW_HIDE): some editor
             // windows fault on WM_SHOWWINDOW once they have rendered
             // (Waveform: 0xC0000005 in its D3D teardown on hide). The next
-            // show re-embeds with SWP_SHOWWINDOW and moves it back.
+            // show re-embeds at the bay rect and makes it visible.
             ::SetWindowPos(state.editorHwnd, nullptr, -32000, -32000,
                            state.editor->getWidth(), state.editor->getHeight(),
                            SWP_NOACTIVATE | SWP_NOZORDER);
@@ -529,6 +533,7 @@ void serviceUiCommand(UiHostState& state) {
     }
 
     ui->status.store(static_cast<std::uint32_t>(status), std::memory_order_release);
+    return revealEditor;
 }
 
 // Applies every app-side edit queued in toHost to the instance. Runs on the
@@ -568,22 +573,19 @@ public:
         // move its own window between shows, and only this loop notices; the
         // in-process rack does the same on its own timer.
         enforceEmbeddedBounds(state_);
-        // One-shot steady check on the first tick after ready: if the peer
-        // recreated or unparented the window behind the startup embed, put it
-        // back once and say so in ui->error for the diagnostic. Never spams:
-        // steadyChecked flips on the first tick whatever the outcome.
-        if (!state_.steadyChecked) {
+        // Check after the first successful show, never while the editor is
+        // still a hidden top-level window waiting for its bay rect.
+        if (!state_.steadyChecked && state_.editorShown) {
             state_.steadyChecked = true;
-            if (state_.requestedParent != nullptr && state_.editorHwnd != nullptr
-                && state_.editor != nullptr) {
-                if (::GetAncestor(state_.editorHwnd, GA_PARENT) != state_.requestedParent) {
-                    DWORD setError = 0;
-                    embedEditor(state_.editorHwnd, state_.requestedParent, 0, 0,
-                                state_.editor->getWidth(), state_.editor->getHeight(), setError);
-                    setUiError(*ui, "re-embedded after peer change");
-                } else {
-                    setUiError(*ui, "parent steady after first tick");
-                }
+            if (state_.embedParent != nullptr && state_.editorHwnd != nullptr
+                && state_.editor != nullptr
+                && ::GetAncestor(state_.editorHwnd, GA_PARENT) != state_.embedParent) {
+                DWORD setError = 0;
+                embedEditor(state_.editorHwnd, state_.embedParent, state_.embedRect.left,
+                            state_.embedRect.top,
+                            state_.embedRect.right - state_.embedRect.left,
+                            state_.embedRect.bottom - state_.embedRect.top, setError);
+                setUiError(*ui, "re-embedded after peer change");
             }
         }
         const auto request = ui->requestSeq.load(std::memory_order_acquire);
@@ -603,9 +605,12 @@ public:
             state_.responseEvent->signal();
             return;
         }
-        serviceUiCommand(state_);
+        const bool revealEditor = serviceUiCommand(state_);
         ui->responseSeq.store(request, std::memory_order_release);
         state_.responseEvent->signal();
+        if (revealEditor) {
+            state_.editor->setVisible(true);
+        }
         if (state_.closeRequested) {
             std::cout << "UICLOSE stopping dispatch loop\n";
             std::cout.flush();
@@ -729,6 +734,8 @@ int PluginUiHost::run(const pluginHostIpc::UiLaunch& launch) {
         hostFail("The plugin exposes no editor.");
         return 1;
     }
+    // JUCE addToDesktop calls peer->setVisible(isVisible()) (juce_Component.cpp:707).
+    editor->setVisible(false);
     editor->addToDesktop(0);
     auto* peer = editor->getPeer();
     if (peer == nullptr) {
@@ -745,17 +752,11 @@ int PluginUiHost::run(const pluginHostIpc::UiLaunch& launch) {
     ui->editorWidth.store(editor->getWidth(), std::memory_order_release);
     ui->editorHeight.store(editor->getHeight(), std::memory_order_release);
 
-    // The launch-time parent is the embedding spike: the diagnostic passes its
-    // hidden window here, so the editor is already parented when ready is
-    // published. Later moves go through the show command instead.
     if (launch.parentHwnd != nullptr) {
-        ui->parentHwnd.store(
-            static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(launch.parentHwnd)),
-            std::memory_order_release);
         const HWND wantParent = static_cast<HWND>(launch.parentHwnd);
         DWORD setError = 0;
         const BOOL setOk = embedEditor(editorHwnd, wantParent, 0, 0, editor->getWidth(),
-                                       editor->getHeight(), setError);
+                                       editor->getHeight(), setError, false);
         const HWND gotParent = ::GetParent(editorHwnd);
         if (gotParent != wantParent) {
             detachEditor(editorHwnd);
@@ -765,12 +766,11 @@ int PluginUiHost::run(const pluginHostIpc::UiLaunch& launch) {
                      + " got=" + hwndText(gotParent));
             return 1;
         }
+        ui->parentHwnd.store(
+            static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(wantParent)),
+            std::memory_order_release);
     }
-
-    // The startup embed used SWP_SHOWWINDOW, so the editor can flash over the
-    // app origin before the first show positions it. Hide it on every path,
-    // including a null launch parent; the first show re-embeds with
-    // SWP_SHOWWINDOW and reveals it.
+    // Keep the startup embed hidden until the first show supplies the bay rect.
     ::ShowWindow(editorHwnd, SW_HIDE);
 
     ui->hostReady.store(pluginHostIpc::kUiReadyLoaded, std::memory_order_release);

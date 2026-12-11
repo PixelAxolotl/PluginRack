@@ -1590,8 +1590,10 @@ void RackView::refreshEditor() {
     auto* previousEditor = dockedEditor;
     auto* previousHost = dockedHost;
     double swapPhaseStart = juce::Time::getMillisecondCounterHiRes();
-    if (previousEditor != nullptr) {
-        previousEditor->removeComponentListener(this);
+    if (previousEditor != nullptr
+        || (focus->pluginHost.hasRemoteEditor() && previousHost != nullptr
+            && previousHost->hasRemoteEditor() && isShowing())) {
+        if (previousEditor != nullptr) previousEditor->removeComponentListener(this);
         // Freeze what is on screen right now. Both native editors are hidden
         // for the rest of the swap, so this still frame is what keeps the bay
         // looking unchanged instead of flashing black or showing two UIs.
@@ -1715,6 +1717,11 @@ void RackView::refreshEditor() {
     dockedHost = nextHost;
     dockedHost->closeFloatingEditor();
     if (dockedHost->hasRemoteEditor()) {
+        const auto clearFrozenFrame = [this] {
+            frozenOverlay.reset();
+            frozenBayActive = false;
+            frozenBayImage = {};
+        };
         dockedEditor = nullptr;
         retirePrevious();
         swappingEditor = false;
@@ -1724,12 +1731,20 @@ void RackView::refreshEditor() {
         // to the rack starts it via showDockedEditor, so no frame ever lands
         // over Saves/Mixer.
         if (!isShowing()) {
+            clearFrozenFrame();
             lastRemoteBayBounds = {};
             resized();
             return;
         }
         const auto bounds = editorHolder.getScreenBounds();
         void* parent = getPeer() != nullptr ? getPeer()->getNativeHandle() : nullptr;
+        if (!frozenBayActive) {
+            noEditorLabel.setText("Loading plugin editor...", juce::dontSendNotification);
+            noEditorLabel.setVisible(true);
+            noEditorBypass.setVisible(false);
+            noEditorLabel.repaint();
+            if (auto* peer = getPeer()) peer->performAnyPendingRepaintsNow();
+        }
         // Start first: the host publishes the editor's natural size, and the
         // fitted rectangle below needs it before the first show. Starting and
         // showing in one call would place the editor at full bay size.
@@ -1737,6 +1752,7 @@ void RackView::refreshEditor() {
             juce::String error;
             if (!dockedHost->startUiHost(dockedHost->getStateAsBase64(), parent, 5000,
                                          error)) {
+                clearFrozenFrame();
                 lastRemoteBayBounds = {};
                 noEditorLabel.setText("Editor unavailable: " + dockedHost->remoteEditorError(),
                                       juce::dontSendNotification);
@@ -1751,10 +1767,12 @@ void RackView::refreshEditor() {
             dockedEditorNaturalSize = { dockedHost->remoteEditorWidth(),
                                         dockedHost->remoteEditorHeight() };
             lastRemoteBayBounds = bounds;
+            clearFrozenFrame();
             noEditorLabel.setVisible(false);
             noEditorBypass.setVisible(false);
             armRemoteKnobWatcher(dockedHost);
         } else {
+            clearFrozenFrame();
             lastRemoteBayBounds = {};
             noEditorLabel.setText("Editor unavailable: " + dockedHost->remoteEditorError(),
                                   juce::dontSendNotification);

@@ -27,9 +27,9 @@ public:
     ~PluginUiHostClient();
 
     // Starts the same executable with --plugin-ui-host for `file`, passing
-    // the app parent HWND so the host embeds the editor during startup, then
-    // waits up to timeoutMs for hostReady. Pushes stateBase64 when non-empty
-    // once the host is ready. Message thread only (bounded wait).
+    // the app parent HWND for lifetime tracking, then waits up to timeoutMs for
+    // hostReady. Pushes non-empty stateBase64 once ready. The editor stays
+    // hidden until show() supplies its bay rect. Message thread only (bounded wait).
     // A channelName that is empty gets a per-process unique one.
     bool start(const juce::File& file, int uniqueId, const juce::String& channelName,
                const juce::String& stateBase64, void* parentHwnd, int timeoutMs,

@@ -1081,11 +1081,10 @@ public:
         }
 
         // UI host embed diagnostic: launches --plugin-ui-host for one bundle,
-        // waits for it to publish its editor window, and checks the editor is
-        // parented to a hidden test window. Also round-trips UiLaunch through
-        // its argument form (path with spaces, null and non-null parent) and
-        // rejects missing/extra/non-numeric fields. No devices, no audio: only
-        // hidden windows and the shared UI channel.
+        // checks the editor stays hidden until the first show command, then
+        // checks it is parented to a hidden test window. Also round-trips
+        // UiLaunch through its argument form (path with spaces, null and
+        // non-null parent) and rejects malformed fields. No devices or audio.
         const int uiEmbedTestIndex = args.indexOf("--test-ui-host-embed");
         if (uiEmbedTestIndex >= 0 && uiEmbedTestIndex + 1 < args.size()) {
             const juce::File uiEmbedTestFile(args[uiEmbedTestIndex + 1].unquoted());
@@ -1243,12 +1242,60 @@ public:
                 check(editorHwnd != 0, "the UI host published no editor window");
                 const HWND editorNative = static_cast<HWND>(
                     reinterpret_cast<void*>(static_cast<std::uintptr_t>(editorHwnd)));
+                check(::GetParent(editorNative) == parent
+                          && (::GetWindowLongPtrW(editorNative, GWL_STYLE) & WS_VISIBLE) == 0,
+                      "the editor was not parented hidden before show");
+
+                ui->parentHwnd.store(static_cast<std::uint64_t>(
+                                         reinterpret_cast<std::uintptr_t>(parent)),
+                                     std::memory_order_release);
+                constexpr int bayX = 7;
+                constexpr int bayY = 11;
+                constexpr int bayWidth = 160;
+                constexpr int bayHeight = 120;
+                ui->x.store(bayX, std::memory_order_release);
+                ui->y.store(bayY, std::memory_order_release);
+                ui->width.store(bayWidth, std::memory_order_release);
+                ui->height.store(bayHeight, std::memory_order_release);
+                ui->op.store(static_cast<std::uint32_t>(pluginHostIpc::UiOp::show),
+                             std::memory_order_release);
+                const auto showRequest =
+                    ui->responseSeq.load(std::memory_order_acquire) + 1;
+                ui->requestSeq.store(showRequest, std::memory_order_release);
+                uiRequestEvent.signal();
+                const auto showDeadline =
+                    juce::Time::getMillisecondCounterHiRes() + 5000.0;
+                while (ui->responseSeq.load(std::memory_order_acquire) != showRequest
+                       && child.isRunning()
+                       && juce::Time::getMillisecondCounterHiRes() < showDeadline) {
+                    juce::Thread::sleep(10);
+                }
+                check(ui->responseSeq.load(std::memory_order_acquire) == showRequest,
+                      "the UI host did not answer show");
+                check(static_cast<pluginHostIpc::ControlStatus>(
+                          ui->status.load(std::memory_order_acquire))
+                          == pluginHostIpc::ControlStatus::ok,
+                      "the UI host rejected show");
+                const auto revealDeadline =
+                    juce::Time::getMillisecondCounterHiRes() + 5000.0;
+                while ((::GetWindowLongPtrW(editorNative, GWL_STYLE) & WS_VISIBLE) == 0
+                       && child.isRunning()
+                       && juce::Time::getMillisecondCounterHiRes() < revealDeadline)
+                    juce::Thread::sleep(10);
+
                 // Three views of the same question: GetParent is the direct
                 // slot, GetAncestor(GA_PARENT) walks it, IsChild tests it.
                 // Cross-process parenting disagreements show up as splits here.
                 const HWND actualParent = ::GetParent(editorNative);
                 const HWND actualAncestor = ::GetAncestor(editorNative, GA_PARENT);
                 const BOOL childFlag = ::IsChild(parent, editorNative);
+                RECT embeddedRect{};
+                const bool gotRect = ::GetWindowRect(editorNative, &embeddedRect) != FALSE;
+                if (gotRect)
+                    ::MapWindowPoints(HWND_DESKTOP, parent,
+                                      reinterpret_cast<LPPOINT>(&embeddedRect), 2);
+                const bool visible =
+                    (::GetWindowLongPtrW(editorNative, GWL_STYLE) & WS_VISIBLE) != 0;
                 const juce::String hostNote = juce::String::fromUTF8(ui->error);
                 const auto values = " (editor "
                     + juce::String(static_cast<juce::int64>(editorHwnd)) + ", parent "
@@ -1261,9 +1308,19 @@ public:
                     + juce::String(static_cast<juce::int64>(
                         reinterpret_cast<std::uintptr_t>(actualAncestor)))
                     + ", IsChild " + juce::String(static_cast<int>(childFlag))
-                    + ", host note '" + hostNote + "')";
-                if (actualAncestor != parent || childFlag == FALSE)
-                    finish(false, "FAIL - the editor is not parented to the test window"
+                    + ", visible " + juce::String(visible ? 1 : 0)
+                    + ", rect " + juce::String(static_cast<int>(embeddedRect.left)) + ","
+                    + juce::String(static_cast<int>(embeddedRect.top)) + "-"
+                    + juce::String(static_cast<int>(embeddedRect.right)) + ","
+                    + juce::String(static_cast<int>(embeddedRect.bottom)) + ", host note '"
+                    + hostNote + "')";
+                if (actualAncestor != parent || childFlag == FALSE || !visible || !gotRect
+                    || embeddedRect.right <= embeddedRect.left
+                    || embeddedRect.bottom <= embeddedRect.top
+                    || embeddedRect.left < bayX || embeddedRect.top < bayY
+                    || embeddedRect.right > bayX + bayWidth
+                    || embeddedRect.bottom > bayY + bayHeight)
+                    finish(false, "FAIL - the editor was not shown in the test window"
                                      + values);
                 const juce::String parentVerdict =
                     actualParent == parent ? "GetParent ok" : "GetParent disagrees";
