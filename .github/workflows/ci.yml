@@ -13,6 +13,12 @@ on:
 jobs:
   core:
     runs-on: windows-2022
+    # anchore/sbom-action attaches the generated SBOM to the GitHub release
+    # on tag pushes; with the repository's restrictive default token that
+    # call fails with "Resource not accessible by integration". The grant is
+    # scoped to this job (fork PR tokens stay read-only regardless).
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - uses: seanmiddleditch/gha-setup-ninja@v4
