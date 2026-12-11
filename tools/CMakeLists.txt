@@ -25,3 +25,26 @@ add_test(NAME pluginrack_render_silence_rejected
                  --require-signal)
 set_tests_properties(pluginrack_render_silence_rejected
                      PROPERTIES TIMEOUT 120 WILL_FAIL TRUE)
+
+# The only route taps the Insert row, so these pin the CLI wiring itself:
+# --ignore-inserts must render the tapped dry signal (a stub factory builds
+# the chains), and without the switch the active insert must refuse. Either
+# test fails if main() stops passing the stub or starts rendering dry.
+add_test(NAME pluginrack_render_insert_tap_bypassed
+         COMMAND $<TARGET_FILE:pluginrack-render>
+                 "${CMAKE_SOURCE_DIR}/tests/fixtures/insert-tap.json"
+                 "${CMAKE_BINARY_DIR}/soak/insert-tap"
+                 --seconds 2
+                 --tone 440
+                 --ignore-inserts
+                 --require-signal)
+set_tests_properties(pluginrack_render_insert_tap_bypassed
+                     PROPERTIES TIMEOUT 120)
+add_test(NAME pluginrack_render_insert_refused
+         COMMAND $<TARGET_FILE:pluginrack-render>
+                 "${CMAKE_SOURCE_DIR}/tests/fixtures/insert-tap.json"
+                 "${CMAKE_BINARY_DIR}/soak/insert-refused"
+                 --seconds 2
+                 --tone 440)
+set_tests_properties(pluginrack_render_insert_refused
+                     PROPERTIES TIMEOUT 120 WILL_FAIL TRUE)

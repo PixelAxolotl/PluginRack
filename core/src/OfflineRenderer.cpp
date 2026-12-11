@@ -19,8 +19,10 @@ constexpr int kBlockFrames = 256;
 constexpr double kTwoPi = 6.28318530717958647692;
 
 // An insert the factory would have to instantiate: bypassed slots never
-// reach the factory (InsertChain skips them), so they render identically
-// with or without one.
+// reach the factory (InsertChain skips them). They still differ with and
+// without one when routing taps an insert row: only a built InsertChain
+// feeds item taps, so tapped renders must pass a factory even when every
+// slot is bypassed (pluginrack-render passes a stub on --ignore-inserts).
 bool hasActiveInserts(const Scene& scene) {
     const auto has = [](const auto& strips) {
         for (const auto& strip : strips) {
