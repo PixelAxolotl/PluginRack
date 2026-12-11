@@ -291,7 +291,7 @@ pluginrack-render <scene.json> <outDir> [--scene <name|index>] [--tone <hz>] [--
 - `--tone <hz>` - sine input tone frequency in Hz (default `440`).
 - `--seconds <n>` - duration to render (default `2`).
 - `--require-signal` - exits non-zero without writing WAVs if any output is silent, non-finite, or clips (`peak > 1.0`).
-- `--ignore-inserts` - renders the dry mix with every insert slot left out. The tool has no plugin host, so a scene with active inserts fails with an explicit error instead of silently bouncing dry; this switch makes the bypass a deliberate choice. Bypassed slots need no switch, since they never reach a plugin.
+- `--ignore-inserts` - renders with every insert slot bypassed. The tool has no plugin host, so a scene with active inserts fails with an explicit error instead of silently bouncing dry; this switch makes the bypass a deliberate choice. Chain rows and routing taps stay intact, so a send that taps an insert row renders the dry signal.
 
 Headless renders never load plugins. Use the app for a mix that depends on insert processing.
 

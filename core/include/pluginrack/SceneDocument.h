@@ -69,6 +69,12 @@ struct SceneMixResult {
 
 SceneMixResult tryApplySceneMix(const Scene& session, const Scene& mix);
 
+// A mono strip uses exactly one input. A recall can bring a mapping that still
+// names two inputs the session has; those extra entries are dead, so truncate
+// them to the first input instead of refusing the legal narrowing. Callers that
+// copy a live mapping onto a recalled scene must run this again afterwards.
+void truncateMonoMappings(Scene& scene);
+
 // True when two scenes produce the same mix: every field copyStripMix moves,
 // routing and the bus set. Name, device fields, sample rate, buffer, audio
 // tuning, strip names and colour are ignored. Used to skip a recall that would

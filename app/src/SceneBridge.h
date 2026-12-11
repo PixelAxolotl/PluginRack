@@ -68,8 +68,9 @@ public:
     static void writeRestoreAttemptMarker();
     static void clearRestoreAttemptMarker();
     static bool hasRestoreAttemptMarker();
-    // Moves the crash autosave out of the way (last-crashed.json) and returns
-    // the new file. The session is preserved for manual recovery, not deleted.
+    // Moves every autosave candidate out of the way (last-crashed-<stamp>-*.json)
+    // and returns the first moved file. The sessions are preserved for manual
+    // recovery, never deleted on a successful move.
     static juce::File quarantineCrashedAutosave();
 
     static std::optional<pluginrack::Scene> load(juce::String& errorMessage);

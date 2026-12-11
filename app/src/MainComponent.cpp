@@ -1963,6 +1963,10 @@ juce::String MainComponent::recallSavedScene(const juce::String& saveName, int s
     auto target = std::move(*mergeResult.scene);
     auto live = audioEngine.makeScene();
     carryLiveDevices(target, live);
+    // The carry brings the live mapping back, which can name two inputs for a
+    // strip the recall narrowed to mono. Truncate before the gate so the legal
+    // narrowing is not refused after the merge already accepted it.
+    pluginrack::truncateMonoMappings(target);
     const auto liveErrors = pluginrack::validate(target);
     if (!liveErrors.empty()) {
         return "Scene \"" + juce::String(sceneName) +
@@ -2350,11 +2354,17 @@ void MainComponent::initialiseAudio() {
             SceneBridge::clearRestoreAttemptMarker();
             SceneBridge::writeCleanExitMarker();
             startNormalSession();
+            const juce::String where =
+                quarantined.existsAsFile()
+                    ? " (moved to " + quarantined.getFileName() + ")"
+                    : juce::String();
             juce::AlertWindow::showMessageBoxAsync(
                 juce::MessageBoxIconType::WarningIcon, "Session set aside",
                 "Restoring the previous session did not reach a clean exit, so it "
-                "was moved to " + quarantined.getFileName() +
-                    " instead of being restored again. The last saved mix is loaded.");
+                "was set aside" + where +
+                    " instead of being restored again. PluginRack started a fresh "
+                    "session; the moved files stay in the scenes folder if you need "
+                    "them back.");
             return;
         }
         SceneBridge::writeRestoreAttemptMarker();
@@ -2375,18 +2385,19 @@ void MainComponent::restoreCrashedSession() {
     }
     error.clear();
     auto saved = SceneBridge::load(SceneBridge::getLastSceneFile(), error);
-    if (!saved.has_value() && crashedDocument.has_value() &&
-        !crashedDocument->scenes.empty()) {
+    if (!saved.has_value() && crashedDocument.has_value()) {
         // last.json can be damaged while the .bak or the document's scene list
-        // is still readable. Restore the scene that was current there rather
-        // than dropping the whole session.
-        const int index =
-            crashedDocument->defaultScene >= 0 &&
-                    crashedDocument->defaultScene <
-                        static_cast<int>(crashedDocument->scenes.size())
-                ? crashedDocument->defaultScene
-                : 0;
-        saved = crashedDocument->scenes[static_cast<std::size_t>(index)];
+        // is still readable. Rebuild the scene the same way the normal loader
+        // does: the saved mix over the base, or the base alone when the
+        // document has no mix selected.
+        const int index = crashedDocument->activeScene;
+        if (index >= 0 && index < static_cast<int>(crashedDocument->scenes.size())) {
+            saved = pluginrack::applySceneMix(
+                crashedDocument->base,
+                crashedDocument->scenes[static_cast<std::size_t>(index)]);
+        } else {
+            saved = crashedDocument->base;
+        }
         error.clear();
     }
     if (error.isNotEmpty()) {

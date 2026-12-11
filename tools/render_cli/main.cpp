@@ -204,21 +204,16 @@ int main(int argc, char** argv) {
     }
 
     if (ignoreInserts) {
-        // Explicit opt-out, never a silent fallback: the caller asked for the
-        // dry mix because this tool has no plugin host behind it.
-        std::cerr << "note: --ignore-inserts: inserts are left out of the render\n";
-        const auto dropInserts = [](auto& strip) {
-            strip.inserts.clear();
-            strip.chain.erase(
-                std::remove_if(strip.chain.begin(), strip.chain.end(),
-                               [](const auto& item) {
-                                   return item.type == pluginrack::ChainItemType::Insert;
-                               }),
-                strip.chain.end());
+        // Explicit opt-out, never a silent fallback: this tool has no plugin
+        // host. Bypassing keeps every chain row and tap valid, so routing that
+        // taps an insert row still renders the dry signal instead of silence.
+        std::cerr << "note: --ignore-inserts: inserts are bypassed for this render\n";
+        const auto bypassInserts = [](auto& strip) {
+            for (auto& slot : strip.inserts) slot.bypassed = true;
         };
-        for (auto& channel : scene.channels) dropInserts(channel);
-        for (auto& output : scene.outputs) dropInserts(output);
-        for (auto& bus : scene.buses) dropInserts(bus);
+        for (auto& channel : scene.channels) bypassInserts(channel);
+        for (auto& output : scene.outputs) bypassInserts(output);
+        for (auto& bus : scene.buses) bypassInserts(bus);
     }
 
     const AllDevicesPresent registry;

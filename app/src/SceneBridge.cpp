@@ -430,15 +430,23 @@ bool SceneBridge::hasRestoreAttemptMarker() {
 }
 
 juce::File SceneBridge::quarantineCrashedAutosave() {
-    const auto last = getLastSceneFile();
-    auto target = getScenesDirectory().getChildFile("last-crashed.json");
-    target.deleteFile();
-    if (!last.moveFileTo(target)) {
-        // Even a failed move must break the loop: an unreadable autosave is not
-        // worth a launch that crashes every time.
-        last.deleteFile();
+    // Move every autosave candidate, not just last.json: loadDefaultOrLast
+    // walks the same list, so a .bak or a legacy file left behind would
+    // hand the crashing session straight back to the next launch.
+    const auto stamp = juce::String(juce::Time::currentTimeMillis());
+    juce::File primary;
+    for (const auto& file : lastSceneCandidates()) {
+        if (!file.existsAsFile()) continue;
+        auto target = getScenesDirectory().getChildFile(
+            "last-crashed-" + stamp + "-" + file.getFileName());
+        if (!file.moveFileTo(target) && file.copyFileTo(target)) {
+            file.deleteFile();
+        }
+        if (!primary.existsAsFile() && target.existsAsFile()) {
+            primary = target;
+        }
     }
-    return target;
+    return primary;
 }
 
 std::optional<pluginrack::Scene> SceneBridge::load(juce::String& errorMessage) {
