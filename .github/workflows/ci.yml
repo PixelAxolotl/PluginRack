@@ -70,71 +70,22 @@ jobs:
       UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
     steps:
       - uses: actions/checkout@v4
-      - name: Install clang, ninja and JUCE Linux dependencies
-        run: >
-          sudo apt-get update && sudo apt-get install -y clang ninja-build
-          libasound2-dev libjack-jackd2-dev ladspa-sdk libcurl4-openssl-dev
-          libfreetype6-dev libfontconfig1-dev libx11-dev libxcomposite-dev
-          libxcursor-dev libxext-dev libxinerama-dev libxrandr-dev
-          libxrender-dev libglu1-mesa-dev mesa-common-dev
-      - name: Cache pinned JUCE and VST3 SDK
-        id: sdk
-        uses: actions/cache@v4
-        with:
-          path: |
-            ${{ runner.temp }}/JUCE
-            ${{ runner.temp }}/vst3sdk
-          key: juce-454fe891acc8204f99f4ef1e3a28c84b1a4da145-vst3-3cdf9ca5d1f5b1b21e0a86832aa4abe55607bd96-${{ runner.os }}
-      - name: Fetch pinned JUCE and VST3 SDK
-        if: steps.sdk.outputs.cache-hit != 'true'
-        shell: bash
-        run: |
-          juce="${RUNNER_TEMP}/JUCE"
-          vst3="${RUNNER_TEMP}/vst3sdk"
-          git clone --filter=blob:none https://github.com/juce-framework/JUCE.git "$juce"
-          git -C "$juce" checkout 454fe891acc8204f99f4ef1e3a28c84b1a4da145
-          git clone --recurse-submodules https://github.com/steinbergmedia/vst3sdk.git "$vst3"
-          git -C "$vst3" checkout 3cdf9ca5d1f5b1b21e0a86832aa4abe55607bd96
-          git -C "$vst3" submodule update --init --recursive
-      # A restored cache is not proof the right revision was restored, so the
-      # pin is verified before the configure step reads the SDK trees.
-      - name: Verify pinned checkouts
-        shell: bash
-        run: |
-          juce="${RUNNER_TEMP}/JUCE"
-          vst3="${RUNNER_TEMP}/vst3sdk"
-          for entry in "$juce 454fe891acc8204f99f4ef1e3a28c84b1a4da145" \
-                       "$vst3 3cdf9ca5d1f5b1b21e0a86832aa4abe55607bd96"; do
-            set -- $entry
-            head="$(git -C "$1" rev-parse HEAD)"
-            if [ "$head" != "$2" ]; then
-              echo "$1 is at $head, expected $2" >&2
-              exit 1
-            fi
-          done
-          echo "JUCE_DIR=$juce" >> "$GITHUB_ENV"
-          echo "VST3_SDK_DIR=$vst3" >> "$GITHUB_ENV"
+      # Core only. The app targets compile Windows-only sources
+      # (PluginProcessHost.cpp, RestrictedHost.cpp), so they cannot build on
+      # this runner; app tests under ASan need a Windows job, not this one.
+      - name: Install clang and ninja
+        run: sudo apt-get update && sudo apt-get install -y clang ninja-build
       - uses: ./.github/actions/core-ci
         with:
           build-dir: build/sanitizers
           build-type: RelWithDebInfo
-          build-app: "ON"
           configure-args: >-
             -G Ninja
-            -DPLUGINRACK_BUILD_APP_TESTS=ON
-            -DJUCE_DIR="$JUCE_DIR"
-            -DVST3_SDK_DIR="$VST3_SDK_DIR"
             -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all"
             -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
         env:
           CC: clang
           CXX: clang++
-      # The shared run above already covers this binary; the dedicated step
-      # keeps the app suite green on its own line with an empty selection as
-      # an error rather than a pass.
-      - name: Run app tests under sanitizers
-        shell: bash
-        run: ctest --test-dir build/sanitizers --output-on-failure --no-tests=error --timeout 300 -R pluginrack_app_tests
 
   app:
     runs-on: windows-2022
