@@ -283,6 +283,10 @@ public:
         bypassButton.setVisible(false);
         removeButton.setVisible(false);
         setTooltip("Click to add a VST3 plugin");
+        // The row may be a recycled card that was laid out as a normal chain
+        // row; relayout so the name spans the whole row and the switches that
+        // are now hidden release their bounds.
+        resized();
         repaint();
     }
 
@@ -308,6 +312,12 @@ public:
         removeButton.setVisible(true);
         removeButton.setEnabledState(true);
         setTooltip("Drag to reorder - click to open effect settings");
+        // Rows are recycled across chain rebuilds, and a slot that was the add
+        // row (or a paired card) has never given the switch buttons a size.
+        // setBounds only relayouts when the bounds change, which they do not
+        // when the slot keeps its index and pitch, so lay out here or the
+        // bypass/remove switches stay visible with a 0x0 footprint.
+        resized();
         repaint();
     }
 
