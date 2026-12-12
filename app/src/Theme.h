@@ -318,26 +318,97 @@ inline EffectHeaderBounds layoutEffectHeader(juce::Rectangle<int> header) {
     return bounds;
 }
 
-// Places a floating effect window where the user can see it: centred on the
-// main display, stepped down-right for each window already placed so two
-// copies of the same editor do not land exactly on top of each other.
+// The app's main window registers itself here so floating editors and dialogs
+// can follow the screen it is on. Without this the placement helpers fell back
+// to the primary display, so on a second monitor every window opened on the
+// main screen instead of over the app.
+namespace detail {
+inline juce::Component::SafePointer<juce::Component>& appWindowAnchorStorage() {
+    static juce::Component::SafePointer<juce::Component> anchor;
+    return anchor;
+}
+} // namespace detail
+
+inline void setAppWindowAnchor(juce::Component* component) {
+    detail::appWindowAnchorStorage() = component;
+}
+
+inline juce::Component* appWindowAnchor() {
+    return detail::appWindowAnchorStorage().getComponent();
+}
+
+// Screen area of the app window, or empty when it is not visible. Falls back
+// to the active top-level window for launch paths that have no main window.
+inline juce::Rectangle<int> appWindowArea() {
+    if (auto* anchor = appWindowAnchor(); anchor != nullptr && anchor->isShowing())
+        return anchor->getScreenBounds();
+
+    if (auto* active = juce::TopLevelWindow::getActiveTopLevelWindow();
+        active != nullptr && active->isShowing())
+        return active->getScreenBounds();
+
+    return {};
+}
+
+// Usable area of the display holding the app window, then the display under
+// the pointer, then the primary display.
+inline juce::Rectangle<int> appDisplayArea() {
+    auto& displays = juce::Desktop::getInstance().getDisplays();
+
+    if (const auto area = appWindowArea(); !area.isEmpty())
+        if (auto* display = displays.getDisplayForRect(area))
+            return display->userBounds.toNearestInt();
+
+    if (auto* display = displays.getDisplayForPoint(
+            juce::Desktop::getInstance().getMousePosition().toFloat()))
+        return display->userBounds.toNearestInt();
+
+    if (auto* display = displays.getPrimaryDisplay())
+        return display->userBounds.toNearestInt();
+
+    return {};
+}
+
+// Where a floating window should be centred: over the app window when it is
+// visible, clipped to its display so the window cannot open off-screen.
+inline juce::Rectangle<int> floatingWindowArea() {
+    const auto display = appDisplayArea();
+    if (display.isEmpty()) return {};
+
+    if (const auto window = appWindowArea(); !window.isEmpty())
+        return window.constrainedWithin(display);
+
+    return display;
+}
+
+// Centres a top-level window over the app window on the app's current display,
+// sized down if it would not fit. Used by dialogs and floating editors.
+inline void placeWindowOverApp(juce::TopLevelWindow& window, int width, int height,
+                               int offsetX = 0, int offsetY = 0) {
+    const auto display = appDisplayArea();
+    const auto anchor = floatingWindowArea();
+    if (display.isEmpty() || anchor.isEmpty()) {
+        window.centreWithSize(width, height);
+        return;
+    }
+
+    const int w = juce::jmin(width, juce::jmax(160, display.getWidth() - 24));
+    const int h = juce::jmin(height, juce::jmax(120, display.getHeight() - 24));
+    const auto bounds = juce::Rectangle<int>(w, h)
+                            .withCentre(anchor.getCentre()
+                                        + juce::Point<int>(offsetX, offsetY));
+    window.setBounds(bounds.constrainedWithin(display));
+}
+
+// Places a floating effect window where the user can see it: centred over the
+// app window, stepped down-right for each window already placed so two copies
+// of the same editor do not land exactly on top of each other.
 inline void placeEffectWindow(juce::TopLevelWindow& window, int width, int height) {
     static int opened = 0;
     constexpr int kStep = 24;
     constexpr int kCycle = 8;
     const int offset = (opened++ % kCycle) * kStep;
-    if (auto* display = juce::Desktop::getInstance().getDisplays().getPrimaryDisplay()) {
-        const auto area = display->userBounds.toNearestInt();
-        const int x = juce::jlimit(area.getX(),
-                                   juce::jmax(area.getX(), area.getRight() - width),
-                                   area.getCentreX() - width / 2 + offset);
-        const int y = juce::jlimit(area.getY(),
-                                   juce::jmax(area.getY(), area.getBottom() - height),
-                                   area.getCentreY() - height / 2 + offset);
-        window.setBounds(x, y, width, height);
-    } else {
-        window.centreWithSize(width, height);
-    }
+    placeWindowOverApp(window, width, height, offset, offset);
 }
 
 } // namespace ui

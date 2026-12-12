@@ -16,6 +16,7 @@
 #include "RestrictedHost.h"
 #include "SceneBridge.h"
 #include "SliderTouch.h"
+#include "Theme.h"
 
 #include <cmath>
 #include <algorithm>
@@ -275,7 +276,12 @@ public:
         setResizeLimits(1180, 700, 10000, 10000);
         centreWithSize(1600, 900);
         setVisible(true);
+        // Anchor floating editors and dialogs to this window's screen, so they
+        // open on the monitor the app was moved to instead of the primary one.
+        theme::ui::setAppWindowAnchor(this);
     }
+
+    ~MainWindow() override { theme::ui::setAppWindowAnchor(nullptr); }
 
     void closeButtonPressed() override {
         if (closeToTray_) {

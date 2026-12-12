@@ -2,6 +2,7 @@
 
 #include "AppPaths.h"
 #include "PluginPrepare.h"
+#include "Theme.h"
 
 #include <pluginrack/SceneLimits.h>
 
@@ -30,12 +31,9 @@ public:
             width = juce::jmax(240, editorRef->getWidth());
             height = juce::jmax(180, editorRef->getHeight());
         }
-        if (auto* display = juce::Desktop::getInstance().getDisplays().getPrimaryDisplay()) {
-            auto area = display->userBounds;
-            width = juce::jmin(width, juce::jmax(200, (int)area.getWidth() - 40));
-            height = juce::jmin(height, juce::jmax(150, (int)area.getHeight() - 40));
-        }
-        centreWithSize(width, height);
+        // Open over the app window on the screen the app is on, not on the
+        // primary display; oversized editors are capped to that screen.
+        theme::ui::placeWindowOverApp(*this, width, height);
         setVisible(true);
     }
 

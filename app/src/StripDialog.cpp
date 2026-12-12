@@ -35,7 +35,7 @@ void StripDialog::show(const juce::String& title, const juce::String& currentNam
     auto* body = new Body(currentName, currentHue, std::move(onApply));
     window->setContentOwned(body, false);
     window->setSize(kDialogW, kDialogH);
-    window->centreWithSize(kDialogW, kDialogH);
+    theme::ui::placeWindowOverApp(*window, kDialogW, kDialogH);
     window->setVisible(true);
     window->toFront(true);
     body->getTextEditor().grabKeyboardFocus();
