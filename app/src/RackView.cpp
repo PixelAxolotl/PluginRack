@@ -14,6 +14,10 @@ constexpr int kSlotInset = 4;
 // Newest samples the dynamics thumbnails measure their level over; same
 // window the dynamics panel uses.
 constexpr int kLevelFrames = 512;
+// Editor hosts kept warm ahead of the click, per selected chain. Each host is
+// a full plugin instance (~125 MB measured), so the budget follows the chain
+// length but stops at a ceiling for very long chains.
+constexpr int kPrewarmCeiling = 8;
 } // namespace
 
 RackView::RackView(AudioEngine& engine) : audioEngine(engine), sideChainBar(engine) {
@@ -984,6 +988,9 @@ void RackView::timerCallback() {
         releaseMiniTap();
         return;
     }
+    // Channel preload: start the selected chain's editor hosts one at a time
+    // from this timer, so a click on any of them skips the plugin load.
+    pumpPrewarm();
     // JUCE re-syncs a plugin's native window whenever the plugin resizes itself;
     // keep it parked inside the bay.
     if (dockedEditor != nullptr) layoutDockedEditor();
@@ -1376,6 +1383,9 @@ void RackView::releaseEditorsNow() {
     // The bar points at one insert. The caller is about to replace strips, so
     // drop that pointer before its insert dies.
     sideChainBar.clearTarget();
+    // A hover prewarm is not docked: stop it here too, or its process would
+    // outlive the strips it was warming for.
+    stopPrewarmHosts();
 
     const auto destroyEditor = [this](juce::AudioProcessorEditor* editor, PluginHost* host) {
         if (editor == nullptr) return;
@@ -1398,6 +1408,11 @@ void RackView::releaseEditorsNow() {
         dockedHost->setRemoteParameterObserver(nullptr);
         dockedHost->setRemoteGestureResetObserver(nullptr);
         dockedHost->stopUiHost();
+        if (retainedUiHost != nullptr && retainedUiHost != dockedHost
+            && pluginHostAlive(retainedUiHost)) {
+            retainedUiHost->stopUiHost();
+        }
+        retainedUiHost = nullptr;
         dockedEditor = nullptr;
         dockedHost = nullptr;
         dockedEditorNaturalSize = {};
@@ -1553,6 +1568,9 @@ void RackView::refreshEditor() {
             focusedInsertId = focus->id;
         }
     }
+    // Preload the chain's editor hosts in the background so the first click
+    // on any card skips the plugin load. The timer starts them one at a time.
+    queueChannelPrewarm();
     if (focus == nullptr) {
         closeDockedEditor();
         swappingEditor = false;
@@ -1713,7 +1731,16 @@ void RackView::refreshEditor() {
     if (previousHost != nullptr && previousHost != nextHost && previousHost->hasRemoteEditor()) {
         previousHost->setRemoteParameterObserver(nullptr);
         previousHost->setRemoteGestureResetObserver(nullptr);
-        previousHost->stopUiHost();
+        // Keep the editor process warm and park its window offscreen: a
+        // back-switch then pays the show IPC only, not the plugin load. One
+        // host is retained; starting a different one retires the older.
+        previousHost->hideEditorInBay();
+        // Keep the older warm host too instead of stopping it: it joins the
+        // preload budget, so every recently used plugin reopens without a
+        // load, not just the one switched away from last.
+        auto* olderWarm = retainedUiHost;
+        retainedUiHost = previousHost;
+        keepWarm(olderWarm);
     }
     dockedHost = nextHost;
     dockedHost->closeFloatingEditor();
@@ -1758,8 +1785,9 @@ void RackView::refreshEditor() {
         // showing in one call would place the editor at full bay size.
         if (!dockedHost->remoteEditorRunning()) {
             juce::String error;
-            if (!dockedHost->startUiHost(dockedHost->getStateAsBase64(), parent, 5000,
-                                         error)) {
+            // A channel preload may already be loading this slot: reuse it.
+            if (!dockedHost->ensureUiHostStarted(dockedHost->getStateAsBase64(), parent, 5000,
+                                                 error)) {
                 clearFrozenFrame();
                 lastRemoteBayBounds = {};
                 lastRemoteBayHost = nullptr;
@@ -1777,8 +1805,11 @@ void RackView::refreshEditor() {
         const bool alreadyPositioned = dockedHost->remoteEditorRunning()
                                        && dockedHost == lastRemoteBayHost
                                        && bounds == lastRemoteBayBounds;
-        if (alreadyPositioned || dockedHost->showEditorInBay(parent, client.getX(), client.getY(),
-                                                             client.getWidth(), client.getHeight())) {
+        const bool editorPositioned =
+            alreadyPositioned
+            || dockedHost->showEditorInBay(parent, client.getX(), client.getY(),
+                                           client.getWidth(), client.getHeight());
+        if (editorPositioned) {
             dockedEditorNaturalSize = { dockedHost->remoteEditorWidth(),
                                         dockedHost->remoteEditorHeight() };
             lastRemoteBayBounds = bounds;
@@ -2438,6 +2469,9 @@ void RackView::closeDockedEditor() {
     // (and with it the processor) can be destroyed.
     knobWatcher.clear();
     thumbnailWorker.clearRequest();
+    // Stop speculative preloads too: closing the bay must not leave a host
+    // loading for a slot the user left.
+    stopPrewarmHosts();
     swappingEditor = false;
     editorWindowShown = false;
     swapOutgoing = nullptr;
@@ -2450,6 +2484,11 @@ void RackView::closeDockedEditor() {
         dockedHost->setRemoteParameterObserver(nullptr);
         dockedHost->setRemoteGestureResetObserver(nullptr);
         dockedHost->stopUiHost();
+        if (retainedUiHost != nullptr && retainedUiHost != dockedHost
+            && pluginHostAlive(retainedUiHost)) {
+            retainedUiHost->stopUiHost();
+        }
+        retainedUiHost = nullptr;
         dockedEditor = nullptr;
         dockedHost = nullptr;
         dockedEditorNaturalSize = {};
@@ -2495,6 +2534,9 @@ void RackView::hideDockedEditor() {
         // A remote editor is a foreign window: hide it through the UI host
         // and keep the process alive for the next show.
         dockedHost->hideEditorInBay();
+        auto* olderWarm = retainedUiHost;
+        retainedUiHost = dockedHost;
+        keepWarm(olderWarm);
         return;
     }
     if (dockedEditor != nullptr) dockedEditor->setVisible(false);
@@ -2514,10 +2556,15 @@ juce::Rectangle<int> RackView::remoteBayClientRect(const juce::Rectangle<int>& s
 
 juce::Rectangle<int> RackView::remoteEditorClientRect(
     const juce::Rectangle<int>& screenBounds) {
+    return remoteEditorClientRectFor(dockedHost, screenBounds);
+}
+
+juce::Rectangle<int> RackView::remoteEditorClientRectFor(
+    PluginHost* host, const juce::Rectangle<int>& screenBounds) {
     auto client = remoteBayClientRect(screenBounds);
-    if (dockedHost == nullptr || !dockedHost->remoteEditorRunning()) return client;
-    const auto natural = juce::Point<int>(dockedHost->remoteEditorWidth(),
-                                           dockedHost->remoteEditorHeight());
+    if (host == nullptr || !host->remoteEditorRunning()) return client;
+    const auto natural = juce::Point<int>(host->remoteEditorWidth(),
+                                          host->remoteEditorHeight());
     if (natural.x <= 0 || natural.y <= 0) return client;
     auto* peer = getPeer();
     const auto scale = peer != nullptr
@@ -4312,5 +4359,124 @@ bool RackView::insertActivated(AudioEngine::InsertSlot* insert) {
     focusedInsertId = insert->id;
     refreshEditor();
     return true;
+}
+
+AudioEngine::InsertSlot* RackView::findInsertById(std::uint32_t id) const {
+    if (const auto* inserts = currentInserts()) {
+        for (const auto& slot : *inserts)
+            if (slot->id == id) return slot.get();
+    }
+    if (auto* out = currentOutput()) {
+        for (const auto& slot : out->inserts)
+            if (slot->id == id) return slot.get();
+    }
+    return nullptr;
+}
+
+void RackView::queueChannelPrewarm() {
+    const auto* inserts = currentInserts();
+    if (inserts == nullptr) return;
+    for (const auto& slot : *inserts) {
+        auto* host = &slot->pluginHost;
+        if (!host->hasRemoteEditor() || slot->failed.get()) continue;
+        if (host == dockedHost || host == retainedUiHost || host == prewarmStarting) continue;
+        if (host->remoteEditorRunning() || host->remoteEditorStarting()) continue;
+        if (std::find(prewarmHosts.begin(), prewarmHosts.end(), host) != prewarmHosts.end())
+            continue;
+        if (std::find(prewarmQueue.begin(), prewarmQueue.end(), slot->id) != prewarmQueue.end())
+            continue;
+        prewarmQueue.push_back(slot->id);
+    }
+}
+
+void RackView::pumpPrewarm() {
+    const auto* inserts = currentInserts();
+    const int budget = juce::jlimit(3, kPrewarmCeiling,
+                                    inserts != nullptr
+                                        ? static_cast<int>(inserts->size()) : 0);
+    // A host promoted to the docked or retained slot belongs to that path now.
+    prewarmHosts.erase(
+        std::remove_if(prewarmHosts.begin(), prewarmHosts.end(),
+                       [this](PluginHost* host) {
+                           return host == dockedHost || host == retainedUiHost
+                                  || !pluginHostAlive(host);
+                       }),
+        prewarmHosts.end());
+
+    if (prewarmStarting != nullptr) {
+        if (!pluginHostAlive(prewarmStarting)) {
+            prewarmStarting = nullptr;
+        } else if (prewarmStarting->remoteEditorStarting()) {
+            juce::String error;
+            if (prewarmStarting->pollStartUiHost(error) > 0) {
+                prepareWarmHost(prewarmStarting);
+                prewarmHosts.push_back(prewarmStarting);
+                prewarmStarting = nullptr;
+            } else if (!prewarmStarting->remoteEditorStarting()) {
+                prewarmStarting = nullptr;
+            }
+        } else {
+            prewarmStarting = nullptr;
+        }
+    }
+
+    while (prewarmStarting == nullptr && !prewarmQueue.empty()
+           && static_cast<int>(prewarmHosts.size()) < budget) {
+        const auto id = prewarmQueue.front();
+        prewarmQueue.erase(prewarmQueue.begin());
+        auto* slot = findInsertById(id);
+        if (slot == nullptr) continue;
+        auto* host = &slot->pluginHost;
+        if (!host->hasRemoteEditor() || slot->failed.get()
+            || host->remoteEditorRunning() || host->remoteEditorStarting()
+            || host == dockedHost || host == retainedUiHost)
+            continue;
+        auto* peer = getPeer();
+        if (peer == nullptr) {
+            prewarmQueue.insert(prewarmQueue.begin(), id);
+            break;
+        }
+        juce::String error;
+        if (host->beginStartUiHost(host->getStateAsBase64(), peer->getNativeHandle(), 5000,
+                                   error))
+            prewarmStarting = host;
+    }
+
+    while (static_cast<int>(prewarmHosts.size()) > budget) {
+        auto* oldest = prewarmHosts.front();
+        prewarmHosts.erase(prewarmHosts.begin());
+        if (oldest != dockedHost && oldest != retainedUiHost && pluginHostAlive(oldest))
+            oldest->stopUiHost();
+    }
+}
+
+void RackView::stopPrewarmHosts() {
+    prewarmQueue.clear();
+    if (prewarmStarting != nullptr && pluginHostAlive(prewarmStarting))
+        prewarmStarting->stopUiHost();
+    prewarmStarting = nullptr;
+    for (auto* host : prewarmHosts) {
+        if (host != dockedHost && host != retainedUiHost && pluginHostAlive(host))
+            host->stopUiHost();
+    }
+    prewarmHosts.clear();
+}
+
+void RackView::keepWarm(PluginHost* host) {
+    if (host == nullptr || host == dockedHost || host == retainedUiHost) return;
+    if (!pluginHostAlive(host) || !host->remoteEditorRunning()) return;
+    if (std::find(prewarmHosts.begin(), prewarmHosts.end(), host) != prewarmHosts.end()) return;
+    prewarmHosts.push_back(host);
+}
+
+void RackView::prepareWarmHost(PluginHost* host) {
+    if (host == nullptr || !host->remoteEditorRunning()) return;
+    auto* peer = getPeer();
+    if (peer == nullptr || !isShowing()) return;
+    const auto bounds = editorHolder.getScreenBounds();
+    if (bounds.isEmpty()) return;
+    const auto client = remoteEditorClientRectFor(host, bounds);
+    host->prepareEditorInBay(peer->getNativeHandle(), client.getX(), client.getY(),
+                             client.getWidth(), client.getHeight());
 }
 
