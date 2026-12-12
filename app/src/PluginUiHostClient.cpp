@@ -54,8 +54,24 @@ bool PluginUiHostClient::start(const juce::File& file, int uniqueId,
                                const juce::String& channelName,
                                const juce::String& stateBase64, void* parentHwnd,
                                int timeoutMs, juce::String& error) {
+    if (!beginStart(file, uniqueId, channelName, stateBase64, parentHwnd, timeoutMs, error))
+        return false;
+    for (;;) {
+        const int result = pollStart(error);
+        if (result < 0) return false;
+        if (result > 0) return true;
+        juce::Thread::sleep(20);
+    }
+}
+
+bool PluginUiHostClient::beginStart(const juce::File& file, int uniqueId,
+                                    const juce::String& channelName,
+                                    const juce::String& stateBase64, void* parentHwnd,
+                                    int timeoutMs, juce::String& error) {
     error.clear();
     close();
+    starting_ = false;
+    pendingStateBase64_.clear();
     lastHostPid_.store(0, std::memory_order_relaxed);
     if (timeoutMs <= 0) timeoutMs = kDefaultStartTimeoutMs;
 
@@ -115,36 +131,55 @@ bool PluginUiHostClient::start(const juce::File& file, int uniqueId,
     // Poll the shared ready flag, never stdout: reading the child's output
     // pipe blocks when there is nothing buffered (see
     // ControlSection::hostReady).
-    auto* ui = static_cast<pluginHostIpc::UiSection*>(uiSection.data());
-    const auto deadline = juce::Time::getMillisecondCounterHiRes() + timeoutMs;
-    for (;;) {
-        // Snapshot the host PID every poll: a failed start tears the section
-        // down, and the caller still needs the PID for the orphan check.
-        lastHostPid_.store(static_cast<int>(ui->hostPid.load(std::memory_order_acquire)),
-                           std::memory_order_relaxed);
-        const auto state = ui->hostReady.load(std::memory_order_acquire);
-        if (state == pluginHostIpc::kUiReadyLoaded) break;
-        if (state == pluginHostIpc::kUiReadyFailed) {
-            const juce::String note = juce::String::fromUTF8(ui->error).trim();
-            error = "The plugin editor could not load '"
-                + file.getFileName() + "'."
-                + (note.isNotEmpty() ? " " + note : "");
-            abort();
-            return false;
-        }
-        if (!isAlive()) {
-            error = "The plugin editor exited before it was ready. " + outputAfterExit();
-            abort();
-            return false;
-        }
-        if (juce::Time::getMillisecondCounterHiRes() >= deadline) {
-            error = "The plugin editor did not load '" + file.getFileName()
-                + "' within " + juce::String(timeoutMs / 1000) + " s.";
-            abort();
-            return false;
-        }
-        juce::Thread::sleep(20);
+    pendingFile_ = file;
+    pendingStateBase64_ = stateBase64;
+    startDeadlineMs_ = juce::Time::getMillisecondCounterHiRes() + timeoutMs;
+    startTimeoutMs_ = timeoutMs;
+    starting_ = true;
+    return true;
+}
+
+int PluginUiHostClient::pollStart(juce::String& error) {
+    error.clear();
+    if (!starting_) {
+        if (isAlive()) return 1;
+        error = "The plugin editor is not running.";
+        return -1;
     }
+    auto* ui = static_cast<pluginHostIpc::UiSection*>(uiSection.data());
+    if (ui == nullptr) {
+        error = "The plugin editor channel is gone.";
+        starting_ = false;
+        return -1;
+    }
+    // Snapshot the host PID every poll: a failed start tears the section
+    // down, and the caller still needs the PID for the orphan check.
+    lastHostPid_.store(static_cast<int>(ui->hostPid.load(std::memory_order_acquire)),
+                       std::memory_order_relaxed);
+    const auto state = ui->hostReady.load(std::memory_order_acquire);
+    if (state == pluginHostIpc::kUiReadyFailed) {
+        const juce::String note = juce::String::fromUTF8(ui->error).trim();
+        error = "The plugin editor could not load '"
+            + pendingFile_.getFileName() + "'."
+            + (note.isNotEmpty() ? " " + note : "");
+        starting_ = false;
+        abort();
+        return -1;
+    }
+    if (!isAlive()) {
+        error = "The plugin editor exited before it was ready. " + outputAfterExit();
+        starting_ = false;
+        abort();
+        return -1;
+    }
+    if (juce::Time::getMillisecondCounterHiRes() >= startDeadlineMs_) {
+        error = "The plugin editor did not load '" + pendingFile_.getFileName()
+            + "' within " + juce::String(startTimeoutMs_ / 1000) + " s.";
+        starting_ = false;
+        abort();
+        return -1;
+    }
+    if (state != pluginHostIpc::kUiReadyLoaded) return 0;
 
     cachedEditorHwndValue_.store(
         static_cast<std::uintptr_t>(ui->editorHwnd.load(std::memory_order_acquire)),
@@ -154,17 +189,21 @@ bool PluginUiHostClient::start(const juce::File& file, int uniqueId,
 
     // The launch carries no state (a megabyte of base64 does not fit on a
     // Windows command line), so it travels as the first command instead.
-    if (stateBase64.isNotEmpty()) {
-        if (!setUiPayload(*ui, stateBase64, error)) {
+    if (pendingStateBase64_.isNotEmpty()) {
+        if (!setUiPayload(*ui, pendingStateBase64_, error)) {
+            starting_ = false;
             abort();
-            return false;
+            return -1;
         }
         if (!uiCall(pluginHostIpc::UiOp::setState, kCommandTimeoutMs, error)) {
+            starting_ = false;
             abort();
-            return false;
+            return -1;
         }
     }
-    return true;
+    pendingStateBase64_.clear();
+    starting_ = false;
+    return 1;
 }
 
 void PluginUiHostClient::setShowFields(void* parentHwnd, int x, int y, int width, int height) {
@@ -191,6 +230,21 @@ bool PluginUiHostClient::show(void* parentHwnd, int clientX, int clientY, int wi
     setShowFields(parentHwnd, clientX, clientY, width, height);
     if (!uiCall(pluginHostIpc::UiOp::show, kCommandTimeoutMs, error)) return false;
     audioOpen_.store(true, std::memory_order_release);
+    cachedEditorWidth_ = ui->editorWidth.load(std::memory_order_acquire);
+    cachedEditorHeight_ = ui->editorHeight.load(std::memory_order_acquire);
+    return true;
+}
+
+bool PluginUiHostClient::prepare(void* parentHwnd, int clientX, int clientY, int width,
+                                 int height, juce::String& error) {
+    error.clear();
+    if (!isAlive() || uiSection.data() == nullptr) {
+        error = "The plugin editor is not running.";
+        return false;
+    }
+    auto* ui = static_cast<pluginHostIpc::UiSection*>(uiSection.data());
+    setShowFields(parentHwnd, clientX, clientY, width, height);
+    if (!uiCall(pluginHostIpc::UiOp::prepare, kCommandTimeoutMs, error)) return false;
     cachedEditorWidth_ = ui->editorWidth.load(std::memory_order_acquire);
     cachedEditorHeight_ = ui->editorHeight.load(std::memory_order_acquire);
     return true;
@@ -381,6 +435,9 @@ std::uint64_t PluginUiHostClient::audioBlocksProcessed() const noexcept {
 }
 
 void PluginUiHostClient::close() {
+    // A close during a pending beginStart cancels it: pollStart must not
+    // report the host ready after the caller asked for it to stop.
+    starting_ = false;
     audioOpen_.store(false, std::memory_order_release);
     if (!launched && child == nullptr) return;
     if (isAlive() && uiSection.data() != nullptr && requestEvent.isOpen()

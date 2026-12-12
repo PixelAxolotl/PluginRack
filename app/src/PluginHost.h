@@ -296,6 +296,10 @@ public:
     // records remoteEditorError(). No in-process fallback outside
     // --in-process-dsp. Message thread (bounded waits).
     bool showEditorInBay(void* parentHwnd, int clientX, int clientY, int width, int height);
+    // Lays out and scales a running, hidden editor without revealing it, so a
+    // preloaded host settles its size before the click. No-op when the host is
+    // not running. Message thread.
+    bool prepareEditorInBay(void* parentHwnd, int clientX, int clientY, int width, int height);
     // True only when the UI host process exists and is alive. resized() uses
     // this (not hasRemoteEditor()) so a failed start keeps the placeholder
     // instead of retrying a 5 s start on every layout. Message thread.
@@ -306,6 +310,21 @@ public:
     // Message thread (bounded wait up to timeoutMs).
     bool startUiHost(const juce::String& stateBase64, void* parentHwnd, int timeoutMs,
                      juce::String& error);
+    // Launches the UI host and returns once the process exists; the caller
+    // polls pollStartUiHost() from a timer so hover prewarming never blocks
+    // the message thread for the plugin's load time. Same generation guard
+    // and error reporting as startUiHost.
+    bool beginStartUiHost(const juce::String& stateBase64, void* parentHwnd, int timeoutMs,
+                          juce::String& error);
+    // 1 = ready (client installed), 0 = still loading, -1 = failed. Message
+    // thread.
+    int pollStartUiHost(juce::String& error);
+    // True while beginStartUiHost's host is still loading.
+    bool remoteEditorStarting() const;
+    // Running or starting: reuses an in-flight prewarm instead of restarting
+    // it. Message thread (bounded wait while a prewarm finishes).
+    bool ensureUiHostStarted(const juce::String& stateBase64, void* parentHwnd, int timeoutMs,
+                             juce::String& error);
     // Asks the UI host to exit and reaps it. Idempotent. Message thread.
     void stopUiHost();
     juce::String remoteEditorError() const;
@@ -490,6 +509,9 @@ private:
     // install its client after the stop. stopUiHost never runs on the audio
     // thread; the timer calls it on the message thread.
     std::atomic<std::uint64_t> uiGeneration_{0};
+    // Generation captured by beginStartUiHost; pollStartUiHost drops the
+    // client when a stopUiHost landed during the load.
+    std::uint64_t uiStartGeneration_ = 0;
     // Rack edits the toHost ring refused (full ring or dead client), latest
     // value per index, retried by the timer while the UI host is alive.
     // Message thread only. Cleared when the UI host stops or a new plugin

@@ -365,7 +365,7 @@ inline const char* controlOpName(ControlOp op) {
 // cannot take the app window with it. Same single-command discipline as the
 // control channel: the app writes op/payload, the UI host answers with
 // status/error. Parameter edits travel over UiParamSection's rings.
-enum class UiOp : std::uint32_t { none = 0, show = 1, hide = 2, setState = 3, close = 4, ping = 5, getState = 6 };
+enum class UiOp : std::uint32_t { none = 0, show = 1, hide = 2, setState = 3, close = 4, ping = 5, getState = 6, prepare = 7 };
 
 // Handshake states for UiSection::hostReady. Zero is the zeroed mapping
 // (still starting), mirroring kHostReadyLoaded/kHostReadyFailed.

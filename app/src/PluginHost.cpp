@@ -953,6 +953,19 @@ bool PluginHost::startUiHost(const juce::String& stateBase64, void* parentHwnd, 
                              juce::String& error) {
     error.clear();
     if (remoteEditorRunning()) return true;
+    if (!beginStartUiHost(stateBase64, parentHwnd, timeoutMs, error)) return false;
+    for (;;) {
+        const int result = pollStartUiHost(error);
+        if (result < 0) return false;
+        if (result > 0) return true;
+        juce::Thread::sleep(20);
+    }
+}
+
+bool PluginHost::beginStartUiHost(const juce::String& stateBase64, void* parentHwnd,
+                                  int timeoutMs, juce::String& error) {
+    error.clear();
+    if (remoteEditorRunning()) return true;
     // Retire any previous host first, then capture the generation: a
     // stopUiHost that lands while this start is pending (slot removed, timer
     // on a dead child) bumps it, and the client below must then be dropped,
@@ -965,13 +978,30 @@ bool PluginHost::startUiHost(const juce::String& stateBase64, void* parentHwnd, 
         return false;
     }
     if (uiClient_ == nullptr) uiClient_ = std::make_unique<PluginUiHostClient>();
-    if (!uiClient_->start(uiPluginFile_, uiPluginUniqueId_, {}, stateBase64, parentHwnd,
-                           timeoutMs, error)) {
+    if (!uiClient_->beginStart(uiPluginFile_, uiPluginUniqueId_, {}, stateBase64, parentHwnd,
+                               timeoutMs, error)) {
         remoteEditorError_ = error;
         uiAudioClient_.store(nullptr, std::memory_order_release);
         return false;
     }
-    if (generation != uiGeneration_.load(std::memory_order_acquire)) {
+    uiStartGeneration_ = generation;
+    return true;
+}
+
+int PluginHost::pollStartUiHost(juce::String& error) {
+    error.clear();
+    if (uiClient_ == nullptr) {
+        error = "The plugin editor is not running.";
+        return -1;
+    }
+    const int result = uiClient_->pollStart(error);
+    if (result < 0) {
+        remoteEditorError_ = error;
+        uiAudioClient_.store(nullptr, std::memory_order_release);
+        return -1;
+    }
+    if (result == 0) return 0;
+    if (uiStartGeneration_ != uiGeneration_.load(std::memory_order_acquire)) {
         // A stop landed mid-start: close the client we just started and report
         // stopped, so no UI host outlives the stop. The client object itself
         // stays alive for the slot lifetime.
@@ -979,7 +1009,7 @@ bool PluginHost::startUiHost(const juce::String& stateBase64, void* parentHwnd, 
         remoteEditorError_ = error;
         uiClient_->close();
         uiAudioClient_.store(nullptr, std::memory_order_release);
-        return false;
+        return -1;
     }
     uiAudioClient_.store(uiClient_.get(), std::memory_order_release);
     remoteEditorError_.clear();
@@ -987,7 +1017,28 @@ bool PluginHost::startUiHost(const juce::String& stateBase64, void* parentHwnd, 
     // flush them now that the client is alive. The running child timer covers
     // the retry from here, so never start one just for this.
     if (isTimerRunning()) retryPendingUiHostParameters();
-    return true;
+    return 1;
+}
+
+bool PluginHost::remoteEditorStarting() const {
+    return uiClient_ != nullptr && uiClient_->isStarting();
+}
+
+bool PluginHost::ensureUiHostStarted(const juce::String& stateBase64, void* parentHwnd,
+                                     int timeoutMs, juce::String& error) {
+    error.clear();
+    if (remoteEditorRunning()) return true;
+    if (remoteEditorStarting()) {
+        // A preload is already loading this slot: wait for it instead of
+        // stopping it and paying the load again.
+        for (;;) {
+            const int result = pollStartUiHost(error);
+            if (result < 0) return false;
+            if (result > 0) return true;
+            juce::Thread::sleep(20);
+        }
+    }
+    return startUiHost(stateBase64, parentHwnd, timeoutMs, error);
 }
 
 void PluginHost::stopUiHost() {
@@ -1009,11 +1060,22 @@ bool PluginHost::showEditorInBay(void* parentHwnd, int clientX, int clientY, int
     // docks reuse the running editor. The state is the live child state with
     // the last-known fallback, never a truncated or in-process blob.
     if (!remoteEditorRunning()) {
-        // The live child state, falling back to the last state it confirmed
-        // (getStateAsBase64 already does both).
-        const juce::String state = getStateAsBase64();
         juce::String error;
-        if (!startUiHost(state, parentHwnd, 5000, error)) return false;
+        if (remoteEditorStarting()) {
+            // A hover prewarm is already loading this slot: wait for it
+            // instead of starting a second host (startUiHost would stop it).
+            for (;;) {
+                const int result = pollStartUiHost(error);
+                if (result < 0) return false;
+                if (result > 0) break;
+                juce::Thread::sleep(20);
+            }
+        } else {
+            // The live child state, falling back to the last state it
+            // confirmed (getStateAsBase64 already does both).
+            const juce::String state = getStateAsBase64();
+            if (!startUiHost(state, parentHwnd, 5000, error)) return false;
+        }
     }
     juce::String error;
     if (uiClient_ == nullptr
@@ -1032,6 +1094,13 @@ void PluginHost::hideEditorInBay() {
         juce::String ignored;
         uiClient_->hide(ignored);
     }
+}
+
+bool PluginHost::prepareEditorInBay(void* parentHwnd, int clientX, int clientY, int width,
+                                    int height) {
+    if (uiClient_ == nullptr || !uiClient_->isAlive()) return false;
+    juce::String ignored;
+    return uiClient_->prepare(parentHwnd, clientX, clientY, width, height, ignored);
 }
 
 juce::String PluginHost::remoteEditorError() const {

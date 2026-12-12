@@ -110,6 +110,21 @@ struct UiHostState {
     pluginHostIpc::UiParamSection* params = nullptr;
     pluginHostIpc::NamedEvent* responseEvent = nullptr;
     bool closeRequested = false;
+    // After a reveal the plugin may activate one of its own top-level windows
+    // (Ozone, Ripeness), which steals the app's foreground while the first
+    // frame paints. For a short window after each reveal the host hands
+    // activation back to the app window.
+    juce::int64 keepForegroundUntilMs = 0;
+    // A show that arrives while the editor is not yet embedded is revealed on
+    // the next tick, after the ack. The first SetWindowPos(SWP_SHOWWINDOW) on a
+    // cross-process child waits on the app thread, which is blocked waiting for
+    // this very command; answering first breaks that cycle.
+    bool pendingReveal = false;
+    HWND pendingParent = nullptr;
+    int pendingX = 0;
+    int pendingY = 0;
+    int pendingW = 0;
+    int pendingH = 0;
 };
 
 // What the editor actually shows: a content-scaled editor reports its scaled
@@ -344,14 +359,15 @@ void stopAudioWorker(UiHostState& state) {
     state.audioWorker.reset();
 }
 
-bool serviceUiCommand(UiHostState& state) {
+void serviceUiCommand(UiHostState& state) {
     auto* ui = state.ui;
     const auto op = static_cast<pluginHostIpc::UiOp>(ui->op.load(std::memory_order_acquire));
     auto status = pluginHostIpc::ControlStatus::ok;
-    bool revealEditor = false;
 
     switch (op) {
-        case pluginHostIpc::UiOp::show: {
+        case pluginHostIpc::UiOp::show:
+        case pluginHostIpc::UiOp::prepare: {
+            const bool reveal = op == pluginHostIpc::UiOp::show;
             const auto parent = reinterpret_cast<HWND>(static_cast<std::uintptr_t>(
                 ui->parentHwnd.load(std::memory_order_acquire)));
             if (parent == nullptr) {
@@ -426,34 +442,35 @@ bool serviceUiCommand(UiHostState& state) {
                     }
                 }
             }
-            DWORD setError = 0;
-            const BOOL setOk = embedEditor(state.editorHwnd, parent,
-                                           embedX, embedY, embedW, embedH, setError, false);
-            const HWND gotParent = ::GetAncestor(state.editorHwnd, GA_PARENT);
-            if (!setOk || gotParent != parent) {
-                status = pluginHostIpc::ControlStatus::failed;
-                setUiError(*ui, "show could not embed: setParent="
-                                    + juce::String(static_cast<int>(setOk)) + " err="
-                                    + juce::String(static_cast<int>(setError))
-                                    + " want=" + hwndText(parent)
-                                    + " got=" + hwndText(gotParent));
-                break;
+            if (reveal) {
+                // Defer the embed+show to the next tick. The first
+                // SetWindowPos(SWP_SHOWWINDOW) on a child whose parent lives in
+                // the app process waits on the app thread, and the app thread is
+                // blocked waiting for this very response: answer first, reveal
+                // after the tick.
+                state.pendingReveal = true;
+                state.pendingParent = parent;
+                state.pendingX = embedX;
+                state.pendingY = embedY;
+                state.pendingW = embedW;
+                state.pendingH = embedH;
+            } else {
+                // Prepare settles the plugin's size while the window is still a
+                // hidden top-level owned by this process. Embedding here would
+                // make a later rescale run on an already-embedded child, and
+                // that cross-process resize can block the host on a message to
+                // the app thread while it waits for this command.
+                ::SetWindowPos(state.editorHwnd, nullptr, 0, 0, embedW, embedH,
+                               SWP_NOZORDER | SWP_NOACTIVATE);
             }
             // The rect the editor belongs on. A plugin that resizes or moves its
             // own window afterwards is put back here every timer tick
             // (enforceEmbeddedBounds), which is what keeps a docked UI inside
             // the bay no matter what the plugin does to its window.
-            revealEditor = true;
             state.requestedParent = parent;
             state.embedParent = parent;
             state.embedRect = { embedX, embedY, embedX + embedW, embedY + embedH };
             state.editorShown = true;
-            // Feed only while shown: start the render worker once a successful
-            // embed makes the editor visible. A repeated show reuses it.
-            if (state.audioWorker == nullptr) {
-                state.audioWorker = std::make_unique<UiAudioWorker>(state);
-                state.audioWorker->startThread();
-            }
             break;
         }
         case pluginHostIpc::UiOp::hide: {
@@ -462,6 +479,7 @@ bool serviceUiCommand(UiHostState& state) {
                 setUiError(*ui, "no editor window");
                 break;
             }
+            state.pendingReveal = false;
             // Stop the renderer before hiding: no processBlock may overlap the
             // hide or the repaints around it.
             stopAudioWorker(state);
@@ -533,7 +551,6 @@ bool serviceUiCommand(UiHostState& state) {
     }
 
     ui->status.store(static_cast<std::uint32_t>(status), std::memory_order_release);
-    return revealEditor;
 }
 
 // Applies every app-side edit queued in toHost to the instance. Runs on the
@@ -553,6 +570,26 @@ void drainHostParameters(UiHostState& state) {
     }
 }
 
+// The app is the active window the user clicked in; a plugin that activates
+// its own top-level window after the reveal must not keep the foreground.
+// Runs only for a short window after a reveal, so a real plugin dialog opened
+// later is left alone.
+void restoreAppForeground(UiHostState& state) {
+    if (state.keepForegroundUntilMs == 0 || state.embedParent == nullptr) return;
+    const auto now = juce::Time::getMillisecondCounter();
+    if (now > state.keepForegroundUntilMs) {
+        state.keepForegroundUntilMs = 0;
+        return;
+    }
+    const HWND foreground = ::GetForegroundWindow();
+    if (foreground == nullptr || foreground == state.embedParent) return;
+    if (::IsChild(state.embedParent, foreground)) return;
+    DWORD foregroundPid = 0;
+    ::GetWindowThreadProcessId(foreground, &foregroundPid);
+    if (foregroundPid != ::GetCurrentProcessId()) return;
+    ::SetForegroundWindow(state.embedParent);
+}
+
 // Message-thread timer: services at most one command per tick. Every Win32
 // window call and every plugin call stays on the message thread; no worker
 // ever touches the editor.
@@ -569,6 +606,25 @@ public:
             if (auto* mm = juce::MessageManager::getInstance()) mm->stopDispatchLoop();
             return;
         }
+        if (state_.pendingReveal) {
+            state_.pendingReveal = false;
+            const juce::ScopedValueSetter<bool> guard(state_.applyingEditorLayout, true);
+            DWORD setError = 0;
+            const BOOL ok = embedEditor(state_.editorHwnd, state_.pendingParent,
+                                        state_.pendingX, state_.pendingY,
+                                        state_.pendingW, state_.pendingH, setError, true);
+            if (ok && state_.editor != nullptr) {
+                state_.editor->setVisible(true);
+                state_.keepForegroundUntilMs = juce::Time::getMillisecondCounter() + 3000;
+                if (state_.audioWorker == nullptr) {
+                    state_.audioWorker = std::make_unique<UiAudioWorker>(state_);
+                    state_.audioWorker->startThread();
+                }
+            } else {
+                setUiError(*ui, "deferred show could not embed");
+            }
+        }
+        restoreAppForeground(state_);
         // Keep the editor on the rect the bay gave it. A plugin can resize or
         // move its own window between shows, and only this loop notices; the
         // in-process rack does the same on its own timer.
@@ -605,12 +661,9 @@ public:
             state_.responseEvent->signal();
             return;
         }
-        const bool revealEditor = serviceUiCommand(state_);
+        serviceUiCommand(state_);
         ui->responseSeq.store(request, std::memory_order_release);
         state_.responseEvent->signal();
-        if (revealEditor) {
-            state_.editor->setVisible(true);
-        }
         if (state_.closeRequested) {
             std::cout << "UICLOSE stopping dispatch loop\n";
             std::cout.flush();
@@ -747,6 +800,12 @@ int PluginUiHost::run(const pluginHostIpc::UiLaunch& launch) {
         hostFail("The editor exposed no native window.");
         return 1;
     }
+    // A plugin may call SetForegroundWindow from its own show/paint path; this
+    // window must never take activation from the app it is docked into.
+    // WS_EX_NOACTIVATE makes that call a no-op.
+    const auto editorExStyle = ::GetWindowLongPtrW(editorHwnd, GWL_EXSTYLE);
+    ::SetWindowLongPtrW(editorHwnd, GWL_EXSTYLE,
+                        editorExStyle | static_cast<LONG_PTR>(WS_EX_NOACTIVATE));
     ui->editorHwnd.store(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(editorHwnd)),
                          std::memory_order_release);
     ui->editorWidth.store(editor->getWidth(), std::memory_order_release);

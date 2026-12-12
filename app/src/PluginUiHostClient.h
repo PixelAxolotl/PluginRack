@@ -34,11 +34,26 @@ public:
     bool start(const juce::File& file, int uniqueId, const juce::String& channelName,
                const juce::String& stateBase64, void* parentHwnd, int timeoutMs,
                juce::String& error);
+    // Launches the host process and returns once it exists, without waiting
+    // for hostReady. The caller polls pollStart() from a timer so a warm-up
+    // never blocks the message thread for the plugin's load time.
+    bool beginStart(const juce::File& file, int uniqueId, const juce::String& channelName,
+                    const juce::String& stateBase64, void* parentHwnd, int timeoutMs,
+                    juce::String& error);
+    // Completes beginStart: 1 = ready (state pushed), 0 = still loading,
+    // -1 = failed with error set. Idempotent after a failure.
+    int pollStart(juce::String& error);
+    bool isStarting() const { return starting_; }
     // Moves/resizes the embedded editor. Physical client coordinates: the
     // caller converts with peer->globalToLocal, then scales, before passing
     // them here; they are published as-is. Message thread.
     bool show(void* parentHwnd, int clientX, int clientY, int width, int height,
               juce::String& error);
+    // Positions and scales the hidden editor without revealing it, so the
+    // plugin settles its size before the first show. Same rect contract as
+    // show(); the editor stays hidden and no audio is fed. Message thread.
+    bool prepare(void* parentHwnd, int clientX, int clientY, int width, int height,
+                 juce::String& error);
     // Hides the editor window; the host process stays alive. Message thread.
     bool hide(juce::String& error);
     // Pushes an automation/program edit into the UI host's instance. The host
@@ -127,6 +142,13 @@ private:
     std::atomic<int> lastHostPid_{0};
     int cachedEditorWidth_ = 0;
     int cachedEditorHeight_ = 0;
+    // beginStart/pollStart state: the host is loading until pollStart sees
+    // kUiReadyLoaded (and pushes pendingStateBase64_) or fails.
+    bool starting_ = false;
+    juce::File pendingFile_;
+    juce::String pendingStateBase64_;
+    double startDeadlineMs_ = 0.0;
+    int startTimeoutMs_ = 0;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(PluginUiHostClient)
 };

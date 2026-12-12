@@ -132,6 +132,9 @@ private:
     // Shows the side-chain strip for the focused VST insert, or hides it when
     // a built-in panel owns the bay.
     void updateSideChainBar();
+    // Positions the strip, the viewport and the holder in one place so a show
+    // uses the same bay a resize would, instead of refitting mid-paint.
+    void layoutEditorBay(const juce::Rectangle<int>& fullBay);
     // Scales the docked plugin editor to fit the bay and centres it in it.
     void layoutDockedEditor();
     // Scales the docked editor so one axis fills the bay and the other fits,
@@ -199,6 +202,20 @@ private:
     // would deadlock against the worker.
     void destroyEditorWhenIdle(juce::AudioProcessorEditor* editor, PluginHost* host);
     bool pluginHostAlive(PluginHost* host) const;
+    // Channel preload: enqueues the selected chain's VST inserts, starts one
+    // host at a time from the timer, and retires the oldest beyond the cap.
+    void queueChannelPrewarm();
+    void pumpPrewarm();
+    void stopPrewarmHosts();
+    // Adds a running, hidden host to the warm budget (deduped). The timer
+    // enforces the cap, oldest first.
+    void keepWarm(PluginHost* host);
+    // Settles a warm host's geometry while hidden so its first show is a
+    // reveal, not a resize.
+    void prepareWarmHost(PluginHost* host);
+    juce::Rectangle<int> remoteEditorClientRectFor(PluginHost* host,
+                                                   const juce::Rectangle<int>& screenBounds);
+    AudioEngine::InsertSlot* findInsertById(std::uint32_t id) const;
 
     AudioEngine& audioEngine;
     int selectedId = -1;
@@ -353,6 +370,24 @@ private:
     // only when it changed and the host is still running, so a steady layout
     // costs no IPC and a failed start keeps its placeholder.
     juce::Rectangle<int> lastRemoteBayBounds;
+    // The host that bay was sent to: a new plugin starts its own host, and the
+    // bounds from the previous one must not read as "already positioned".
+    PluginHost* lastRemoteBayHost = nullptr;
+    // The editor process kept warm after a switch (its window parked offscreen)
+    // so switching back skips the plugin load. At most one is retained; the
+    // next switch stops it. Never dereferenced without pluginHostAlive().
+    PluginHost* retainedUiHost = nullptr;
+    // Channel preload: editor hosts for the selected chain's VST inserts,
+    // started in the background so the first click on any of them is warm.
+    // Capped (each host is a full plugin instance, ~125 MB): the oldest warm
+    // host is retired when the budget is exceeded. Message thread only.
+    std::vector<PluginHost*> prewarmHosts;
+    std::vector<std::uint32_t> prewarmQueue;
+    PluginHost* prewarmStarting = nullptr;
+    // The bay rectangle before the side-chain strip is cut from it, as laid out
+    // by the last resize. A dock show re-runs layoutEditorBay from this so the
+    // editor lands where the strip leaves it.
+    juce::Rectangle<int> editorBayFullArea;
     // When the isolated editor was last re-fitted from a plugin-driven resize.
     // A plugin that animates its own size must not cost a show round trip per
     // frame, so drift-triggered re-fits are rate limited.
