@@ -1747,6 +1747,7 @@ void RackView::refreshEditor() {
         keepWarm(olderWarm);
     }
     dockedHost = nextHost;
+    dockedPluginName = focus != nullptr ? focus->pluginName : juce::String();
     dockedHost->closeFloatingEditor();
     if (dockedHost->hasRemoteEditor()) {
         const auto clearFrozenFrame = [this] {
@@ -1816,8 +1817,14 @@ void RackView::refreshEditor() {
         if (editorPositioned) {
             dockedEditorNaturalSize = { dockedHost->remoteEditorWidth(),
                                         dockedHost->remoteEditorHeight() };
+            juce::Logger::writeToLog("rack: remote first show bay " + bounds.toString()
+                                     + " client " + client.toString() + " natural "
+                                     + juce::String(dockedEditorNaturalSize.getWidth()) + "x"
+                                     + juce::String(dockedEditorNaturalSize.getHeight())
+                                     + " " + dockedPluginName);
             lastRemoteBayBounds = bounds;
             lastRemoteBayHost = dockedHost;
+            lastRemoteClientRect = client;
             clearFrozenFrame();
             noEditorLabel.setVisible(false);
             noEditorBypass.setVisible(false);
@@ -2599,6 +2606,45 @@ void RackView::refreshRemoteEditorLayout() {
     const auto bounds = editorHolder.getScreenBounds();
     if (bounds.isEmpty()) return;
 
+    // Native-rect watchdog: the child pins its window to the last show rect on
+    // every tick, but a plugin can move/resize its own HWND without JUCE ever
+    // seeing it, so the fit baseline never drifts and nothing below logs. Both
+    // rects are screen physical pixels. Edge-triggered: a steady mismatch logs
+    // once, each new rectangle logs again. Runs before the already-positioned
+    // early-out so steady state is watched too.
+    {
+        static double lastNativeCheckMs = 0;
+        static juce::Rectangle<int> lastLoggedNative;
+        const double nowMs = juce::Time::getMillisecondCounterHiRes();
+        if (!lastRemoteClientRect.isEmpty() && nowMs - lastNativeCheckMs >= 500.0) {
+            lastNativeCheckMs = nowMs;
+            void* hwnd = dockedHost->remoteEditorHwnd();
+            void* parentHwnd = getPeer() != nullptr ? getPeer()->getNativeHandle() : nullptr;
+            if (hwnd != nullptr && parentHwnd != nullptr) {
+                const auto native = nativedisplay::windowRect(hwnd);
+                const auto origin = nativedisplay::clientToScreen(
+                    parentHwnd, lastRemoteClientRect.getPosition());
+                const juce::Rectangle<int> expect(origin.x, origin.y,
+                    lastRemoteClientRect.getWidth(), lastRemoteClientRect.getHeight());
+                if (native != expect) {
+                    if (native != lastLoggedNative) {
+                        lastLoggedNative = native;
+                        juce::Logger::writeToLog("rack: remote native drift expect "
+                            + expect.toString() + " got " + native.toString()
+                            + " hwnd " + juce::String(static_cast<juce::int64>(
+                                reinterpret_cast<std::uintptr_t>(hwnd)))
+                            + " strips " + juce::String(dockedHost->remoteGateStrips())
+                            + " regates " + juce::String(dockedHost->remoteGateRegates())
+                            + " reentrant " + juce::String(dockedHost->remoteGateReentrant())
+                            + " " + dockedPluginName);
+                    }
+                } else {
+                    lastLoggedNative = {};
+                }
+            }
+        }
+    }
+
     // The UI host publishes the editor's size at scale 1.0 whenever the plugin
     // resizes its own UI. Move the fit baseline with it, exactly like
     // componentMovedOrResized() does for the in-process editor: otherwise the
@@ -2618,6 +2664,13 @@ void RackView::refreshRemoteEditorLayout() {
     // plugin that animates its size can resize on every frame.
     const double now = juce::Time::getMillisecondCounterHiRes();
     if (drifted && now - lastRemoteRefitMs < 250.0) return;
+    if (drifted)
+        juce::Logger::writeToLog("rack: remote drift live " + juce::String(natural.x) + "x"
+                                 + juce::String(natural.y) + " latched "
+                                 + juce::String(dockedEditorNaturalSize.getWidth()) + "x"
+                                 + juce::String(dockedEditorNaturalSize.getHeight())
+                                 + " sameHost=" + juce::String(dockedHost == lastRemoteBayHost ? 1 : 0)
+                                 + " " + dockedPluginName);
 
     const auto client = remoteEditorClientRect(bounds);
     void* parent = getPeer() != nullptr ? getPeer()->getNativeHandle() : nullptr;
@@ -2626,6 +2679,7 @@ void RackView::refreshRemoteEditorLayout() {
         dockedEditorNaturalSize = { natural.x, natural.y };
         lastRemoteBayBounds = bounds;
         lastRemoteBayHost = dockedHost;
+        lastRemoteClientRect = client;
         if (drifted) {
             lastRemoteRefitMs = now;
             juce::Logger::writeToLog("rack: remote editor re-fit " + juce::String(natural.x)
@@ -2683,6 +2737,7 @@ void RackView::showDockedEditor() {
                                        client.getWidth(), client.getHeight())) {
             lastRemoteBayBounds = bounds;
             lastRemoteBayHost = dockedHost;
+            lastRemoteClientRect = client;
             dockedEditorNaturalSize = { dockedHost->remoteEditorWidth(),
                                         dockedHost->remoteEditorHeight() };
         }
@@ -3813,6 +3868,7 @@ void RackView::resized() {
                                                 client.getWidth(), client.getHeight())) {
                     lastRemoteBayBounds = bounds;
                     lastRemoteBayHost = dockedHost;
+                    lastRemoteClientRect = client;
                     // Keep the fit baseline on the size the host just used, so
                     // refreshRemoteEditorLayout() only reacts to a real change.
                     dockedEditorNaturalSize = { dockedHost->remoteEditorWidth(),

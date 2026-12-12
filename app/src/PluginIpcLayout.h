@@ -400,6 +400,14 @@ struct UiSection {
     std::atomic<std::uint32_t> status{0};
     UiAudioRing audio;
     std::atomic<std::uint64_t> audioBlocksProcessed{0};
+    // Move-gate telemetry (child writes, app reads): strips = foreign
+    // WM_WINDOWPOSCHANGING move/size attempts blocked; regates = ticks where
+    // the gate's WNDPROC was no longer installed (re-subclassed or new HWND).
+    std::atomic<std::uint64_t> gateStrips{0};
+    std::atomic<std::uint64_t> gateRegates{0};
+    // Set when the window rect right after the host's own SetWindowPos does
+    // not match what it asked for: something re-entered inside the call.
+    std::atomic<std::uint64_t> gateReentrant{0};
     char payload[kControlPayloadBytes] = {};
     char error[512] = {};
 };

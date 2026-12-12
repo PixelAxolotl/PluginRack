@@ -9,6 +9,7 @@
 #include <cstring>
 #include <iostream>
 #include <memory>
+#include <unordered_map>
 
 #if JUCE_WINDOWS
  #ifndef NOMINMAX
@@ -25,6 +26,82 @@
 
 namespace {
 
+#if JUCE_WINDOWS
+// A plugin owns its HWND and some walk it on their own (Harrison 3D Delay
+// moves its window in a loop: the rack watchdog watched it alternate between
+// three screen positions). The host subclasses the editor window and drops any
+// move/size that does not come from the host itself. Legit resizes still get
+// through: the editor's resize callback republishes the natural size, the app
+// re-fits the bay, and the next show/enforce applies it with the guard held.
+thread_local int hostMoveDepth = 0;
+std::unordered_map<HWND, WNDPROC> gatedEditors;
+pluginHostIpc::UiSection* gateUi = nullptr;
+// While an enforce pin is in flight, only a move/size to this rect is ours:
+// the plugin re-moves its window re-entrantly from inside our SetWindowPos
+// (Harrison: the post-call rect never matches what we asked for), and the
+// plain depth guard waves that through. A target-aware strip ends the loop.
+HWND gateTargetHwnd = nullptr;
+RECT gateTargetRect{};
+
+struct HostMoveGuard {
+    HostMoveGuard() { ++hostMoveDepth; }
+    ~HostMoveGuard() { --hostMoveDepth; }
+};
+
+struct EnforceMoveGuard {
+    EnforceMoveGuard(HWND h, RECT target) : prevHwnd(gateTargetHwnd), prevRect(gateTargetRect) {
+        ++hostMoveDepth;
+        gateTargetHwnd = h;
+        gateTargetRect = target;
+    }
+    ~EnforceMoveGuard() {
+        gateTargetHwnd = prevHwnd;
+        gateTargetRect = prevRect;
+        --hostMoveDepth;
+    }
+    HWND prevHwnd;
+    RECT prevRect;
+};
+
+LRESULT CALLBACK editorMoveGate(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_WINDOWPOSCHANGING) {
+        auto* pos = reinterpret_cast<WINDOWPOS*>(lp);
+        const bool foreign = hostMoveDepth == 0;
+        bool offTarget = false;
+        if (!foreign && h != nullptr && h == gateTargetHwnd) {
+            const bool moves = (pos->flags & SWP_NOMOVE) == 0;
+            const bool sizes = (pos->flags & SWP_NOSIZE) == 0;
+            offTarget = (moves && (pos->x != gateTargetRect.left || pos->y != gateTargetRect.top))
+                || (sizes && (pos->cx != gateTargetRect.right - gateTargetRect.left
+                    || pos->cy != gateTargetRect.bottom - gateTargetRect.top));
+        }
+        if (foreign || offTarget) {
+            pos->flags |= SWP_NOMOVE | SWP_NOSIZE;
+            if (gateUi != nullptr)
+                gateUi->gateStrips.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    const auto it = gatedEditors.find(h);
+    if (it != gatedEditors.end() && it->second != nullptr)
+        return ::CallWindowProcW(it->second, h, msg, wp, lp);
+    return ::DefWindowProcW(h, msg, wp, lp);
+}
+
+void gateEditorMoves(HWND h) {
+    if (h == nullptr || gatedEditors.count(h) != 0) return;
+    auto* prev = reinterpret_cast<WNDPROC>(::SetWindowLongPtrW(
+        h, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&editorMoveGate)));
+    if (prev != nullptr) gatedEditors[h] = prev;
+}
+
+void ungateEditorMoves(HWND h) {
+    const auto it = gatedEditors.find(h);
+    if (it == gatedEditors.end()) return;
+    ::SetWindowLongPtrW(h, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(it->second));
+    gatedEditors.erase(it);
+}
+#endif
+
 void setUiError(pluginHostIpc::UiSection& ui, const juce::String& text) {
     const auto clipped = text.substring(0, 511);
     strncpy_s(ui.error, clipped.toRawUTF8(), _TRUNCATE);
@@ -39,6 +116,9 @@ juce::String hwndText(HWND h) {
 // process on a thread that never pumps — staying parented would wedge this
 // thread inside DestroyWindow. Detaching first makes destruction local.
 void detachEditor(HWND editorHwnd) {
+#if JUCE_WINDOWS
+    ungateEditorMoves(editorHwnd);
+#endif
     if (editorHwnd != nullptr && ::GetParent(editorHwnd) != nullptr)
         ::SetParent(editorHwnd, nullptr);
 }
@@ -59,6 +139,10 @@ BOOL embedEditor(HWND editorHwnd, HWND parent, int x, int y, int w, int h,
     ::SetLastError(0);
     const HWND previous = ::SetParent(editorHwnd, parent);
     setError = ::GetLastError();
+#if JUCE_WINDOWS
+    gateEditorMoves(editorHwnd);
+    const HostMoveGuard moveGuard;
+#endif
     ::SetWindowPos(editorHwnd, nullptr, x, y, w, h,
                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED
                        | (showWindow ? SWP_SHOWWINDOW : 0));
@@ -199,6 +283,20 @@ void enforceEmbeddedBounds(UiHostState& state) {
     if (!state.editorShown || state.editorHwnd == nullptr || state.embedParent == nullptr)
         return;
     if (::GetParent(state.editorHwnd) != state.embedParent) return;
+#if JUCE_WINDOWS
+    // A plugin (or its framework peer) can re-subclass its window after the
+    // embed, silently dropping the move gate. Reassert while someone else's
+    // proc is on top; the counter tells the app it happened.
+    if (::GetWindowLongPtrW(state.editorHwnd, GWLP_WNDPROC)
+        != reinterpret_cast<LONG_PTR>(&editorMoveGate)) {
+        auto* prev = reinterpret_cast<WNDPROC>(::SetWindowLongPtrW(
+            state.editorHwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&editorMoveGate)));
+        if (prev != nullptr && prev != &editorMoveGate)
+            gatedEditors[state.editorHwnd] = prev;
+        if (state.ui != nullptr)
+            state.ui->gateRegates.fetch_add(1, std::memory_order_relaxed);
+    }
+#endif
     RECT current{};
     if (::GetWindowRect(state.editorHwnd, &current) == FALSE) return;
     ::MapWindowPoints(HWND_DESKTOP, state.embedParent,
@@ -206,10 +304,32 @@ void enforceEmbeddedBounds(UiHostState& state) {
     if (current.left == state.embedRect.left && current.top == state.embedRect.top
         && current.right == state.embedRect.right && current.bottom == state.embedRect.bottom)
         return;
+#if JUCE_WINDOWS
+    const EnforceMoveGuard moveGuard(state.editorHwnd, state.embedRect);
+#endif
     ::SetWindowPos(state.editorHwnd, nullptr, state.embedRect.left, state.embedRect.top,
                    state.embedRect.right - state.embedRect.left,
                    state.embedRect.bottom - state.embedRect.top,
                    SWP_NOZORDER | SWP_NOACTIVATE);
+#if JUCE_WINDOWS
+    // A SetWindowPos on a JUCE-peer window runs the peer proc synchronously,
+    // and the plugin can move its window re-entrantly from inside that call
+    // (the guard is held, so the gate lets it through). Catch it red-handed:
+    // after our own call returns the rect must be what we asked for.
+    {
+        RECT after{};
+        if (::GetWindowRect(state.editorHwnd, &after) != FALSE) {
+            ::MapWindowPoints(HWND_DESKTOP, state.embedParent,
+                              reinterpret_cast<LPPOINT>(&after), 2);
+            if (after.left != state.embedRect.left || after.top != state.embedRect.top
+                || after.right != state.embedRect.right
+                || after.bottom != state.embedRect.bottom) {
+                if (state.ui != nullptr)
+                    state.ui->gateReentrant.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
+#endif
 }
 
 // Mirrors RackView's component listener on the in-process editor: a plugin is
@@ -462,6 +582,9 @@ void serviceUiCommand(UiHostState& state) {
                 // make a later rescale run on an already-embedded child, and
                 // that cross-process resize can block the host on a message to
                 // the app thread while it waits for this command.
+#if JUCE_WINDOWS
+                const HostMoveGuard moveGuard;
+#endif
                 ::SetWindowPos(state.editorHwnd, nullptr, 0, 0, embedW, embedH,
                                SWP_NOZORDER | SWP_NOACTIVATE);
             }
@@ -490,6 +613,9 @@ void serviceUiCommand(UiHostState& state) {
             // Hide by moving offscreen, never ShowWindow(SW_HIDE): some editor
             // windows fault on WM_SHOWWINDOW once they have rendered
             // (Waveform: 0xC0000005 in its D3D teardown on hide).
+#if JUCE_WINDOWS
+            const HostMoveGuard moveGuard;
+#endif
             ::SetWindowPos(state.editorHwnd, nullptr, -32000, -32000,
                            state.editor->getWidth(), state.editor->getHeight(),
                            SWP_NOACTIVATE | SWP_NOZORDER);
@@ -846,6 +972,9 @@ int PluginUiHost::run(const pluginHostIpc::UiLaunch& launch) {
     state.requestedParent =
         launch.parentHwnd != nullptr ? static_cast<HWND>(launch.parentHwnd) : nullptr;
     state.ui = ui;
+#if JUCE_WINDOWS
+    gateUi = ui;
+#endif
     state.params = static_cast<pluginHostIpc::UiParamSection*>(paramSection.data());
     state.responseEvent = &responseEvent;
 

@@ -64,6 +64,12 @@ int hideOffscreenJuceChildren(void* mainWindowHandle, int* visibleJuceChildren =
 // Pass keepWindow = nullptr to hide everything in the rectangle.
 juce::Rectangle<int> windowRect(void* windowHandle);
 
+// Maps a parent-client point (physical pixels) to screen pixels. The remote
+// editor host parents with SetParent in client pixels, so the app-side
+// watchdog converts the last sent client rect back to screen to compare it
+// with the window's real rectangle.
+juce::Point<int> clientToScreen(void* parentHwnd, juce::Point<int> clientPt);
+
 // Captures a rectangle of the desktop (physical pixels). Used to freeze the
 // outgoing editor as a still image while a new one is prepared, so the bay
 // never shows an empty/white window during the swap.

@@ -104,6 +104,10 @@ public:
     int editorWidth() const;
     int editorHeight() const;
     int processId() const;
+    // Move-gate telemetry from the child (0 when unmapped). Message thread.
+    std::uint64_t gateStrips() const;
+    std::uint64_t gateRegates() const;
+    std::uint64_t gateReentrant() const;
 
 private:
     bool uiCall(pluginHostIpc::UiOp op, int timeoutMs, juce::String& error);

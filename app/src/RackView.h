@@ -369,6 +369,8 @@ private:
     // Docked editor
     juce::AudioProcessorEditor* dockedEditor = nullptr;
     PluginHost* dockedHost = nullptr;
+    // Name of the insert dockedHost belongs to, for trace lines only.
+    juce::String dockedPluginName;
     // Last bay rectangle sent to the remote editor: resized() re-sends show
     // only when it changed and the host is still running, so a steady layout
     // costs no IPC and a failed start keeps its placeholder.
@@ -376,6 +378,9 @@ private:
     // The host that bay was sent to: a new plugin starts its own host, and the
     // bounds from the previous one must not read as "already positioned".
     PluginHost* lastRemoteBayHost = nullptr;
+    // Client rect (parent physical pixels) of the last successful remote show:
+    // the native-rect watchdog compares the real window size against this.
+    juce::Rectangle<int> lastRemoteClientRect;
     // The editor process kept warm after a switch (its window parked offscreen)
     // so switching back skips the plugin load. At most one is retained; the
     // next switch stops it. Never dereferenced without pluginHostAlive().

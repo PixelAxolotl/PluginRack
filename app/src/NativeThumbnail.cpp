@@ -314,6 +314,19 @@ juce::Rectangle<int> windowRect(void* windowHandle) {
     return {};
 }
 
+juce::Point<int> clientToScreen(void* parentHwnd, juce::Point<int> clientPt) {
+   #if JUCE_WINDOWS
+    if (parentHwnd != nullptr) {
+        POINT p { clientPt.x, clientPt.y };
+        if (ClientToScreen(static_cast<HWND>(parentHwnd), &p) != FALSE)
+            return { p.x, p.y };
+    }
+   #else
+    juce::ignoreUnused(parentHwnd);
+   #endif
+    return clientPt;
+}
+
 #if JUCE_WINDOWS
 namespace {
 struct RectHideContext {

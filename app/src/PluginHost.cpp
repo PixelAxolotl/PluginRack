@@ -1121,6 +1121,18 @@ void* PluginHost::remoteEditorHwnd() const {
     return uiClient_ != nullptr ? uiClient_->editorHwnd() : nullptr;
 }
 
+std::uint64_t PluginHost::remoteGateStrips() const {
+    return uiClient_ != nullptr ? uiClient_->gateStrips() : 0;
+}
+
+std::uint64_t PluginHost::remoteGateRegates() const {
+    return uiClient_ != nullptr ? uiClient_->gateRegates() : 0;
+}
+
+std::uint64_t PluginHost::remoteGateReentrant() const {
+    return uiClient_ != nullptr ? uiClient_->gateReentrant() : 0;
+}
+
 void PluginHost::editorBeingDeleted(juce::AudioProcessorEditor* ed) {
     const juce::ScopedLock lock(pluginLock);
     if (plugin != nullptr && ed != nullptr) {
