@@ -621,8 +621,10 @@ void ChannelStrip::resized() {
                            ? actionsRow.removeFromLeft(theme::metrics::kActionH)
                            : juce::Rectangle<int>();
     removeChannelButton.setBounds(actionsRow.removeFromRight(theme::metrics::kCloseW));
-    actionsRow.removeFromRight(theme::ui::kTightGap);
-    splitButton.setBounds(actionsRow.removeFromRight(theme::metrics::kActionW));
+    if (splitButton.isVisible()) {
+        actionsRow.removeFromRight(theme::ui::kTightGap);
+        splitButton.setBounds(actionsRow.removeFromRight(theme::metrics::kActionW));
+    }
     area.removeFromTop(theme::ui::kTightGap);
     deviceControl.setBounds(area.removeFromTop(theme::metrics::kDeviceH));
     area.removeFromTop(theme::ui::kSpace1);
@@ -843,6 +845,11 @@ void ChannelStrip::refreshInput() {
     const auto deviceState = audioEngine.getChannelDeviceState(channel.id);
     const bool mono = channel.layout == pluginrack::ChannelLayout::Mono;
     const bool hasInputDevice = deviceState.deviceName.isNotEmpty();
+    // Splitting is only possible with two or more physical inputs, and a
+    // channel already running mono has nothing left to split; hide the button
+    // instead of offering a click that can only explain it cannot run.
+    const bool canSplit = hasInputDevice && deviceState.availableInputs >= 2 && !mono;
+    splitButton.setVisible(canSplit);
     levelMeter.setStereo(!mono);
     modeCombo.setSelectedId(mono ? 1 : 2, juce::dontSendNotification);
     const int a = channel.inputChannels.empty() ? 1 : channel.inputChannels[0] + 1;
