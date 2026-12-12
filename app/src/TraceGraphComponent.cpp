@@ -169,12 +169,29 @@ float dbToY(float db, juce::Rectangle<float> graph) {
     return graph.getBottom() - t * graph.getHeight();
 }
 
+// X for a history sample. With a window, samples are right-aligned: the
+// newest lands on the right edge and the not-yet-captured slots on the left
+// stay empty, so the trace widens as the history fills. Without one the
+// samples stretch to the full width, as the mini previews expect.
+float historyX(std::size_t index, std::size_t count, std::size_t window,
+               juce::Rectangle<float> graph) {
+    if (window < 2) {
+        const auto denominator = std::max<std::size_t>(1, count - 1);
+        return graph.getX() + graph.getWidth() * static_cast<float>(index)
+            / static_cast<float>(denominator);
+    }
+    return graph.getRight()
+        - static_cast<float>(count - 1 - index) * graph.getWidth()
+            / static_cast<float>(window - 1);
+}
+
 float frequencyToX(double hz, juce::Rectangle<float> graph) {
     return graph.getX() + analyzer::frequencyToFraction(hz) * graph.getWidth();
 }
 
 void drawFrame(juce::Graphics& g, juce::Rectangle<float> bounds, juce::Rectangle<float> graph,
-               bool frequencyScale) {
+               bool frequencyScale, std::size_t historySamples = 0,
+               double historyIntervalSeconds = 0.0) {
     g.fillAll(theme::bg());
     g.setColour(theme::control());
     g.fillRoundedRectangle(bounds.reduced(1.0f), 4.0f);
@@ -200,9 +217,28 @@ void drawFrame(juce::Graphics& g, juce::Rectangle<float> bounds, juce::Rectangle
             g.drawVerticalLine(juce::roundToInt(x), graph.getY(), graph.getBottom());
         }
         g.setColour(theme::dim());
-        g.drawText("HISTORY", juce::roundToInt(graph.getRight() - 54.0f),
-                   juce::roundToInt(graph.getBottom() + 4.0f), 54, 12,
-                   juce::Justification::right);
+        if (historySamples > 1 && historyIntervalSeconds > 0.0) {
+            // The axis covers the whole window from the first paint, -8s to
+            // now for the limiter, so the trace grows into it instead of the
+            // window growing around the trace.
+            const auto spanSeconds =
+                static_cast<double>(historySamples - 1) * historyIntervalSeconds;
+            for (int division = 0; division <= 4; ++division) {
+                const auto secondsAgo = spanSeconds * (1.0 - division / 4.0);
+                const auto x = graph.getX() + graph.getWidth() * division / 4.0f;
+                const auto text = division == 4
+                    ? juce::String("NOW")
+                    : juce::String("-") + juce::String(juce::roundToInt(secondsAgo)) + "s";
+                g.drawText(text, juce::roundToInt(x) - 22,
+                           juce::roundToInt(graph.getBottom() + 4.0f), 44, 12,
+                           division == 4 ? juce::Justification::centredRight
+                                         : juce::Justification::centred);
+            }
+        } else {
+            g.drawText("HISTORY", juce::roundToInt(graph.getRight() - 54.0f),
+                       juce::roundToInt(graph.getBottom() + 4.0f), 54, 12,
+                       juce::Justification::right);
+        }
     }
 
     for (int db = static_cast<int>(analyzer::kMinDb); db <= static_cast<int>(analyzer::kMaxDb); db += analyzer::kDbGridStep) {
@@ -219,19 +255,33 @@ void drawSeriesTrace(juce::Graphics& g,
                      const std::vector<float>& values,
                      juce::Rectangle<float> graph,
                      juce::Colour colour,
-                     bool fill) {
+                     bool fill,
+                     std::size_t windowSamples = 0) {
     if (values.empty()) return;
     juce::Path path;
+    float firstX = graph.getX();
+    float lastX = graph.getRight();
     for (std::size_t i = 0; i < values.size(); ++i) {
-        const auto x = graph.getX() + graph.getWidth()
-            * static_cast<float>(i) / static_cast<float>(std::max<std::size_t>(1, values.size() - 1));
+        const auto x = historyX(i, values.size(), windowSamples, graph);
         const auto y = dbToY(values[i], graph);
-        if (i == 0) path.startNewSubPath(x, y);
-        else path.lineTo(x, y);
+        if (i == 0) {
+            firstX = x;
+            path.startNewSubPath(x, y);
+        } else {
+            lastX = x;
+            path.lineTo(x, y);
+        }
+    }
+    // One captured sample has no segment to stroke: mark the newest slot with
+    // a dot so the graph shows the first reading at the right edge.
+    if (values.size() == 1) {
+        g.setColour(colour.withAlpha(0.9f));
+        g.fillEllipse(firstX - 1.5f, dbToY(values.front(), graph) - 1.5f, 3.0f, 3.0f);
+        return;
     }
     if (fill) {
-        path.lineTo(graph.getRight(), graph.getBottom());
-        path.lineTo(graph.getX(), graph.getBottom());
+        path.lineTo(lastX, graph.getBottom());
+        path.lineTo(firstX, graph.getBottom());
         path.closeSubPath();
         g.setColour(colour.withAlpha(0.10f));
         g.fillPath(path);
@@ -297,17 +347,40 @@ void TraceGraphComponent::drawMiniTrace(juce::Graphics& g,
     drawSeriesTrace(g, values, graph, colour, fill);
 }
 
+// Legend band above the time graph: the dots, then the labels, laid out in
+// equal cells across the plot width so three entries never bunch up at one
+// end. Below this pitch a swatch would push the label out of its cell, so the
+// swatch is dropped and only the text is centred.
+constexpr float kLegendBandHeight = 20.0f;
+constexpr float kLegendSwatch = 7.0f;
+constexpr float kLegendSwatchGap = 6.0f;
+
 void drawLegend(juce::Graphics& g,
                 juce::Rectangle<float> bounds,
                 const std::vector<std::pair<const char*, juce::Colour>>& entries) {
-    float x = bounds.getX() + 8.0f;
+    if (entries.empty() || !(bounds.getWidth() > 0.0f)) return;
     static const juce::Font legendFont{juce::FontOptions(10.0f, juce::Font::bold)};
     g.setFont(legendFont);
-    for (const auto& [label, colour] : entries) {
+    const auto pitch = bounds.getWidth() / static_cast<float>(entries.size());
+    const auto centreY = bounds.getCentreY();
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        const auto& [label, colour] = entries[i];
+        const juce::String text(label);
+        const auto textWidth = static_cast<float>(
+            juce::GlyphArrangement::getStringWidthInt(legendFont, text));
+        const auto contentWidth = textWidth + kLegendSwatch + kLegendSwatchGap;
+        const auto cellX = bounds.getX() + pitch * static_cast<float>(i);
         g.setColour(colour);
-        g.drawText(label, juce::roundToInt(x), juce::roundToInt(bounds.getY() + 4.0f),
-                   92, 14, juce::Justification::left);
-        x += 96.0f;
+        if (contentWidth <= pitch) {
+            auto x = cellX + (pitch - contentWidth) * 0.5f;
+            g.fillEllipse(x, centreY - kLegendSwatch * 0.5f, kLegendSwatch, kLegendSwatch);
+            x += kLegendSwatch + kLegendSwatchGap;
+            g.drawText(text, juce::roundToInt(x), juce::roundToInt(centreY - 7.0f),
+                       juce::roundToInt(textWidth) + 2, 14, juce::Justification::left);
+        } else {
+            g.drawText(text, juce::roundToInt(cellX), juce::roundToInt(centreY - 7.0f),
+                       juce::roundToInt(pitch), 14, juce::Justification::centred);
+        }
     }
 }
 
@@ -343,6 +416,13 @@ void TraceGraphComponent::setFrequencyData(const FrequencyTraceData& data) {
 
 void TraceGraphComponent::setTimeData(const TimeTraceData& data) {
     timeData_ = data;
+    repaint();
+}
+
+void TraceGraphComponent::setTimeWindow(std::size_t samples, double intervalSeconds) {
+    if (timeWindowSamples_ == samples && timeWindowIntervalSeconds_ == intervalSeconds) return;
+    timeWindowSamples_ = samples;
+    timeWindowIntervalSeconds_ = intervalSeconds;
     repaint();
 }
 
@@ -384,19 +464,27 @@ void TraceGraphComponent::drawTime(
     juce::Graphics& g,
     juce::Rectangle<float> bounds,
     const TimeTraceData& data,
-    const std::function<void(juce::Graphics&, juce::Rectangle<float>)>& overlay) {
-    const auto graph = graphBounds(bounds.toNearestInt());
-    drawFrame(g, bounds, graph, false);
-    drawSeriesTrace(g, data.inputDb, graph, theme::amber(), true);
-    drawSeriesTrace(g, data.outputDb, graph, theme::blue(), false);
-    drawSeriesTrace(g, data.reductionDb, graph, theme::red(), false);
+    const std::function<void(juce::Graphics&, juce::Rectangle<float>)>& overlay,
+    std::size_t windowSamples,
+    double intervalSeconds) {
+    // The legend gets its own band above the plot instead of sharing the top
+    // margin with the loudest dB label, so neither can sit on the other.
+    auto plot = bounds;
+    const auto legendBand = plot.removeFromTop(kLegendBandHeight);
+    const auto graph = graphBounds(plot.toNearestInt());
+    drawFrame(g, bounds, graph, false, windowSamples, intervalSeconds);
+    drawSeriesTrace(g, data.inputDb, graph, theme::amber(), true, windowSamples);
+    drawSeriesTrace(g, data.outputDb, graph, theme::blue(), false, windowSamples);
+    drawSeriesTrace(g, data.reductionDb, graph, theme::red(), false, windowSamples);
     if (overlay) overlay(g, graph);
-    drawLegend(g, bounds, {{"INPUT", theme::amber()}, {"GAIN REDUCTION", theme::red()}, {"OUTPUT", theme::blue()}});
+    drawLegend(g, {graph.getX(), legendBand.getY(), graph.getWidth(), kLegendBandHeight},
+               {{"INPUT", theme::amber()}, {"GAIN REDUCTION", theme::red()}, {"OUTPUT", theme::blue()}});
 }
 
 void TraceGraphComponent::paint(juce::Graphics& g) {
     if (mode_ == TraceGraphMode::Frequency)
         drawFrequency(g, getLocalBounds().toFloat(), frequencyData_, overlayPainter_);
     else
-        drawTime(g, getLocalBounds().toFloat(), timeData_, overlayPainter_);
+        drawTime(g, getLocalBounds().toFloat(), timeData_, overlayPainter_,
+                 timeWindowSamples_, timeWindowIntervalSeconds_);
 }

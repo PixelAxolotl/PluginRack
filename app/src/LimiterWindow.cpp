@@ -8,7 +8,8 @@ using namespace pluginrack;
 LimiterWindow::LimiterWindow(const juce::String& title, const LimiterEffect& initialEffect, ApplyCallback applyCallback)
     : juce::DocumentWindow(title, theme::strip(), juce::DocumentWindow::allButtons),
       effect(initialEffect), apply(std::move(applyCallback)),
-      historyInput(240, -60.0f), historyReduction(240, 0.0f), historyOutput(240, -60.0f) {
+      historyInput(kHistorySamples, -60.0f), historyReduction(kHistorySamples, 0.0f),
+      historyOutput(kHistorySamples, -60.0f) {
     setResizable(false, false); setContentOwned(&content, false); setUsingNativeTitleBar(true);
     theme::ui::placeEffectWindow(*this, kWidth, kHeight);
     modeLabel.setText("LIMITER", juce::dontSendNotification);
@@ -55,16 +56,18 @@ LimiterWindow::LimiterWindow(const juce::String& title, const LimiterEffect& ini
     lookahead.onValueChange = [this] { effect.lookaheadMs = (float)lookahead.getValue(); apply(effect, false); syncPresetLabel(); };
     release.onValueChange = [this] { effect.releaseMs = (float)release.getValue(); apply(effect, false); syncPresetLabel(); };
     graph.setMode(TraceGraphMode::Time);
+    graph.setTimeWindow(kHistorySamples, kHistoryTickMs / 1000.0);
     graph.setOverlayPainter([this](juce::Graphics& g, juce::Rectangle<float> graphBounds) {
         const auto ceilingY = graphBounds.getBottom()
             - analyzer::dbToFraction(effect.ceilingDb) * graphBounds.getHeight();
-        g.setColour(theme::cyan().withAlpha(0.75f));
+        // Same cyan-green as the Ceiling knob, so the line reads as that control.
+        g.setColour(theme::green().withAlpha(0.85f));
         g.drawHorizontalLine(juce::roundToInt(ceilingY), graphBounds.getX(), graphBounds.getRight());
     });
     syncControls();
     syncPresetLabel();
     setVisible(true);
-    startTimer(33);
+    startTimer(kHistoryTickMs);
 }
 
 void LimiterWindow::syncControls() {
@@ -104,7 +107,7 @@ void LimiterWindow::syncPresetLabel() {
 }
 
 void LimiterWindow::setBypassed(bool b) { effect.bypassed = b; enableButton.setToggleState(!b, juce::dontSendNotification); }
-void LimiterWindow::setAnalyzerMode(int m) { if (m == 0) stopTimer(); else startTimer(33); }
+void LimiterWindow::setAnalyzerMode(int m) { if (m == 0) stopTimer(); else startTimer(kHistoryTickMs); }
 
 void LimiterWindow::timerCallback() {
     // A hidden panel has nothing to draw: skip the taps, the trace update and

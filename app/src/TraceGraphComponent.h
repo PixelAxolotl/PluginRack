@@ -2,6 +2,7 @@
 
 #include <JuceHeader.h>
 
+#include <cstddef>
 #include <functional>
 #include <vector>
 
@@ -58,6 +59,11 @@ public:
     // the (unavoidable) copy into this component's storage.
     void setFrequencyData(const FrequencyTraceData& data);
     void setTimeData(const TimeTraceData& data);
+    // Fixed history window: the newest sample sits on the right edge and the
+    // slots not captured yet stay empty, so a fresh graph keeps its full time
+    // scale instead of stretching one sample across the width. Zero stretches
+    // the captured samples to the full width (mini previews).
+    void setTimeWindow(std::size_t samples, double intervalSeconds);
     void setMode(TraceGraphMode newMode);
     void setOverlayPainter(std::function<void(juce::Graphics&, juce::Rectangle<float>)> painter);
 
@@ -86,7 +92,9 @@ public:
     static void drawTime(juce::Graphics& g,
                          juce::Rectangle<float> bounds,
                          const TimeTraceData& data,
-                         const std::function<void(juce::Graphics&, juce::Rectangle<float>)>& overlay = {});
+                         const std::function<void(juce::Graphics&, juce::Rectangle<float>)>& overlay = {},
+                         std::size_t windowSamples = 0,
+                         double intervalSeconds = 0.0);
 
     void paint(juce::Graphics& g) override;
 
@@ -94,6 +102,8 @@ private:
     TraceGraphMode mode_ = TraceGraphMode::Frequency;
     FrequencyTraceData frequencyData_;
     TimeTraceData timeData_;
+    std::size_t timeWindowSamples_ = 0;
+    double timeWindowIntervalSeconds_ = 0.0;
     std::function<void(juce::Graphics&, juce::Rectangle<float>)> overlayPainter_;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(TraceGraphComponent)

@@ -11,6 +11,10 @@ public:
     using ApplyCallback = std::function<void(const pluginrack::LimiterEffect&, bool bypassChanged)>;
     static constexpr int kWidth = theme::ui::kEffectWindowW;
     static constexpr int kHeight = theme::ui::kEffectWindowH;
+    // 30 Hz capture over eight seconds: the graph draws this whole window from
+    // the first frame and the trace fills it from the right.
+    static constexpr std::size_t kHistorySamples = 240;
+    static constexpr int kHistoryTickMs = 33;
     LimiterWindow(const juce::String& title, const pluginrack::LimiterEffect& initialEffect, ApplyCallback apply);
     ~LimiterWindow() override = default;
     void resized() override;
