@@ -321,6 +321,10 @@ public:
         // setBounds only relayouts when the bounds change, which they do not
         // when the slot keeps its index and pitch, so lay out here or the
         // bypass/remove switches stay visible with a 0x0 footprint.
+        // Bill the delay here as well: a header-only built-in (Spectral
+        // Denoiser) leaves the rack timer stopped, so the live re-bill never
+        // runs and the line would stay hidden.
+        updateDelayLabel();
         resized();
         repaint();
     }
@@ -421,7 +425,6 @@ public:
     }
 
     static constexpr int kHeaderHeight = 36;
-    static constexpr int kDelayLineHeight = 11;
 
     void resized() override {
         auto area = getLocalBounds().reduced(3, 1);
@@ -458,18 +461,24 @@ public:
         bypassButton.setBounds(area.removeFromRight(18));
         area.removeFromRight(3);
         // Rack cards stack the delay line under the name; compact mixer rows
-        // never show it, so their single line keeps the full row. Both
-        // lines stay horizontally centred; vertically they meet in the
-        // middle (name bottom, delay top) so the gap stays one px.
+        // never show it, so their single line keeps the full row. The two
+        // lines are centred as one block, so the space above the name matches
+        // the space below the delay instead of pooling at the top.
         if (delayLabel.isVisible()) {
-            const int delayHeight = juce::jmin(kDelayLineHeight, area.getHeight() / 2);
-            delayLabel.setBounds(area.removeFromBottom(delayHeight));
-            nameLabel.setJustificationType(juce::Justification::centredBottom);
-            delayLabel.setJustificationType(juce::Justification::centredTop);
+            const int nameHeight =
+                juce::jmax(1, juce::roundToInt(nameLabel.getFont().getHeight()));
+            const int delayHeight =
+                juce::jmax(1, juce::roundToInt(delayLabel.getFont().getHeight()));
+            auto block = area.withSizeKeepingCentre(
+                area.getWidth(), juce::jmin(area.getHeight(), nameHeight + delayHeight));
+            nameLabel.setJustificationType(juce::Justification::centred);
+            delayLabel.setJustificationType(juce::Justification::centred);
+            nameLabel.setBounds(block.removeFromTop(nameHeight));
+            delayLabel.setBounds(block.removeFromTop(delayHeight));
         } else {
             nameLabel.setJustificationType(juce::Justification::centred);
+            nameLabel.setBounds(area);
         }
-        nameLabel.setBounds(area);
     }
 
     void paint(juce::Graphics& g) override {
