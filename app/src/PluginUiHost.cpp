@@ -480,9 +480,8 @@ void serviceUiCommand(UiHostState& state) {
                 break;
             }
             state.pendingReveal = false;
-            // Stop the renderer before hiding: no processBlock may overlap the
-            // hide or the repaints around it.
-            stopAudioWorker(state);
+            // The renderer keeps running while hidden: live metering for warm
+            // editors is the point of this branch.
             // The clamp must not fight the hide: it parks the window off screen
             // and is only re-applied by the next show.
             state.editorShown = false;
@@ -848,6 +847,13 @@ int PluginUiHost::run(const pluginHostIpc::UiLaunch& launch) {
     state.ui = ui;
     state.params = static_cast<pluginHostIpc::UiParamSection*>(paramSection.data());
     state.responseEvent = &responseEvent;
+
+    // The render worker lives for the whole host, not just while the editor is
+    // visible: a hidden editor still processes the published input so its
+    // meters, scopes and gain reduction read live. Costs one processBlock per
+    // block per warm plugin (see the A/B CPU measurement).
+    state.audioWorker = std::make_unique<UiAudioWorker>(state);
+    state.audioWorker->startThread();
 
     // From here every knob the user turns in the embedded editor travels to
     // the app over the toApp ring (see UiParamListener).
