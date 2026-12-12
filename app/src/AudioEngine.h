@@ -892,8 +892,7 @@ public:
     // the background opener; silent outputs just store it for later.
     void setOutputFirstChannel(std::uint32_t outputId, int firstChannel);
     int getOutputFirstChannel(std::uint32_t outputId) const;
-    // Physical channels the open device exposes; 0 when nothing is open, so
-    // the picker can fall back to a fixed list.
+    // Physical channels the open device exposes; 0 when nothing is open.
     int getOutputDeviceChannelCount(std::uint32_t outputId) const;
 
     // EQ API mirroring core MixerEngine: setChannelEq/setOutputEq swap bands
