@@ -118,6 +118,30 @@ private:
     juce::Rectangle<int> dragHandleBounds;
     bool dragHandleVisible = false;
     bool draggingHandle = false;
+    // Mapping combos are ~30-44 px wide: JUCE's default LookAndFeel reserves
+    // 30 px for the arrow, leaving no room for the text ("..."). This one
+    // draws no arrow and gives the label the full width.
+    class NoArrowComboLookAndFeel final : public juce::LookAndFeel_V4 {
+    public:
+        void drawComboBox(juce::Graphics& g, int width, int height, bool,
+                          int, int, int, int, juce::ComboBox& box) override {
+            juce::Rectangle<int> boxBounds(0, 0, width, height);
+            g.setColour(box.findColour(juce::ComboBox::backgroundColourId));
+            g.fillRoundedRectangle(boxBounds.toFloat(), 3.0f);
+            g.setColour(box.findColour(juce::ComboBox::outlineColourId));
+            g.drawRoundedRectangle(boxBounds.toFloat().reduced(0.5f, 0.5f), 3.0f, 1.0f);
+        }
+        juce::Font getComboBoxFont(juce::ComboBox&) override {
+            return juce::Font(juce::FontOptions(11.0f));
+        }
+        void positionComboBoxText(juce::ComboBox& box, juce::Label& label) override {
+            label.setBounds(1, 1, box.getWidth() - 2, box.getHeight() - 2);
+            label.setFont(getComboBoxFont(box));
+            label.setJustificationType(juce::Justification::centred);
+        }
+    };
+    // Declared before the combos so it outlives them.
+    NoArrowComboLookAndFeel noArrowLookAndFeel;
     juce::ComboBox modeCombo;
     juce::ComboBox inputComboA;
     juce::ComboBox inputComboB;

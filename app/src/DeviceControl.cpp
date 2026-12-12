@@ -53,19 +53,9 @@ void DeviceControl::paint(juce::Graphics& g) {
 
     const bool narrow = getWidth() < 110;
     auto area = contentArea(*this);
-    // right side: dot + chevron
-    auto right = area.removeFromRight(26);
-    {
-        juce::Path p;
-        auto chevronArea = right.removeFromRight(10).toFloat();
-        auto cr = juce::Rectangle<float>(chevronArea.getCentreX() - 3.5f,
-                                         chevronArea.getCentreY() - 2.0f, 7.0f, 4.0f);
-        p.startNewSubPath(cr.getX(), cr.getY());
-        p.lineTo(cr.getCentreX(), cr.getBottom());
-        p.lineTo(cr.getRight(), cr.getY());
-        g.setColour(theme::dim());
-        g.strokePath(p, juce::PathStrokeType(1.2f));
-    }
+    // right side: status dot only. No chevron: the hand cursor + tooltip
+    // already signal the device menu, and the pixels stay with the name.
+    auto right = area.removeFromRight(12);
     {
         juce::Colour dot = theme::dim(); // none
         if (error.isNotEmpty()) dot = theme::red();

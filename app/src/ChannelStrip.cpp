@@ -111,14 +111,14 @@ ChannelStrip::ChannelStrip(MeterTicker& ticker, AudioEngine::Channel& channelSta
     });
     addAndMakeVisible(deviceControl);
 
-    modeCombo.addItem("MONO", 1);
-    modeCombo.addItem("ST", 2);
+    modeCombo.addItem("Mono", 1);
+    modeCombo.addItem("Stereo", 2);
     inputComboA.setTooltip("Physical input for this channel (1-based)");
     inputComboB.setTooltip("Physical input for the right side (1-based)");
     const auto styleCombo = [this](juce::ComboBox& combo) {
+        combo.setLookAndFeel(&noArrowLookAndFeel);
         combo.setColour(juce::ComboBox::backgroundColourId, theme::control());
         combo.setColour(juce::ComboBox::textColourId, theme::text());
-        combo.setColour(juce::ComboBox::arrowColourId, theme::dim());
         combo.setColour(juce::ComboBox::outlineColourId, theme::border());
         combo.onChange = [this] { applyInputMapping(); };
         addAndMakeVisible(combo);
