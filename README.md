@@ -55,7 +55,7 @@ The top toolbar switches between six views:
 | **Patches** | Visual node-and-cable routing map. Drag from an input (or an expanded mid-chain tap point) to a bus or output to connect; right-click a cable to remove it; click a node to focus its connections. |
 | **I/O** | Focused device-patching view split into **Inputs**, **Outputs**, and **Buses** tabs—handy for large setups and picking stereo output channel pairs (**From**). |
 | **Saves** | Manage named saves, load previous sessions or autosaves, set your startup default (**DEF**), and manage mix **Snapshots** inside a save. |
-| **Settings** | Check clock & latency status, adjust buffer sizes, run **Measure Round-Trip** or **Find low-latency setting**, switch meters between **RMS** and **LUFS**, enable **Force ASIO**, and reload audio devices. |
+| **Settings** | Check clock & latency status, adjust buffer sizes, run **Measure Round-Trip** or **Find low-latency setting**, switch meters between **RMS** and **LUFS**, enable **Force ASIO**, keep hidden plugin editors running, and reload audio devices. |
 
 The top bar also gives you one-click access to **Snapshot**, the **Scenes** dropdown (for instant snapshot switching), **Save**, and **Menu** (Save As, Load, Undo Last Load, Open Scenes Folder, Reset to Defaults).
 
@@ -70,6 +70,7 @@ The top bar also gives you one-click access to **Snapshot**, the **Scenes** drop
 - **Jump straight to a strip's rack:** Double-click any strip in **Mixer** or **I/O** to open it in **Racks**.
 - **Split multi-channel inputs:** Click the split button on a channel strip to split physical inputs into separate mono channels.
 - **Closing to the system tray:** By default, closing the window keeps PluginRack running in the Windows notification area (system tray) so your audio keeps playing. Right-click the tray icon and choose **Quit** (or turn off *Minimize to system tray when closed* in **Settings**) to save and exit completely.
+- **Plugin editors open on the first try:** Selecting a channel pre-warms the editors of every VST3 plugin in its chain in the background, so clicking a card usually docks it immediately. If a plugin's editor needs longer than the wait, the bay shows its error instead of a stray window. Enable *Keep hidden plugin editors running* in **Settings** if you want meters and clocks of hidden editors to keep animating; it costs the memory each plugin reserves while processing.
 
 ---
 
