@@ -525,6 +525,24 @@ int PluginUiHostClient::processId() const {
     return lastHostPid_.load(std::memory_order_acquire);
 }
 
+std::uint64_t PluginUiHostClient::gateStrips() const {
+    if (uiSection.data() == nullptr) return 0;
+    const auto* ui = static_cast<const pluginHostIpc::UiSection*>(uiSection.data());
+    return ui->gateStrips.load(std::memory_order_acquire);
+}
+
+std::uint64_t PluginUiHostClient::gateRegates() const {
+    if (uiSection.data() == nullptr) return 0;
+    const auto* ui = static_cast<const pluginHostIpc::UiSection*>(uiSection.data());
+    return ui->gateRegates.load(std::memory_order_acquire);
+}
+
+std::uint64_t PluginUiHostClient::gateReentrant() const {
+    if (uiSection.data() == nullptr) return 0;
+    const auto* ui = static_cast<const pluginHostIpc::UiSection*>(uiSection.data());
+    return ui->gateReentrant.load(std::memory_order_acquire);
+}
+
 juce::String PluginUiHostClient::outputAfterExit() {
     // Only safe once the child is gone: readProcessOutput blocks while the
     // pipe is still open and empty, so a live child would hang the caller.
