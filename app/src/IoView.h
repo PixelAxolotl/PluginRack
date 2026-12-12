@@ -34,6 +34,10 @@ public:
     // like it does in the Mixer.
     std::function<void(int channelId, bool isOutput)> onSelectionChanged;
     std::function<void(int channelId, bool isOutput)> onDoubleClicked;
+    // Double-clicked a VST row here: jump to the Rack with that editor docked,
+    // exactly like the Mixer boards do.
+    std::function<void(std::uint32_t insertId, int channelId, bool isOutput)>
+        onInsertEditorRequested;
 
 private:
     enum class Tab { Inputs, Outputs, Buses };

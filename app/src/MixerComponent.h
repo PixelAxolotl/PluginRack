@@ -54,6 +54,10 @@ public:
     std::function<void()> onInsertsChanged;
     std::function<void(int channelId, bool isOutput)> onSelectionChanged;
     std::function<void(int channelId, bool isOutput)> onDoubleClicked;
+    // Double-clicked a VST row: jump to the rack with that insert's editor
+    // docked. Strip id and isOutput say which rack page owns the insert.
+    std::function<void(std::uint32_t insertId, int channelId, bool isOutput)>
+        onInsertEditorRequested;
 
 private:
     class OutputStrip final : public juce::Component, public IInsertHost {
@@ -97,6 +101,7 @@ private:
         void activateBuiltIn(pluginrack::ChainItem item) override;
         void insertBuiltIn(pluginrack::ChainItem item, int chainIndex) override;
         void eraseBuiltIn(pluginrack::ChainItem item) override;
+        bool insertDoubleClicked(AudioEngine::InsertSlot* insert) override;
 
         std::function<void()> onRemoveRequested;
         // Narrow notifications: the strip has already refreshed its own chain,
@@ -107,6 +112,9 @@ private:
         std::function<void()> onDeviceChanged;
         std::function<void()> onSelected;
         std::function<void()> onDoubleClicked;
+        // A mixer VST row was double-clicked: the board routes this insert
+        // into the rack's editor bay instead of floating a window.
+        std::function<void(std::uint32_t insertId)> onInsertEditorRequested;
 
         void mouseDown(const juce::MouseEvent&) override;
         void mouseDoubleClick(const juce::MouseEvent&) override;

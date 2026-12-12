@@ -58,6 +58,7 @@ public:
     void activateBuiltIn(pluginrack::ChainItem item) override;
     void insertBuiltIn(pluginrack::ChainItem item, int chainIndex) override;
     void eraseBuiltIn(pluginrack::ChainItem item) override;
+    bool insertDoubleClicked(AudioEngine::InsertSlot* insert) override;
 
 public:
     std::function<void()> onRemoveRequested;
@@ -72,6 +73,9 @@ public:
     std::function<void()> onRenamed;
     std::function<void()> onSelected;
     std::function<void()> onDoubleClicked;
+    // A mixer VST row was double-clicked: the board routes this insert into
+    // the rack's editor bay instead of floating a window.
+    std::function<void(std::uint32_t insertId)> onInsertEditorRequested;
 
     // Channel reordering (mixer only): the grip at the strip's top-left reports
     // the drag in screen space; the owner maps it to a target index and owns the

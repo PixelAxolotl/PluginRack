@@ -41,6 +41,10 @@ IoView::IoView(AudioEngine& engine)
         board->onDoubleClicked = [this](int id, bool isOut) {
             if (onDoubleClicked) onDoubleClicked(id, isOut);
         };
+        board->onInsertEditorRequested =
+            [this](std::uint32_t insertId, int id, bool isOut) {
+                if (onInsertEditorRequested) onInsertEditorRequested(insertId, id, isOut);
+            };
     }
     inputsBoard.onSelectionChanged = [this](int id, bool isOut) {
         if (onSelectionChanged) onSelectionChanged(id, isOut);

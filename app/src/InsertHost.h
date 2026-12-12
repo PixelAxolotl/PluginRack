@@ -78,6 +78,10 @@ public:
     // Channel view overrides this to focus the clicked slot inline (returns
     // true, skipping the floating editor). Default false keeps showEditor().
     virtual bool insertActivated(AudioEngine::InsertSlot* /*insert*/) { return false; }
+    // Double-click on a filled VST row. Mixer strips route it to the rack, so
+    // the editor docks in the bay instead of floating; the rack already opens
+    // its editor on a single click and keeps this default no-op.
+    virtual bool insertDoubleClicked(AudioEngine::InsertSlot* /*insert*/) { return false; }
     // Moves a built-in effect into the slot `chainIndex` and unbypasses it.
     // Default no-op keeps unit-test hosts buildable; real hosts override.
     virtual void insertBuiltIn(pluginrack::ChainItem /*item*/, int /*chainIndex*/) {}
@@ -531,6 +535,13 @@ public:
         } else if (!dragging && insert != nullptr && !host.insertActivated(insert)) {
             insert->pluginHost.showEditor();
         }
+    }
+
+    void mouseDoubleClick(const juce::MouseEvent&) override {
+        // Single click keeps the row's own behaviour (the rack docks in place,
+        // the mixer floats); a double-click in the mixer asks the rack to show
+        // this insert's editor in its bay.
+        if (!dragging && insert != nullptr) host.insertDoubleClicked(insert);
     }
 
     void mouseDrag(const juce::MouseEvent& e) override {

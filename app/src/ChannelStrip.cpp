@@ -1329,3 +1329,9 @@ void ChannelStrip::mouseMove(const juce::MouseEvent& e) {
 void ChannelStrip::mouseDoubleClick(const juce::MouseEvent&) {
     if (onDoubleClicked) onDoubleClicked();
 }
+
+bool ChannelStrip::insertDoubleClicked(AudioEngine::InsertSlot* insert) {
+    if (insert == nullptr || !onInsertEditorRequested) return false;
+    onInsertEditorRequested(insert->id);
+    return true;
+}

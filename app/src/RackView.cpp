@@ -282,6 +282,10 @@ void RackView::setSelectedChannel(int channelId, bool isOutput) {
     rebuild();
 }
 
+void RackView::openInsertEditor(std::uint32_t insertId) {
+    if (auto* insert = findInsertById(insertId)) insertActivated(insert);
+}
+
 AudioEngine::Channel* RackView::currentChannel() const {
     if (selectedIsOutput || selectedId < 0) return nullptr;
     return audioEngine.getChannelById(static_cast<std::uint32_t>(selectedId));

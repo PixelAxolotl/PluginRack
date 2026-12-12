@@ -427,6 +427,15 @@ ViewRouter::ViewRouter(AudioEngine& engine, MixerComponent& mixerViewIn)
     ioView.onSelectionChanged = [this](int id, bool isOutput) {
         rackView.setSelectedChannel(id, isOutput);
     };
+    // A VST double-click on either strip board jumps to the rack and docks
+    // that insert's editor: the selection resets insert focus, so the insert
+    // opens after the view switch.
+    const auto openInsertInRack = [this](std::uint32_t insertId, int id, bool isOutput) {
+        rackView.setSelectedChannel(id, isOutput);
+        setView(AppView::Rack);
+        rackView.openInsertEditor(insertId);
+    };
+    ioView.onInsertEditorRequested = openInsertInRack;
     ioView.onDoubleClicked = [this](int id, bool isOutput) {
         rackView.setSelectedChannel(id, isOutput);
         setView(AppView::Rack);
@@ -439,6 +448,7 @@ ViewRouter::ViewRouter(AudioEngine& engine, MixerComponent& mixerViewIn)
         rackView.setSelectedChannel(id, isOutput);
         setView(AppView::Rack);
     };
+    mixerView.onInsertEditorRequested = openInsertInRack;
     addAndMakeVisible(mixerView);
     addAndMakeVisible(rackView);
     addAndMakeVisible(patchesView);

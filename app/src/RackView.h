@@ -46,6 +46,9 @@ public:
     void mouseDown(const juce::MouseEvent& e) override;
 
     void setSelectedChannel(int channelId, bool isOutput);
+    // Docks the given insert's editor in the bay (double-click from the mixer).
+    // The strip must already be selected; a stale id is ignored.
+    void openInsertEditor(std::uint32_t insertId);
     juce::Component* getFocusedDiagnosticsEffect() { return focusedEffectWindow; }
     void focusDiagnosticsWindow(pluginrack::ChainItemType type);
 

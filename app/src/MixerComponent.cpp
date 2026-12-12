@@ -807,6 +807,12 @@ void MixerComponent::OutputStrip::mouseDoubleClick(const juce::MouseEvent&) {
     if (onDoubleClicked) onDoubleClicked();
 }
 
+bool MixerComponent::OutputStrip::insertDoubleClicked(AudioEngine::InsertSlot* insert) {
+    if (insert == nullptr || !onInsertEditorRequested) return false;
+    onInsertEditorRequested(insert->id);
+    return true;
+}
+
 juce::String MixerComponent::OutputStrip::insertPlugin(const juce::File& file, int pluginUniqueId) {
     // The load is asynchronous; the strip refreshes when it finishes.
     const auto outputId = output.id;
@@ -1412,6 +1418,10 @@ void MixerComponent::rebuildChannelStrips() {
         s->onDoubleClicked = [this, id] {
             if (onDoubleClicked) onDoubleClicked(static_cast<int>(id), false);
         };
+        s->onInsertEditorRequested = [this, id](std::uint32_t insertId) {
+            if (onInsertEditorRequested)
+                onInsertEditorRequested(insertId, static_cast<int>(id), false);
+        };
         // Every board reorders from the same grip, including the I/O tabs.
         s->setDragHandleVisible(true);
         s->onDragHandleStarted = [this] { channelInsertIndex = -1; };
@@ -1463,6 +1473,10 @@ void MixerComponent::rebuildOutputStrips() {
         s->onDoubleClicked = [this, id] {
             if (onDoubleClicked) onDoubleClicked(static_cast<int>(id), true);
         };
+        s->onInsertEditorRequested = [this, id](std::uint32_t insertId) {
+            if (onInsertEditorRequested)
+                onInsertEditorRequested(insertId, static_cast<int>(id), true);
+        };
         // Output strips reorder with the same grip as the input strips.
         const int sourceIndex = static_cast<int>(outputIndex);
         s->setDragHandleVisible(true);
@@ -1494,6 +1508,10 @@ void MixerComponent::rebuildBusStrips() {
         };
         s->onDoubleClicked = [this, id] {
             if (onDoubleClicked) onDoubleClicked(static_cast<int>(id), true);
+        };
+        s->onInsertEditorRequested = [this, id](std::uint32_t insertId) {
+            if (onInsertEditorRequested)
+                onInsertEditorRequested(insertId, static_cast<int>(id), true);
         };
         busContent.addAndMakeVisible(*s);
     }
