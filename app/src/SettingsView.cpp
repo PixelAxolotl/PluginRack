@@ -426,6 +426,17 @@ SettingsView::SettingsView(AudioEngine& engine)
     };
     add(closeToTrayToggle);
 
+    theme::ui::styleToggle(liveWarmEditorsToggle);
+    liveWarmEditorsToggle.setTooltip(
+        "Keep warm plugin editors processing audio while another editor is docked, "
+        "so meters and elapsed clocks are live the moment you switch. "
+        "Each hidden plugin holds its prepared buffers: about 90 MB per plugin in testing.");
+    liveWarmEditorsToggle.onClick = [this] {
+        if (onLiveWarmEditorsChanged)
+            onLiveWarmEditorsChanged(liveWarmEditorsToggle.getToggleState());
+    };
+    add(liveWarmEditorsToggle);
+
     theme::ui::styleToggle(latencyCompensationToggle);
     latencyCompensationToggle.setTooltip(
         "Waits for the longest tap path at each output, so a mid-chain tap "
@@ -487,6 +498,10 @@ SettingsView::SettingsView(AudioEngine& engine)
 
 void SettingsView::setCloseToTrayEnabled(bool enabled) {
     closeToTrayToggle.setToggleState(enabled, juce::dontSendNotification);
+}
+
+void SettingsView::setLiveWarmEditorsEnabled(bool enabled) {
+    liveWarmEditorsToggle.setToggleState(enabled, juce::dontSendNotification);
 }
 
 void SettingsView::refresh() {
@@ -1268,7 +1283,7 @@ int SettingsView::layoutBody(int width) {
     // APP
     {
         const int panelTop = startSection(appCaption, nullptr);
-        const int panelH = pad + 2 * theme::ui::kControlH + kRowGap + pad;
+        const int panelH = pad + 3 * theme::ui::kControlH + 2 * kRowGap + pad;
         const auto panel = juce::Rectangle<int>(0, panelTop, width, panelH);
         auto inner = panel.reduced(pad);
         const int halfW = (innerW - kRowGap) / 2;
@@ -1293,6 +1308,10 @@ int SettingsView::layoutBody(int width) {
         closeToTrayToggle.setBounds(row2.removeFromLeft(280));
         row2.removeFromLeft(kRowGap);
         latencyCompensationToggle.setBounds(row2.removeFromLeft(240));
+
+        inner.removeFromTop(kRowGap);
+        auto row3 = inner.removeFromTop(theme::ui::kControlH);
+        liveWarmEditorsToggle.setBounds(row3.removeFromLeft(360));
         endSection(panel);
     }
 

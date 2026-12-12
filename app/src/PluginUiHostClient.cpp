@@ -34,6 +34,16 @@ const char* uiOperationName(pluginHostIpc::UiOp op) {
 
 } // namespace
 
+std::atomic<bool> PluginUiHostClient::keepWarmAudio_{false};
+
+void PluginUiHostClient::setKeepWarmAudioEnabled(bool enabled) {
+    keepWarmAudio_.store(enabled, std::memory_order_release);
+}
+
+bool PluginUiHostClient::keepWarmAudioEnabled() {
+    return keepWarmAudio_.load(std::memory_order_acquire);
+}
+
 PluginUiHostClient::~PluginUiHostClient() {
     close();
 }
@@ -245,6 +255,10 @@ bool PluginUiHostClient::prepare(void* parentHwnd, int clientX, int clientY, int
     auto* ui = static_cast<pluginHostIpc::UiSection*>(uiSection.data());
     setShowFields(parentHwnd, clientX, clientY, width, height);
     if (!uiCall(pluginHostIpc::UiOp::prepare, kCommandTimeoutMs, error)) return false;
+    // The host stays prepared after hide(); publishAudio decides whether that
+    // alone is enough to keep feeding it, so the setting applies to hosts that
+    // are already warm.
+    prepared_.store(true, std::memory_order_release);
     cachedEditorWidth_ = ui->editorWidth.load(std::memory_order_acquire);
     cachedEditorHeight_ = ui->editorHeight.load(std::memory_order_acquire);
     return true;
@@ -252,6 +266,8 @@ bool PluginUiHostClient::prepare(void* parentHwnd, int clientX, int clientY, int
 
 bool PluginUiHostClient::hide(juce::String& error) {
     error.clear();
+    // Docked state only. A prepared host keeps prepared_ and publishAudio
+    // decides from the setting whether it stays fed.
     audioOpen_.store(false, std::memory_order_release);
     if (!isAlive() || uiSection.data() == nullptr) {
         error = "The plugin editor is not running.";
@@ -400,9 +416,16 @@ void PluginUiHostClient::publishAudio(const juce::AudioBuffer<float>& buffer, in
     // Audio thread: no allocation, no locks, no logging. The open flag is
     // cleared before the section is unmapped, and close() waits out in-flight
     // writers, so the mapping below stays valid.
-    if (!audioOpen_.load(std::memory_order_acquire)) return;
+    // A docked host is always fed. A warm host is fed only while the setting
+    // asks for it, read per block so toggling it applies to hosts that are
+    // already prepared.
+    const auto feedOpen = [this] {
+        return audioOpen_.load(std::memory_order_acquire)
+               || (prepared_.load(std::memory_order_acquire) && keepWarmAudioEnabled());
+    };
+    if (!feedOpen()) return;
     audioWriters_.fetch_add(1, std::memory_order_acq_rel);
-    if (!audioOpen_.load(std::memory_order_acquire)) {
+    if (!feedOpen()) {
         audioWriters_.fetch_sub(1, std::memory_order_acq_rel);
         return;
     }
@@ -439,6 +462,7 @@ void PluginUiHostClient::close() {
     // report the host ready after the caller asked for it to stop.
     starting_ = false;
     audioOpen_.store(false, std::memory_order_release);
+    prepared_.store(false, std::memory_order_release);
     if (!launched && child == nullptr) return;
     if (isAlive() && uiSection.data() != nullptr && requestEvent.isOpen()
         && responseEvent.isOpen()) {

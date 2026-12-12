@@ -23,6 +23,8 @@ public:
 
     std::function<void(bool)> onCloseToTrayChanged;
     void setCloseToTrayEnabled(bool enabled);
+    std::function<void(bool)> onLiveWarmEditorsChanged;
+    void setLiveWarmEditorsEnabled(bool enabled);
 
 private:
     void timerCallback() override;
@@ -137,6 +139,10 @@ private:
     juce::ComboBox peakHoldCombo;
     juce::TextButton meterReadoutButton{ "RMS" };
     juce::ToggleButton closeToTrayToggle { "Minimize to system tray when closed" };
+    // Opt-in: a hidden editor host keeps processing the strip's audio, so its
+    // meters and elapsed-clock state are live before the next click. Each warm
+    // plugin pays its prepared DSP buffers while hidden (~90 MB in testing).
+    juce::ToggleButton liveWarmEditorsToggle { "Keep hidden plugin editors running" };
     // Aligns every tap path at the outputs: shorter paths wait for the longest
     // one, including the dry route. Applied straight to the engine.
     juce::ToggleButton latencyCompensationToggle { "Latency compensation" };

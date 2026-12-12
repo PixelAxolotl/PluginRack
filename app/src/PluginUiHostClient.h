@@ -26,6 +26,13 @@ public:
     PluginUiHostClient() = default;
     ~PluginUiHostClient();
 
+    // Warm hosts normally stop consuming audio when they leave the bay. With
+    // this on, a prepared host keeps the feed, so its meters and elapsed-clock
+    // state stay live while another editor is docked. Costs each hidden plugin
+    // its prepared DSP buffers (measured ~90 MB per plugin in the test scene).
+    static void setKeepWarmAudioEnabled(bool enabled);
+    static bool keepWarmAudioEnabled();
+
     // Starts the same executable with --plugin-ui-host for `file`, passing
     // the app parent HWND for lifetime tracking, then waits up to timeoutMs for
     // hostReady. Pushes non-empty stateBase64 once ready. The editor stays
@@ -121,6 +128,8 @@ private:
     pluginHostIpc::NamedSection uiSection;
     pluginHostIpc::NamedSection uiParamSection;
     std::atomic<bool> audioOpen_{false};
+    std::atomic<bool> prepared_{false};
+    static std::atomic<bool> keepWarmAudio_;
     std::atomic<int> audioWriters_{0};
     std::array<float, pluginHostIpc::kMaxBlockFrames * 2> audioScratch_{};
     pluginHostIpc::NamedEvent requestEvent;
