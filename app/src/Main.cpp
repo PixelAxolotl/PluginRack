@@ -240,9 +240,12 @@ private:
 
 class MainWindow final : public juce::DocumentWindow {
 public:
-    MainWindow(bool closeToTray, std::function<void(bool)> onCloseToTrayChanged)
+    MainWindow(bool closeToTray, bool liveWarmEditors,
+               std::function<void(bool)> onCloseToTrayChanged,
+               std::function<void(bool)> onLiveWarmChanged)
         : juce::DocumentWindow("PluginRack", juce::Colours::darkgrey, allButtons)
         , closeToTray_(closeToTray) {
+        PluginUiHostClient::setKeepWarmAudioEnabled(liveWarmEditors);
         setUsingNativeTitleBar(true);
         // Window icon: the mint-on-dark logo, so the taskbar and Alt-Tab show
         // the app mark instead of the default JUCE icon.
@@ -257,6 +260,11 @@ public:
             if (onCloseToTrayChanged) onCloseToTrayChanged(enabled);
         };
         content->settings().setCloseToTrayEnabled(closeToTray_);
+        content->settings().onLiveWarmEditorsChanged = [this, onLiveWarmChanged](bool enabled) {
+            PluginUiHostClient::setKeepWarmAudioEnabled(enabled);
+            if (onLiveWarmChanged) onLiveWarmChanged(enabled);
+        };
+        content->settings().setLiveWarmEditorsEnabled(liveWarmEditors);
         setContentOwned(content, true);
         trayIcon_ = std::make_unique<TrayIcon>(
             [this] {
@@ -605,10 +613,18 @@ public:
             properties.setStorageParameters(storageOptions);
             const bool closeToTray =
                 properties.getUserSettings()->getBoolValue("closeToTray", true);
-            mainWindow = std::make_unique<MainWindow>(closeToTray, [this](bool enabled) {
-                properties.getUserSettings()->setValue("closeToTray", enabled);
-                properties.getUserSettings()->saveIfNeeded();
-            });
+            const bool liveWarmEditors =
+                properties.getUserSettings()->getBoolValue("liveWarmEditors", false);
+            mainWindow = std::make_unique<MainWindow>(
+                closeToTray, liveWarmEditors,
+                [this](bool enabled) {
+                    properties.getUserSettings()->setValue("closeToTray", enabled);
+                    properties.getUserSettings()->saveIfNeeded();
+                },
+                [this](bool enabled) {
+                    properties.getUserSettings()->setValue("liveWarmEditors", enabled);
+                    properties.getUserSettings()->saveIfNeeded();
+                });
         }
 
         // Diagnostic: drives the real Add-VST path (the same call the rack's

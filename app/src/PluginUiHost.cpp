@@ -74,9 +74,9 @@ struct UiHostState {
     // Serialises the editor instance's audio/state calls: the render worker's
     // processBlock against the message thread's setState/getState commands.
     juce::CriticalSection renderLock;
-    // The render worker, alive only while the editor is shown: it must never
-    // call processBlock while the message thread hides, repaints or tears
-    // down the editor window.
+    // The render worker drives the editor-only instance from the audio the app
+    // publishes. It starts with the host and only stops at teardown; hide/show
+    // changes what the app feeds, not whether this thread exists.
     std::unique_ptr<UiAudioWorker> audioWorker;
     // Renders the published ring through the editor-only instance with the
     // same in-process path the --test-plugin probe uses (bus composite,
@@ -286,13 +286,13 @@ private:
 };
 
 // Drains the app-published stereo ring and renders it through the editor-only
-// instance so meters and visualisers move. Owned by UiHostState and alive only
-// while the editor is shown (started by UiOp::show, stopped by UiOp::hide):
-// it must never call processBlock while the message thread hides, repaints or
-// tears down the editor window. Every plugin call takes state.renderLock,
-// which the message thread also holds for setState/getState. The block buffer
-// is preallocated at the largest ring read, so the steady loop allocates
-// nothing. No MIDI, no key bus, first two channels only.
+// instance so meters and visualisers move. Owned by UiHostState and started at
+// host startup; whether audio is published at all is the app's decision, so a
+// hidden warm host can be kept live or left silent without tearing the worker
+// down. Every plugin call takes state.renderLock, which the message thread also
+// holds for setState/getState. The block buffer is preallocated at the largest
+// ring read, so the steady loop allocates nothing. No MIDI, no key bus, first
+// two channels only.
 class UiAudioWorker final : public juce::Thread {
 public:
     explicit UiAudioWorker(UiHostState& state) : juce::Thread("UiAudioWorker"), state_(state) {}
@@ -310,7 +310,9 @@ public:
                 state_.ui->audio, interleaved.data(), pluginHostIpc::kMaxBlockFrames, rate,
                 blockSize);
             if (frames <= 0) {
-                wait(2);
+                // Idle hosts outnumber docked ones (up to 8 warm); 10 ms keeps
+                // the empty-ring poll cheap without delaying the first block.
+                wait(10);
                 continue;
             }
             if (rate <= 0.0 || blockSize <= 0) continue;
@@ -480,16 +482,14 @@ void serviceUiCommand(UiHostState& state) {
                 break;
             }
             state.pendingReveal = false;
-            // Stop the renderer before hiding: no processBlock may overlap the
-            // hide or the repaints around it.
-            stopAudioWorker(state);
+            // The renderer keeps running while hidden: live metering for warm
+            // editors is the point of this branch.
             // The clamp must not fight the hide: it parks the window off screen
             // and is only re-applied by the next show.
             state.editorShown = false;
             // Hide by moving offscreen, never ShowWindow(SW_HIDE): some editor
             // windows fault on WM_SHOWWINDOW once they have rendered
-            // (Waveform: 0xC0000005 in its D3D teardown on hide). The next
-            // show re-embeds at the bay rect and makes it visible.
+            // (Waveform: 0xC0000005 in its D3D teardown on hide).
             ::SetWindowPos(state.editorHwnd, nullptr, -32000, -32000,
                            state.editor->getWidth(), state.editor->getHeight(),
                            SWP_NOACTIVATE | SWP_NOZORDER);
@@ -848,6 +848,13 @@ int PluginUiHost::run(const pluginHostIpc::UiLaunch& launch) {
     state.ui = ui;
     state.params = static_cast<pluginHostIpc::UiParamSection*>(paramSection.data());
     state.responseEvent = &responseEvent;
+
+    // The render worker lives for the whole host, not just while the editor is
+    // visible: a hidden editor still processes the published input so its
+    // meters, scopes and gain reduction read live. Costs one processBlock per
+    // block per warm plugin (see the A/B CPU measurement).
+    state.audioWorker = std::make_unique<UiAudioWorker>(state);
+    state.audioWorker->startThread();
 
     // From here every knob the user turns in the embedded editor travels to
     // the app over the toApp ring (see UiParamListener).
