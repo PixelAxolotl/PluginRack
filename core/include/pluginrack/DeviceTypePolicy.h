@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <string_view>
 #include <vector>
 
@@ -102,6 +103,43 @@ inline std::string_view deviceModeId(DeviceBackend backend) {
         case DeviceBackend::Unknown: break;
     }
     return {};
+}
+
+// Maps a persisted DeviceCache mode string (or full DeviceTypeNames::* string)
+// back to the corresponding DeviceTypeNames entry, or empty if unknown.
+inline std::string_view deviceTypeNameForCacheMode(std::string_view mode) {
+    if (mode == "asio" || mode == DeviceTypeNames::asio) {
+        return DeviceTypeNames::asio;
+    }
+    if (mode == "exclusive" || mode == DeviceTypeNames::exclusive) {
+        return DeviceTypeNames::exclusive;
+    }
+    if (mode == "sharedLowLatency" || mode == "shared_low_latency"
+        || mode == "low_latency" || mode == DeviceTypeNames::sharedLowLatency) {
+        return DeviceTypeNames::sharedLowLatency;
+    }
+    if (mode == "shared" || mode == DeviceTypeNames::shared) {
+        return DeviceTypeNames::shared;
+    }
+    return {};
+}
+
+// Reorders deviceTypeOrder(...) so a policy-allowed hint is probed first,
+// preserving the relative order of all other entries. Hints that are not in
+// the policy order (e.g. Exclusive for non-clock roles, or ASIO when
+// unavailable) are ignored.
+inline std::vector<std::string_view> deviceTypeOrderWithHint(StreamRole role,
+                                                             bool preferExclusive,
+                                                             bool asioAvailable,
+                                                             std::string_view hintTypeName) {
+    auto order = deviceTypeOrder(role, preferExclusive, asioAvailable);
+    if (!hintTypeName.empty()) {
+        const auto it = std::find(order.begin(), order.end(), hintTypeName);
+        if (it != order.end() && it != order.begin()) {
+            std::rotate(order.begin(), it, it + 1);
+        }
+    }
+    return order;
 }
 
 } // namespace pluginrack
