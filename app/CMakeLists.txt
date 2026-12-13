@@ -66,6 +66,8 @@ target_sources(pluginrack_app PRIVATE
     src/MainComponent.h
     src/MixerComponent.cpp
     src/MixerComponent.h
+    src/NativeChrome.cpp
+    src/NativeChrome.h
     src/NativeThumbnail.cpp
     src/NativeThumbnail.h
     src/ParameterMetadata.cpp
@@ -119,6 +121,8 @@ target_sources(pluginrack_app PRIVATE
     src/LimiterWindow.h
     src/SpectralDenoiserWindow.cpp
     src/SpectralDenoiserWindow.h
+    src/Theme.cpp
+    src/Theme.h
     src/ValueEditSlider.cpp
     src/ValueEditSlider.h
     src/WasapiLoopbackCapture.cpp
@@ -168,6 +172,8 @@ if(MSVC)
     target_link_libraries(pluginrack_app PRIVATE userenv)
     # --recall-probe reports PeakWorkingSetSize via GetProcessMemoryInfo.
     target_link_libraries(pluginrack_app PRIVATE psapi)
+    # DWMWA_USE_IMMERSIVE_DARK_MODE for native Windows titlebar theming.
+    target_link_libraries(pluginrack_app PRIVATE dwmapi)
 endif()
 
 if(MSVC)
@@ -192,6 +198,8 @@ if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
     juce_generate_juce_header(pluginrack_app_tests)
 
     target_sources(pluginrack_app_tests PRIVATE
+        tests/test_analyzer_tap.cpp
+        tests/test_strip_creation.cpp
         tests/test_engine_harness.cpp
         tests/test_mono_output.cpp
         tests/test_mono_routing.cpp
@@ -207,6 +215,7 @@ if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
         tests/test_level_meter.cpp
         tests/test_parameter_metadata.cpp
         tests/test_staged_commit.cpp
+        tests/test_theme.cpp
         src/AudioEngine.cpp
         src/AudioEngineInternal.cpp
         src/AudioEngineScene.cpp
@@ -223,7 +232,8 @@ if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
         src/WindowsEndpointFormat.cpp
         src/LevelMeter.cpp
         src/MeterTicker.cpp
-        src/ParameterMetadata.cpp)
+        src/ParameterMetadata.cpp
+        src/Theme.cpp)
 
     target_compile_features(pluginrack_app_tests PRIVATE cxx_std_20)
     target_include_directories(pluginrack_app_tests PRIVATE src)

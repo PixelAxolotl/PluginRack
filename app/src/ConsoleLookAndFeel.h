@@ -6,6 +6,10 @@ class ConsoleLookAndFeel final : public juce::LookAndFeel_V4 {
 public:
     ConsoleLookAndFeel();
 
+    // Re-reads active theme tokens for PopupMenu, AlertWindow, TooltipWindow,
+    // ScrollBar, and base LookAndFeel colours after a live theme switch.
+    void refreshColours();
+
     void drawRotarySlider(juce::Graphics&, int x, int y, int width, int height,
                           float sliderPosProportional, float rotaryStartAngle,
                           float rotaryEndAngle, juce::Slider&) override;

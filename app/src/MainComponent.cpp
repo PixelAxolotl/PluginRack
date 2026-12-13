@@ -41,19 +41,25 @@ juce::uint64 sceneFingerprint(const std::string& text) {
     return hash;
 }
 
-// The toolbar logo: the mint-on-dark app icon, decoded once and shared by
-// every ToolbarComponent. Binary data keeps it inside the exe, so the header
-// never depends on a loose file next to it.
+// The toolbar logo: dark and light app icons decoded once and shared by every
+// ToolbarComponent. Binary data keeps them inside the exe, so the header never
+// depends on a loose file next to it.
 juce::Image appLogoImage() {
-    static juce::Image cached;
-    if (cached.isNull()) {
-        int size = 0;
+    static juce::Image darkLogo;
+    static juce::Image lightLogo;
+    if (darkLogo.isNull()) {
         if (const auto* data = AppLogos::logo_dark_png; data != nullptr) {
-            size = AppLogos::logo_dark_pngSize;
-            cached = juce::ImageFileFormat::loadFrom(data, static_cast<size_t>(size));
+            darkLogo = juce::ImageFileFormat::loadFrom(
+                data, static_cast<size_t>(AppLogos::logo_dark_pngSize));
         }
     }
-    return cached;
+    if (lightLogo.isNull()) {
+        if (const auto* data = AppLogos::logo_light_png; data != nullptr) {
+            lightLogo = juce::ImageFileFormat::loadFrom(
+                data, static_cast<size_t>(AppLogos::logo_light_pngSize));
+        }
+    }
+    return theme::isLight() ? lightLogo : darkLogo;
 }
 
 struct RemovedTopology {
@@ -124,6 +130,9 @@ void mirrorTopology(pluginrack::Scene& base, const pluginrack::Scene& live) {
     });
     std::erase_if(base.busRoutes, [&](const pluginrack::BusRoute& route) {
         return !hasBus(route.busId) || !hasOutput(route.outputId);
+    });
+    std::erase_if(base.busBusSends, [&](const pluginrack::BusBusSend& send) {
+        return !hasBus(send.fromBusId) || !hasBus(send.toBusId);
     });
 
     const auto resetSideChains = [&](auto& strips) {
@@ -244,6 +253,7 @@ void ToolbarComponent::updateNavToggles() {
 
 void ToolbarComponent::setClockText(const juce::String& text, bool isWarning) {
     clockText = text;
+    clockIsWarning = isWarning;
     clockColour = isWarning ? theme::amber() : theme::dim();
     repaint();
 }
@@ -261,6 +271,7 @@ void ToolbarComponent::setHasError(bool hasError) {
 }
 
 void ToolbarComponent::setSaveState(const juce::String& saveName, bool dirty) {
+    saveDirty = dirty;
     saveButton.setButtonText(dirty ? "Save*" : "Save");
     saveButton.setColour(juce::TextButton::textColourOffId,
                          dirty ? theme::amber() : theme::text());
@@ -268,6 +279,25 @@ void ToolbarComponent::setSaveState(const juce::String& saveName, bool dirty) {
                                                       : "Save this rig under a new name";
     saveButton.setTooltip(target + " - stores the scene. Audio settings use Apply in Settings."
                           + (dirty ? " (unsaved edits)" : ""));
+}
+
+void ToolbarComponent::lookAndFeelChanged() {
+    logoImage = appLogoImage();
+    for (auto* b : { &racksButton, &mixerButton, &patchesButton, &ioButton,
+                     &savesButton, &settingsButton, &cancelRestoreButton,
+                     &saveButton, &snapshotButton, &menuButton, &errorButton }) {
+        theme::ui::styleButton(*b);
+    }
+    errorButton.setColour(juce::TextButton::textColourOffId, theme::red());
+    saveButton.setColour(juce::TextButton::textColourOffId,
+                         saveDirty ? theme::amber() : theme::text());
+    sceneSelector.setColour(juce::ComboBox::backgroundColourId, theme::control());
+    sceneSelector.setColour(juce::ComboBox::textColourId, theme::text());
+    sceneSelector.setColour(juce::ComboBox::arrowColourId, theme::dim());
+    sceneSelector.setColour(juce::ComboBox::outlineColourId, theme::border());
+    latencyLabel.setColour(juce::Label::textColourId, theme::dim());
+    clockColour = clockIsWarning ? theme::amber() : theme::dim();
+    repaint();
 }
 
 void ToolbarComponent::setSnapshotEnabled(bool enabled) {
@@ -461,12 +491,30 @@ ViewRouter::ViewRouter(AudioEngine& engine, MixerComponent& mixerViewIn)
 
 void ViewRouter::setView(AppView view) {
     currentView = view;
-    if (view == AppView::Rack) rackView.rebuild();
-    if (view == AppView::Mixer) mixerView.rebuild();
-    if (view == AppView::Patches) patchesView.rebuild();
-    if (view == AppView::IO) ioView.rebuild();
-    if (view == AppView::Saves) savesView.rebuild();
-    if (view == AppView::Settings) settingsView.refresh();
+    if (view == AppView::Rack && isViewDirty(AppView::Rack)) {
+        rackView.rebuild();
+        clearViewDirty(AppView::Rack);
+    }
+    if (view == AppView::Mixer && isViewDirty(AppView::Mixer)) {
+        mixerView.rebuild();
+        clearViewDirty(AppView::Mixer);
+    }
+    if (view == AppView::Patches && isViewDirty(AppView::Patches)) {
+        patchesView.rebuild();
+        clearViewDirty(AppView::Patches);
+    }
+    if (view == AppView::IO && isViewDirty(AppView::IO)) {
+        ioView.rebuild();
+        clearViewDirty(AppView::IO);
+    }
+    if (view == AppView::Saves && isViewDirty(AppView::Saves)) {
+        savesView.rebuild();
+        clearViewDirty(AppView::Saves);
+    }
+    if (view == AppView::Settings) {
+        settingsView.refresh();
+        clearViewDirty(AppView::Settings);
+    }
     mixerView.setVisible(view == AppView::Mixer);
     rackView.setVisible(view == AppView::Rack);
     patchesView.setVisible(view == AppView::Patches);
@@ -486,15 +534,49 @@ void ViewRouter::refreshViews() {
     // engine, rackView.rebuild() reuses the live editor instead of destroying
     // and re-creating a plugin UI (some plugins hang on that teardown).
     releaseOrphanedEditor();
-    rackView.rebuild();
     // Strips re-derive their identity colour and device state without being
     // rebuilt, so a rename made anywhere (rack, mixer, scene load) reaches the
     // fader instead of leaving it in its construction-time colour.
     mixerView.refreshStrips();
-    patchesView.rebuild();
-    ioView.rebuild();
-    savesView.rebuild();
-    settingsView.refresh();
+
+    markViewDirty(AppView::Rack);
+    markViewDirty(AppView::Patches);
+    markViewDirty(AppView::IO);
+    markViewDirty(AppView::Settings);
+
+    if (currentView != AppView::IO) {
+        ioView.markDirtyAndClearHidden();
+    }
+
+    switch (currentView) {
+        case AppView::Rack:
+            rackView.rebuild();
+            clearViewDirty(AppView::Rack);
+            break;
+        case AppView::Patches:
+            patchesView.rebuild();
+            clearViewDirty(AppView::Patches);
+            break;
+        case AppView::IO:
+            ioView.rebuild();
+            clearViewDirty(AppView::IO);
+            break;
+        case AppView::Settings:
+            settingsView.refresh();
+            clearViewDirty(AppView::Settings);
+            break;
+        case AppView::Mixer:
+        case AppView::Saves:
+            break;
+    }
+}
+
+void ViewRouter::refreshSavesView() {
+    markViewDirty(AppView::Saves);
+    if (currentView == AppView::Saves) {
+        savesView.rebuild();
+        clearViewDirty(AppView::Saves);
+    }
 }
 
 void ViewRouter::refreshDeviceStrips() {
@@ -650,7 +732,11 @@ MainComponent::MainComponent()
     toolbar.onSceneSelected = [this](int index) { recallScene(index); };
     toolbar.onErrorClicked = [this] { showAudioErrors(); };
 
-    mixer.onStructureChanged = [this] { refreshViews(); };
+    mixer.onStructureChanged = [this] { refreshViews(/*rebuildMixer=*/true); };
+    // Incremental strip add/remove: the mixer board already inserted or
+    // removed the strip itself, so refresh mirrored views without rebuilding
+    // the mixer board a second time.
+    mixer.onStripStructureChanged = [this] { refreshViews(/*rebuildMixer=*/false); };
     // A strip-local chain edit or rename: the strip has already refreshed
     // itself, so refresh the views that mirror engine state without rebuilding
     // the mixer board. Rebuilding it would close every strip's floating effect
@@ -658,8 +744,12 @@ MainComponent::MainComponent()
     mixer.onInsertsChanged = [this] { router.refreshViews(); };
     // The rack applies chain/insert edits to its own rows, so a card add,
     // remove or drag must not rebuild the mixer board and close the other
-    // strips' floating windows. Route those through the narrow notification.
-    router.getRackView().onInsertsChanged = [this] { router.refreshViews(); };
+    // strips' floating windows. Route those through the narrow notification
+    // and mark Mixer dirty so its insert rows rebuild on the next switch.
+    router.getRackView().onInsertsChanged = [this] {
+        router.markMixerDirty();
+        router.refreshViews();
+    };
 
     // All device/plugin work is deferred to the first paint (see paint()):
     // starting it from the constructor ran it before the window had drawn,
@@ -888,6 +978,10 @@ juce::Component* MainComponent::focusDiagnosticsEffect(pluginrack::ChainItemType
     // show a trace instead of an empty pane. Then repaint both surfaces.
     feedDiagnosticsSignal(4097, 48000.0);
     return router.getRackView().getFocusedDiagnosticsEffect();
+}
+
+void MainComponent::lookAndFeelChanged() {
+    repaint();
 }
 
 void MainComponent::paint(juce::Graphics& g) {
@@ -1252,6 +1346,7 @@ void MainComponent::saveSceneAs() {
                         safe->sceneChangedSinceSave_ = false;
                         safe->namedSaveDirty_ = false;
                         safe->refreshSceneSelector();
+                        safe->router.refreshSavesView();
                         safe->refreshViews();
                     });
             };
@@ -1415,6 +1510,87 @@ void MainComponent::captureSnapshotWithLive(pluginrack::Scene liveScene) {
                     [&](const pluginrack::Bus& candidate) { return candidate.id == liveBus.id; });
                 if (!known) document->base.buses.push_back(liveBus);
             }
+            // A row added to a known strip since the save is not in the base
+            // yet. Sync the strip topology (chain, slots, effect rows) so a
+            // patch landing on a new row validates against the base instead
+            // of being pruned as a missing row. Names, gains, devices and
+            // input mappings are the saved rig and stay untouched.
+            const auto syncStripTopology = [&](auto& baseStrip, const auto& liveStrip) {
+                baseStrip.chain = liveStrip.chain;
+                baseStrip.inserts = liveStrip.inserts;
+                baseStrip.effects = liveStrip.effects;
+                baseStrip.multibandEffects = liveStrip.multibandEffects;
+                baseStrip.deEsserEffects = liveStrip.deEsserEffects;
+                baseStrip.limiterEffects = liveStrip.limiterEffects;
+                baseStrip.feedbackSuppressorEffects = liveStrip.feedbackSuppressorEffects;
+                baseStrip.spectralDenoiserEffects = liveStrip.spectralDenoiserEffects;
+            };
+            // A row the live rig deleted can strand a saved cable that names
+            // it. Retarget those taps to the live delete-path fallbacks so
+            // the base still validates after the sync above.
+            const auto strandedIn = [&](const pluginrack::Tap& tap,
+                                        const std::vector<pluginrack::ChainItem>& chain) {
+                return tap.kind == pluginrack::Tap::Kind::Item
+                    && pluginrack::firstChainItemIndex(chain, tap) < 0;
+            };
+            const auto syncKnownStrips = [&](auto& baseStrips, const auto& liveStrips,
+                                             auto repairEdges) {
+                for (const auto& liveStrip : liveStrips) {
+                    for (auto& baseStrip : baseStrips) {
+                        if (baseStrip.id != liveStrip.id) continue;
+                        syncStripTopology(baseStrip, liveStrip);
+                        repairEdges(baseStrip);
+                        break;
+                    }
+                }
+            };
+            syncKnownStrips(document->base.channels, live->channels,
+                            [&](const pluginrack::Channel& channel) {
+                                for (auto& route : document->base.routes) {
+                                    if (route.channelId == channel.id
+                                        && strandedIn(route.tap, channel.chain))
+                                        route.tap.kind = pluginrack::Tap::Kind::Output;
+                                }
+                                for (auto& send : document->base.busSends) {
+                                    if (send.channelId == channel.id
+                                        && strandedIn(send.tap, channel.chain))
+                                        send.tap.kind = pluginrack::Tap::Kind::Output;
+                                }
+                            });
+            syncKnownStrips(document->base.outputs, live->outputs,
+                            [&](const pluginrack::Output& output) {
+                                for (auto& route : document->base.routes) {
+                                    if (route.outputId == output.id
+                                        && strandedIn(route.destTap, output.chain))
+                                        route.destTap.kind = pluginrack::Tap::Kind::Input;
+                                }
+                                for (auto& send : document->base.busRoutes) {
+                                    if (send.outputId == output.id
+                                        && strandedIn(send.destTap, output.chain))
+                                        send.destTap.kind = pluginrack::Tap::Kind::Input;
+                                }
+                            });
+            syncKnownStrips(document->base.buses, live->buses,
+                            [&](const pluginrack::Bus& bus) {
+                                for (auto& send : document->base.busSends) {
+                                    if (send.busId == bus.id
+                                        && strandedIn(send.destTap, bus.chain))
+                                        send.destTap.kind = pluginrack::Tap::Kind::Input;
+                                }
+                                for (auto& route : document->base.busRoutes) {
+                                    if (route.busId == bus.id
+                                        && strandedIn(route.tap, bus.chain))
+                                        route.tap.kind = pluginrack::Tap::Kind::Output;
+                                }
+                                for (auto& send : document->base.busBusSends) {
+                                    if (send.toBusId == bus.id
+                                        && strandedIn(send.destTap, bus.chain))
+                                        send.destTap.kind = pluginrack::Tap::Kind::Input;
+                                    if (send.fromBusId == bus.id
+                                        && strandedIn(send.tap, bus.chain))
+                                        send.tap.kind = pluginrack::Tap::Kind::Output;
+                                }
+                            });
             for (const auto& liveSend : live->busSends) {
                 const bool known = std::any_of(
                     document->base.busSends.begin(), document->base.busSends.end(),
@@ -1432,6 +1608,21 @@ void MainComponent::captureSnapshotWithLive(pluginrack::Scene liveScene) {
                                candidate.outputId == liveRoute.outputId;
                     });
                 if (!known) document->base.busRoutes.push_back(liveRoute);
+            }
+            for (const auto& liveSend : live->busBusSends) {
+                const bool known = std::any_of(
+                    document->base.busBusSends.begin(), document->base.busBusSends.end(),
+                    [&](const pluginrack::BusBusSend& candidate) {
+                        return candidate.fromBusId == liveSend.fromBusId &&
+                               candidate.toBusId == liveSend.toBusId;
+                    });
+                // Same rule as the recall merge: a live edge that would close
+                // a cycle against the stored edges is dropped, or the next
+                // save would fail validation.
+                if (!known && !pluginrack::busBusEdgeClosesCycle(
+                                  document->base.busBusSends, liveSend.fromBusId,
+                                  liveSend.toBusId))
+                    document->base.busBusSends.push_back(liveSend);
             }
 
             // Deleting a strip from the base must also clean the scenes that
@@ -1484,6 +1675,7 @@ void MainComponent::captureSnapshotWithLive(pluginrack::Scene liveScene) {
             safe->autosaveDueSinceMs_ = 0.0;
             safe->namedSaveDirty_ = false;
             safe->refreshSceneSelector();
+            safe->router.refreshSavesView();
             safe->refreshViews();
         };
 
@@ -1542,6 +1734,7 @@ juce::String MainComponent::writeActiveDocumentFromBase(pluginrack::Scene base,
     } else if (updated.has_value() && activeScene_ < static_cast<int>(scenes_.size())) {
         scenes_[static_cast<std::size_t>(activeScene_)] = std::move(*updated);
     }
+    router.refreshSavesView();
     return {};
 }
 
@@ -2063,6 +2256,7 @@ juce::String MainComponent::deleteSceneFromSave(const juce::String& saveName, in
     else if (activeScene_ > sceneIndex) --activeScene_;
     defaultScene_ = document->defaultScene;
     refreshSceneSelector();
+    router.refreshSavesView();
     router.refreshViews();
     return {};
 }
@@ -2089,6 +2283,7 @@ juce::String MainComponent::setDefaultSceneFromSave(const juce::String& saveName
 
     defaultScene_ = sceneIndex;
     refreshSceneSelector();
+    router.refreshSavesView();
     router.refreshViews();
     return {};
 }
@@ -2125,6 +2320,7 @@ juce::String MainComponent::renameSceneInSave(const juce::String& saveName, int 
     if (error.isNotEmpty()) return error;
     scenes_ = std::move(document->scenes);
     refreshSceneSelector();
+    router.refreshSavesView();
     router.refreshViews();
     return {};
 }
@@ -2171,6 +2367,7 @@ juce::String MainComponent::duplicateSceneInSave(const juce::String& saveName, i
     scenes_ = std::move(document->scenes);
     if (activeScene_ > sceneIndex) ++activeScene_;
     refreshSceneSelector();
+    router.refreshSavesView();
     router.refreshViews();
     return {};
 }
@@ -2213,6 +2410,7 @@ juce::String MainComponent::moveSceneInSave(const juce::String& saveName, int sc
     activeScene_ = mapIndex(activeScene_);
     defaultScene_ = mapIndex(defaultScene_);
     refreshSceneSelector();
+    router.refreshSavesView();
     router.refreshViews();
     return {};
 }
@@ -2659,14 +2857,18 @@ void MainComponent::autosaveIfChanged() {
     lastSavedSize_ = size;
     sceneChangedSinceSave_ = false;
     autosaveDueSinceMs_ = 0.0;
+    router.refreshSavesView();
     juce::Logger::writeToLog("autosave: wrote last scene");
 }
 
-void MainComponent::refreshViews() {
+void MainComponent::refreshViews(bool rebuildMixer) {
     // Only drop the docked editor when its insert is gone: a structure change
     // (an insert being added) must not destroy and rebuild a live plugin UI.
     router.releaseOrphanedEditor();
-    mixer.rebuild();
+    if (rebuildMixer) {
+        mixer.rebuild();
+        router.clearMixerDirty();
+    }
     router.refreshViews();
 }
 

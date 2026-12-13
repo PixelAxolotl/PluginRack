@@ -24,6 +24,7 @@ private:
         juce::TextEditor& getTextEditor() { return nameEditor; }
         void resized() override;
         void paint(juce::Graphics& g) override;
+        void lookAndFeelChanged() override;
 
     private:
         class Swatch final : public juce::Component {

@@ -56,7 +56,17 @@ Scene captureSceneMix(const Scene& session, std::string name);
 // from `mix`. Scene strips that no longer exist in the session are ignored.
 // Routing for a strip the scene never saw is kept from the session, so a strip
 // added after the scene was captured still reaches its outputs and buses.
+// A kept session bus-bus edge that would close a cycle against the scene's
+// own edges is dropped: the scene wins the conflict instead of merging a
+// cycle the validator would refuse.
 Scene applySceneMix(const Scene& session, const Scene& mix);
+
+// True when adding fromBusId -> toBusId to edges would close a bus-bus
+// cycle (self-loops count). Used at merge points that union a snapshot's
+// edges with live ones so two individually valid mixes cannot combine into
+// a cycle.
+bool busBusEdgeClosesCycle(const std::vector<BusBusSend>& edges,
+                           std::uint32_t fromBusId, std::uint32_t toBusId);
 
 // Merge plus validation: the merged scene is returned only when `validate()`
 // accepts it. A recall whose layout no longer matches the live input mapping

@@ -20,7 +20,7 @@ namespace pluginrack {
 // Bumped only when an older file must be read differently. The writer stamps
 // this value, the reader compares against it, and the validator rejects
 // anything newer, so the number lives in one place.
-inline constexpr int kSchemaVersion = 19;
+inline constexpr int kSchemaVersion = 20;
 
 // Where an insert's side-chain input is fed from. None keeps the pre-v8
 // behaviour (the plugin's side-chain bus is disabled). Channel and Output
@@ -245,6 +245,10 @@ struct BusSend {
     float sendGainDb = 0.0f;
     std::optional<float> sendGainDbR;
     Tap tap;
+    // Where the feed lands in the destination chain: Input is the historical
+    // whole-strip landing before the chain, Item enters at that row (the feed
+    // flows through it and everything below), Output joins post-fader.
+    Tap destTap{Tap::Kind::Input};
 
     bool operator==(const BusSend&) const = default;
 };
@@ -259,6 +263,8 @@ struct Route {
     // engine and the offline MixerEngine both apply the sides independently.
     std::optional<float> sendGainDbR;
     Tap tap;
+    // Destination row in the output chain, same meaning as BusSend::destTap.
+    Tap destTap{Tap::Kind::Input};
 
     bool operator==(const Route&) const = default;
 };
@@ -268,8 +274,27 @@ struct BusRoute {
     std::uint32_t outputId = 0;
     float sendGainDb = 0.0f;
     std::optional<float> sendGainDbR;
+    Tap tap;
+    // Destination row in the output chain, same meaning as BusSend::destTap.
+    Tap destTap{Tap::Kind::Input};
 
     bool operator==(const BusRoute&) const = default;
+};
+
+// Bus -> bus send (schema 20). Mirrors BusSend, but the source is a bus tap
+// so a bus can feed another bus. Whole-strip landing: the sum enters the
+// destination bus pre-chain, like every other send.
+struct BusBusSend {
+    std::uint32_t fromBusId = 0;
+    std::uint32_t toBusId = 0;
+    float sendGainDb = 0.0f;
+    std::optional<float> sendGainDbR;
+    Tap tap;
+    // Destination row in the destination bus chain, same meaning as
+    // BusSend::destTap.
+    Tap destTap{Tap::Kind::Input};
+
+    bool operator==(const BusBusSend&) const = default;
 };
 
 // One stream the Settings page watches for auto-reload. Identified by the
@@ -339,6 +364,7 @@ struct Scene {
     std::vector<Route> routes;
     std::vector<BusSend> busSends;
     std::vector<BusRoute> busRoutes;
+    std::vector<BusBusSend> busBusSends;
     // Absent in scenes written before schema 4; loading one then leaves the
     // live tuning alone instead of resetting it to the defaults.
     std::optional<AudioSettings> audio;

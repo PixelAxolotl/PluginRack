@@ -15,6 +15,30 @@
 
 namespace pluginrack {
 
+bool busBusEdgeClosesCycle(const std::vector<BusBusSend>& edges,
+                           std::uint32_t fromBusId, std::uint32_t toBusId) {
+    // A path back from toBusId to fromBusId through the kept edges plus the
+    // candidate edge itself is a cycle; a self-loop always is one.
+    std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> adj;
+    adj.reserve(edges.size() * 2 + 1);
+    for (const auto& send : edges) adj[send.fromBusId].push_back(send.toBusId);
+    adj[fromBusId].push_back(toBusId);
+    std::unordered_map<std::uint32_t, int> state;
+    std::function<bool(std::uint32_t)> dfs = [&](std::uint32_t id) -> bool {
+        state[id] = 1;
+        for (std::uint32_t next : adj[id]) {
+            if (state[next] == 1) return true;
+            if (state[next] == 0 && dfs(next)) return true;
+        }
+        state[id] = 2;
+        return false;
+    };
+    for (const auto& [id, _] : adj) {
+        if (state[id] == 0 && dfs(id)) return true;
+    }
+    return false;
+}
+
 namespace {
 
 // Everything a scene is allowed to change. Identity fields (id, name, colour)
@@ -262,6 +286,9 @@ Scene pruneSceneMix(const Scene& session, Scene mix) {
     std::erase_if(mix.busRoutes, [&](const BusRoute& route) {
         return !busIds.contains(route.busId) || !outputIds.contains(route.outputId);
     });
+    std::erase_if(mix.busBusSends, [&](const BusBusSend& send) {
+        return !busIds.contains(send.fromBusId) || !busIds.contains(send.toBusId);
+    });
     return mix;
 }
 
@@ -308,6 +335,7 @@ Scene applySceneMix(const Scene& session, const Scene& mix) {
     result.routes = pruned.routes;
     result.busSends = pruned.busSends;
     result.busRoutes = pruned.busRoutes;
+    result.busBusSends = pruned.busBusSends;
 
     std::unordered_set<std::uint32_t> sceneChannels;
     for (const Channel& channel : pruned.channels) sceneChannels.insert(channel.id);
@@ -359,6 +387,38 @@ Scene applySceneMix(const Scene& session, const Scene& mix) {
             continue;
         if (hasBusRoute(live.busId, live.outputId)) continue;
         result.busRoutes.push_back(live);
+    }
+
+    // Bus-bus edges have no keep-live rule: the scene owns its bus set, so
+    // a live edge with an endpoint outside it names a strip that no longer
+    // exists, and a live edge between two strips the scene owns is routing
+    // the scene deliberately drops. Keeping either would resurrect an
+    // unwanted cable on recall, or fail validation when the scene's older
+    // chain lacks the row the kept edge lands on.
+    // A kept live cable can still name a row the recalled chains never had
+    // (patched after the snapshot). Refusing the whole recall over one
+    // stale landing is wrong; retarget to the delete-path fallbacks so the
+    // cable survives at the strip sum instead of failing validation.
+    const auto retargetStranded = [&](Tap& tap, std::uint32_t stripId,
+                                      const auto& strips, Tap::Kind fallback) {
+        if (tap.kind != Tap::Kind::Item) return;
+        for (const auto& strip : strips) {
+            if (strip.id != stripId) continue;
+            if (firstChainItemIndex(strip.chain, tap) < 0) tap.kind = fallback;
+            return;
+        }
+    };
+    for (auto& route : result.routes) {
+        retargetStranded(route.tap, route.channelId, result.channels, Tap::Kind::Output);
+        retargetStranded(route.destTap, route.outputId, result.outputs, Tap::Kind::Input);
+    }
+    for (auto& send : result.busSends) {
+        retargetStranded(send.tap, send.channelId, result.channels, Tap::Kind::Output);
+        retargetStranded(send.destTap, send.busId, result.buses, Tap::Kind::Input);
+    }
+    for (auto& route : result.busRoutes) {
+        retargetStranded(route.tap, route.busId, result.buses, Tap::Kind::Output);
+        retargetStranded(route.destTap, route.outputId, result.outputs, Tap::Kind::Input);
     }
     return result;
 }

@@ -35,7 +35,25 @@ void InsertChain::process(AudioBlock& block) noexcept {
 
 void InsertChain::process(AudioBlock& block, void (*afterSlot)(void*, std::uint32_t),
                           void* ctx) noexcept {
-    for (Entry& entry : entries_) {
+    processSlotRange(block, 0, entries_.size(), afterSlot, ctx);
+}
+
+std::uint32_t InsertChain::slotIdAt(std::size_t index) const noexcept {
+    return index < entries_.size() ? entries_[index].id : 0;
+}
+
+void InsertChain::processSlotRange(AudioBlock& block, std::size_t first, std::size_t last,
+                                   void (*afterSlot)(void*, std::uint32_t),
+                                   void* ctx) noexcept {
+    const std::size_t count = entries_.size();
+    if (first >= count) {
+        return;
+    }
+    if (last > count) {
+        last = count;
+    }
+    for (std::size_t i = first; i < last; ++i) {
+        Entry& entry = entries_[i];
         if (entry.instance != nullptr && !entry.failed) {
             const bool failed = entry.instance->process(block) == ProcessResult::Failed;
             // Scrub even a failed render: the plugin may have written NaNs

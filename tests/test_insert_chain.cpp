@@ -197,6 +197,7 @@ TEST_CASE("engine applies the insert chain before the fader") {
     channel.gainDb = 0.0f;
     channel.pan = 0.0f;
     channel.inserts.push_back(makeSlot(1, "/halve"));
+    channel.chain = {{pluginrack::ChainItemType::Insert, 1}};
     scene.channels.push_back(channel);
 
     pluginrack::Output output;
@@ -246,6 +247,7 @@ TEST_CASE("engine reports plugin slots that failed to load") {
     channel.id = 1;
     channel.name = "ch1";
     channel.inserts.push_back(makeSlot(7, "/bad"));
+    channel.chain = {{pluginrack::ChainItemType::Insert, 7}};
     scene.channels.push_back(channel);
 
     pluginrack::Output output;
@@ -285,6 +287,7 @@ TEST_CASE("engine applies output insert chain to its bus") {
     output.id = 1;
     output.name = "out1";
     output.inserts.push_back(makeSlot(3, "/halve"));
+    output.chain = {{pluginrack::ChainItemType::Insert, 3}};
     scene.outputs.push_back(output);
 
     pluginrack::Route route;

@@ -13,6 +13,7 @@
 #include <pluginrack/AudioDeviceProbe.h>
 #include <pluginrack/ChainOrder.h>
 #include <pluginrack/ClockFailover.h>
+#include <pluginrack/DeviceTypePolicy.h>
 #include <pluginrack/DspMath.h>
 #include <pluginrack/InputBufferPolicy.h>
 #include <pluginrack/InputFollowPolicy.h>
@@ -83,7 +84,8 @@ bool runBoundedOpen(int timeoutMs, std::function<void()> work,
     if (!work) return true;
 
     auto done = std::make_shared<std::atomic<bool>>(false);
-    std::thread helper([work = std::move(work), done]() mutable {
+    auto finished = std::make_shared<juce::WaitableEvent>(true);
+    std::thread helper([work = std::move(work), done, finished]() mutable {
        #if JUCE_WINDOWS
         // The probe thread initialized COM for itself; a helper thread needs
         // its own apartment before the Wasapi types run.
@@ -91,6 +93,7 @@ bool runBoundedOpen(int timeoutMs, std::function<void()> work,
        #endif
         work();
         done->store(true, std::memory_order_release);
+        finished->signal();
        #if JUCE_WINDOWS
         if (SUCCEEDED(comResult)) CoUninitialize();
        #endif
@@ -100,11 +103,16 @@ bool runBoundedOpen(int timeoutMs, std::function<void()> work,
     // A probe with no budget left still hands its work to a helper: the helper
     // may own the last reference to a stream, and destroying that here would run
     // close() on this thread.
-    const auto budget = juce::jmax(1, timeoutMs);
+    const auto budget = static_cast<juce::uint32>(juce::jmax(1, timeoutMs));
     while (!done->load(std::memory_order_acquire)) {
-        if ((juce::Time::getMillisecondCounter() - start) >= (juce::uint32) budget)
+        const auto elapsed = static_cast<juce::uint32>(
+            juce::Time::getMillisecondCounter() - start);
+        if (elapsed >= budget)
             break;
-        juce::Thread::sleep(10);
+        const auto remaining = budget - elapsed;
+        if (remaining == 0)
+            break;
+        finished->wait(static_cast<int>(juce::jmin<juce::uint32>(50, remaining)));
     }
     if (!done->load(std::memory_order_acquire)) {
         if (doneOut != nullptr) *doneOut = done;
@@ -440,14 +448,15 @@ juce::String AudioEngine::setChannelInputDeviceImpl(std::uint32_t channelId, con
     };
     auto openResult = std::make_shared<InputOpenResult>();
     const auto openName = isSystemDefaultName(deviceName) ? juce::String() : deviceName;
+    const auto backendHint = lookupBackendHint(openName, /*wantInput*/ true);
     const bool autoBuffer = requestedInputBufferSize_.load() == 0;
     const int openBudget = deadline ? deadline->remainingMs() : kDeviceOpenTimeoutMs;
     std::shared_ptr<std::atomic<bool>> openDone;
     const bool openFinished = runBoundedOpen(
         openBudget,
-        [capture, previousCapture = std::move(previousCapture), openResult, openName, requestedRate,
-         needed, bufferRequest, renderBlockFrames, useLowLatencyInput, inputPreferExclusive,
-         capacityReserveFrames, autoBuffer]() mutable {
+        [capture, previousCapture = std::move(previousCapture), openResult, openName, backendHint,
+         requestedRate, needed, bufferRequest, renderBlockFrames, useLowLatencyInput,
+         inputPreferExclusive, capacityReserveFrames, autoBuffer]() mutable {
             // Release the endpoint before opening it again: a single-client
             // driver refuses the second open while the old stream runs.
             if (previousCapture != nullptr) {
@@ -460,7 +469,7 @@ juce::String AudioEngine::setChannelInputDeviceImpl(std::uint32_t channelId, con
             juce::String err;
             auto openErr = capture->open(openName, requestedRate, needed, err, bufferRequest,
                                          renderBlockFrames, useLowLatencyInput ? 1 : 2,
-                                         inputPreferExclusive, capacityReserveFrames);
+                                         inputPreferExclusive, capacityReserveFrames, backendHint);
             if (openErr.isNotEmpty() && autoBuffer && bufferRequest > 0) {
                 // This device will not follow the engine's period. Its own
                 // default is still valid, just less predictable; better than
@@ -468,7 +477,7 @@ juce::String AudioEngine::setChannelInputDeviceImpl(std::uint32_t channelId, con
                 err.clear();
                 openErr = capture->open(openName, requestedRate, needed, err, 0,
                                         renderBlockFrames, useLowLatencyInput ? 1 : 2,
-                                        inputPreferExclusive, capacityReserveFrames);
+                                        inputPreferExclusive, capacityReserveFrames, backendHint);
             }
             openResult->error = openErr;
             openResult->probeMs = static_cast<int>(std::lround(
@@ -1002,12 +1011,13 @@ juce::String AudioEngine::setOutputDeviceImpl(std::uint32_t outputId, const juce
     auto openResult = std::make_shared<OutputOpenResult>();
     const auto role = isClock ? pluginrack::StreamRole::Clock
                               : pluginrack::StreamRole::Output;
+    const auto backendHint = lookupBackendHint(openName, /*wantInput*/ false);
     const int openBudget = deadline ? deadline->remainingMs() : kDeviceOpenTimeoutMs;
     std::shared_ptr<std::atomic<bool>> openDone;
     const bool openFinished = runBoundedOpen(
         openBudget,
         [playbackHolder, prevHolder, retired = std::move(duplexRetiredCaptures), openResult,
-         openName, engineRate, outputBufferRequest,
+         openName, backendHint, engineRate, outputBufferRequest,
          targetBlocks, primeBlocks, preferExclusive, renderBlockFrames, role,
          duplexInputs]() mutable {
             // Release the retired captures before the duplex open so a
@@ -1022,7 +1032,7 @@ juce::String AudioEngine::setOutputDeviceImpl(std::uint32_t outputId, const juce
             const auto openStartMs = juce::Time::getMillisecondCounterHiRes();
             auto openErr = playback.open(openName, engineRate, err, outputBufferRequest,
                                          targetBlocks, primeBlocks, preferExclusive,
-                                         renderBlockFrames, role, duplexInputs);
+                                         renderBlockFrames, role, duplexInputs, backendHint);
             int usedDuplex = duplexInputs;
             if (openErr.isNotEmpty() && usedDuplex > 0) {
                 // This endpoint has no usable input side, or another client
@@ -1031,7 +1041,7 @@ juce::String AudioEngine::setOutputDeviceImpl(std::uint32_t outputId, const juce
                 err.clear();
                 openErr = playback.open(openName, engineRate, err, outputBufferRequest,
                                         targetBlocks, primeBlocks, preferExclusive,
-                                        renderBlockFrames, role, 0);
+                                        renderBlockFrames, role, 0, backendHint);
                 usedDuplex = 0;
             }
             openResult->error = openErr;
@@ -1212,27 +1222,35 @@ juce::String AudioEngine::setDeviceBufferSize(int size) {
 
 juce::String AudioEngine::setInputBufferSize(int size) {
     if (isOpeningDevices()) return "Audio devices are still starting up. Try again in a moment.";
+    DeviceCacheBatchGuard cacheBatch(*this);
     const int previous = requestedInputBufferSize_.load();
     requestedInputBufferSize_.store(size);
-    juce::String firstError;
-    for (auto& channel : channels) {
-        if (channel->inputDeviceName.isNotEmpty() &&
-            !isSilentDeviceName(channel->inputDeviceName)) {
-            const auto e = setChannelInputDeviceImpl(channel->id, channel->inputDeviceName,
-                                                     /*forceReopen=*/true);
-            if (firstError.isEmpty() && e.isNotEmpty()) firstError = e;
+    std::vector<std::pair<std::uint32_t, juce::String>> targets;
+    {
+        const juce::ScopedLock sl(stateLock);
+        juce::StringArray seenDevices;
+        for (const auto& channel : channels) {
+            if (channel->inputDeviceName.isNotEmpty()
+                && !isSilentDeviceName(channel->inputDeviceName)
+                && !seenDevices.contains(channel->inputDeviceName)) {
+                seenDevices.add(channel->inputDeviceName);
+                targets.emplace_back(channel->id, channel->inputDeviceName);
+            }
         }
+    }
+    juce::String firstError;
+    for (const auto& [channelId, deviceName] : targets) {
+        const auto e = setChannelInputDeviceImpl(channelId, deviceName,
+                                                 /*forceReopen=*/true);
+        if (firstError.isEmpty() && e.isNotEmpty()) firstError = e;
     }
     if (firstError.isNotEmpty() && previous != size) {
         // The device refused: put every capture back on the old size so the
         // setting that was working stays in effect.
         requestedInputBufferSize_.store(previous);
-        for (auto& channel : channels) {
-            if (channel->inputDeviceName.isNotEmpty() &&
-                !isSilentDeviceName(channel->inputDeviceName)) {
-                setChannelInputDeviceImpl(channel->id, channel->inputDeviceName,
-                                          /*forceReopen=*/true);
-            }
+        for (const auto& [channelId, deviceName] : targets) {
+            setChannelInputDeviceImpl(channelId, deviceName,
+                                      /*forceReopen=*/true);
         }
         return "The input device refused the new buffer size; kept the previous one.\n"
              + firstError;
@@ -1580,6 +1598,31 @@ void AudioEngine::stopInternalClock() {
     internalClockActive_.store(false, std::memory_order_relaxed);
 }
 
+AudioEngine::DeviceCacheBatchGuard::DeviceCacheBatchGuard(AudioEngine& engine)
+    : engine_(engine) {
+    const juce::ScopedLock lock(engine_.deviceCacheLock_);
+    ++engine_.deviceCacheBatchDepth_;
+}
+
+AudioEngine::DeviceCacheBatchGuard::~DeviceCacheBatchGuard() {
+    const juce::ScopedLock lock(engine_.deviceCacheLock_);
+    if (--engine_.deviceCacheBatchDepth_ == 0 && engine_.deviceCacheDirty_) {
+        engine_.flushDeviceCacheLocked();
+    }
+}
+
+void AudioEngine::flushDeviceCacheLocked() {
+    std::vector<std::string> errors;
+    const auto file = audioengine_detail::deviceCacheFile();
+    file.getParentDirectory().createDirectory();
+    if (!deviceCache_.saveToFile(file.getFullPathName().toStdString(), &errors)) {
+        for (const auto& error : errors) {
+            juce::Logger::writeToLog("device cache: " + juce::String(error));
+        }
+    }
+    deviceCacheDirty_ = false;
+}
+
 void AudioEngine::recordDeviceCapabilities(const juce::String& endpoint, bool input,
                                            int inputChannels, int outputChannels,
                                            double sampleRate, int bufferSize, int probeMs,
@@ -1602,16 +1645,12 @@ void AudioEngine::recordDeviceCapabilities(const juce::String& endpoint, bool in
     capabilities.lastGood = now.toISO8601(true).toStdString();
     capabilities.lastGoodUnixMs = now.toMilliseconds();
 
-    std::vector<std::string> errors;
     {
         const juce::ScopedLock lock(deviceCacheLock_);
         deviceCache_.put(endpoint.toStdString(), capabilities);
-        const auto file = audioengine_detail::deviceCacheFile();
-        file.getParentDirectory().createDirectory();
-        if (!deviceCache_.saveToFile(file.getFullPathName().toStdString(), &errors)) {
-            for (const auto& error : errors) {
-                juce::Logger::writeToLog("device cache: " + juce::String(error));
-            }
+        deviceCacheDirty_ = true;
+        if (deviceCacheBatchDepth_ == 0) {
+            flushDeviceCacheLocked();
         }
     }
 }
@@ -2051,6 +2090,34 @@ std::optional<pluginrack::EndpointCapabilities> AudioEngine::cachedCapabilities(
                                      juce::Time::currentTimeMillis());
 }
 
+juce::String AudioEngine::lookupBackendHint(const juce::String& endpoint, bool wantInput) const {
+    if (endpoint.isEmpty() || isSystemDefaultName(endpoint) || isSilentDeviceName(endpoint))
+        return {};
+
+    if (modeCacheBypass_.load(std::memory_order_relaxed))
+        return {};
+
+    std::optional<pluginrack::EndpointCapabilities> entry;
+    {
+        const juce::ScopedLock lock(deviceCacheLock_);
+        entry = deviceCache_.lookupUsable(endpoint.toStdString(),
+                                          juce::Time::currentTimeMillis());
+    }
+    if (!entry.has_value())
+        return {};
+
+    const bool matchesDirection = wantInput ? (entry->inputChannels > 0)
+                                            : (entry->outputChannels > 0);
+    if (!matchesDirection)
+        return {};
+
+    const auto mapped = pluginrack::deviceTypeNameForCacheMode(entry->mode);
+    if (mapped.empty())
+        return {};
+
+    return juce::String(mapped.data(), static_cast<int>(mapped.size()));
+}
+
 void AudioEngine::applyHealthThresholdsToStreams() {
     const auto thresholds = getHealthThresholds();
     const juce::ScopedLock lock(stateLock);
@@ -2224,6 +2291,7 @@ void AudioEngine::reloadDevicesAsync(const std::vector<ReloadableDevice>& device
     }
     if (anyVisible) resetLatencyMeasurement();
     startDeviceJob([this, devices](const std::function<bool()>& shouldExit) {
+        DeviceCacheBatchGuard cacheBatch(*this);
         // A single-device Reload is an explicit request too: re-probe the mode
         // instead of trusting the cached answer, like Reload All does.
         modeCacheBypass_.store(true, std::memory_order_relaxed);
@@ -2231,21 +2299,227 @@ void AudioEngine::reloadDevicesAsync(const std::vector<ReloadableDevice>& device
         deviceOpenProgress_.store(0);
         juce::StringArray failures;
 
-        for (const auto& device : devices) {
-            if (shouldExit()) break;
-            const auto status = "reloading " + device.label;
-            if (!device.quiet) beginDeviceOpen(status);
-            // Single attempt: a device that refuses stays silent and is
-            // reported, instead of being retried with a 400 ms pause.
-            const auto error = device.isInput
-                                   ? setChannelInputDeviceImpl(device.stripId, device.deviceName,
-                                                               /*forceReopen=*/true)
-                                   : setOutputDeviceImpl(device.stripId, device.deviceName,
-                                                         currentSampleRate, /*forceReopen=*/true);
-            if (!device.quiet) endDeviceOpen(status);
-            if (error.isNotEmpty() && !device.quiet)
-                failures.add(device.label + ": " + error);
-            deviceOpenProgress_.fetch_add(1);
+        if (devices.size() <= 1) {
+            for (const auto& device : devices) {
+                if (shouldExit()) break;
+                const auto status = "reloading " + device.label;
+                if (!device.quiet) beginDeviceOpen(status);
+                // Single attempt: a device that refuses stays silent and is
+                // reported, instead of being retried with a 400 ms pause.
+                const auto error = device.isInput
+                                       ? setChannelInputDeviceImpl(device.stripId, device.deviceName,
+                                                                   /*forceReopen=*/true)
+                                       : setOutputDeviceImpl(device.stripId, device.deviceName,
+                                                             currentSampleRate, /*forceReopen=*/true);
+                if (!device.quiet) endDeviceOpen(status);
+                if (error.isNotEmpty() && !device.quiet)
+                    failures.add(device.label + ": " + error);
+                deviceOpenProgress_.fetch_add(1);
+            }
+        } else {
+            std::vector<std::size_t> outputIndices;
+            std::vector<std::size_t> inputIndices;
+            outputIndices.reserve(devices.size());
+            inputIndices.reserve(devices.size());
+            for (std::size_t i = 0; i < devices.size(); ++i) {
+                if (devices[i].isInput)
+                    inputIndices.push_back(i);
+                else
+                    outputIndices.push_back(i);
+            }
+
+            const auto asioNames = DeviceEnumeration::asioDevices();
+            juce::String clockName;
+            double openRate = 48000.0;
+            {
+                const juce::ScopedLock sl(stateLock);
+                openRate = currentSampleRate;
+                for (const auto idx : outputIndices) {
+                    if (devices[idx].stripId == clockOutputId) {
+                        clockName = devices[idx].deviceName;
+                        break;
+                    }
+                }
+                if (clockName.isEmpty() && !outputIndices.empty()) {
+                    for (const auto& output : outputs) {
+                        if (output->id == clockOutputId
+                            && output->outputDeviceName.isNotEmpty()
+                            && !isSilentDeviceName(output->outputDeviceName)) {
+                            clockName = output->outputDeviceName;
+                            break;
+                        }
+                    }
+                    if (clockName.isEmpty())
+                        clockName = devices[outputIndices.front()].deviceName;
+                }
+            }
+
+            const bool anyAsioOutput = std::any_of(
+                outputIndices.begin(), outputIndices.end(),
+                [&](std::size_t idx) { return asioNames.contains(devices[idx].deviceName); });
+            const bool defaultMayBeAsio = !asioNames.isEmpty() && isSystemDefaultName(clockName);
+
+            std::vector<std::size_t> parallelOutputIndices;
+            std::vector<std::size_t> asioOutputIndices;
+            for (const auto idx : outputIndices) {
+                const auto& name = devices[idx].deviceName;
+                if (asioNames.contains(name)
+                    || (!asioNames.isEmpty() && isSystemDefaultName(name))) {
+                    asioOutputIndices.push_back(idx);
+                } else {
+                    parallelOutputIndices.push_back(idx);
+                }
+            }
+
+            std::vector<std::size_t> independentInputIndices;
+            std::vector<std::size_t> dependentInputIndices;
+            independentInputIndices.reserve(inputIndices.size());
+            dependentInputIndices.reserve(inputIndices.size());
+            if (outputIndices.empty()) {
+                independentInputIndices = inputIndices;
+            } else {
+                const auto clockNameStd = clockName.toStdString();
+                for (const auto idx : inputIndices) {
+                    const auto& inputName = devices[idx].deviceName;
+                    const bool inputIsAsio = asioNames.contains(inputName);
+                    const bool inputIsSystemDefault = isSystemDefaultName(inputName);
+                    if (pluginrack::inputDependsOnClockPass(
+                            inputName.toStdString(), clockNameStd, inputIsAsio,
+                            inputIsSystemDefault, anyAsioOutput, defaultMayBeAsio)) {
+                        dependentInputIndices.push_back(idx);
+                    } else {
+                        independentInputIndices.push_back(idx);
+                    }
+                }
+            }
+
+            struct ReloadProbe {
+                std::shared_ptr<DeviceOpenDeadline> deadline = std::make_shared<DeviceOpenDeadline>();
+                std::atomic<bool> done{false};
+                juce::WaitableEvent finished{true};
+                std::atomic<bool> progressCounted{false};
+                juce::String status, result, endpoint;
+                std::uint32_t stripId = 0;
+                std::size_t resultIndex = 0;
+                juce::uint32 startedMs = 0;
+                bool isInput = false;
+                std::thread thread;
+            };
+
+            std::vector<juce::String> results(devices.size());
+
+            auto launchProbe = [this, shouldExit, &devices](
+                                   std::size_t idx, double rate,
+                                   std::vector<std::shared_ptr<ReloadProbe>>& probes) {
+                const auto& device = devices[idx];
+                auto probe = std::make_shared<ReloadProbe>();
+                probe->endpoint = device.deviceName;
+                probe->stripId = device.stripId;
+                probe->resultIndex = idx;
+                probe->isInput = device.isInput;
+                probe->status = "reloading " + device.label;
+                probe->startedMs = juce::Time::getMillisecondCounter();
+                probes.push_back(probe);
+                probe->thread = std::thread([this, shouldExit, probe, device, rate] {
+                    if (shouldExit()) {
+                        probe->done.store(true, std::memory_order_release);
+                        probe->finished.signal();
+                        return;
+                    }
+                   #if JUCE_WINDOWS
+                    const auto comResult = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+                   #endif
+                    if (!device.quiet) beginDeviceOpen(probe->status);
+                    probe->result = device.isInput
+                                        ? setChannelInputDeviceImpl(device.stripId, device.deviceName,
+                                                                    /*forceReopen=*/true, rate,
+                                                                    probe->deadline)
+                                        : setOutputDeviceImpl(device.stripId, device.deviceName,
+                                                              rate, /*forceReopen=*/true,
+                                                              probe->deadline);
+                    if (!device.quiet) endDeviceOpen(probe->status);
+                    if (!probe->progressCounted.exchange(true))
+                        deviceOpenProgress_.fetch_add(1);
+                    probe->done.store(true, std::memory_order_release);
+                    probe->finished.signal();
+                   #if JUCE_WINDOWS
+                    if (SUCCEEDED(comResult)) CoUninitialize();
+                   #endif
+                });
+            };
+
+            auto settleProbes = [this, &results](std::vector<std::shared_ptr<ReloadProbe>>& probes) {
+                for (auto& probePtr : probes) {
+                    auto& probe = *probePtr;
+                    while (!probe.done.load(std::memory_order_acquire)) {
+                        const auto elapsed = (juce::uint32) (juce::Time::getMillisecondCounter()
+                                                             - probe.startedMs);
+                        if (elapsed >= (juce::uint32) kDeviceOpenTimeoutMs) break;
+                        probe.finished.wait(static_cast<int>(juce::jmin<juce::uint32>(
+                            50, (juce::uint32) kDeviceOpenTimeoutMs - elapsed)));
+                    }
+
+                    if (!probe.done.load(std::memory_order_acquire)) {
+                        probe.deadline->cancel();
+                    }
+                    probe.thread.join();
+                    const auto resultIdx = probe.resultIndex;
+                    results[resultIdx] = probe.result;
+                    const bool timedOut = probe.deadline->timedOut()
+                                          && results[resultIdx].isNotEmpty();
+                    if (timedOut) {
+                        juce::Logger::writeToLog(
+                            "device: reload timeout endpoint=\"" + probe.endpoint + "\" role="
+                            + (probe.isInput ? "input" : "output") + " after_ms="
+                            + juce::String(kDeviceOpenTimeoutMs));
+                        const juce::ScopedLock sl(stateLock);
+                        if (probe.isInput) {
+                            if (auto* channel = findChannel(probe.stripId))
+                                channel->inputError = results[resultIdx];
+                        } else if (auto* output = findOutput(probe.stripId)) {
+                            output->outputError = results[resultIdx];
+                        }
+                    }
+                    if (!probe.progressCounted.exchange(true))
+                        deviceOpenProgress_.fetch_add(1);
+                }
+            };
+
+            std::vector<std::shared_ptr<ReloadProbe>> outputProbes;
+            std::vector<std::shared_ptr<ReloadProbe>> independentInputProbes;
+            std::vector<std::shared_ptr<ReloadProbe>> dependentInputProbes;
+
+            if (!shouldExit()) {
+                for (const auto idx : parallelOutputIndices)
+                    launchProbe(idx, openRate, outputProbes);
+                for (const auto idx : independentInputIndices)
+                    launchProbe(idx, openRate, independentInputProbes);
+                // Serialize ASIO outputs so single-client drivers never contend
+                // while non-ASIO outputs and independent inputs probe in parallel.
+                for (const auto idx : asioOutputIndices) {
+                    if (shouldExit()) break;
+                    std::vector<std::shared_ptr<ReloadProbe>> singleAsio;
+                    launchProbe(idx, openRate, singleAsio);
+                    settleProbes(singleAsio);
+                }
+            }
+            settleProbes(outputProbes);
+
+            if (!dependentInputIndices.empty() && !shouldExit()) {
+                {
+                    const juce::ScopedLock sl(stateLock);
+                    openRate = currentSampleRate;
+                }
+                for (const auto idx : dependentInputIndices)
+                    launchProbe(idx, openRate, dependentInputProbes);
+            }
+            settleProbes(independentInputProbes);
+            settleProbes(dependentInputProbes);
+
+            for (std::size_t i = 0; i < devices.size(); ++i) {
+                if (results[i].isNotEmpty() && !devices[i].quiet)
+                    failures.add(devices[i].label + ": " + results[i]);
+            }
         }
 
         // A failed clock reload closes the old stream before trying the new
@@ -2271,6 +2545,7 @@ void AudioEngine::reloadDevicesAsync(const std::vector<ReloadableDevice>& device
 }
 
 juce::String AudioEngine::openAllDevicesPass(const std::function<bool()>& shouldExit, bool forceInputs) {
+    DeviceCacheBatchGuard cacheBatch(*this);
     struct Request {
         std::uint32_t id = 0;
         juce::String name;
@@ -2345,18 +2620,25 @@ juce::String AudioEngine::openAllDevicesPass(const std::function<bool()>& should
     if (!outputsWanted.empty())
         releaseDeviceInputsForClock(outputsWanted[clockRequestIdx].name);
 
-    // Only a single-client ASIO clock, or an input capturing from the clock
-    // endpoint, needs the outputs fully open before any input starts. On WASAPI
-    // the two groups are independent, so probe them together and let the
-    // slowest endpoint — not their sum — set the startup time.
-    bool serializeForClock = false;
-    if (!outputsWanted.empty()) {
+    // Only inputs that share the clock endpoint or may contend with a
+    // single-client ASIO output need to wait for the output pass to finish.
+    // Independent WASAPI inputs probe in parallel with outputs so the slowest
+    // endpoint — not their sum — sets startup time.
+    std::vector<std::size_t> independentInputIndices;
+    std::vector<std::size_t> dependentInputIndices;
+    independentInputIndices.reserve(inputsWanted.size());
+    dependentInputIndices.reserve(inputsWanted.size());
+    if (outputsWanted.empty()) {
+        for (std::size_t i = 0; i < inputsWanted.size(); ++i)
+            independentInputIndices.push_back(i);
+    } else {
         const auto& clockName = outputsWanted[clockRequestIdx].name;
+        const auto clockNameStd = clockName.toStdString();
         const auto asioNames = DeviceEnumeration::asioDevices();
-        // Any ASIO output is single-client, so an input probe can block it —
-        // not only the clock. "System Default" resolves to the first type that
-        // carries a device, which is ASIO when a driver is installed: unknown
-        // means serialize.
+        // Any ASIO output is single-client, so an ASIO or System Default input
+        // probe can block it — not only the clock. "System Default" resolves to
+        // the first type that carries a device, which is ASIO when a driver is
+        // installed: unknown means serialize.
         const bool anyAsioOutput = std::any_of(
             outputsWanted.begin(), outputsWanted.end(),
             [&asioNames](const Request& request) {
@@ -2364,10 +2646,19 @@ juce::String AudioEngine::openAllDevicesPass(const std::function<bool()>& should
             });
         const bool defaultMayBeAsio =
             !asioNames.isEmpty() && isSystemDefaultName(clockName);
-        const bool inputSharesClock = std::any_of(
-            inputsWanted.begin(), inputsWanted.end(),
-            [&clockName](const Request& request) { return request.name == clockName; });
-        serializeForClock = anyAsioOutput || defaultMayBeAsio || inputSharesClock;
+        for (std::size_t i = 0; i < inputsWanted.size(); ++i) {
+            const auto& inputName = inputsWanted[i].name;
+            const auto inputNameStd = inputName.toStdString();
+            const bool inputIsAsio = asioNames.contains(inputName);
+            const bool inputIsSystemDefault = isSystemDefaultName(inputName);
+            if (pluginrack::inputDependsOnClockPass(
+                    inputNameStd, clockNameStd, inputIsAsio, inputIsSystemDefault,
+                    anyAsioOutput, defaultMayBeAsio)) {
+                dependentInputIndices.push_back(i);
+            } else {
+                independentInputIndices.push_back(i);
+            }
+        }
     }
 
     // One probe per endpoint. The supervisor waits until the absolute deadline
@@ -2376,9 +2667,11 @@ juce::String AudioEngine::openAllDevicesPass(const std::function<bool()>& should
     struct Probe {
         std::shared_ptr<DeviceOpenDeadline> deadline = std::make_shared<DeviceOpenDeadline>();
         std::atomic<bool> done{false};
+        juce::WaitableEvent finished{true};
         std::atomic<bool> progressCounted{false};
         juce::String status, result, endpoint, label;
         std::uint32_t stripId = 0;
+        std::size_t resultIndex = 0;
         juce::uint32 startedMs = 0;
         int elapsedMs = 0;
         bool isInput = false;
@@ -2396,8 +2689,8 @@ juce::String AudioEngine::openAllDevicesPass(const std::function<bool()>& should
                 const auto elapsed = (juce::uint32) (juce::Time::getMillisecondCounter()
                                                      - probe.startedMs);
                 if (elapsed >= (juce::uint32) kDeviceOpenTimeoutMs) break;
-                juce::Thread::sleep(juce::jmin<juce::uint32>(
-                    20, (juce::uint32) kDeviceOpenTimeoutMs - elapsed));
+                probe.finished.wait(static_cast<int>(juce::jmin<juce::uint32>(
+                    50, (juce::uint32) kDeviceOpenTimeoutMs - elapsed)));
             }
 
             if (!probe.done.load(std::memory_order_acquire)) {
@@ -2411,9 +2704,10 @@ juce::String AudioEngine::openAllDevicesPass(const std::function<bool()>& should
             // returns at its install gate; a committed one runs its driver
             // open on a helper bounded by the same deadline.
             probe.thread.join();
-            results[i] = probe.result;
+            const auto resultIdx = probe.resultIndex;
+            results[resultIdx] = probe.result;
             const bool timedOut = probe.deadline->timedOut()
-                                  && results[i].isNotEmpty();
+                                  && results[resultIdx].isNotEmpty();
             if (timedOut) {
                 juce::Logger::writeToLog(
                     "device: open timeout endpoint=\"" + probe.endpoint + "\" role="
@@ -2424,9 +2718,9 @@ juce::String AudioEngine::openAllDevicesPass(const std::function<bool()>& should
                 const juce::ScopedLock sl(stateLock);
                 if (probe.isInput) {
                     if (auto* channel = findChannel(probe.stripId))
-                        channel->inputError = results[i];
+                        channel->inputError = results[resultIdx];
                 } else if (auto* output = findOutput(probe.stripId)) {
-                    output->outputError = results[i];
+                    output->outputError = results[resultIdx];
                 }
             }
             if (!probe.progressCounted.exchange(true))
@@ -2435,10 +2729,10 @@ juce::String AudioEngine::openAllDevicesPass(const std::function<bool()>& should
             DeviceOpenResult row;
             row.label = probe.label;
             row.endpoint = probe.endpoint;
-            row.outcome = timedOut ? results[i]
-                                   : (results[i].isEmpty()
+            row.outcome = timedOut ? results[resultIdx]
+                                   : (results[resultIdx].isEmpty()
                                           ? juce::String("opened")
-                                          : "failed: " + results[i]);
+                                          : "failed: " + results[resultIdx]);
             row.elapsedMs = timedOut ? kDeviceOpenTimeoutMs : probe.elapsedMs;
             row.timedOut = timedOut;
             outcomes.push_back(row);
@@ -2447,17 +2741,20 @@ juce::String AudioEngine::openAllDevicesPass(const std::function<bool()>& should
 
     auto launchOutputs = [this, shouldExit, &outputsWanted](
                              double rate, std::vector<std::shared_ptr<Probe>>& probes) {
-        for (const auto& request : outputsWanted) {
+        for (std::size_t i = 0; i < outputsWanted.size(); ++i) {
+            const auto& request = outputsWanted[i];
             auto probe = std::make_shared<Probe>();
             probe->endpoint = request.name;
             probe->label = request.label;
             probe->stripId = request.id;
+            probe->resultIndex = i;
             probe->status = "output \"" + request.label + "\" - " + request.name;
             probe->startedMs = juce::Time::getMillisecondCounter();
             probes.push_back(probe);
             probe->thread = std::thread([this, shouldExit, probe, request, rate] {
                 if (shouldExit()) {
                     probe->done.store(true, std::memory_order_release);
+                    probe->finished.signal();
                     return;
                 }
                #if JUCE_WINDOWS
@@ -2471,6 +2768,7 @@ juce::String AudioEngine::openAllDevicesPass(const std::function<bool()>& should
                 if (!probe->progressCounted.exchange(true))
                     deviceOpenProgress_.fetch_add(1);
                 probe->done.store(true, std::memory_order_release);
+                probe->finished.signal();
                #if JUCE_WINDOWS
                 if (SUCCEEDED(comResult)) CoUninitialize();
                #endif
@@ -2479,13 +2777,16 @@ juce::String AudioEngine::openAllDevicesPass(const std::function<bool()>& should
     };
 
     auto launchInputs = [this, shouldExit, &inputsWanted](
+                            const std::vector<std::size_t>& indices,
                             double rate, bool force,
                             std::vector<std::shared_ptr<Probe>>& probes) {
-        for (const auto& request : inputsWanted) {
+        for (const auto idx : indices) {
+            const auto& request = inputsWanted[idx];
             auto probe = std::make_shared<Probe>();
             probe->endpoint = request.name;
             probe->label = request.label;
             probe->stripId = request.id;
+            probe->resultIndex = idx;
             probe->isInput = true;
             probe->status = "input \"" + request.label + "\" - " + request.name;
             probe->startedMs = juce::Time::getMillisecondCounter();
@@ -2493,6 +2794,7 @@ juce::String AudioEngine::openAllDevicesPass(const std::function<bool()>& should
             probe->thread = std::thread([this, shouldExit, probe, request, rate, force] {
                 if (shouldExit()) {
                     probe->done.store(true, std::memory_order_release);
+                    probe->finished.signal();
                     return;
                 }
                #if JUCE_WINDOWS
@@ -2506,6 +2808,7 @@ juce::String AudioEngine::openAllDevicesPass(const std::function<bool()>& should
                 if (!probe->progressCounted.exchange(true))
                     deviceOpenProgress_.fetch_add(1);
                 probe->done.store(true, std::memory_order_release);
+                probe->finished.signal();
                #if JUCE_WINDOWS
                 if (SUCCEEDED(comResult)) CoUninitialize();
                #endif
@@ -2516,18 +2819,16 @@ juce::String AudioEngine::openAllDevicesPass(const std::function<bool()>& should
     std::vector<juce::String> outputResults(outputsWanted.size());
     std::vector<juce::String> inputResults(inputsWanted.size());
     std::vector<std::shared_ptr<Probe>> outputProbes;
-    std::vector<std::shared_ptr<Probe>> inputProbes;
+    std::vector<std::shared_ptr<Probe>> independentInputProbes;
+    std::vector<std::shared_ptr<Probe>> dependentInputProbes;
 
-    // Outputs start first. On WASAPI the inputs join them immediately; only a
-    // single-client ASIO output, or an input capturing from the clock endpoint,
-    // waits for the outputs to finish — the old always-serial order kept for
-    // that single-client race.
+    // Outputs start first, joined immediately by independent WASAPI inputs.
+    // Inputs that share the clock endpoint or may contend with a single-client
+    // ASIO output wait until outputs (and any clock retries) finish.
     if (!shouldExit()) {
         launchOutputs(openRate, outputProbes);
-        if (!serializeForClock) {
-            // WASAPI: inputs do not depend on the clock open, so they probe
-            // while the outputs are still negotiating.
-            launchInputs(openRate, forceInputs, inputProbes);
+        if (!independentInputIndices.empty()) {
+            launchInputs(independentInputIndices, openRate, forceInputs, independentInputProbes);
         }
     }
     settleProbes(outputProbes, outputResults, summary);
@@ -2605,16 +2906,17 @@ juce::String AudioEngine::openAllDevicesPass(const std::function<bool()>& should
         if (outputResults[clockRequestIdx].isNotEmpty()) outputResults[clockRequestIdx] = firstError;
     }
 
-    if (serializeForClock && !shouldExit()) {
+    if (!dependentInputIndices.empty() && !shouldExit()) {
         // The clock just opened and may have negotiated a new rate; inputs
         // joined after it must follow that rate, not the pre-open snapshot.
         {
             const juce::ScopedLock sl(stateLock);
             openRate = currentSampleRate;
         }
-        launchInputs(openRate, forceInputs, inputProbes);
+        launchInputs(dependentInputIndices, openRate, forceInputs, dependentInputProbes);
     }
-    settleProbes(inputProbes, inputResults, summary);
+    settleProbes(independentInputProbes, inputResults, summary);
+    settleProbes(dependentInputProbes, inputResults, summary);
 
     {
         const juce::ScopedLock lock(deviceOpenResultsLock_);

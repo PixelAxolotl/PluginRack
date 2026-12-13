@@ -260,7 +260,7 @@ void SpectralDenoiserProfileView::paint(juce::Graphics& g) {
     // Live gain reduction, one bar per trim band, with the envelope shaded so
     // the shape of the cut reads at a glance.
     const auto meter = meterArea();
-    g.setColour(theme::control().darker(0.35f));
+    g.setColour(theme::recessed(theme::control(), 0.35f));
     g.fillRoundedRectangle(meter, 3.0f);
     g.setColour(theme::line().withAlpha(0.35f));
     g.drawRoundedRectangle(meter.reduced(0.5f), 3.0f, 1.0f);
@@ -641,6 +641,33 @@ void SpectralDenoiserWindow::paint(juce::Graphics& g) {
     theme::ui::drawWindowHeader(
         g, getLocalBounds().reduced(theme::ui::kEffectPad)
                .removeFromTop(theme::ui::kEffectHeaderH));
+}
+
+void SpectralDenoiserWindow::lookAndFeelChanged() {
+    juce::DocumentWindow::lookAndFeelChanged();
+    setBackgroundColour(theme::bg());
+    theme::ui::styleTitleLabel(modeLabel);
+    theme::ui::styleButton(enableButton);
+    theme::ui::styleCombo(modeCombo);
+    theme::ui::styleCombo(fftCombo);
+    theme::ui::styleButton(learnButton);
+    theme::ui::styleButton(clearButton);
+    theme::ui::styleButton(resetTrimButton);
+    theme::ui::styleButton(listenButton);
+    theme::ui::styleButton(afterTrimButton);
+    for (auto* label : { &fftLabel, &statusLabel, &reductionLabel, &thresholdOffsetLabel,
+                         &mixLabel, &speedLabel, &stereoLinkLabel, &learnLengthLabel }) {
+        label->setColour(juce::Label::textColourId, theme::dim());
+    }
+    for (auto* slider : { &reduction, &thresholdOffset, &mix, &speed, &stereoLink, &learnLength }) {
+        slider->setColour(juce::Slider::rotarySliderFillColourId, theme::cyan());
+        slider->setColour(juce::Slider::rotarySliderOutlineColourId, theme::border());
+        slider->setColour(juce::Slider::textBoxTextColourId, theme::text());
+        slider->setColour(juce::Slider::textBoxBackgroundColourId, theme::control());
+        slider->setColour(juce::Slider::textBoxOutlineColourId, theme::line());
+    }
+    content.repaint();
+    repaint();
 }
 
 void SpectralDenoiserWindow::resized() {

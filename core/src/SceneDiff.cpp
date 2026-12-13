@@ -110,6 +110,13 @@ const BusRoute* findBusRoute(const std::vector<BusRoute>& routes, const BusRoute
     return nullptr;
 }
 
+const BusBusSend* findBusBusSend(const std::vector<BusBusSend>& sends, const BusBusSend& wanted) {
+    for (const auto& send : sends)
+        if (send.fromBusId == wanted.fromBusId && send.toBusId == wanted.toBusId)
+            return &send;
+    return nullptr;
+}
+
 bool sameRouteSet(const std::vector<Route>& left, const std::vector<Route>& right) {
     if (left.size() != right.size()) return false;
     for (const auto& route : left)
@@ -124,10 +131,36 @@ bool sameBusRouteSet(const std::vector<BusRoute>& left, const std::vector<BusRou
     return true;
 }
 
+bool sameBusBusSendSet(const std::vector<BusBusSend>& left, const std::vector<BusBusSend>& right) {
+    if (left.size() != right.size()) return false;
+    for (const auto& send : left)
+        if (findBusBusSend(right, send) == nullptr) return false;
+    return true;
+}
+
+bool sameBusRouteTaps(const std::vector<BusRoute>& left, const std::vector<BusRoute>& right) {
+    for (const auto& route : left) {
+        const auto* other = findBusRoute(right, route);
+        if (other == nullptr || other->tap != route.tap || other->destTap != route.destTap)
+            return false;
+    }
+    return true;
+}
+
+bool sameBusBusSendTaps(const std::vector<BusBusSend>& left, const std::vector<BusBusSend>& right) {
+    for (const auto& send : left) {
+        const auto* other = findBusBusSend(right, send);
+        if (other == nullptr || other->tap != send.tap || other->destTap != send.destTap)
+            return false;
+    }
+    return true;
+}
+
 bool sameRouteTaps(const std::vector<Route>& left, const std::vector<Route>& right) {
     for (const auto& route : left) {
         const auto* other = findRoute(right, route);
-        if (other == nullptr || other->tap != route.tap) return false;
+        if (other == nullptr || other->tap != route.tap || other->destTap != route.destTap)
+            return false;
     }
     return true;
 }
@@ -138,7 +171,8 @@ bool sameBusSendTaps(const std::vector<BusSend>& left, const std::vector<BusSend
             right.begin(), right.end(), [&](const BusSend& other) {
                 return other.channelId == send.channelId && other.busId == send.busId;
             });
-        if (found == right.end() || found->tap != send.tap) return false;
+        if (found == right.end() || found->tap != send.tap || found->destTap != send.destTap)
+            return false;
     }
     return true;
 }
@@ -159,6 +193,17 @@ bool busRouteGainsDiffer(const std::vector<BusRoute>& left,
         const auto* other = findBusRoute(right, route);
         if (other == nullptr || other->sendGainDb != route.sendGainDb ||
             other->sendGainDbR != route.sendGainDbR)
+            return true;
+    }
+    return false;
+}
+
+bool busBusSendGainsDiffer(const std::vector<BusBusSend>& left,
+                           const std::vector<BusBusSend>& right) {
+    for (const auto& send : left) {
+        const auto* other = findBusBusSend(right, send);
+        if (other == nullptr || other->sendGainDb != send.sendGainDb ||
+            other->sendGainDbR != send.sendGainDbR)
             return true;
     }
     return false;
@@ -273,12 +318,16 @@ SceneDiff diffSceneMix(const Scene& live, const Scene& target) {
     if (!sameRouteSet(live.routes, target.routes) ||
         !sameBusRouteSet(live.busRoutes, target.busRoutes) ||
         !sameBusSendSet(live.busSends, target.busSends) ||
+        !sameBusBusSendSet(live.busBusSends, target.busBusSends) ||
         !sameRouteTaps(live.routes, target.routes) ||
-        !sameBusSendTaps(live.busSends, target.busSends)) {
+        !sameBusSendTaps(live.busSends, target.busSends) ||
+        !sameBusRouteTaps(live.busRoutes, target.busRoutes) ||
+        !sameBusBusSendTaps(live.busBusSends, target.busBusSends)) {
         diff.structural = true;
     } else if (routeGainsDiffer(live.routes, target.routes) ||
                busRouteGainsDiffer(live.busRoutes, target.busRoutes) ||
-               busSendGainsDiffer(live.busSends, target.busSends)) {
+               busSendGainsDiffer(live.busSends, target.busSends) ||
+               busBusSendGainsDiffer(live.busBusSends, target.busBusSends)) {
         diff.valuesChanged = true;
     }
     return diff;

@@ -317,7 +317,7 @@ void FeedbackSuppressorMeter::setLevels(float peakLinear, float rmsLinear) {
 }
 
 void FeedbackSuppressorMeter::paint(juce::Graphics& g) {
-    g.fillAll(theme::bg().darker(0.2f));
+    g.fillAll(theme::recessed(theme::bg(), 0.2f));
 
     const auto well = getLocalBounds().reduced(1);
     if (well.isEmpty()) return;
@@ -758,6 +758,38 @@ void FeedbackSuppressorWindow::paint(juce::Graphics& g) {
     theme::ui::drawWindowHeader(
         g, getLocalBounds().reduced(theme::ui::kEffectPad)
                .removeFromTop(theme::ui::kEffectHeaderH));
+}
+
+void FeedbackSuppressorWindow::lookAndFeelChanged() {
+    juce::DocumentWindow::lookAndFeelChanged();
+    setBackgroundColour(theme::bg());
+    theme::ui::styleTitleLabel(modeLabel);
+    theme::ui::styleButton(enableButton);
+    for (auto* label : { &analyzerLabel, &rtaOffsetLabel, &infoLabel, &strengthLabel,
+                         &attenuationLabel, &gainReductionMultiplierLabel, &sensitivityLabel,
+                         &highPassLabel, &lowPassLabel, &attackLabel, &holdLabel, &releaseLabel,
+                         &detectionDelayLabel }) {
+        label->setColour(juce::Label::textColourId, theme::dim());
+    }
+    const auto restyleKnob = [](juce::Slider& slider, juce::Colour fill) {
+        slider.setColour(juce::Slider::rotarySliderFillColourId, fill);
+        slider.setColour(juce::Slider::rotarySliderOutlineColourId, theme::border());
+        slider.setColour(juce::Slider::textBoxTextColourId, theme::text());
+        slider.setColour(juce::Slider::textBoxBackgroundColourId, theme::control());
+        slider.setColour(juce::Slider::textBoxOutlineColourId, theme::line());
+    };
+    restyleKnob(strength, theme::cyan());
+    restyleKnob(attenuation, theme::amber());
+    restyleKnob(gainReductionMultiplier, theme::amber());
+    restyleKnob(sensitivity, theme::amber());
+    restyleKnob(highPass, theme::cyan());
+    restyleKnob(lowPass, theme::cyan());
+    restyleKnob(attack, theme::cyan());
+    restyleKnob(hold, theme::amber());
+    restyleKnob(release, theme::amber());
+    restyleKnob(detectionDelay, theme::cyan());
+    content.repaint();
+    repaint();
 }
 
 void FeedbackSuppressorWindow::resized() {

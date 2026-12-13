@@ -372,6 +372,53 @@ void DynamicsWindow::paint(juce::Graphics& g) {
                .removeFromTop(theme::ui::kEffectHeaderH));
 }
 
+void DynamicsWindow::lookAndFeelChanged() {
+    juce::DocumentWindow::lookAndFeelChanged();
+    setBackgroundColour(theme::bg());
+    theme::ui::styleTitleLabel(modeLabel);
+    theme::ui::styleCombo(presetCombo);
+    theme::ui::styleButton(enableButton);
+    theme::ui::styleButton(rmsButton);
+    for (auto* label : { &thresholdLabel, &ratioLabel, &attackLabel, &releaseLabel, &makeupLabel,
+                         &inputGainLabel, &kneeLabel, &mixLabel }) {
+        label->setColour(juce::Label::textColourId, theme::dim());
+    }
+    const auto restyleKnob = [](juce::Slider& slider, juce::Colour fill) {
+        slider.setColour(juce::Slider::rotarySliderFillColourId, fill);
+        slider.setColour(juce::Slider::rotarySliderOutlineColourId, theme::border());
+        slider.setColour(juce::Slider::textBoxTextColourId, theme::text());
+        slider.setColour(juce::Slider::textBoxBackgroundColourId, theme::control());
+        slider.setColour(juce::Slider::textBoxOutlineColourId, theme::line());
+    };
+    restyleKnob(threshold, theme::cyan());
+    restyleKnob(ratio, theme::green());
+    restyleKnob(attack, theme::amber());
+    restyleKnob(release, theme::violet());
+    restyleKnob(makeup, theme::green());
+    restyleKnob(inputGain, theme::cyan());
+    restyleKnob(knee, theme::violet());
+    restyleKnob(mix, theme::amber());
+    if (hasGate) {
+        theme::ui::styleCombo(gatePresetCombo);
+        gateCaption.setColour(juce::Label::textColourId, theme::dim());
+        theme::ui::styleButton(gateEnableButton);
+        for (auto* label : { &gateThresholdLabel, &gateRangeLabel, &gateAttackLabel,
+                             &gateReleaseLabel, &gateHoldLabel, &gateHysteresisLabel,
+                             &gateSidechainLabel }) {
+            label->setColour(juce::Label::textColourId, theme::dim());
+        }
+        restyleKnob(gateThreshold, theme::cyan());
+        restyleKnob(gateRange, theme::green());
+        restyleKnob(gateAttack, theme::amber());
+        restyleKnob(gateRelease, theme::violet());
+        restyleKnob(gateHold, theme::cyan());
+        restyleKnob(gateHysteresis, theme::amber());
+        restyleKnob(gateSidechain, theme::violet());
+    }
+    content.repaint();
+    repaint();
+}
+
 void DynamicsWindow::resized() {
     content.setBounds(getLocalBounds());
     auto area = content.getLocalBounds().reduced(theme::ui::kEffectPad);

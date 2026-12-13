@@ -122,6 +122,7 @@ TEST_CASE("the mixer engine scrubs insert output before the mix bus",
     channel.name = "ch1";
     channel.layout = pluginrack::ChannelLayout::Mono;
     channel.inserts.push_back(makeSlot(1, "/nan"));
+    channel.chain = {{pluginrack::ChainItemType::Insert, 1}};
     scene.channels.push_back(channel);
 
     pluginrack::Output output;
