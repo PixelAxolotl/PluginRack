@@ -134,25 +134,33 @@ public:
     // Task 6 analyzer tap: when an EQ window turns the spectrum on, render()
     // memcpy-copies the block around its EQ call into these fixed rings; the
     // window's UI-thread timer snapshot-copies a ring and runs the FFT there.
-    // Audio-thread work is mode-gated and allocation-free (rings are sized at
-    // strip construction); analyzer math never touches the audio thread. The
-    // rings are shared, so both sides copy under ringLock: the audio side only
-    // try-locks and skips the visual write when the UI holds it, which means
-    // render never waits on the UI and the UI only waits for one memcpy.
+    // Audio-thread work is mode-gated and allocation-free (rings are lazily
+    // allocated on the UI thread in setMode() on first activation); analyzer
+    // math never touches the audio thread. The rings are shared, so both sides
+    // copy under ringLock: the audio side only try-locks and skips the visual
+    // write when the UI holds it, which means render never waits on the UI and
+    // the UI only waits for one memcpy.
     struct AnalyzerTap {
         static constexpr int kSamples = analyzer::kFftSize;
         static constexpr std::uint32_t kOff = 0;  // mirrors EQWindow::kAnalyzerOff
         static constexpr std::uint32_t kPre = 1;
         static constexpr std::uint32_t kPost = 2; // mirrors EQWindow::kAnalyzerPost
 
-        // JUCE leaves fresh AudioBuffer samples undefined; snapshot() can
-        // read the rings before the first writeTap, so start them silent.
-        AnalyzerTap() {
-            pre.clear();
-            post.clear();
-        }
+        AnalyzerTap() = default;
 
-        void setMode(std::uint32_t newMode) noexcept {
+        // UI thread only: lazily allocates and zeroes the rings on first
+        // non-kOff activation, then publishes mode. Turning off keeps the
+        // allocated rings without deallocating.
+        void setMode(std::uint32_t newMode) {
+            if (newMode != kOff) {
+                const juce::SpinLock::ScopedLockType lock(ringLock);
+                if (pre.getNumSamples() < kSamples || post.getNumSamples() < kSamples) {
+                    pre.setSize(2, kSamples, false, true, false);
+                    post.setSize(2, kSamples, false, true, false);
+                    preWrite.set(0);
+                    postWrite.set(0);
+                }
+            }
             mode.set(newMode);
         }
         // Audio thread: copy the block into the ring of the tapped side.
@@ -161,8 +169,8 @@ public:
         // side into destL/destR; dest capacity is assumed to be maxFrames.
         void snapshot(bool postEq, float* destL, float* destR, int maxFrames) const noexcept;
 
-        juce::AudioBuffer<float> pre{ 2, kSamples };
-        juce::AudioBuffer<float> post{ 2, kSamples };
+        juce::AudioBuffer<float> pre;
+        juce::AudioBuffer<float> post;
         juce::Atomic<std::uint32_t> mode{ kOff };
         juce::Atomic<std::uint32_t> preWrite{ 0 };  // next write index (ring cursor)
         juce::Atomic<std::uint32_t> postWrite{ 0 };

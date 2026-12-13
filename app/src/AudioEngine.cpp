@@ -670,11 +670,10 @@ void AudioEngine::publishRenderOutputsLocked() {
     }
 }
 
-// AnalyzerTap ring writes stay allocation-free: the buffers are sized at
-// strip construction (AnalyzerTap data members) and never resized, so the
-// audio thread only memcpy-copies into them and the UI thread only
-// memcpy-copies out. Mode/cursor atomics make the unlocked UI snapshot safe
-// to race (worst case: one visually torn block).
+// AnalyzerTap ring writes stay allocation-free: the buffers are lazily
+// allocated on the UI thread in setMode() on first activation and never
+// resized thereafter, so the audio thread only memcpy-copies into them and the
+// UI thread only memcpy-copies out.
 void AudioEngine::AnalyzerTap::writeTap(bool postEq, const float* inL, const float* inR,
                                         int frames) noexcept {
     if (mode.get() == kOff) return;
@@ -684,11 +683,11 @@ void AudioEngine::AnalyzerTap::writeTap(bool postEq, const float* inL, const flo
     if (!lock.isLocked()) return;
     // Both rings stay current while the tap is on: the EQ reads Post and the
     // dynamics panel reads Pre, and they may be open at different times.
-    const int total = pre.getNumSamples(); // == kSamples; rings are fixed
-    if (total <= 0 || frames <= 0) return;
+    juce::AudioBuffer<float>& ring = postEq ? post : pre;
+    const int total = ring.getNumSamples();
+    if (total < kSamples || frames <= 0) return;
     const int skip = juce::jmax(0, frames - total); // ring keeps the newest window
     const int n = frames - skip;
-    juce::AudioBuffer<float>& ring = postEq ? post : pre;
     juce::Atomic<std::uint32_t>& cursor = postEq ? postWrite : preWrite;
     const int pos = static_cast<int>(cursor.get() % static_cast<std::uint32_t>(total));
     const int first = juce::jmin(n, total - pos);
@@ -711,6 +710,13 @@ void AudioEngine::AnalyzerTap::snapshot(bool postEq, float* destL, float* destR,
     const juce::AudioBuffer<float>& ring = postEq ? post : pre;
     const std::uint32_t cursor = (postEq ? postWrite : preWrite).get();
     const int total = ring.getNumSamples();
+    if (total <= 0) {
+        if (maxFrames > 0) {
+            if (destL != nullptr) std::fill_n(destL, maxFrames, 0.0f);
+            if (destR != nullptr) std::fill_n(destR, maxFrames, 0.0f);
+        }
+        return;
+    }
     const int n = juce::jmin(maxFrames, total);
     if (n <= 0) return;
     // Newest sample sits at cursor - 1; read the newest window oldest-first
