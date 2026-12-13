@@ -135,25 +135,93 @@ void PatchesView::paintCanvas(juce::Graphics& g) {
     }
 
     // Cables first (behind the labels), drawn as dashed cubic curves.
-    // When one node is selected, only its connections are drawn.
+    // When one node is selected, its signal flow shows: every strip
+    // reachable from the selection in either direction stays bright, with
+    // the cables that run through the selection. A cable that bypasses the
+    // selection (both ends connected, neither path running through it)
+    // dims out with the unconnected strips. Column kinds below are
+    // Selection::Kind values (Input 0, Bus 1, Output 2).
+    static_assert(static_cast<int>(Selection::Kind::Input) == 0
+                  && static_cast<int>(Selection::Kind::Bus) == 1
+                  && static_cast<int>(Selection::Kind::Output) == 2);
     const int sel = selectedIndex();
-    const auto cableVisible = [this, sel](const Cable& cable) {
+    std::vector<char> upIn(inputs.size(), 0), upBus(buses.size(), 0),
+        upOut(outputs.size(), 0);
+    std::vector<char> downIn(inputs.size(), 0), downBus(buses.size(), 0),
+        downOut(outputs.size(), 0);
+    const auto mark = [&](std::vector<char>& set, int i) {
+        if (i < 0 || i >= static_cast<int>(set.size())
+            || set[static_cast<std::size_t>(i)])
+            return false;
+        set[static_cast<std::size_t>(i)] = 1;
+        return true;
+    };
+    const auto marked = [&](const std::vector<char>& set, int i) {
+        return i >= 0 && i < static_cast<int>(set.size())
+               && set[static_cast<std::size_t>(i)] != 0;
+    };
+    // Directed endpoints: the strip the signal leaves and the one it enters.
+    const auto cableEnds = [&](const Cable& cable, int& fk, int& fi, int& tk, int& ti) {
+        fk = 0; fi = cable.from; tk = 2; ti = cable.to;
+        if (cable.kind == Cable::Kind::InputToBus) { tk = 1; }
+        else if (cable.kind == Cable::Kind::BusToOutput) { fk = 1; }
+        else if (cable.kind == Cable::Kind::BusToBus) { fk = 1; tk = 1; }
+    };
+    const auto markedAs = [&](const std::vector<char>& inSet,
+                               const std::vector<char>& busSet,
+                               const std::vector<char>& outSet, int kind, int i) {
+        if (kind == 0) return marked(inSet, i);
+        if (kind == 1) return marked(busSet, i);
+        return marked(outSet, i);
+    };
+    const auto markAs = [&](std::vector<char>& inSet, std::vector<char>& busSet,
+                             std::vector<char>& outSet, int kind, int i) {
+        if (kind == 0) return mark(inSet, i);
+        if (kind == 1) return mark(busSet, i);
+        return mark(outSet, i);
+    };
+    if (sel >= 0) {
+        const int selKind = static_cast<int>(selection.kind);
+        markAs(upIn, upBus, upOut, selKind, sel);
+        markAs(downIn, downBus, downOut, selKind, sel);
+        bool grew = true;
+        while (grew) {
+            grew = false;
+            for (const auto& cable : cables) {
+                int fk, fi, tk, ti;
+                cableEnds(cable, fk, fi, tk, ti);
+                // Backwards: whatever feeds a fed strip feeds the selection.
+                if (markedAs(upIn, upBus, upOut, tk, ti)
+                    && markAs(upIn, upBus, upOut, fk, fi))
+                    grew = true;
+                // Forwards: whatever the selection feeds reaches downstream.
+                if (markedAs(downIn, downBus, downOut, fk, fi)
+                    && markAs(downIn, downBus, downOut, tk, ti))
+                    grew = true;
+            }
+        }
+    }
+    const auto inFlow = [&](int fk, int fi, int tk, int ti) {
+        // A cable reads as flow through the selection when both ends sit on
+        // the same side of it: an input leg, a through leg touching the
+        // selection itself (it belongs to both sides), or an output leg. A
+        // cable with one end upstream and the other downstream bypasses it.
+        return (markedAs(upIn, upBus, upOut, fk, fi)
+                && markedAs(upIn, upBus, upOut, tk, ti))
+               || (markedAs(downIn, downBus, downOut, fk, fi)
+                   && markedAs(downIn, downBus, downOut, tk, ti));
+    };
+    const auto dimmed = [&](Selection::Kind kind, int i) {
+        if (sel < 0) return false;
+        const int k = static_cast<int>(kind);
+        return !markedAs(upIn, upBus, upOut, k, i)
+               && !markedAs(downIn, downBus, downOut, k, i);
+    };
+    const auto cableVisible = [&](const Cable& cable) {
         if (sel < 0) return true;
-        const bool input = selection.kind == Selection::Kind::Input
-                           && (cable.kind == Cable::Kind::InputToOutput
-                               || cable.kind == Cable::Kind::InputToBus)
-                           && cable.from == sel;
-        const bool bus = selection.kind == Selection::Kind::Bus
-                         && ((cable.kind == Cable::Kind::InputToBus && cable.to == sel)
-                             || (cable.kind == Cable::Kind::BusToOutput
-                                 && cable.from == sel)
-                             || (cable.kind == Cable::Kind::BusToBus
-                                 && (cable.from == sel || cable.to == sel)));
-        const bool output = selection.kind == Selection::Kind::Output
-                            && (cable.kind == Cable::Kind::InputToOutput
-                                || cable.kind == Cable::Kind::BusToOutput)
-                            && cable.to == sel;
-        return input || bus || output;
+        int fk, fi, tk, ti;
+        cableEnds(cable, fk, fi, tk, ti);
+        return inFlow(fk, fi, tk, ti);
     };
     for (const auto& cable : cables) {
         if (!cableVisible(cable)) continue;
@@ -167,8 +235,9 @@ void PatchesView::paintCanvas(juce::Graphics& g) {
     }
 
     // Pills for buses and outputs; inputs either a pill or an expanded card.
-    const auto paintPill = [&g](const Node& node, bool selected) {
-        const auto accent = theme::stripColour(node.hue);
+    const auto paintPill = [&g](const Node& node, bool selected, bool dimmed) {
+        const auto full = theme::stripColour(node.hue);
+        const auto accent = dimmed ? full.withAlpha(0.32f) : full;
         g.setColour(selected ? accent : theme::panel());
         g.fillRoundedRectangle(node.box.toFloat(), 8.0f);
         g.setColour(accent);
@@ -195,23 +264,28 @@ void PatchesView::paintCanvas(juce::Graphics& g) {
         paintSocket(node.port);
         if (node.portIn.x != 0) paintSocket(node.portIn);
     };
-    const auto paintPills = [&paintPill](const auto& nodes, int selectedIndex) {
+    const auto paintPills = [&paintPill, &dimmed](const auto& nodes,
+                                                   int selectedIndex,
+                                                   Selection::Kind kind) {
         for (int i = 0; i < static_cast<int>(nodes.size()); ++i) {
             // An expanded node paints its card instead; painting the pill
             // first leaves its centred title ghosting through the card.
             if (nodes[static_cast<std::size_t>(i)].expanded) continue;
-            paintPill(nodes[static_cast<std::size_t>(i)], selectedIndex == i);
+            paintPill(nodes[static_cast<std::size_t>(i)], selectedIndex == i,
+                      dimmed(kind, i));
         }
     };
 
     for (int i = 0; i < static_cast<int>(inputs.size()); ++i) {
         const auto& node = inputs[static_cast<std::size_t>(i)];
+        const bool isDim = dimmed(Selection::Kind::Input, i);
         if (node.expanded) {
             paintInputCard(g, node,
                            selection.kind == Selection::Kind::Input && sel == i,
-                           Selection::Kind::Input);
+                           Selection::Kind::Input, isDim);
         } else {
-            const auto accent = theme::stripColour(node.hue);
+            const auto full = theme::stripColour(node.hue);
+            const auto accent = isDim ? full.withAlpha(0.32f) : full;
             const bool selected = selection.kind == Selection::Kind::Input && sel == i;
             g.setColour(selected ? accent : theme::panel());
             g.fillRoundedRectangle(node.box.toFloat(), 8.0f);
@@ -237,14 +311,14 @@ void PatchesView::paintCanvas(juce::Graphics& g) {
                 g.drawEllipse(node.port.x - 5.0f, node.port.y - 5.0f, 10.0f, 10.0f, 1.5f);
         }
     }
-    paintPills(buses, -1);
-    paintPills(outputs, -1);
+    paintPills(buses, -1, Selection::Kind::Bus);
+    paintPills(outputs, -1, Selection::Kind::Output);
     for (int i = 0; i < static_cast<int>(buses.size()); ++i) {
         const auto& node = buses[static_cast<std::size_t>(i)];
         if (node.expanded) {
             paintInputCard(g, node,
                            selection.kind == Selection::Kind::Bus && sel == i,
-                           Selection::Kind::Bus);
+                           Selection::Kind::Bus, dimmed(Selection::Kind::Bus, i));
         }
     }
     for (int i = 0; i < static_cast<int>(outputs.size()); ++i) {
@@ -252,7 +326,8 @@ void PatchesView::paintCanvas(juce::Graphics& g) {
         if (node.expanded) {
             paintInputCard(g, node,
                            selection.kind == Selection::Kind::Output && sel == i,
-                           Selection::Kind::Output);
+                           Selection::Kind::Output,
+                           dimmed(Selection::Kind::Output, i));
         }
     }
 
@@ -320,8 +395,9 @@ void PatchesView::paintCanvas(juce::Graphics& g) {
 }
 
 void PatchesView::paintInputCard(juce::Graphics& g, const Node& node, bool selected,
-                                  Selection::Kind column) {
-    const auto accent = theme::stripColour(node.hue);
+                                  Selection::Kind column, bool dimmed) {
+    const auto full = theme::stripColour(node.hue);
+    const auto accent = dimmed ? full.withAlpha(0.32f) : full;
     g.setColour(selected ? accent.withAlpha(0.18f) : theme::panel());
     g.fillRoundedRectangle(node.box.toFloat(), 10.0f);
     g.setColour(accent);
@@ -395,20 +471,22 @@ void PatchesView::paintInputCard(juce::Graphics& g, const Node& node, bool selec
         g.setColour(accent);
         g.drawEllipse(socket.pos.x - 5.0f, socket.pos.y - 5.0f, 10.0f, 10.0f, 1.5f);
     }
-    paintDestSockets(g, node);
+    paintDestSockets(g, node, dimmed);
 }
 
-void PatchesView::paintDestSockets(juce::Graphics& g, const Node& node) {
+void PatchesView::paintDestSockets(juce::Graphics& g, const Node& node, bool dimmed) {
     // A bus shows a landing pad per row on the left edge; outputs already
     // show their rows there (their sockets are the pads), so only buses
     // need extra circles. Inputs take no patches and show none. The legacy
     // sum lands on the Input pad, so no card-level anchor is drawn.
     if (node.destSockets.size() != node.sockets.size()) return;
+    const auto full = theme::stripColour(node.hue);
+    const auto accent = dimmed ? full.withAlpha(0.32f) : full;
     for (std::size_t i = 0; i < node.destSockets.size(); ++i) {
         const auto& dest = node.destSockets[i];
         const auto& socket = node.sockets[i];
         if (dest.pos == socket.pos) continue;
-        g.setColour(theme::stripColour(node.hue));
+        g.setColour(accent);
         g.drawEllipse(dest.pos.x - 5.0f, dest.pos.y - 5.0f, 10.0f, 10.0f, 1.5f);
     }
 }

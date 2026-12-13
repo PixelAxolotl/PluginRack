@@ -101,8 +101,8 @@ private:
     void canvasMouseDrag(const juce::MouseEvent& e);
     void canvasMouseUp(const juce::MouseEvent& e);
     void paintInputCard(juce::Graphics& g, const Node& node, bool selected,
-                        Selection::Kind column);
-    void paintDestSockets(juce::Graphics& g, const Node& node);
+                        Selection::Kind column, bool dimmed);
+    void paintDestSockets(juce::Graphics& g, const Node& node, bool dimmed);
     juce::Point<int> sourcePoint(const Cable& cable) const;
     juce::Point<int> socketPoint(const Node& node, const pluginrack::Tap& tap) const;
     juce::Point<int> destPoint(const Cable& cable) const;
