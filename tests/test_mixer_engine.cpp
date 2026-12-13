@@ -669,6 +669,54 @@ TEST_CASE("mixer setChannelEq applies bands live and ignores bad indexes") {
             Catch::Approx(2.0f).margin(0.08f));
 }
 
+TEST_CASE("bus send destination on the eq row passes through the eq") {
+    const auto makeSceneWithDest = [](const pluginrack::Tap& dest, bool eqOn) {
+        pluginrack::Scene scene = makeScene();
+        addChannel(scene, 1);
+        addBus(scene, 4);
+        addOutput(scene, 1);
+        pluginrack::BusSend send;
+        send.channelId = 1;
+        send.busId = 4;
+        send.destTap = dest;
+        scene.busSends.push_back(send);
+        addBusRoute(scene, 4, 1);
+        auto& bus = scene.buses.back();
+        bus.eqEnabled = eqOn;
+        bus.chain = {{pluginrack::ChainItemType::Eq, 0}};
+        bus.eqBands = pluginrack::defaultEqBands();
+        bus.eqBands[3].gainDb = -15.0f; // the 1 kHz peak band
+        return scene;
+    };
+    pluginrack::Tap inputDest;
+    inputDest.kind = pluginrack::Tap::Kind::Input;
+    pluginrack::MixerEngine preEq = prepareEngine(makeSceneWithDest(inputDest, true));
+    pluginrack::Tap atEq;
+    atEq.kind = pluginrack::Tap::Kind::Item;
+    atEq.itemId = 0;
+    atEq.hasItemType = true;
+    atEq.itemType = pluginrack::ChainItemType::Eq;
+    pluginrack::MixerEngine atEqEngine = prepareEngine(makeSceneWithDest(atEq, true));
+    pluginrack::Tap postDest;
+    postDest.kind = pluginrack::Tap::Kind::Output;
+    pluginrack::MixerEngine postEq = prepareEngine(makeSceneWithDest(postDest, true));
+    pluginrack::MixerEngine flatEq = prepareEngine(makeSceneWithDest(inputDest, false));
+
+    const float prePeak = sineOutputPeak(preEq);
+    const float atPeak = sineOutputPeak(atEqEngine);
+    const float postPeak = sineOutputPeak(postEq);
+    const float refPeak = sineOutputPeak(flatEq);
+
+    REQUIRE(prePeak > 0.0f);
+    // Entering at the EQ row traverses the same chain as the pre-chain sum
+    // when the EQ is the only row: both feeds take the -15 dB cut.
+    REQUIRE(atPeak == Catch::Approx(prePeak).margin(0.02f));
+    // And the post-fader join must match the EQ-off reference: the feed
+    // skipped the EQ entirely instead of landing somewhere in the chain.
+    REQUIRE(postPeak == Catch::Approx(refPeak).margin(0.02f));
+    REQUIRE(postPeak / prePeak > 3.0f);
+}
+
 TEST_CASE("mixer setOutputEq boosts the summed bus") {
     pluginrack::Scene scene = eqTestScene();
     scene.outputs[0].eqEnabled = true;
@@ -894,7 +942,7 @@ public:
         if (error != nullptr) {
             error->clear();
         }
-        return std::make_unique<DelayPlugin>(path == "/lat64" ? 64 : 0);
+        return std::make_unique<DelayPlugin>(path == "/lat64" ? 64 : path == "/lat32" ? 32 : 0);
     }
 };
 
@@ -922,21 +970,32 @@ double centroid(const std::vector<float>& samples) {
 // blocks and concatenates each output's left bus. Tests that run the impulse
 // through a spectral processor pass a non-zero impulseAt: sample 0 sits on the
 // STFT window's zero, so a Hann-windowed denoiser would erase the impulse.
+// drivenInputs builds that many identical input blocks so multi-channel
+// scenes can drive every channel instead of leaving all but the first silent.
 std::vector<std::vector<float>> renderImpulse(pluginrack::MixerEngine& engine, int outputs,
-                                              int blocks = 5, int impulseAt = 0) {
+                                              int blocks = 5, int impulseAt = 0,
+                                              int drivenInputs = 1) {
     std::vector<std::vector<float>> collected(static_cast<std::size_t>(outputs));
     for (int b = 0; b < blocks; ++b) {
-        StereoBuffer in(256, 0.0f);
+        std::vector<StereoBuffer> ins;
+        for (int i = 0; i < drivenInputs; ++i) {
+            ins.emplace_back(256, 0.0f);
+        }
         if (b == 0) {
             const auto at = static_cast<std::size_t>(impulseAt);
-            in.left[at] = 0.5f;
-            in.right[at] = 0.5f;
+            for (auto& in : ins) {
+                in.left[at] = 0.5f;
+                in.right[at] = 0.5f;
+            }
         }
         std::vector<StereoBuffer> outs;
         for (int o = 0; o < outputs; ++o) {
             outs.emplace_back(256, 0.0f);
         }
-        const pluginrack::AudioBlock inputs[] = {in.inputBlock()};
+        std::vector<pluginrack::AudioBlock> inputs;
+        for (auto& in : ins) {
+            inputs.push_back(in.inputBlock());
+        }
         std::vector<pluginrack::AudioBlock> outputBlocks;
         for (auto& out : outs) {
             outputBlocks.push_back(out.outputBlock());
@@ -997,6 +1056,464 @@ TEST_CASE("mixer aligns a dry route with a bus route through a latency insert") 
     REQUIRE(silentBefore);
     REQUIRE(silentAfter);
     REQUIRE(std::fabs(out[64]) > 1.0e-3f);
+}
+
+TEST_CASE("mixer bills multiband lookahead in the bus exit") {
+    // The bus runs a 2 ms (96-sample) multiband lookahead. The direct route
+    // must be padded by the lookahead so both copies land together; an
+    // unbilled lookahead leaves the direct copy 96 samples early.
+    pluginrack::Scene scene = makeScene();
+    addChannel(scene, 1);
+    scene.channels[0].effects.clear();
+    addBus(scene, 4);
+    scene.buses[0].effects.clear();
+    pluginrack::MultibandEffect mb;
+    mb.id = 7;
+    mb.lookaheadMs = 2.0f;
+    mb.bands.push_back(pluginrack::MultibandBand{});
+    scene.buses[0].multibandEffects.push_back(mb);
+    scene.buses[0].chain = {{pluginrack::ChainItemType::Multiband, 7}};
+    pluginrack::Tap input;
+    input.kind = pluginrack::Tap::Kind::Input;
+    addTappedBusSend(scene, 1, 4, input);
+    addBusRoute(scene, 4, 1);
+    addOutput(scene, 1);
+    addRoute(scene, 1, 1);
+    pluginrack::MixerEngine engine = prepareEngine(scene);
+
+    const auto rendered = renderImpulse(engine, 1);
+    const auto& out = rendered[0];
+    REQUIRE(firstNonZero(out) == 96);
+    REQUIRE(std::fabs(out[96]) > 1.0e-3f);
+}
+
+TEST_CASE("mixer runs upstream vst slots before a builtin-row join") {
+    // Output chain is [64-sample VST, 96-sample multiband lookahead]. Two
+    // channels feed the bus — one pre-chain, one on the VST row — and both
+    // go direct as well. Every copy traverses the lookahead, so the exit
+    // sits at 64 + 96. Billing only the slots splits the direct copies off
+    // at 64.
+    pluginrack::Scene scene = makeScene();
+    addChannel(scene, 1);
+    addChannel(scene, 2);
+    scene.channels[0].effects.clear();
+    scene.channels[1].effects.clear();
+    addOutput(scene, 1);
+    addBus(scene, 4);
+    scene.buses[0].effects.clear();
+    pluginrack::InsertSlot slot;
+    slot.id = 3;
+    slot.pluginPath = "/lat64";
+    slot.pluginName = "delay";
+    scene.buses[0].inserts.push_back(slot);
+    pluginrack::MultibandEffect mb;
+    mb.id = 7;
+    mb.lookaheadMs = 2.0f;
+    mb.bands.push_back(pluginrack::MultibandBand{});
+    scene.buses[0].multibandEffects.push_back(mb);
+    scene.buses[0].chain = {{pluginrack::ChainItemType::Insert, 3},
+                            {pluginrack::ChainItemType::Multiband, 7}};
+    pluginrack::Tap input;
+    input.kind = pluginrack::Tap::Kind::Input;
+    addTappedBusSend(scene, 1, 4, input);
+    pluginrack::BusSend atVst;
+    atVst.channelId = 2;
+    atVst.busId = 4;
+    atVst.destTap.kind = pluginrack::Tap::Kind::Item;
+    atVst.destTap.itemId = 3;
+    atVst.destTap.hasItemType = true;
+    atVst.destTap.itemType = pluginrack::ChainItemType::Insert;
+    scene.busSends.push_back(atVst);
+    addBusRoute(scene, 4, 1);
+    addRoute(scene, 1, 1);
+    addRoute(scene, 2, 1);
+
+    LatencyFactory factory;
+    pluginrack::MixerEngine engine;
+    engine.setPluginFactory(&factory);
+    std::string error;
+    REQUIRE(engine.prepare(scene, 256, &error));
+    const auto rendered = renderImpulse(engine, 1, 5, 0, 2);
+    const auto& out = rendered[0];
+    // Both channels drive the bus — one pre-chain, one on the VST row — so
+    // the VST-row join must carry signal too: one pre-pan 0.5 copy plus
+    // three post-pan 0.35 copies, all at the 64+96 exit.
+    REQUIRE(firstNonZero(out) == 160);
+    REQUIRE(std::fabs(out[160] - 0.5f * (1.0f + 3.0f * 0.70710678f)) < 5.0e-2f);
+    bool oneCluster = true;
+    for (std::size_t i = 161; i < out.size(); ++i) {
+        if (std::fabs(out[i]) > 1.0e-5f) oneCluster = false;
+    }
+    REQUIRE(oneCluster);
+}
+
+TEST_CASE("mixer a factory-less vst row still publishes its item tap") {
+    // No plugin factory, so the VST row is a wire: nothing processes, but
+    // the Item tap must still capture the strip signal at that chain
+    // position. Skipping the push leaves the bus copy silent while the
+    // direct copy renders, halving the summed peak.
+    pluginrack::Scene scene = makeScene();
+    addChannel(scene, 1);
+    scene.channels[0].effects.clear();
+    addOutput(scene, 1);
+    addBus(scene, 4);
+    scene.buses[0].effects.clear();
+    pluginrack::InsertSlot slot;
+    slot.id = 3;
+    slot.pluginPath = "/missing";
+    slot.pluginName = "missing";
+    scene.buses[0].inserts.push_back(slot);
+    scene.buses[0].chain = {{pluginrack::ChainItemType::Insert, 3}};
+    pluginrack::Tap input;
+    input.kind = pluginrack::Tap::Kind::Input;
+    addTappedBusSend(scene, 1, 4, input);
+    pluginrack::Tap atVst;
+    atVst.kind = pluginrack::Tap::Kind::Item;
+    atVst.itemId = 3;
+    atVst.hasItemType = true;
+    atVst.itemType = pluginrack::ChainItemType::Insert;
+    pluginrack::BusRoute route;
+    route.busId = 4;
+    route.outputId = 1;
+    route.tap = atVst;
+    scene.busRoutes.push_back(route);
+    addRoute(scene, 1, 1);
+
+    // No factory: every VST row renders as a wire.
+    pluginrack::MixerEngine engine;
+    std::string error;
+    REQUIRE(engine.prepare(scene, 256, &error));
+    const auto rendered = renderImpulse(engine, 1);
+    const auto& out = rendered[0];
+    // Post-pan direct (0.35) plus pre-pan-tap bus copy (0.5) at zero.
+    REQUIRE(firstNonZero(out) == 0);
+    REQUIRE(std::fabs(out[0] - 0.5f * (1.0f + 0.70710678f)) < 5.0e-2f);
+}
+
+TEST_CASE("mixer taps a builtin row below a vst in row order") {
+    // The bus chain is [64-sample VST, EQ]. A bus route reading the EQ row
+    // must see the post-VST signal: the strip runs the VST first, then the
+    // EQ, and the billed EQ-row latency (64 + 48) matches what the tap
+    // captured. Running all built-ins before the VST captures pre-VST audio
+    // at the EQ tap while billing it as post-VST, splitting the bus copy
+    // 64 samples early off the padded direct copy.
+    pluginrack::Scene scene = makeScene();
+    addChannel(scene, 1);
+    scene.channels[0].effects.clear();
+    addOutput(scene, 1);
+    addBus(scene, 4);
+    scene.buses[0].effects.clear();
+    pluginrack::InsertSlot slot;
+    slot.id = 3;
+    slot.pluginPath = "/lat64";
+    slot.pluginName = "delay";
+    scene.buses[0].inserts.push_back(slot);
+    scene.buses[0].eqEnabled = true;
+    scene.buses[0].eqBands = pluginrack::defaultEqBands();
+    scene.buses[0].eqDelayMs = 1.0f;
+    scene.buses[0].chain = {{pluginrack::ChainItemType::Insert, 3},
+                            {pluginrack::ChainItemType::Eq, 0}};
+    pluginrack::Tap input;
+    input.kind = pluginrack::Tap::Kind::Input;
+    addTappedBusSend(scene, 1, 4, input);
+    pluginrack::Tap afterEq;
+    afterEq.kind = pluginrack::Tap::Kind::Item;
+    afterEq.itemId = 0;
+    afterEq.hasItemType = true;
+    afterEq.itemType = pluginrack::ChainItemType::Eq;
+    pluginrack::BusRoute route;
+    route.busId = 4;
+    route.outputId = 1;
+    route.tap = afterEq;
+    scene.busRoutes.push_back(route);
+    addRoute(scene, 1, 1);
+
+    LatencyFactory factory;
+    pluginrack::MixerEngine engine;
+    engine.setPluginFactory(&factory);
+    std::string error;
+    REQUIRE(engine.prepare(scene, 256, &error));
+    const auto rendered = renderImpulse(engine, 1);
+    const auto& out = rendered[0];
+    // Bus exit 64 + 48: the direct copy pads there and the EQ-tap bus copy
+    // lands with it, one cluster, nothing anywhere else. The 112 peak must
+    // carry both copies (post-pan direct plus the pre-pan-tap bus copy), so
+    // a silent bus tap cannot satisfy this test on the direct copy alone.
+    REQUIRE(firstNonZero(out) == 112);
+    REQUIRE(std::fabs(out[112] - 0.5f * (1.0f + 0.70710678f)) < 5.0e-2f);
+    bool oneCluster = true;
+    for (std::size_t i = 113; i < out.size(); ++i) {
+        // The flat EQ leaves a small biquad transient after the impulse;
+        // anything above 1e-2 past the cluster is a real second copy.
+        if (std::fabs(out[i]) > 1.0e-2f) oneCluster = false;
+    }
+    REQUIRE(oneCluster);
+}
+
+TEST_CASE("mixer a factory-less vst row still lands destination feeds") {
+    // No plugin factory, so the VST row is a wire. The bus chain is [EQ with
+    // 1 ms delay, VST]: a channel feed landing on the VST row must enter
+    // after the EQ, traversing only the wire. Redirecting the landing to the
+    // pre-chain sum instead runs the feed through the EQ's 48-sample delay
+    // line, pushing the bus copy 48 samples late off the direct copy.
+    pluginrack::Scene scene = makeScene();
+    addChannel(scene, 1);
+    scene.channels[0].effects.clear();
+    addOutput(scene, 1);
+    addBus(scene, 4);
+    scene.buses[0].effects.clear();
+    pluginrack::InsertSlot slot;
+    slot.id = 3;
+    slot.pluginPath = "/missing";
+    slot.pluginName = "missing";
+    scene.buses[0].inserts.push_back(slot);
+    scene.buses[0].eqEnabled = true;
+    scene.buses[0].eqBands = pluginrack::defaultEqBands();
+    scene.buses[0].eqDelayMs = 1.0f;
+    scene.buses[0].chain = {{pluginrack::ChainItemType::Eq, 0},
+                            {pluginrack::ChainItemType::Insert, 3}};
+    pluginrack::BusSend atVst;
+    atVst.channelId = 1;
+    atVst.busId = 4;
+    pluginrack::Tap input;
+    input.kind = pluginrack::Tap::Kind::Input;
+    atVst.tap = input;
+    atVst.destTap.kind = pluginrack::Tap::Kind::Item;
+    atVst.destTap.itemId = 3;
+    atVst.destTap.hasItemType = true;
+    atVst.destTap.itemType = pluginrack::ChainItemType::Insert;
+    scene.busSends.push_back(atVst);
+    addBusRoute(scene, 4, 1);
+    addRoute(scene, 1, 1);
+
+    // No factory: the VST row renders as a wire.
+    pluginrack::MixerEngine engine;
+    std::string error;
+    REQUIRE(engine.prepare(scene, 256, &error));
+    const auto rendered = renderImpulse(engine, 1);
+    const auto& out = rendered[0];
+    // The feed enters after the EQ, so nothing pads the direct copy and the
+    // bus copy lands with it at zero: post-pan direct plus pre-pan-tap bus
+    // copy, one cluster, nothing anywhere else.
+    REQUIRE(firstNonZero(out) == 0);
+    REQUIRE(std::fabs(out[0] - 0.5f * (1.0f + 0.70710678f)) < 5.0e-2f);
+    bool oneCluster = true;
+    for (std::size_t i = 1; i < out.size(); ++i) {
+        // The flat EQ leaves a small biquad transient after the impulse;
+        // anything above 1e-2 past the cluster is a real second copy.
+        if (std::fabs(out[i]) > 1.0e-2f) oneCluster = false;
+    }
+    REQUIRE(oneCluster);
+}
+
+TEST_CASE("mixer keeps row order over inserts-vector order at a vst-row join") {
+    // The bus inserts vector lists slot B (32 samples) before slot A (64),
+    // but the bus chain rows run A then B. A feed joining before row B must
+    // see A already run and B still pending, so the bus copy traverses only
+    // B (32 samples) and lands with the padded direct copy at 32. Billing or
+    // running by vector order runs B before the join, so the feed traverses
+    // A after it and the copies split apart.
+    pluginrack::Scene scene = makeScene();
+    addChannel(scene, 1);
+    addOutput(scene, 1);
+    addBus(scene, 4);
+    pluginrack::InsertSlot slotB;
+    slotB.id = 5;
+    slotB.pluginPath = "/lat32";
+    slotB.pluginName = "delay-b";
+    pluginrack::InsertSlot slotA;
+    slotA.id = 3;
+    slotA.pluginPath = "/lat64";
+    slotA.pluginName = "delay-a";
+    scene.buses[0].inserts.push_back(slotB);
+    scene.buses[0].inserts.push_back(slotA);
+    scene.buses[0].chain = {{pluginrack::ChainItemType::Insert, 3},
+                            {pluginrack::ChainItemType::Insert, 5}};
+    pluginrack::BusSend atB;
+    atB.channelId = 1;
+    atB.busId = 4;
+    atB.tap.kind = pluginrack::Tap::Kind::Input;
+    atB.destTap.kind = pluginrack::Tap::Kind::Item;
+    atB.destTap.itemId = 5;
+    atB.destTap.hasItemType = true;
+    atB.destTap.itemType = pluginrack::ChainItemType::Insert;
+    scene.busSends.push_back(atB);
+    addBusRoute(scene, 4, 1);
+    addRoute(scene, 1, 1);
+
+    LatencyFactory factory;
+    pluginrack::MixerEngine engine;
+    engine.setPluginFactory(&factory);
+    std::string error;
+    REQUIRE(engine.prepare(scene, 256, &error));
+    const auto rendered = renderImpulse(engine, 1);
+    const auto& out = rendered[0];
+    // The direct copy pads to the bus exit and the bus copy must be there
+    // too: post-pan direct (0.35) plus pre-pan-tap bus copy (0.5), nothing
+    // anywhere else.
+    REQUIRE(firstNonZero(out) == 32);
+    REQUIRE(std::fabs(out[32] - 0.5f * (1.0f + 0.70710678f)) < 5.0e-2f);
+    bool oneCluster = true;
+    for (std::size_t i = 33; i < out.size(); ++i) {
+        if (std::fabs(out[i]) > 1.0e-5f) oneCluster = false;
+    }
+    REQUIRE(oneCluster);
+}
+
+TEST_CASE("mixer a shorter output block reads the bus block head") {
+    // A 128-frame output shares a 256-frame bus block. The bus tap ring
+    // holds the full 256 pushed samples; reading the output's 128 must
+    // start at the block head, not at the ring tail (which would be silent
+    // for an impulse at sample zero).
+    pluginrack::Scene scene = makeScene();
+    addChannel(scene, 1);
+    scene.channels[0].effects.clear();
+    addOutput(scene, 1);
+    addOutput(scene, 2);
+    addBus(scene, 4);
+    scene.buses[0].effects.clear();
+    addBusSend(scene, 1, 4);
+    addRoute(scene, 1, 1);
+    addBusRoute(scene, 4, 2);
+    scene.busRoutes.back().tap.kind = pluginrack::Tap::Kind::Input;
+    pluginrack::MixerEngine engine = prepareEngine(scene);
+
+    StereoBuffer in(256, 0.0f);
+    in.left[0] = 0.5f;
+    in.right[0] = 0.5f;
+    StereoBuffer fullOut(256, 0.0f);
+    StereoBuffer shortOut(128, 0.0f);
+    const pluginrack::AudioBlock inputs[] = {in.inputBlock()};
+
+    // Uniform-control: the same topology with a full-size second output
+    // must carry the same bus copy the short output reads.
+    StereoBuffer fullOut2(256, 0.0f);
+    pluginrack::AudioBlock outputsFull[] = {fullOut.outputBlock(), fullOut2.outputBlock()};
+    engine.render(inputs, outputsFull);
+    REQUIRE(fullOut2.left[0] == Catch::Approx(fullOut.left[0]));
+
+    pluginrack::AudioBlock outputs[] = {fullOut.outputBlock(), shortOut.outputBlock()};
+    engine.render(inputs, outputs);
+
+    REQUIRE(fullOut.left[0] == Catch::Approx(0.5f * 0.70710678f));
+    // The short output reads the bus block head: its bus copy equals the
+    // post-pan send sum, exactly what the direct copy carries.
+    REQUIRE(shortOut.left[0] == Catch::Approx(fullOut.left[0]));
+    REQUIRE(firstNonZero(std::vector<float>(shortOut.left.begin(), shortOut.left.end())) == 0);
+}
+
+TEST_CASE("mixer an insert slot with no chain row stays silent") {
+    // A slot the chain never names is an orphan: the live plan builds steps
+    // per row and never runs it, so the offline mixer must skip it too
+    // instead of running its latency unbilled at the strip end.
+    pluginrack::Scene scene = makeScene();
+    addChannel(scene, 1);
+    scene.channels[0].effects.clear();
+    addOutput(scene, 1);
+    addBus(scene, 4);
+    scene.buses[0].effects.clear();
+    pluginrack::InsertSlot slot;
+    slot.id = 3;
+    slot.pluginPath = "/lat64";
+    slot.pluginName = "delay";
+    scene.buses[0].inserts.push_back(slot);
+    addBusSend(scene, 1, 4);
+    addBusRoute(scene, 4, 1);
+    addRoute(scene, 1, 1);
+
+    LatencyFactory factory;
+    pluginrack::MixerEngine engine;
+    engine.setPluginFactory(&factory);
+    std::string error;
+    REQUIRE(engine.prepare(scene, 256, &error));
+    const auto rendered = renderImpulse(engine, 1);
+    const auto& out = rendered[0];
+    // Both copies land at zero: a run orphan would split a copy off to 64.
+    REQUIRE(firstNonZero(out) == 0);
+    REQUIRE(std::fabs(out[0] - 0.70710678f) < 5.0e-2f);
+    bool oneCluster = true;
+    for (std::size_t i = 1; i < out.size(); ++i) {
+        if (std::fabs(out[i]) > 1.0e-5f) oneCluster = false;
+    }
+    REQUIRE(oneCluster);
+}
+
+TEST_CASE("mixer a bypassed vst row with no factory still traverses the eq below") {
+    // Without a plugin factory the VST row is a wire. A feed entering at it
+    // must still traverse the EQ row below, and the direct copy must pad to
+    // the same point, so both copies coincide at the EQ delay.
+    pluginrack::Scene scene = makeScene();
+    addChannel(scene, 1);
+    scene.channels[0].effects.clear();
+    addOutput(scene, 1);
+    addBus(scene, 4);
+    scene.buses[0].effects.clear();
+    pluginrack::InsertSlot slot;
+    slot.id = 3;
+    slot.pluginPath = "/missing";
+    slot.pluginName = "missing";
+    slot.bypassed = true;
+    scene.buses[0].inserts.push_back(slot);
+    scene.buses[0].eqEnabled = true;
+    scene.buses[0].eqBands = pluginrack::defaultEqBands();
+    scene.buses[0].eqDelayMs = 1.0f;
+    scene.buses[0].chain = {{pluginrack::ChainItemType::Insert, 3},
+                            {pluginrack::ChainItemType::Eq, 0}};
+    pluginrack::BusSend atVst;
+    atVst.channelId = 1;
+    atVst.busId = 4;
+    atVst.tap.kind = pluginrack::Tap::Kind::Input;
+    atVst.destTap.kind = pluginrack::Tap::Kind::Item;
+    atVst.destTap.itemId = 3;
+    atVst.destTap.hasItemType = true;
+    atVst.destTap.itemType = pluginrack::ChainItemType::Insert;
+    scene.busSends.push_back(atVst);
+    addBusRoute(scene, 4, 1);
+    addRoute(scene, 1, 1);
+
+    pluginrack::MixerEngine engine = prepareEngine(scene);
+    const auto rendered = renderImpulse(engine, 1);
+    const auto& out = rendered[0];
+    // Direct (post-pan 0.35) plus bus copy (pre-pan tap 0.5) at the EQ delay.
+    REQUIRE(firstNonZero(out) == 48);
+    REQUIRE(std::fabs(out[48] - 0.5f * (1.0f + 0.70710678f)) < 5.0e-2f);
+    bool oneCluster = true;
+    for (std::size_t i = 49; i < out.size(); ++i) {
+        if (std::fabs(out[i]) > 1.0e-2f) oneCluster = false;
+    }
+    REQUIRE(oneCluster);
+}
+
+TEST_CASE("mixer a pre-chain feed into an eq-latent bus pads the direct") {
+    // Same strip as above but through the legacy pre-chain landing: the feed
+    // traverses the EQ line, so the exit must pad the direct copy instead of
+    // leaving it 48 samples early.
+    pluginrack::Scene scene = makeScene();
+    addChannel(scene, 1);
+    scene.channels[0].effects.clear();
+    addOutput(scene, 1);
+    addBus(scene, 4);
+    scene.buses[0].effects.clear();
+    scene.buses[0].eqEnabled = true;
+    scene.buses[0].eqBands = pluginrack::defaultEqBands();
+    scene.buses[0].eqDelayMs = 1.0f;
+    scene.buses[0].chain = {{pluginrack::ChainItemType::Eq, 0}};
+    pluginrack::Tap input;
+    input.kind = pluginrack::Tap::Kind::Input;
+    addTappedBusSend(scene, 1, 4, input);
+    addBusRoute(scene, 4, 1);
+    addRoute(scene, 1, 1);
+
+    pluginrack::MixerEngine engine = prepareEngine(scene);
+    const auto rendered = renderImpulse(engine, 1);
+    const auto& out = rendered[0];
+    REQUIRE(firstNonZero(out) == 48);
+    REQUIRE(std::fabs(out[48] - 0.5f * (1.0f + 0.70710678f)) < 5.0e-2f);
+    bool oneCluster = true;
+    for (std::size_t i = 49; i < out.size(); ++i) {
+        if (std::fabs(out[i]) > 1.0e-2f) oneCluster = false;
+    }
+    REQUIRE(oneCluster);
 }
 
 TEST_CASE("mixer aligns channels with different insert latencies at one output") {

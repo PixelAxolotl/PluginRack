@@ -380,6 +380,11 @@ public:
         // Holds the finished bus so its route can be delayed against a longer
         // path (PDC). Always sized; unused until compensation pads it.
         pluginrack::DelayRing compensation;
+        // Bus tap points for tapped bus outs (schema 20). Mirrors Channel::
+        // tapPoints: only taps a bus-bus send or bus route uses are allocated.
+        std::vector<TapPoint> tapPoints;
+        // Post-fader ring for Output-tap reads with compensation padding.
+        pluginrack::DelayRing outputTapRing;
         // Pre-resolved render plan; same rules as Channel's pair.
         std::vector<RenderStep> renderSteps;
         std::vector<RenderStep> fallbackSteps;
@@ -392,6 +397,25 @@ public:
         // channel chain and, for a bus route, the bus input and chain. Shorter
         // paths are padded to this; unrelated outputs never inherit it.
         int cachedMaxPathLatencySamples = 0;
+        // Bus only: longest path arriving at its mix point, including channel
+        // alignment, upstream bus exits, and each feed's downstream travel
+        // through this strip to its destination join. Bus-bus and bus-route
+        // delays pad against this; outputs reuse cachedMaxPathLatencySamples.
+        int cachedExitLatencySamples = 0;
+        // One destination join on this strip: the point where a non-Input
+        // destTap feed is added into the chain. stepAfter counts completed
+        // renderSteps; the feed enters before step stepAfter and flows through
+        // it and everything below. postFader joins run
+        // after the fader instead. Sorted postFader-last, then by stepAfter.
+        struct DestJoin {
+            int stepAfter = 0;
+            bool postFader = false;
+        };
+        std::vector<DestJoin> destJoins;
+        // One stereo pair of channels per DestJoin, written by the send/route
+        // sums and added into the strip at the join point. Sized with the
+        // strip buffers; cleared every block the strip runs.
+        juce::AudioBuffer<float> destFeedBuffer;
         int cachedAlignmentLatencySamples = 0;
         // Output EQ, tapped before the output inserts, mirroring core's
         // pre-master-write output tap. Same locking rules as Channel.
@@ -454,6 +478,16 @@ public:
         juce::Atomic<float> sendGainDbR{0.0f};
         // Where on the channel the send taps. Written under stateLock.
         pluginrack::Tap tap;
+        // Where on the destination bus the feed lands. Input means the legacy
+        // pre-chain sum; anything else joins destJoins. Written under
+        // stateLock, like tap. Defaults to Input: Tap{} is Output, which
+        // would silently bypass the destination chain and fader.
+        pluginrack::Tap destTap{pluginrack::Tap::Kind::Input};
+        // Index into the destination bus's destJoins (-1 = direct sum), plus
+        // the feed's downstream travel from its join to the strip exit, for
+        // the render delay math. Resolved with the plans under stateLock.
+        int cachedDestFeedIndex = -1;
+        int cachedDestDownstream = 0;
         // Pre-resolved strip indexes (P01): refreshLatencyAlignmentLocked
         // resolves them whenever the routing or strip order changes, so render
         // does not search every block. Written on the message thread under
@@ -467,8 +501,31 @@ public:
         std::uint32_t outputId = 0;
         juce::Atomic<float> sendGainDbL{0.0f};
         juce::Atomic<float> sendGainDbR{0.0f};
+        // Where on the bus the route taps. Written under stateLock.
+        pluginrack::Tap tap;
+        // Where on the destination output the feed lands (see BusSend).
+        // Input default: Tap{} is Output, which would bypass chain+fader.
+        pluginrack::Tap destTap{pluginrack::Tap::Kind::Input};
+        int cachedDestFeedIndex = -1;
+        int cachedDestDownstream = 0;
         std::size_t cachedBusIndex = 0;
         std::size_t cachedOutputIndex = 0;
+    };
+
+    struct BusBusSend {
+        std::uint32_t fromBusId = 0;
+        std::uint32_t toBusId = 0;
+        juce::Atomic<float> sendGainDbL{0.0f};
+        juce::Atomic<float> sendGainDbR{0.0f};
+        // Where on the source bus the send taps. Written under stateLock.
+        pluginrack::Tap tap;
+        // Where on the destination bus the feed lands (see BusSend).
+        // Input default: Tap{} is Output, which would bypass chain+fader.
+        pluginrack::Tap destTap{pluginrack::Tap::Kind::Input};
+        int cachedDestFeedIndex = -1;
+        int cachedDestDownstream = 0;
+        std::size_t cachedFromIndex = 0;
+        std::size_t cachedToIndex = 0;
     };
 
     struct Route {
@@ -478,6 +535,11 @@ public:
         juce::Atomic<float> sendGainDbR{0.0f};
         // Where on the channel the route taps. Written under stateLock.
         pluginrack::Tap tap;
+        // Where on the destination output the feed lands (see BusSend).
+        // Input default: Tap{} is Output, which would bypass chain+fader.
+        pluginrack::Tap destTap{pluginrack::Tap::Kind::Input};
+        int cachedDestFeedIndex = -1;
+        int cachedDestDownstream = 0;
         std::size_t cachedChannelIndex = 0;
         std::size_t cachedOutputIndex = 0;
     };
@@ -823,6 +885,26 @@ public:
     void setBusSendTap(std::uint32_t channelId, std::uint32_t busId, pluginrack::Tap tap);
     pluginrack::Tap getBusSendTap(std::uint32_t channelId, std::uint32_t busId) const;
     pluginrack::Tap getSendTap(std::uint32_t channelId, std::uint32_t outputId) const;
+    // Moves a send/route's landing point on its destination strip. Input is
+    // the legacy pre-chain sum; an Item tap names the chain row the feed
+    // joins after; Output joins after the fader. A tap with no matching
+    // strip connection does nothing.
+    void setSendDestTap(std::uint32_t channelId, std::uint32_t outputId, pluginrack::Tap tap);
+    pluginrack::Tap getSendDestTap(std::uint32_t channelId, std::uint32_t outputId) const;
+    void setBusSendDestTap(std::uint32_t channelId, std::uint32_t busId, pluginrack::Tap tap);
+    pluginrack::Tap getBusSendDestTap(std::uint32_t channelId, std::uint32_t busId) const;
+    // Bus-bus sends (schema 20) and tapped bus routes. Creation past the cap
+    // is refused; self patch and cycles are refused.
+    void setBusBusSend(std::uint32_t fromBusId, std::uint32_t toBusId, float gainDbL, float gainDbR);
+    void setBusBusSendTap(std::uint32_t fromBusId, std::uint32_t toBusId, pluginrack::Tap tap);
+    pluginrack::Tap getBusBusSendTap(std::uint32_t fromBusId, std::uint32_t toBusId) const;
+    void setBusRouteTap(std::uint32_t busId, std::uint32_t outputId, pluginrack::Tap tap);
+    pluginrack::Tap getBusRouteTap(std::uint32_t busId, std::uint32_t outputId) const;
+    void setBusRouteDestTap(std::uint32_t busId, std::uint32_t outputId, pluginrack::Tap tap);
+    pluginrack::Tap getBusRouteDestTap(std::uint32_t busId, std::uint32_t outputId) const;
+    void setBusBusSendDestTap(std::uint32_t fromBusId, std::uint32_t toBusId, pluginrack::Tap tap);
+    pluginrack::Tap getBusBusSendDestTap(std::uint32_t fromBusId, std::uint32_t toBusId) const;
+    bool busBusWouldCycle(std::uint32_t fromBusId, std::uint32_t toBusId) const;
     // End-to-end latency alignment for taps. On by default; turning it off
     // makes every send/route read the channel output (the old behaviour).
     void setLatencyCompensationEnabled(bool enabled);
@@ -1007,11 +1089,13 @@ public:
     // Delay between the strip input and one of its taps, using the same Item
     // identity rule as render (Scene.h firstChainItemIndex).
     int stripTapLatencySamples(const Channel& channel, const pluginrack::Tap& tap) const;
+    int stripTapLatencySamples(const Output& strip, const pluginrack::Tap& tap) const;
     const std::vector<std::unique_ptr<Output>>& getOutputs() const;
     const std::vector<std::unique_ptr<Bus>>& getBuses() const;
     std::vector<std::unique_ptr<Bus>>& getBuses() { return buses; }
     const std::vector<std::unique_ptr<BusSend>>& getBusSends() const;
     const std::vector<std::unique_ptr<BusRoute>>& getBusRoutes() const;
+    const std::vector<std::unique_ptr<BusBusSend>>& getBusBusSends() const;
     // Peak of the key currently reaching the insert's side-chain input. Zero
     // when the insert has no side-chain source. Read by the UI timer.
     float getSideChainKeyPeak(std::uint32_t ownerId, std::uint32_t insertId, bool isOutput) const;
@@ -1215,6 +1299,7 @@ private:
         std::vector<std::unique_ptr<Route>> routes;
         std::vector<std::unique_ptr<BusSend>> busSends;
         std::vector<std::unique_ptr<BusRoute>> busRoutes;
+        std::vector<std::unique_ptr<BusBusSend>> busBusSends;
         std::vector<std::uint32_t> channelIds;
         std::vector<std::uint32_t> outputIds;
         std::vector<std::uint32_t> busIds;
@@ -1313,11 +1398,24 @@ private:
                                             const juce::String& deviceName);
 
     // Tap plumbing: a channel keeps one ring per tap that a send or route
-    // points at. Rings are allocated on the message thread under stateLock;
-    // render only pushes and reads them.
+    // points at. Buses keep the same for tapped bus outs. Rings are allocated
+    // on the message thread under stateLock; render only pushes and reads them.
     void ensureTapPoint(Channel& channel, const pluginrack::Tap& tap);
+    // Allocate tap points for the swapped-in edges on the merged strips.
+    // A commit can reuse a live strip whose routing changed, and the new
+    // edge may read a tap the strip never allocated a point for
+    // (prepareRestoreStrips only covered the rebuilt job strips). Requires
+    // stateLock; runs after the edge swap, before render can use the graph.
+    // Legacy id-only Item taps are skipped on purpose: they re-resolve to
+    // the first surviving row with the id, and allocating that row's point
+    // would silently retarget a tap whose ensured row is gone — those keep
+    // the miss-to-post-fader fallback.
+    void ensureRestoredEdgeTapsLocked();
     TapPoint* findTapPoint(Channel& channel, const pluginrack::Tap& tap);
     const TapPoint* findTapPoint(const Channel& channel, const pluginrack::Tap& tap) const;
+    void ensureTapPoint(Output& bus, const pluginrack::Tap& tap);
+    TapPoint* findTapPoint(Output& bus, const pluginrack::Tap& tap);
+    const TapPoint* findTapPoint(const Output& bus, const pluginrack::Tap& tap) const;
     // Resolve a strip's chain into renderSteps/fallbackSteps, then refresh
     // cachedChainLatencySamples and every TapPoint's cached latency. Requires
     // stateLock; called from every setter that changes the chain, an effect
@@ -1326,6 +1424,14 @@ private:
     void rebuildRenderPlan(Channel& channel, double sampleRate);
     void rebuildRenderPlan(Output& output, double sampleRate);
     void rebuildAllRenderPlansLocked();
+    // Retargets every patch tap that names a row this output/bus strip no
+    // longer has: destination taps fall back to the pre-chain sum, source
+    // taps to post-fader, so no patch names a dead row (the latency refresh
+    // would otherwise mint an Item ring no step pushes). Requires stateLock;
+    // the predicate decides "stranded".
+    void retargetOutputRowTapsLocked(
+        std::uint32_t outputId,
+        const std::function<bool(const pluginrack::Tap&)>& stranded);
     // Recomputes the per-bus input target and per-output longest path from the
     // current routes and the cached strip plans. Message thread, stateLock.
     void refreshLatencyAlignmentLocked();
@@ -1437,7 +1543,30 @@ private:
              - pluginrack::eqLatencySamples(true, strip.eqBypassed.get(),
                                             strip.eqDelayMs, sampleRate);
     }
+    // How much chain latency still sits downstream of a destination join that
+    // fires after stepAfter renderSteps have completed (chain rows map 1:1 to
+    // plan steps). The surviving rows' DSP bills in full, including an EQ
+    // below the join: the feed traverses that EQ line, so the exit must pad
+    // the direct copy to the same point or the two copies split. The user's
+    // EQ delay never bills in the *alignment* figure (matching
+    // alignmentLatencySamples), but downstream travel is physical travel and
+    // bills everything the feed passes through. stepAfter = -1 is the
+    // pre-chain sum and bills the whole alignment figure.
+    template <typename StripType>
+    static int destDownstreamSamples(const StripType& strip, int stepAfter,
+                                     double sampleRate) {
+        const int total = chainLatencySamples(strip, sampleRate);
+        int through = 0;
+        for (int i = 0; i < static_cast<int>(strip.chain.size()); ++i) {
+            const auto& item = strip.chain[static_cast<std::size_t>(i)];
+            if (i < stepAfter)
+                through += chainItemLatencySamples(strip, item, sampleRate);
+        }
+        return total - through;
+    }
     static int tapLatencySamples(const Channel& channel, const pluginrack::Tap& tap,
+                                 double sampleRate);
+    static int tapLatencySamples(const Output& bus, const pluginrack::Tap& tap,
                                  double sampleRate);
     // Inserts on other strips that key off a removed strip fall back to no
     // side chain instead of pointing at an id that no longer exists.
@@ -1591,6 +1720,11 @@ private:
     std::vector<std::unique_ptr<Route>> routes;
     std::vector<std::unique_ptr<BusSend>> busSends;
     std::vector<std::unique_ptr<BusRoute>> busRoutes;
+    std::vector<std::unique_ptr<BusBusSend>> busBusSends;
+    // Topological bus build order (indices into buses). Rebuilt with the
+    // latency plan; render walks it so a bus-bus feed lands before the
+    // destination bus runs its chain.
+    std::vector<std::size_t> busProcessOrder;
     std::map<juce::String, SharedInputCapture> inputCaptures_;
     pluginrack::MeterBank meters;
     mutable juce::CriticalSection stateLock;

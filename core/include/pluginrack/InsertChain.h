@@ -23,6 +23,12 @@ public:
     void process(AudioBlock& block, void (*afterSlot)(void*, std::uint32_t),
                 void* ctx) noexcept;
     int latencySamples(std::uint32_t slotId) const noexcept;
+    // Partial pass for a mid-chain destination join: entry indexes into the
+    // slot order, [first, last). Allocation-free like process().
+    std::size_t slotCount() const noexcept { return entries_.size(); }
+    std::uint32_t slotIdAt(std::size_t index) const noexcept;
+    void processSlotRange(AudioBlock& block, std::size_t first, std::size_t last,
+                          void (*afterSlot)(void*, std::uint32_t), void* ctx) noexcept;
     std::vector<std::uint32_t> failedSlots() const; // slot ids that failed to load or process
     // Non-finite samples replaced with silence at the insert boundaries.
     // Cumulative for the lifetime of the chain; the delta per block is what

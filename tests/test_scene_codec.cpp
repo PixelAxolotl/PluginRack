@@ -1159,9 +1159,9 @@ TEST_CASE("old scenes default the capture flags off") {
     channel.inserts.push_back(insert);
     scene.channels.push_back(channel);
     auto json = pluginrack::toJson(scene);
-    const auto at = json.find("\"schemaVersion\":19");
+    const auto at = json.find("\"schemaVersion\":20");
     REQUIRE(at != std::string::npos);
-    json.replace(at, std::string("\"schemaVersion\":19").size(), "\"schemaVersion\":18");
+    json.replace(at, std::string("\"schemaVersion\":20").size(), "\"schemaVersion\":18");
     const auto loaded = pluginrack::fromJson(json);
     REQUIRE(loaded.scene.has_value());
     const auto& loadedInsert = loaded.scene->channels[0].inserts[0];

@@ -2,6 +2,8 @@
 
 #include <JuceHeader.h>
 
+#include <set>
+
 #include "AudioEngine.h"
 #include "PageHeader.h"
 #include "Theme.h"
@@ -19,6 +21,16 @@ public:
     void paint(juce::Graphics& g) override;
     void lookAndFeelChanged() override;
     void rebuild();
+
+    // Cable clearance: how far the S-curve's handles dip to clear the cards
+    // between its ports. Whole boxes count as no-go; only the 24px around
+    // each port is excused, so the curve can leave its own card.
+    float cableBow(juce::Point<float> from, juce::Point<float> to) const;
+    // Handle placement for the sweep: sources exit right, landings enter
+    // from the left — except a landing on a right-edge port, which is
+    // entered from the right instead of threaded through its own card.
+    void cableHandles(juce::Point<float> from, juce::Point<float> to,
+                      float* c1x, float* c2x) const;
 
 private:
     // Selection state. id = 0 means nothing selected; the id is the
@@ -43,6 +55,10 @@ private:
         juce::Point<int> portIn; // left-edge socket (buses only)
         juce::Rectangle<int> box;
         std::vector<Socket> sockets;
+        // Per-row landing pads on the left edge (buses and outputs only):
+        // dropping a cable here sets the patch's destTap to that row.
+        // Outputs share their sockets' positions; buses mirror them left.
+        std::vector<Socket> destSockets;
         bool expanded = false;
     };
 
@@ -59,12 +75,25 @@ private:
         PatchesView& owner;
     };
 
+    // Viewport that re-runs the keep-in-view check on scroll: scrolling can
+    // bring the nudged card's home back into view (or take it out again).
+    class PatchViewport final : public juce::Viewport {
+    public:
+        explicit PatchViewport(PatchesView& ownerIn) : owner(ownerIn) {}
+        void visibleAreaChanged(const juce::Rectangle<int>&) override;
+
+    private:
+        PatchesView& owner;
+    };
+
     struct Cable {
-        enum class Kind { InputToOutput, InputToBus, BusToOutput };
+        enum class Kind { InputToOutput, InputToBus, BusToOutput, BusToBus };
         Kind kind = Kind::InputToOutput;
         int from = 0;
         int to = 0;
         pluginrack::Tap tap;
+        // Landing row on the destination strip (Input = the legacy sum).
+        pluginrack::Tap destTap;
         juce::Colour colour;
     };
 
@@ -72,15 +101,28 @@ private:
     void canvasMouseDown(const juce::MouseEvent& e);
     void canvasMouseDrag(const juce::MouseEvent& e);
     void canvasMouseUp(const juce::MouseEvent& e);
-    void paintInputCard(juce::Graphics& g, const Node& node, bool selected);
+    void paintInputCard(juce::Graphics& g, const Node& node, bool selected,
+                        Selection::Kind column, bool dimmed);
+    void paintDestSockets(juce::Graphics& g, const Node& node, bool dimmed);
     juce::Point<int> sourcePoint(const Cable& cable) const;
     juce::Point<int> socketPoint(const Node& node, const pluginrack::Tap& tap) const;
-    // Vertical control point for a cable, bowed below any bus pill the straight
-    // line would cross (skipBus = the bus the cable is connecting to).
-    // Downward shift of the cable's two control handles so the curve clears
-    // any bus pill it would otherwise cross (skipBus = the bus it connects to).
-    float cableBow(juce::Point<float> from, juce::Point<float> to,
-                   int skipBus) const;
+    juce::Point<int> destPoint(const Cable& cable) const;
+    juce::Point<int> destSocketPoint(const Node& node, const pluginrack::Tap& tap) const;
+    // One resolver for the preview magnet, the drop, and the painted
+    // endpoint: the tap a pointer position lands and the anchor the cable
+    // paints from. Outputs claim before buses (as the drop always has); the
+    // magnet, the commit, and the paint can never disagree again. A collapsed
+    // card always anchors its input edge — even a right-port drop lands the
+    // legacy sum and paints from the left.
+    struct DropTarget {
+        bool valid = false;
+        bool toBus = false;
+        int index = -1;
+        pluginrack::Tap destTap{pluginrack::Tap::Kind::Input};
+        juce::Point<int> anchor;
+    };
+    DropTarget resolveDropTarget(juce::Point<int> pos, bool fromBus,
+                                std::uint32_t sourceId) const;
     void deleteCable(const Cable& cable);
     void updateStatusText();
     void updateLayout();
@@ -88,25 +130,47 @@ private:
 
     AudioEngine& audioEngine;
     PageHeader header{"Patches"};
-    juce::Viewport canvasViewport;
+    PatchViewport canvasViewport{*this};
     PatchCanvas canvasContent{*this};
     std::vector<Node> inputs;
     std::vector<Node> buses;
     std::vector<Node> outputs;
     std::vector<Cable> cables;
     Selection selection;
-    int expandedInput = -1;
+    // Any number of cards can be open at once, one set per column. Members
+    // are node indices; a strip add/remove rebuilds the lists, so a stale
+    // index simply matches nothing until the next toggle.
+    std::set<int> expandedInputs;
+    std::set<int> expandedBuses;
+    std::set<int> expandedOutputs;
     bool dragging = false;
     bool dragFromBus = false;
     int dragIndex = -1;
     int dragSocket = -1;
     juce::Point<int> dragPos;
-    // Where each bus was dropped (canvas y of its top edge). Patches is a
-    // canvas, so a bus stays where it is put.
+    // Where each bus was dropped (canvas x/y of its top-left edge). Patches
+    // is a canvas, so a bus stays where it is put — overlapping allowed.
     std::map<std::uint32_t, int> busY;
+    std::map<std::uint32_t, int> busX;
     bool draggingBus = false;
     int dragBusIndex = -1;
     int dragBusGrabOffset = 0;
+    int dragBusGrabOffsetX = 0;
+    // The last-touched bus: the only card the keep-in-view nudge may shift.
+    // Display-only — busX/busY keep the home spot, so collapse, scroll-back
+    // or resize restores it for free.
+    std::uint32_t keepVisibleBusId = 0;
+    // Clamps a bus left edge into the middle-50% band; parks at center when
+    // the canvas is too narrow for a band.
+    int clampedBusX(int x) const;
+    // A bus press becomes a move only past a few px (Q3-A): a plain click
+    // keeps click behavior instead of microscrolling the card.
+    bool dragBusMoved = false;
+    juce::Point<int> dragBusPressPos;
+    // Re-entry guard: setSize can toggle the scrollbar, which fires
+    // visibleAreaChanged synchronously back into updateLayout. The nested
+    // call returns immediately; the outer pass finishes with final sizes.
+    bool inUpdateLayout = false;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(PatchesView)
 };

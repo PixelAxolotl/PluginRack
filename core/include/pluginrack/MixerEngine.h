@@ -76,6 +76,12 @@ private:
         float sendGainR = 0.0f;
         std::size_t tapIndex = 0;
         int delaySamples = 0;
+        // Destination join, resolved in prepare. An Input destTap keeps the
+        // historical whole-strip landing (summed before the chain); any other
+        // row joins mid-chain through the destination strip's feed buffer.
+        Tap destTap{Tap::Kind::Input};
+        std::size_t destFeed = 0;
+        bool destJoinsFeed = false;
     };
 
     struct BusCache {
@@ -91,6 +97,9 @@ private:
         float sendGainR = 0.0f;
         std::size_t tapIndex = 0;
         int delaySamples = 0;
+        Tap destTap{Tap::Kind::Input};
+        std::size_t destFeed = 0;
+        bool destJoinsFeed = false;
     };
 
     struct BusRouteCache {
@@ -98,7 +107,23 @@ private:
         std::size_t outputIndex = 0;
         float sendGainL = 0.0f;
         float sendGainR = 0.0f;
+        std::size_t tapIndex = 0;
         int delaySamples = 0;
+        Tap destTap{Tap::Kind::Input};
+        std::size_t destFeed = 0;
+        bool destJoinsFeed = false;
+    };
+
+    struct BusBusSendCache {
+        std::size_t fromBusIndex = 0;
+        std::size_t toBusIndex = 0;
+        float sendGainL = 0.0f;
+        float sendGainR = 0.0f;
+        std::size_t tapIndex = 0;
+        int delaySamples = 0;
+        Tap destTap{Tap::Kind::Input};
+        std::size_t destFeed = 0;
+        bool destJoinsFeed = false;
     };
 
     // One strip's built-in processing, in the order the scene asked for.
@@ -155,6 +180,12 @@ private:
     static void processStrip(StripDsp& strip, float* left, float* right, int frames,
                              void (*afterStep)(void*, ChainItemType, std::uint32_t) = nullptr,
                              void* ctx = nullptr);
+    // Same pass over a step subrange [begin, end): a destination feed joins
+    // the strip between segments. processStrip is the full-range case.
+    static void processStripRange(StripDsp& strip, float* left, float* right, int frames,
+                                  std::size_t begin, std::size_t end,
+                                  void (*afterStep)(void*, ChainItemType, std::uint32_t) = nullptr,
+                                  void* ctx = nullptr);
 
     std::vector<ChannelCache> channels_;
     std::vector<RouteCache> routes_;
@@ -168,9 +199,45 @@ private:
     std::vector<float> accumulators_;
     std::vector<float> busBuffers_;
     std::vector<float> tapScratch_;
-    // One ring per channel tap the scene actually uses, plus one per bus for
-    // the compensation delay applied to bus routes.
+    // One ring per channel tap the scene actually uses, one per bus tap,
+    // plus one compensation ring per bus for the post-fader alignment.
     std::vector<std::vector<TapState>> channelTaps_;
+    std::vector<std::vector<TapState>> busTaps_;
+    std::vector<BusBusSendCache> busBusSends_;
+    std::vector<std::size_t> busProcessOrder_;
+    // Mid-chain destination joins, one feed buffer per used join point.
+    // A join fires before its chain row runs, so the feed enters at the
+    // named row and flows through it and everything below; taps captured
+    // while the walk runs see the same order. postFader joins fire after
+    // the fader instead and skip the strip walk entirely. The row walk
+    // renders rows in chain order — built-ins and VST slots interleaved —
+    // matching the billing, which is cumulative in row order.
+    struct DestFeedPoint {
+        int joinRow = -1;
+        bool postFader = false;
+        bool operator==(const DestFeedPoint&) const = default;
+    };
+    std::vector<std::vector<DestFeedPoint>> busFeedPoints_;
+    std::vector<std::vector<DestFeedPoint>> outputFeedPoints_;
+    // One entry per chain row for the render row walk. slot is the VST-chain
+    // position for live-insert rows, -1 for rows the chain skips (built-ins
+    // and stale inserts run as strip steps); id names the row so a row with
+    // no chain object (no factory) still pushes its Item tap as a wire.
+    // Slot order follows row order, so the walk can interleave slots and
+    // steps by row.
+    struct RowSlot {
+        int slot = -1;
+        std::uint32_t id = 0;
+    };
+    std::vector<std::vector<RowSlot>> channelRowSlots_;
+    std::vector<std::vector<RowSlot>> busRowSlots_;
+    std::vector<std::vector<RowSlot>> outputRowSlots_;
+    std::vector<std::vector<std::size_t>> busFeedOrder_;
+    std::vector<std::vector<std::size_t>> outputFeedOrder_;
+    std::vector<float> busFeedBuffers_;
+    std::vector<float> outputFeedBuffers_;
+    std::vector<std::size_t> busFeedBase_;
+    std::vector<std::size_t> outputFeedBase_;
     std::vector<DelayRing> busCompensation_;
     std::vector<int> busLatencies_;
     std::vector<std::unique_ptr<InsertChain>> insertChains_;

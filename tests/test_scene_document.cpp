@@ -201,6 +201,43 @@ TEST_CASE("a scene keeps live bus routes to outputs it never saw") {
     REQUIRE(merged.busRoutes[0].outputId == 2);
 }
 
+TEST_CASE("recall drops a live bus-bus cable between buses the scene owns") {
+    // The scene owns its bus set and the routing between the strips it
+    // contains: a cable patched after the snapshot must not survive recall.
+    // The live destination carries a Dynamics row the snapshot predates, so
+    // the kept cable would also fail validation; the test asserts the live
+    // session validates first, proving the fixture models a legal newer row
+    // rather than an already-broken scene.
+    auto session = makeSession();
+    pluginrack::Bus extra;
+    extra.id = 10;
+    extra.name = "Delay";
+    session.buses.push_back(extra);
+    // A Gate row (id 2, present in the default effects) added to the live
+    // destination since the snapshot below.
+    session.buses[1].chain.push_back(
+        {pluginrack::ChainItemType::Dynamics, 2});
+
+    auto mix = pluginrack::captureSceneMix(session, "Old");
+    mix.buses[1].effects.clear();
+    mix.buses[1].chain.clear();
+    mix.busBusSends.clear();
+
+    pluginrack::BusBusSend live;
+    live.fromBusId = 9;
+    live.toBusId = 10;
+    live.destTap.kind = pluginrack::Tap::Kind::Item;
+    live.destTap.itemId = 2;
+    live.destTap.hasItemType = true;
+    live.destTap.itemType = pluginrack::ChainItemType::Dynamics;
+    session.busBusSends.push_back(live);
+    REQUIRE(pluginrack::validate(session).empty());
+
+    const auto merged = pluginrack::applySceneMix(session, mix);
+    REQUIRE(merged.busBusSends.empty());
+    REQUIRE(pluginrack::validate(merged).empty());
+}
+
 TEST_CASE("a scene drops strips and routing the session no longer has") {
     pluginrack::Scene session = makeSession();
     pluginrack::Scene mix = makeSession();
