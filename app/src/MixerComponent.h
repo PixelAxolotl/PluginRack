@@ -31,6 +31,12 @@ public:
 
     void resized() override;
     void rebuild();
+    void appendChannelStrip(std::uint32_t id);
+    void removeChannelStrip(std::uint32_t id);
+    void appendOutputStrip(std::uint32_t id);
+    void removeOutputStrip(std::uint32_t id);
+    void appendBusStrip(std::uint32_t id);
+    void removeBusStrip(std::uint32_t id);
     // Drops all strip components without rebuilding them. Used when a hidden
     // board is marked dirty so no hidden strip can retain a dangling reference
     // to a deleted engine Channel or Output.
@@ -48,9 +54,12 @@ public:
     // the teardown reading freed channels/outputs.
     void closeAllEqWindows();
 
-    // Full structural change: a channel/output/bus was added, removed or
-    // reordered, so the board rebuilt itself. Hosts refresh everything.
+    // Full structural change: a split or reorder rebuilt the board. Hosts
+    // refresh everything, including rebuilding the mixer board if needed.
     std::function<void()> onStructureChanged;
+    // Incremental strip add/remove that this board already applied to itself.
+    // Hosts refresh mirrored views without rebuilding this board.
+    std::function<void()> onStripStructureChanged;
     // Strip-local change (a chain edit or a rename) that the strip already
     // applied to itself. Hosts must refresh the views that mirror engine state
     // (rack, routing, saves) but must NOT rebuild the mixer board: that would
@@ -72,6 +81,7 @@ private:
         OutputStrip(MeterTicker& ticker, AudioEngine::Output& output, AudioEngine& engine,
                     bool isBus = false);
         ~OutputStrip() override;
+        std::uint32_t getOutputId() const noexcept { return output.id; }
         void resized() override;
         void paint(juce::Graphics& g) override;
         void refresh();
@@ -168,9 +178,16 @@ private:
         FeedbackSuppressorWindow* feedbackSuppressorWindow = nullptr;
         SpectralDenoiserWindow* spectralDenoiserWindow = nullptr;    };
 
+    ChannelStrip* createChannelStrip(AudioEngine::Channel& ch);
+    OutputStrip* createOutputStrip(AudioEngine::Output& out);
+    OutputStrip* createBusStrip(AudioEngine::Bus& bus);
+    int channelIndexForId(std::uint32_t id) const;
+    int outputIndexForId(std::uint32_t id) const;
+    int busIndexForId(std::uint32_t id) const;
     void rebuildChannelStrips();
     void rebuildOutputStrips();
     void rebuildBusStrips();
+    void notifyStripStructureChanged();
     // Routes a strip-local edit to the narrow host notification. Hosts that
     // have not wired it yet keep the previous full-structure notification.
     void notifyInsertsChanged();

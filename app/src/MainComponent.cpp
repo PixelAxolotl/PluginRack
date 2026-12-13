@@ -702,7 +702,11 @@ MainComponent::MainComponent()
     toolbar.onSceneSelected = [this](int index) { recallScene(index); };
     toolbar.onErrorClicked = [this] { showAudioErrors(); };
 
-    mixer.onStructureChanged = [this] { refreshViews(); };
+    mixer.onStructureChanged = [this] { refreshViews(/*rebuildMixer=*/true); };
+    // Incremental strip add/remove: the mixer board already inserted or
+    // removed the strip itself, so refresh mirrored views without rebuilding
+    // the mixer board a second time.
+    mixer.onStripStructureChanged = [this] { refreshViews(/*rebuildMixer=*/false); };
     // A strip-local chain edit or rename: the strip has already refreshed
     // itself, so refresh the views that mirror engine state without rebuilding
     // the mixer board. Rebuilding it would close every strip's floating effect

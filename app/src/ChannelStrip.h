@@ -27,6 +27,8 @@ public:
     ChannelStrip(MeterTicker& ticker, AudioEngine::Channel& channel, AudioEngine& engine);
     ~ChannelStrip() override;
 
+    std::uint32_t getChannelId() const noexcept { return channel.id; }
+
     void resized() override;
     void paint(juce::Graphics& g) override;
     void refreshInserts();

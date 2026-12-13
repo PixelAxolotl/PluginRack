@@ -1069,27 +1069,29 @@ void MixerComponent::OutputStrip::refreshAfterInsertChange() {
 MixerComponent::MixerComponent(AudioEngine& engine)
     : audioEngine(engine) {
     addChannelButton.onClick = [this] {
-        audioEngine.addChannel();
-        rebuild();
-        if (onStructureChanged) onStructureChanged();
+        const auto id = audioEngine.addChannel();
+        if (id == 0) return;
+        appendChannelStrip(id);
+        notifyStripStructureChanged();
     };
     addChannelButton.setColour(juce::TextButton::buttonColourId, theme::control());
     addChannelButton.setColour(juce::TextButton::textColourOffId, theme::text());
     addAndMakeVisible(addChannelButton);
 
     addOutputButton.onClick = [this] {
-        audioEngine.addOutput();
-        rebuild();
-        if (onStructureChanged) onStructureChanged();
+        const auto id = audioEngine.addOutput();
+        if (id == 0) return;
+        appendOutputStrip(id);
+        notifyStripStructureChanged();
     };
     theme::ui::styleButton(addOutputButton);
     addAndMakeVisible(addOutputButton);
 
     addBusButton.onClick = [this] {
-        if (audioEngine.addBus({}) != 0) {
-            rebuild();
-            if (onStructureChanged) onStructureChanged();
-        }
+        const auto id = audioEngine.addBus({});
+        if (id == 0) return;
+        appendBusStrip(id);
+        notifyStripStructureChanged();
     };
     theme::ui::styleButton(addBusButton);
     addAndMakeVisible(addBusButton);
@@ -1313,7 +1315,7 @@ void MixerComponent::finishChannelDrag(std::uint32_t channelId, int sourceIndex)
     channelInsertIndex = -1;
     stripContent.dropMarkerX = -1.0f;
     stripContent.repaint();
-    if (insertion < 0) return;
+    if (insertion < 0 || sourceIndex < 0) return;
     const int target = moveTargetIndex(insertion, sourceIndex, strips.size());
     if (target < 0 || target == sourceIndex) return;
     // Deferred past this mouse-up: the reorder rebuilds the strips, including
@@ -1345,7 +1347,7 @@ void MixerComponent::finishOutputDrag(std::uint32_t outputId, int sourceIndex) {
     outputInsertIndex = -1;
     masterContent.dropMarkerX = -1.0f;
     masterContent.repaint();
-    if (insertion < 0) return;
+    if (insertion < 0 || sourceIndex < 0) return;
     const int target = moveTargetIndex(insertion, sourceIndex, outputStrips.size());
     if (target < 0 || target == sourceIndex) return;
     juce::Component::SafePointer<MixerComponent> safe(this);
@@ -1358,6 +1360,14 @@ void MixerComponent::finishOutputDrag(std::uint32_t outputId, int sourceIndex) {
         safe->rebuild();
         if (safe->onStructureChanged) safe->onStructureChanged();
     });
+}
+
+void MixerComponent::notifyStripStructureChanged() {
+    if (onStripStructureChanged) {
+        onStripStructureChanged();
+        return;
+    }
+    if (onStructureChanged) onStructureChanged();
 }
 
 void MixerComponent::notifyInsertsChanged() {
@@ -1386,135 +1396,244 @@ void MixerComponent::refreshStrips() {
     }
 }
 
-void MixerComponent::rebuildChannelStrips() {
-    int stripIndex = 0;
+int MixerComponent::channelIndexForId(std::uint32_t id) const {
+    for (int i = 0; i < strips.size(); ++i) {
+        if (strips[i] != nullptr && strips[i]->getChannelId() == id) return i;
+    }
+    return -1;
+}
+
+int MixerComponent::outputIndexForId(std::uint32_t id) const {
+    for (int i = 0; i < outputStrips.size(); ++i) {
+        if (outputStrips[i] != nullptr && outputStrips[i]->getOutputId() == id) return i;
+    }
+    return -1;
+}
+
+int MixerComponent::busIndexForId(std::uint32_t id) const {
+    for (int i = 0; i < busStrips.size(); ++i) {
+        if (busStrips[i] != nullptr && busStrips[i]->getOutputId() == id) return i;
+    }
+    return -1;
+}
+
+ChannelStrip* MixerComponent::createChannelStrip(AudioEngine::Channel& ch) {
+    auto* s = strips.add(new ChannelStrip(meterTicker, ch, audioEngine));
+    const std::uint32_t id = ch.id;
+    s->onRemoveRequested = [this, id] {
+        // The rack may have docked an editor owned by this strip: release it
+        // while the processors are still alive. Release-only on purpose (see
+        // InsertHost.h): a rebuild here would re-dock a doomed insert.
+        if (auto release = pluginRemovingHook()) release();
+        // Close this strip's floating effect windows while its Channel& is
+        // still alive (teardown touches analyzerTap on the Channel).
+        if (const int idx = channelIndexForId(id); idx >= 0 && strips[idx] != nullptr) {
+            strips[idx]->closeAllEffectWindows();
+        }
+        const auto err = audioEngine.removeChannel(id);
+        if (err.isNotEmpty()) {
+            juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon, "PluginRack", err);
+            return;
+        }
+        removeChannelStrip(id);
+        notifyStripStructureChanged();
+    };
+    s->rebuildCallback = [this] {
+        // Structural only (split adds channels): the board has to rebuild.
+        rebuild();
+        if (onStructureChanged) onStructureChanged();
+    };
+    s->onInsertsChanged = [this] { notifyInsertsChanged(); };
+    // A rename is applied to this strip already; the routing chips list
+    // output names, not channel names, so nothing else on the board moves.
+    s->onRenamed = [this] { notifyInsertsChanged(); };
+    s->onSelected = [this, id] {
+        if (onSelectionChanged) onSelectionChanged(static_cast<int>(id), false);
+    };
+    s->onDoubleClicked = [this, id] {
+        if (onDoubleClicked) onDoubleClicked(static_cast<int>(id), false);
+    };
+    s->onInsertEditorRequested = [this, id](std::uint32_t insertId) {
+        if (onInsertEditorRequested)
+            onInsertEditorRequested(insertId, static_cast<int>(id), false);
+    };
+    // Every board reorders from the same grip, including the I/O tabs.
+    s->setDragHandleVisible(true);
+    s->onDragHandleStarted = [this] { channelInsertIndex = -1; };
+    s->onDragHandleMoved = [this](juce::Point<int> screenPosition) {
+        updateChannelDrag(screenPosition);
+    };
+    s->onDragHandleFinished = [this, id] {
+        finishChannelDrag(id, channelIndexForId(id));
+    };
+    stripContent.addAndMakeVisible(*s);
+    return s;
+}
+
+MixerComponent::OutputStrip* MixerComponent::createOutputStrip(AudioEngine::Output& out) {
+    auto* s = outputStrips.add(new OutputStrip(meterTicker, out, audioEngine));
+    const std::uint32_t id = out.id;
+    s->onRemoveRequested = [this, id] {
+        // The rack may have docked an editor owned by this strip: release it
+        // while the processors are still alive. Release-only on purpose (see
+        // InsertHost.h): a rebuild here would re-dock a doomed insert.
+        if (auto release = pluginRemovingHook()) release();
+        // Close this strip's floating effect windows while its Output& is
+        // still alive (teardown touches analyzerTap / feedbackTap).
+        if (const int idx = outputIndexForId(id); idx >= 0 && outputStrips[idx] != nullptr) {
+            outputStrips[idx]->closeAllEffectWindows();
+        }
+        const auto err = audioEngine.removeOutput(id);
+        if (err.isNotEmpty()) {
+            juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon, "PluginRack", err);
+            return;
+        }
+        removeOutputStrip(id);
+        notifyStripStructureChanged();
+    };
+    s->onInsertsChanged = [this] { notifyInsertsChanged(); };
+    s->onRenamed = [this] {
+        // Every channel strip's routing chips are labelled with the output
+        // names, so an output rename refreshes those chips in place. The
+        // strips themselves stay alive, keeping their effect windows open.
+        for (auto* strip : strips)
+            if (strip != nullptr) strip->rebuildRoutingButtons();
+        notifyInsertsChanged();
+    };
+    s->onDeviceChanged = [this] {
+        // Only output strips carry the clock dot; refreshing inputs here
+        // would needlessly resize their combos.
+        for (auto* strip : outputStrips)
+            if (strip != nullptr) strip->refresh();
+    };
+    s->onSelected = [this, id] {
+        if (onSelectionChanged) onSelectionChanged(static_cast<int>(id), true);
+    };
+    s->onDoubleClicked = [this, id] {
+        if (onDoubleClicked) onDoubleClicked(static_cast<int>(id), true);
+    };
+    s->onInsertEditorRequested = [this, id](std::uint32_t insertId) {
+        if (onInsertEditorRequested)
+            onInsertEditorRequested(insertId, static_cast<int>(id), true);
+    };
+    // Output strips reorder with the same grip as the input strips.
+    s->setDragHandleVisible(true);
+    s->onDragHandleStarted = [this] { outputInsertIndex = -1; };
+    s->onDragHandleMoved = [this](juce::Point<int> screenPosition) {
+        updateOutputDrag(screenPosition);
+    };
+    s->onDragHandleFinished = [this, id] {
+        finishOutputDrag(id, outputIndexForId(id));
+    };
+    masterContent.addAndMakeVisible(*s);
+    return s;
+}
+
+MixerComponent::OutputStrip* MixerComponent::createBusStrip(AudioEngine::Bus& bus) {
+    auto* s = busStrips.add(new OutputStrip(meterTicker, bus, audioEngine, true));
+    const std::uint32_t id = bus.id;
+    s->onRemoveRequested = [this, id] {
+        if (auto release = pluginRemovingHook()) release();
+        if (const int idx = busIndexForId(id); idx >= 0 && busStrips[idx] != nullptr) {
+            busStrips[idx]->closeAllEffectWindows();
+        }
+        audioEngine.removeBus(id);
+        removeBusStrip(id);
+        notifyStripStructureChanged();
+    };
+    // Buses are not send targets (the routing chips list outputs), so a bus
+    // rename only has to refresh the mirrored views.
+    s->onInsertsChanged = [this] { notifyInsertsChanged(); };
+    s->onRenamed = [this] { notifyInsertsChanged(); };
+    s->onSelected = [this, id] {
+        if (onSelectionChanged) onSelectionChanged(static_cast<int>(id), true);
+    };
+    s->onDoubleClicked = [this, id] {
+        if (onDoubleClicked) onDoubleClicked(static_cast<int>(id), true);
+    };
+    s->onInsertEditorRequested = [this, id](std::uint32_t insertId) {
+        if (onInsertEditorRequested)
+            onInsertEditorRequested(insertId, static_cast<int>(id), true);
+    };
+    busContent.addAndMakeVisible(*s);
+    return s;
+}
+
+void MixerComponent::appendChannelStrip(std::uint32_t id) {
+    if (sections_ != Sections::Both && sections_ != Sections::InputsOnly) return;
+    if (channelIndexForId(id) >= 0) return;
     for (const auto& ch : audioEngine.getChannels()) {
-        auto* s = strips.add(new ChannelStrip(meterTicker, *ch, audioEngine));
-        const std::uint32_t id = ch->id;
-        const int sourceIndex = stripIndex++;
-        s->onRemoveRequested = [this, id] {
-            // The rack may have docked an editor owned by this strip: release it
-            // while the processors are still alive. Release-only on purpose (see
-            // InsertHost.h): a rebuild here would re-dock a doomed insert.
-            if (auto release = pluginRemovingHook()) release();
-            const auto err = audioEngine.removeChannel(id);
-            if (err.isNotEmpty()) {
-                juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon, "PluginRack", err);
-                return;
-            }
-            rebuild();
-            if (onStructureChanged) onStructureChanged();
-        };
-        s->rebuildCallback = [this] {
-            // Structural only (split adds channels): the board has to rebuild.
-            rebuild();
-            if (onStructureChanged) onStructureChanged();
-        };
-        s->onInsertsChanged = [this] { notifyInsertsChanged(); };
-        // A rename is applied to this strip already; the routing chips list
-        // output names, not channel names, so nothing else on the board moves.
-        s->onRenamed = [this] { notifyInsertsChanged(); };
-        s->onSelected = [this, id] {
-            if (onSelectionChanged) onSelectionChanged(static_cast<int>(id), false);
-        };
-        s->onDoubleClicked = [this, id] {
-            if (onDoubleClicked) onDoubleClicked(static_cast<int>(id), false);
-        };
-        s->onInsertEditorRequested = [this, id](std::uint32_t insertId) {
-            if (onInsertEditorRequested)
-                onInsertEditorRequested(insertId, static_cast<int>(id), false);
-        };
-        // Every board reorders from the same grip, including the I/O tabs.
-        s->setDragHandleVisible(true);
-        s->onDragHandleStarted = [this] { channelInsertIndex = -1; };
-        s->onDragHandleMoved = [this](juce::Point<int> screenPosition) {
-            updateChannelDrag(screenPosition);
-        };
-        s->onDragHandleFinished = [this, id, sourceIndex] { finishChannelDrag(id, sourceIndex); };
-        stripContent.addAndMakeVisible(*s);
+        if (ch->id == id) {
+            createChannelStrip(*ch);
+            resized();
+            return;
+        }
+    }
+}
+
+void MixerComponent::removeChannelStrip(std::uint32_t id) {
+    const int idx = channelIndexForId(id);
+    if (idx < 0) return;
+    strips.remove(idx);
+    resized();
+}
+
+void MixerComponent::appendOutputStrip(std::uint32_t id) {
+    if (sections_ != Sections::Both && sections_ != Sections::OutputsOnly) return;
+    if (outputIndexForId(id) >= 0) return;
+    for (const auto& out : audioEngine.getOutputs()) {
+        if (out->id == id) {
+            createOutputStrip(*out);
+            for (auto* strip : strips)
+                if (strip != nullptr) strip->rebuildRoutingButtons();
+            resized();
+            return;
+        }
+    }
+}
+
+void MixerComponent::removeOutputStrip(std::uint32_t id) {
+    const int idx = outputIndexForId(id);
+    if (idx < 0) return;
+    outputStrips.remove(idx);
+    for (auto* strip : strips)
+        if (strip != nullptr) strip->rebuildRoutingButtons();
+    resized();
+}
+
+void MixerComponent::appendBusStrip(std::uint32_t id) {
+    if (sections_ != Sections::Both && sections_ != Sections::BusesOnly) return;
+    if (busIndexForId(id) >= 0) return;
+    for (const auto& bus : audioEngine.getBuses()) {
+        if (bus->id == id) {
+            createBusStrip(*bus);
+            resized();
+            return;
+        }
+    }
+}
+
+void MixerComponent::removeBusStrip(std::uint32_t id) {
+    const int idx = busIndexForId(id);
+    if (idx < 0) return;
+    busStrips.remove(idx);
+    resized();
+}
+
+void MixerComponent::rebuildChannelStrips() {
+    for (const auto& ch : audioEngine.getChannels()) {
+        createChannelStrip(*ch);
     }
 }
 
 void MixerComponent::rebuildOutputStrips() {
-    const auto& outputs = audioEngine.getOutputs();
-    for (std::size_t outputIndex = 0; outputIndex < outputs.size(); ++outputIndex) {
-        const auto& out = outputs[outputIndex];
-        auto* s = outputStrips.add(new OutputStrip(meterTicker, *out, audioEngine));
-        const std::uint32_t id = out->id;
-        s->onRemoveRequested = [this, id] {
-            // The rack may have docked an editor owned by this strip: release it
-            // while the processors are still alive. Release-only on purpose (see
-            // InsertHost.h): a rebuild here would re-dock a doomed insert.
-            if (auto release = pluginRemovingHook()) release();
-            const auto err = audioEngine.removeOutput(id);
-            if (err.isNotEmpty()) {
-                juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon, "PluginRack", err);
-                return;
-            }
-            rebuild();
-            if (onStructureChanged) onStructureChanged();
-        };
-        s->onInsertsChanged = [this] { notifyInsertsChanged(); };
-        s->onRenamed = [this] {
-            // Every channel strip's routing chips are labelled with the output
-            // names, so an output rename refreshes those chips in place. The
-            // strips themselves stay alive, keeping their effect windows open.
-            for (auto* strip : strips)
-                if (strip != nullptr) strip->rebuildRoutingButtons();
-            notifyInsertsChanged();
-        };
-        s->onDeviceChanged = [this] {
-            // Only output strips carry the clock dot; refreshing inputs here
-            // would needlessly resize their combos.
-            for (auto* strip : outputStrips)
-                if (strip != nullptr) strip->refresh();
-        };
-        s->onSelected = [this, id] {
-            if (onSelectionChanged) onSelectionChanged(static_cast<int>(id), true);
-        };
-        s->onDoubleClicked = [this, id] {
-            if (onDoubleClicked) onDoubleClicked(static_cast<int>(id), true);
-        };
-        s->onInsertEditorRequested = [this, id](std::uint32_t insertId) {
-            if (onInsertEditorRequested)
-                onInsertEditorRequested(insertId, static_cast<int>(id), true);
-        };
-        // Output strips reorder with the same grip as the input strips.
-        const int sourceIndex = static_cast<int>(outputIndex);
-        s->setDragHandleVisible(true);
-        s->onDragHandleStarted = [this] { outputInsertIndex = -1; };
-        s->onDragHandleMoved = [this](juce::Point<int> screenPosition) {
-            updateOutputDrag(screenPosition);
-        };
-        s->onDragHandleFinished = [this, id, sourceIndex] { finishOutputDrag(id, sourceIndex); };
-        masterContent.addAndMakeVisible(*s);
+    for (const auto& out : audioEngine.getOutputs()) {
+        createOutputStrip(*out);
     }
 }
 
 void MixerComponent::rebuildBusStrips() {
     for (const auto& bus : audioEngine.getBuses()) {
-        auto* s = busStrips.add(new OutputStrip(meterTicker, *bus, audioEngine, true));
-        const std::uint32_t id = bus->id;
-        s->onRemoveRequested = [this, id] {
-            if (auto release = pluginRemovingHook()) release();
-            audioEngine.removeBus(id);
-            rebuild();
-            if (onStructureChanged) onStructureChanged();
-        };
-        // Buses are not send targets (the routing chips list outputs), so a bus
-        // rename only has to refresh the mirrored views.
-        s->onInsertsChanged = [this] { notifyInsertsChanged(); };
-        s->onRenamed = [this] { notifyInsertsChanged(); };
-        s->onSelected = [this, id] {
-            if (onSelectionChanged) onSelectionChanged(static_cast<int>(id), true);
-        };
-        s->onDoubleClicked = [this, id] {
-            if (onDoubleClicked) onDoubleClicked(static_cast<int>(id), true);
-        };
-        s->onInsertEditorRequested = [this, id](std::uint32_t insertId) {
-            if (onInsertEditorRequested)
-                onInsertEditorRequested(insertId, static_cast<int>(id), true);
-        };
-        busContent.addAndMakeVisible(*s);
+        createBusStrip(*bus);
     }
 }
