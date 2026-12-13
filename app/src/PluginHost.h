@@ -523,6 +523,17 @@ private:
     // side, so a resync would push stale UI state over the correct child.
     std::map<int, float> pendingUiHostParams_;
     void retryPendingUiHostParameters();
+    // Editor edits sometimes exist only inside the plugin's own model and are
+    // rejected as host parameter writes (Ozone's EQ: setParamNormalized returns
+    // kResultFalse, the audio and the state stay unchanged, while the same move
+    // inside its editor works). For those, the editor instance's state is the
+    // only route to the DSP child, so a completed editor edit schedules a state
+    // push. Debounced and throttled: a drag pushes once, at the end.
+    void noteRemoteEditorEdit(bool gestureEnd);
+    void maybeResyncStateFromEditor(bool force);
+    bool editorStatePushPending_ = false;
+    double lastRemoteEditorEditMs_ = 0.0;
+    double lastEditorStatePushMs_ = 0.0;
     // Sees isolated-editor edits after the timer drain pushed them to the
     // child (see timerCallback). Set by the rack to the knob watcher; never
     // calls pushParameterToHost.

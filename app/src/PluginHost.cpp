@@ -651,6 +651,7 @@ void PluginHost::timerCallback() {
             [this](int parameterIndex, float normalisedValue, bool gestureStart,
                    bool gestureEnd) {
                 setChildParameter(parameterIndex, normalisedValue);
+                noteRemoteEditorEdit(gestureEnd);
                 if (remoteParamObserver_)
                     remoteParamObserver_(parameterIndex, normalisedValue, gestureStart,
                                          gestureEnd);
@@ -661,6 +662,7 @@ void PluginHost::timerCallback() {
             if (remoteGestureResetObserver_) remoteGestureResetObserver_();
             scheduleParamResync();
         }
+        maybeResyncStateFromEditor(false);
         retryPendingUiHostParameters();
     }
     // A dead UI host leaves a stale client behind: the watcher already marked
@@ -714,6 +716,32 @@ void PluginHost::pushPendingChildParameters() {
     paramMirror_.drain([this](int index, float value) {
         return setChildParameter(index, value);
     });
+}
+
+void PluginHost::noteRemoteEditorEdit(bool gestureEnd) {
+    // An isolated-editor edit is the truth for a plugin whose controls live
+    // only inside its own model: Ozone's EQ rejects host parameter writes
+    // (setParamNormalized returns kResultFalse, the audio and the plugin state
+    // both stay unchanged) while the identical move made in its editor works.
+    // Such an edit reaches the DSP child only as state, so every completed
+    // editor edit books one push of the editor instance's state.
+    editorStatePushPending_ = true;
+    lastRemoteEditorEditMs_ = juce::Time::getMillisecondCounterHiRes();
+    if (gestureEnd) maybeResyncStateFromEditor(true);
+}
+
+void PluginHost::maybeResyncStateFromEditor(bool force) {
+    if (!editorStatePushPending_) return;
+    const auto now = juce::Time::getMillisecondCounterHiRes();
+    // While the user is still moving, the gesture end (or the quiet period
+    // below, for plugins that never report one) is the one push that counts.
+    // A restore costs this child tens of milliseconds (Ozone's 3.7 kB blob
+    // took 40-56 ms to apply), so pushes must not follow every tick of a drag.
+    if (!force && now - lastRemoteEditorEditMs_ < 400.0) return;
+    if (now - lastEditorStatePushMs_ < 400.0) return;
+    editorStatePushPending_ = false;
+    lastEditorStatePushMs_ = now;
+    scheduleParamResync();
 }
 
 bool PluginHost::setChildParameter(int parameterIndex, float normalisedValue) {
