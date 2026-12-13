@@ -1164,6 +1164,21 @@ public:
         return restoreTotal_.load(std::memory_order_relaxed);
     }
 
+    // RAII guard that batches device-cache.json writes while active. Nested
+    // guards reference-count via deviceCacheBatchDepth_ and flush once when
+    // the outermost guard exits if any entry was recorded.
+    struct DeviceCacheBatchGuard {
+        explicit DeviceCacheBatchGuard(AudioEngine& engine);
+        ~DeviceCacheBatchGuard();
+        DeviceCacheBatchGuard(const DeviceCacheBatchGuard&) = delete;
+        DeviceCacheBatchGuard& operator=(const DeviceCacheBatchGuard&) = delete;
+        DeviceCacheBatchGuard(DeviceCacheBatchGuard&&) = delete;
+        DeviceCacheBatchGuard& operator=(DeviceCacheBatchGuard&&) = delete;
+
+    private:
+        AudioEngine& engine_;
+    };
+
 private:
     class DeviceOpenThread;
     class InternalClock;
@@ -1545,6 +1560,9 @@ private:
                                   int inputChannels, int outputChannels,
                                   double sampleRate, int bufferSize, int probeMs,
                                   const juce::String& mode);
+    // Persists deviceCache_ to disk and clears deviceCacheDirty_. Requires
+    // deviceCacheLock_ to be held by the caller.
+    void flushDeviceCacheLocked();
     // Fresh cache entry only; a stale one is ignored and the live probe runs.
     std::optional<pluginrack::EndpointCapabilities> cachedCapabilities(
         const juce::String& endpoint) const;
@@ -1656,6 +1674,8 @@ private:
     pluginrack::ReclaimGate reclaimGate_;
     mutable juce::CriticalSection deviceCacheLock_;
     pluginrack::DeviceCache deviceCache_;
+    int deviceCacheBatchDepth_ = 0;
+    bool deviceCacheDirty_ = false;
 
     // Background device opener (startup path). Kept last so its lifetime ends
     // before the strips it reports on.

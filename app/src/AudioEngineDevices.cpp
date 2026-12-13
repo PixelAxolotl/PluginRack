@@ -84,7 +84,8 @@ bool runBoundedOpen(int timeoutMs, std::function<void()> work,
     if (!work) return true;
 
     auto done = std::make_shared<std::atomic<bool>>(false);
-    std::thread helper([work = std::move(work), done]() mutable {
+    auto finished = std::make_shared<juce::WaitableEvent>(true);
+    std::thread helper([work = std::move(work), done, finished]() mutable {
        #if JUCE_WINDOWS
         // The probe thread initialized COM for itself; a helper thread needs
         // its own apartment before the Wasapi types run.
@@ -92,6 +93,7 @@ bool runBoundedOpen(int timeoutMs, std::function<void()> work,
        #endif
         work();
         done->store(true, std::memory_order_release);
+        finished->signal();
        #if JUCE_WINDOWS
         if (SUCCEEDED(comResult)) CoUninitialize();
        #endif
@@ -101,11 +103,16 @@ bool runBoundedOpen(int timeoutMs, std::function<void()> work,
     // A probe with no budget left still hands its work to a helper: the helper
     // may own the last reference to a stream, and destroying that here would run
     // close() on this thread.
-    const auto budget = juce::jmax(1, timeoutMs);
+    const auto budget = static_cast<juce::uint32>(juce::jmax(1, timeoutMs));
     while (!done->load(std::memory_order_acquire)) {
-        if ((juce::Time::getMillisecondCounter() - start) >= (juce::uint32) budget)
+        const auto elapsed = static_cast<juce::uint32>(
+            juce::Time::getMillisecondCounter() - start);
+        if (elapsed >= budget)
             break;
-        juce::Thread::sleep(10);
+        const auto remaining = budget - elapsed;
+        if (remaining == 0)
+            break;
+        finished->wait(static_cast<int>(juce::jmin<juce::uint32>(50, remaining)));
     }
     if (!done->load(std::memory_order_acquire)) {
         if (doneOut != nullptr) *doneOut = done;
@@ -1583,6 +1590,31 @@ void AudioEngine::stopInternalClock() {
     internalClockActive_.store(false, std::memory_order_relaxed);
 }
 
+AudioEngine::DeviceCacheBatchGuard::DeviceCacheBatchGuard(AudioEngine& engine)
+    : engine_(engine) {
+    const juce::ScopedLock lock(engine_.deviceCacheLock_);
+    ++engine_.deviceCacheBatchDepth_;
+}
+
+AudioEngine::DeviceCacheBatchGuard::~DeviceCacheBatchGuard() {
+    const juce::ScopedLock lock(engine_.deviceCacheLock_);
+    if (--engine_.deviceCacheBatchDepth_ == 0 && engine_.deviceCacheDirty_) {
+        engine_.flushDeviceCacheLocked();
+    }
+}
+
+void AudioEngine::flushDeviceCacheLocked() {
+    std::vector<std::string> errors;
+    const auto file = audioengine_detail::deviceCacheFile();
+    file.getParentDirectory().createDirectory();
+    if (!deviceCache_.saveToFile(file.getFullPathName().toStdString(), &errors)) {
+        for (const auto& error : errors) {
+            juce::Logger::writeToLog("device cache: " + juce::String(error));
+        }
+    }
+    deviceCacheDirty_ = false;
+}
+
 void AudioEngine::recordDeviceCapabilities(const juce::String& endpoint, bool input,
                                            int inputChannels, int outputChannels,
                                            double sampleRate, int bufferSize, int probeMs,
@@ -1605,16 +1637,12 @@ void AudioEngine::recordDeviceCapabilities(const juce::String& endpoint, bool in
     capabilities.lastGood = now.toISO8601(true).toStdString();
     capabilities.lastGoodUnixMs = now.toMilliseconds();
 
-    std::vector<std::string> errors;
     {
         const juce::ScopedLock lock(deviceCacheLock_);
         deviceCache_.put(endpoint.toStdString(), capabilities);
-        const auto file = audioengine_detail::deviceCacheFile();
-        file.getParentDirectory().createDirectory();
-        if (!deviceCache_.saveToFile(file.getFullPathName().toStdString(), &errors)) {
-            for (const auto& error : errors) {
-                juce::Logger::writeToLog("device cache: " + juce::String(error));
-            }
+        deviceCacheDirty_ = true;
+        if (deviceCacheBatchDepth_ == 0) {
+            flushDeviceCacheLocked();
         }
     }
 }
@@ -2249,6 +2277,7 @@ void AudioEngine::reloadDevicesAsync(const std::vector<ReloadableDevice>& device
     }
     if (anyVisible) resetLatencyMeasurement();
     startDeviceJob([this, devices](const std::function<bool()>& shouldExit) {
+        DeviceCacheBatchGuard cacheBatch(*this);
         // A single-device Reload is an explicit request too: re-probe the mode
         // instead of trusting the cached answer, like Reload All does.
         modeCacheBypass_.store(true, std::memory_order_relaxed);
@@ -2296,6 +2325,7 @@ void AudioEngine::reloadDevicesAsync(const std::vector<ReloadableDevice>& device
 }
 
 juce::String AudioEngine::openAllDevicesPass(const std::function<bool()>& shouldExit, bool forceInputs) {
+    DeviceCacheBatchGuard cacheBatch(*this);
     struct Request {
         std::uint32_t id = 0;
         juce::String name;
@@ -2401,6 +2431,7 @@ juce::String AudioEngine::openAllDevicesPass(const std::function<bool()>& should
     struct Probe {
         std::shared_ptr<DeviceOpenDeadline> deadline = std::make_shared<DeviceOpenDeadline>();
         std::atomic<bool> done{false};
+        juce::WaitableEvent finished{true};
         std::atomic<bool> progressCounted{false};
         juce::String status, result, endpoint, label;
         std::uint32_t stripId = 0;
@@ -2421,8 +2452,8 @@ juce::String AudioEngine::openAllDevicesPass(const std::function<bool()>& should
                 const auto elapsed = (juce::uint32) (juce::Time::getMillisecondCounter()
                                                      - probe.startedMs);
                 if (elapsed >= (juce::uint32) kDeviceOpenTimeoutMs) break;
-                juce::Thread::sleep(juce::jmin<juce::uint32>(
-                    20, (juce::uint32) kDeviceOpenTimeoutMs - elapsed));
+                probe.finished.wait(static_cast<int>(juce::jmin<juce::uint32>(
+                    50, (juce::uint32) kDeviceOpenTimeoutMs - elapsed)));
             }
 
             if (!probe.done.load(std::memory_order_acquire)) {
@@ -2483,6 +2514,7 @@ juce::String AudioEngine::openAllDevicesPass(const std::function<bool()>& should
             probe->thread = std::thread([this, shouldExit, probe, request, rate] {
                 if (shouldExit()) {
                     probe->done.store(true, std::memory_order_release);
+                    probe->finished.signal();
                     return;
                 }
                #if JUCE_WINDOWS
@@ -2496,6 +2528,7 @@ juce::String AudioEngine::openAllDevicesPass(const std::function<bool()>& should
                 if (!probe->progressCounted.exchange(true))
                     deviceOpenProgress_.fetch_add(1);
                 probe->done.store(true, std::memory_order_release);
+                probe->finished.signal();
                #if JUCE_WINDOWS
                 if (SUCCEEDED(comResult)) CoUninitialize();
                #endif
@@ -2518,6 +2551,7 @@ juce::String AudioEngine::openAllDevicesPass(const std::function<bool()>& should
             probe->thread = std::thread([this, shouldExit, probe, request, rate, force] {
                 if (shouldExit()) {
                     probe->done.store(true, std::memory_order_release);
+                    probe->finished.signal();
                     return;
                 }
                #if JUCE_WINDOWS
@@ -2531,6 +2565,7 @@ juce::String AudioEngine::openAllDevicesPass(const std::function<bool()>& should
                 if (!probe->progressCounted.exchange(true))
                     deviceOpenProgress_.fetch_add(1);
                 probe->done.store(true, std::memory_order_release);
+                probe->finished.signal();
                #if JUCE_WINDOWS
                 if (SUCCEEDED(comResult)) CoUninitialize();
                #endif
