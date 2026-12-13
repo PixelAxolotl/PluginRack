@@ -662,7 +662,10 @@ void PluginHost::timerCallback() {
             if (remoteGestureResetObserver_) remoteGestureResetObserver_();
             scheduleParamResync();
         }
-        maybeResyncStateFromEditor(false);
+        if (uiClient_->stateReplyReady() && !paramResyncState_->active.load())
+            scheduleParamResync();
+        else if (!uiClient_->stateReplyPending())
+            maybeResyncStateFromEditor(false);
         retryPendingUiHostParameters();
     }
     // A dead UI host leaves a stale client behind: the watcher already marked
@@ -677,6 +680,8 @@ void PluginHost::timerCallback() {
     // dead host in the bay. Audio already falls through the child-miss path
     // and plays dry.
     if (childFailed_.load(std::memory_order_acquire) && uiClient_ != nullptr) {
+        if (uiClient_->isAlive())
+            juce::Logger::writeToLog("plugin: stopping editor after audio stall: " + uiPluginFile_.getFileName());
         stopUiHost();
     }
     auto host = childHost_.load(std::memory_order_acquire);
@@ -837,10 +842,30 @@ void PluginHost::startParamResyncRound() {
     // then still queued at the child (and applied after the push), never
     // silently dropped, because the blob cannot be newer than the cutoff
     // it travels with.
-    const auto snapshotSeq = host->paramProducerSeq();
+    const auto currentSeq = host->paramProducerSeq();
+    const bool late = uiClient_ != nullptr && uiClient_->stateReplyPending();
+    if (late && !uiClient_->stateReplyReady()) {
+        // The timer will pick up the reply without another blocking wait.
+        editorStatePushPending_ = true;
+        endRound();
+        return;
+    }
+    const auto snapshotSeq = late ? lateStateSeq_ : currentSeq;
     // Read the state now, at push time, so every edit that arrived while
     // the resync was coalescing is covered by this single snapshot.
     const auto stateBase64 = editorStateAsBase64();
+    if (!late && uiClient_ != nullptr && uiClient_->stateReplyPending()) {
+        lateStateSeq_ = snapshotSeq;
+        // If a show/hide command supersedes the reply, request a fresh snapshot.
+        editorStatePushPending_ = true;
+    }
+    if (late && currentSeq != snapshotSeq) {
+        // An edit overtook the reply. Never restore stale plugin state.
+        editorStatePushPending_ = true;
+        endRound();
+        return;
+    }
+    if (late) editorStatePushPending_ = false;
     if (stateBase64.isEmpty()) { // no instance to take state from
         endRound();
         return;
@@ -914,6 +939,9 @@ juce::String PluginHost::editorStateAsBase64() {
         if (uiClient_ != nullptr && uiClient_->isAlive()) {
             juce::String error;
             uiState = uiClient_->stateAsBase64(500, error);
+            if (error.isNotEmpty())
+                juce::Logger::writeToLog("plugin: editor state read failed for "
+                    + uiPluginFile_.getFileName() + ": " + error);
         }
         // The UI host answer wins even when it is empty (uiState.isNotEmpty()
         // is not the gate): empty means no state, and the in-process instance
@@ -1069,6 +1097,7 @@ bool PluginHost::ensureUiHostStarted(const juce::String& stateBase64, void* pare
 }
 
 void PluginHost::stopUiHost() {
+    editorStatePushPending_ = false;
     // Idempotent and safe while a start is pending: the generation bump makes
     // the pending start drop its client. Never call this while holding
     // AudioEngine::stateLock (close/kill can block); every caller runs outside

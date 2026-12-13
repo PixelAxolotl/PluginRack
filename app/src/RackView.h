@@ -379,6 +379,7 @@ private:
     // The host that bay was sent to: a new plugin starts its own host, and the
     // bounds from the previous one must not read as "already positioned".
     PluginHost* lastRemoteBayHost = nullptr;
+    bool remoteRestartAttempted = false;
     // Client rect (parent physical pixels) of the last successful remote show:
     // the native-rect watchdog compares the real window size against this.
     juce::Rectangle<int> lastRemoteClientRect;

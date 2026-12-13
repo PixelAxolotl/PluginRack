@@ -89,6 +89,8 @@ public:
     // Asks the UI host for UiOp::getState and returns the base64 blob, or
     // empty with error set. Message thread (bounded wait).
     juce::String stateAsBase64(int timeoutMs, juce::String& error);
+    bool stateReplyPending() const { return lateState_; }
+    bool stateReplyReady() const;
     // Publishes pre-insert stereo audio into the isolated editor's ring. Audio
     // thread safe: never allocates, blocks, or logs. A no-op unless the editor
     // is shown.
@@ -141,6 +143,7 @@ private:
     pluginHostIpc::NamedEvent requestEvent;
     pluginHostIpc::NamedEvent responseEvent;
     bool launched = false;
+    bool lateState_ = false; // Message thread; the timed-out read still owns the command slot.
     // Death watch: the child can die without a command in flight (a crash in
     // its editor), and isAlive() must go false within ~100 ms of the exit so
     // the rack never shows a dead editor. The watcher only touches atomics

@@ -534,6 +534,7 @@ private:
     void noteRemoteEditorEdit(bool gestureEnd);
     void maybeResyncStateFromEditor(bool force);
     bool editorStatePushPending_ = false;
+    std::uint64_t lateStateSeq_ = 0;
     double lastRemoteEditorEditMs_ = 0.0;
     double lastEditorStatePushMs_ = 0.0;
     // Sees isolated-editor edits after the timer drain pushed them to the

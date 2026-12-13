@@ -1449,6 +1449,24 @@ public:
                     finish(false, juce::String("FAIL - start: ") + error);
                     return;
                 }
+                if (juce::SystemStats::getEnvironmentVariable("PLUGINRACK_TEST_FAULT", {}) == "slow_state") {
+                    // Exercise both the initial timeout and a second read while the first is pending.
+                    for (int limit : { 500, 50 }) {
+                        if (client.stateAsBase64(limit, error).isNotEmpty() || error.isEmpty()
+                            || !client.isAlive() || !client.stateReplyPending()) {
+                            finish(false, "FAIL - slow state read should leave editor alive: " + error);
+                            return;
+                        }
+                    }
+                    const auto until = juce::Time::getMillisecondCounterHiRes() + 3000.0;
+                    while (!client.stateReplyReady() && juce::Time::getMillisecondCounterHiRes() < until)
+                        juce::Thread::sleep(10);
+                    if (!client.stateReplyReady() || client.stateAsBase64(50, error).isEmpty()
+                        || client.stateReplyPending()) {
+                        finish(false, "FAIL - state channel did not recover: " + error);
+                        return;
+                    }
+                }
                 if (!client.pushParameterToHost(0, 0.25f)) {
                     finish(false, "FAIL - pushParameterToHost refused");
                     return;

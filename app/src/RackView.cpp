@@ -1829,6 +1829,7 @@ void RackView::refreshEditor() {
         keepWarm(olderWarm);
     }
     dockedHost = nextHost;
+    remoteRestartAttempted = false;
     dockedPluginName = focus != nullptr ? focus->pluginName : juce::String();
     dockedHost->closeFloatingEditor();
     if (dockedHost->hasRemoteEditor()) {
@@ -2679,7 +2680,7 @@ juce::Rectangle<int> RackView::remoteEditorClientRectFor(
 
 void RackView::refreshRemoteEditorLayout() {
     if (dockedHost == nullptr || dockedEditor != nullptr) return;
-    if (!dockedHost->hasRemoteEditor() || !dockedHost->remoteEditorRunning()) return;
+    if (!dockedHost->hasRemoteEditor()) return;
     // Layouts run while hidden: never position the foreign window over the
     // Saves/Mixer pages. The return to the rack re-shows it.
     if (!isShowing()) return;
@@ -2687,6 +2688,40 @@ void RackView::refreshRemoteEditorLayout() {
     if (eqFocused || dynamicsFocused || focusedEffectWindow != nullptr) return;
     const auto bounds = editorHolder.getScreenBounds();
     if (bounds.isEmpty()) return;
+
+    // Only recover a previously displayed editor, never a failed initial load.
+    // A plugin that crashes repeatedly gets one attempt per explicit dock.
+    if (!dockedHost->remoteEditorRunning()) {
+        if (lastRemoteBayHost != dockedHost || lastRemoteBayBounds.isEmpty()) return;
+        noEditorLabel.setVisible(true);
+        if (remoteRestartAttempted) {
+            noEditorLabel.setText("Editor stopped. Reselect the plugin to retry.", juce::dontSendNotification);
+            lastRemoteBayHost = nullptr;
+            lastRemoteBayBounds = {};
+            return;
+        }
+        if (dockedHost->childHostStatus().failed) {
+            noEditorLabel.setText("Editor unavailable while plugin audio is stalled.", juce::dontSendNotification);
+            return;
+        }
+        remoteRestartAttempted = true;
+        lastRemoteBayBounds = {};
+        lastRemoteBayHost = nullptr;
+        knobWatcher.resetRemoteGesture();
+        noEditorLabel.setText("Reopening plugin editor...", juce::dontSendNotification);
+        juce::Logger::writeToLog("rack: restarting missing editor: " + dockedPluginName);
+        auto* parent = getPeer() != nullptr ? getPeer()->getNativeHandle() : nullptr;
+        juce::String error;
+        if (dockedHost->ensureUiHostStarted(dockedHost->getStateAsBase64(), parent, 5000, error))
+            showDockedEditor();
+        if (lastRemoteBayHost != dockedHost) {
+            juce::Logger::writeToLog("rack: editor recovery failed: " + dockedPluginName
+                                     + " " + dockedHost->remoteEditorError());
+            noEditorLabel.setText("Editor unavailable. Reselect the plugin to retry.", juce::dontSendNotification);
+            noEditorLabel.setVisible(true);
+        }
+        return;
+    }
 
     // Native-rect watchdog: the child pins its window to the last show rect on
     // every tick, but a plugin can move/resize its own HWND without JUCE ever
@@ -2813,7 +2848,7 @@ void RackView::showDockedEditor() {
     if (dockedHost != nullptr && dockedHost->hasRemoteEditor()) {
         if (eqFocused || dynamicsFocused || focusedEffectWindow != nullptr) return;
         const auto bounds = editorHolder.getScreenBounds();
-        const auto client = remoteBayClientRect(bounds);
+        const auto client = remoteEditorClientRect(bounds);
         void* parent = getPeer() != nullptr ? getPeer()->getNativeHandle() : nullptr;
         if (dockedHost->showEditorInBay(parent, client.getX(), client.getY(),
                                        client.getWidth(), client.getHeight())) {

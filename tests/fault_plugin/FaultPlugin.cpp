@@ -172,7 +172,12 @@ public:
     const juce::String getProgramName(int) override { return {}; }
     void changeProgramName(int, const juce::String&) override {}
 
-    void getStateInformation(juce::MemoryBlock&) override {}
+    void getStateInformation(juce::MemoryBlock& state) override {
+        if (mode == "slow_state") {
+            juce::Thread::sleep(800);
+            state.append("ok", 2);
+        }
+    }
     void setStateInformation(const void*, int) override {}
 
 private:

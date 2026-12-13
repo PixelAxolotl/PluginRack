@@ -336,6 +336,12 @@ void PluginUiHostClient::drainParameterEdits(const std::function<void(int, float
             }));
 }
 
+bool PluginUiHostClient::stateReplyReady() const {
+    const auto* ui = static_cast<const pluginHostIpc::UiSection*>(uiSection.data());
+    return lateState_ && ui != nullptr && ui->responseSeq.load(std::memory_order_acquire)
+        == ui->requestSeq.load(std::memory_order_acquire);
+}
+
 juce::String PluginUiHostClient::stateAsBase64(int timeoutMs, juce::String& error) {
     error.clear();
     if (!isAlive() || uiSection.data() == nullptr) {
@@ -373,18 +379,24 @@ bool PluginUiHostClient::uiCall(pluginHostIpc::UiOp op, int timeoutMs, juce::Str
         }
         if (juce::Time::getMillisecondCounterHiRes() >= catchUpDeadline) {
             error = "The plugin editor is still answering its previous command.";
-            abort();
+            if (op != pluginHostIpc::UiOp::getState) abort();
             return false;
         }
         responseEvent.wait(10);
     }
 
-    ui->status.store(static_cast<std::uint32_t>(0), std::memory_order_release);
-    ui->error[0] = '\0';
-    ui->op.store(static_cast<std::uint32_t>(op), std::memory_order_release);
-    const auto next = ui->requestSeq.load(std::memory_order_acquire) + 1;
-    ui->requestSeq.store(next, std::memory_order_release);
-    requestEvent.signal();
+    // Only the next read may consume a late reply. A different command
+    // supersedes it, but never writes the slot until the host has finished.
+    const bool reuse = lateState_ && op == pluginHostIpc::UiOp::getState;
+    lateState_ = false;
+    auto next = ui->requestSeq.load(std::memory_order_acquire);
+    if (!reuse) {
+        ui->status.store(static_cast<std::uint32_t>(0), std::memory_order_release);
+        ui->error[0] = '\0';
+        ui->op.store(static_cast<std::uint32_t>(op), std::memory_order_release);
+        ui->requestSeq.store(++next, std::memory_order_release);
+        requestEvent.signal();
+    }
 
     const auto deadline = juce::Time::getMillisecondCounterHiRes() + timeoutMs;
     for (;;) {
@@ -398,16 +410,11 @@ bool PluginUiHostClient::uiCall(pluginHostIpc::UiOp op, int timeoutMs, juce::Str
         if (remaining <= 0.0) {
             error = "The plugin editor did not answer '"
                 + juce::String(uiOperationName(op)) + "' in time.";
-            abort();
+            if (op == pluginHostIpc::UiOp::getState) lateState_ = true;
+            else abort();
             return false;
         }
         responseEvent.wait(static_cast<unsigned long>(juce::jmin(remaining, 100.0)));
-    }
-
-    if (ui->responseSeq.load(std::memory_order_acquire) != next) {
-        error = "The plugin editor did not answer '"
-            + juce::String(uiOperationName(op)) + "' in time.";
-        return false;
     }
     if (ui->status.load(std::memory_order_acquire)
         != static_cast<std::uint32_t>(pluginHostIpc::ControlStatus::ok)) {
@@ -563,6 +570,7 @@ juce::String PluginUiHostClient::outputAfterExit() {
 
 void PluginUiHostClient::teardown() {
     stopWatcher();
+    lateState_ = false;
     launched = false;
     alive_.store(false, std::memory_order_release);
     child.reset();
@@ -585,6 +593,9 @@ void PluginUiHostClient::startWatcher() {
         for (;;) {
             if (watchStop_.load(std::memory_order_acquire)) return;
             if (raw == nullptr || !raw->isRunning()) {
+                if (raw != nullptr && !watchStop_.load(std::memory_order_acquire))
+                    juce::Logger::writeToLog("plugin: editor exited, channel " + channelName_
+                        + " code 0x" + juce::String::toHexString((int) raw->getExitCode()));
                 // The host is gone: clear the cached window handle (a foreign
                 // window dies with its process) and report dead within one
                 // poll period of the exit.
