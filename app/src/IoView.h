@@ -20,6 +20,7 @@ public:
 
     void resized() override;
     void paint(juce::Graphics& g) override;
+    void lookAndFeelChanged() override;
 
     // Strips hold references to engine state, so callers rebuild after any
     // structural change (add/remove/restore) and before the strips die.

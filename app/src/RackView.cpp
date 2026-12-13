@@ -113,6 +113,7 @@ RackView::RackView(AudioEngine& engine) : audioEngine(engine), sideChainBar(engi
     muteButton.setColour(juce::TextButton::buttonColourId, theme::control());
     muteButton.setColour(juce::TextButton::buttonOnColourId, theme::red());
     muteButton.setColour(juce::TextButton::textColourOffId, theme::text());
+    muteButton.setColour(juce::TextButton::textColourOnId, theme::onAccent(theme::red()));
     muteButton.onClick = [this] {
         const bool muted = muteButton.getToggleState();
         if (auto* ch = currentChannel()) audioEngine.setChannelMuted(ch->id, muted);
@@ -121,6 +122,7 @@ RackView::RackView(AudioEngine& engine) : audioEngine(engine), sideChainBar(engi
     soloButton.setColour(juce::TextButton::buttonColourId, theme::control());
     soloButton.setColour(juce::TextButton::buttonOnColourId, theme::amber());
     soloButton.setColour(juce::TextButton::textColourOffId, theme::text());
+    soloButton.setColour(juce::TextButton::textColourOnId, theme::onAccent(theme::amber()));
     soloButton.onClick = [this] {
         if (auto* ch = currentChannel()) audioEngine.setChannelSoloed(ch->id, soloButton.getToggleState());
     };
@@ -214,6 +216,7 @@ RackView::RackView(AudioEngine& engine) : audioEngine(engine), sideChainBar(engi
     noEditorBypass.setColour(juce::TextButton::buttonColourId, theme::control());
     noEditorBypass.setColour(juce::TextButton::buttonOnColourId, theme::amber());
     noEditorBypass.setColour(juce::TextButton::textColourOffId, theme::text());
+    noEditorBypass.setColour(juce::TextButton::textColourOnId, theme::onAccent(theme::amber()));
     noEditorBypass.setTooltip("Bypass the focused plugin");
     noEditorBypass.onClick = [this] { setPluginBypass(focusedInsertId, noEditorBypass.getToggleState()); };
     editorHolder.addAndMakeVisible(noEditorBypass);
@@ -250,6 +253,85 @@ RackView::RackView(AudioEngine& engine) : audioEngine(engine), sideChainBar(engi
     tapRight.assign(static_cast<std::size_t>(MiniSpectrum::kFftSize), 0.0f);
 
     rebuild();
+}
+
+void RackView::lookAndFeelChanged() {
+    nameLabel.setColour(juce::Label::textColourId, theme::text());
+    subLabel.setColour(juce::Label::textColourId, theme::dim());
+    outputHeader.setColour(juce::Label::textColourId, theme::amber());
+    gainCaption.setColour(juce::Label::textColourId, theme::dim());
+
+    const auto* ch = currentChannel();
+    const auto* out = currentOutput();
+    const float hue = ch != nullptr ? ch->colourHue
+                                    : (out != nullptr ? out->colourHue : 0.0f);
+    const auto stripAccent = theme::stripColour(hue);
+    gainSlider.setColour(juce::Slider::trackColourId, stripAccent);
+    gainSlider.setColour(juce::Slider::backgroundColourId, theme::strip());
+    gainSlider.setColour(juce::Slider::thumbColourId, stripAccent);
+    gainSlider.setColour(juce::Slider::textBoxTextColourId, theme::text());
+    gainSlider.setColour(juce::Slider::textBoxBackgroundColourId, theme::control());
+
+    trimCaption.setColour(juce::Label::textColourId, theme::dim());
+    trimKnob.setColour(juce::Slider::rotarySliderFillColourId, theme::green());
+    trimKnob.setColour(juce::Slider::rotarySliderOutlineColourId, theme::deepGreen());
+    trimKnob.setColour(juce::Slider::textBoxTextColourId, theme::text());
+    trimKnob.setColour(juce::Slider::textBoxBackgroundColourId, theme::control());
+
+    panCaption.setColour(juce::Label::textColourId, theme::dim());
+    panSlider.setColour(juce::Slider::rotarySliderFillColourId, theme::cyan());
+    panSlider.setColour(juce::Slider::rotarySliderOutlineColourId, theme::border());
+    panSlider.setColour(juce::Slider::textBoxTextColourId, theme::text());
+    panSlider.setColour(juce::Slider::textBoxBackgroundColourId, theme::control());
+
+    muteButton.setColour(juce::TextButton::buttonColourId, theme::control());
+    muteButton.setColour(juce::TextButton::buttonOnColourId, theme::red());
+    muteButton.setColour(juce::TextButton::textColourOffId, theme::text());
+    muteButton.setColour(juce::TextButton::textColourOnId, theme::onAccent(theme::red()));
+
+    soloButton.setColour(juce::TextButton::buttonColourId, theme::control());
+    soloButton.setColour(juce::TextButton::buttonOnColourId, theme::amber());
+    soloButton.setColour(juce::TextButton::textColourOffId, theme::text());
+    soloButton.setColour(juce::TextButton::textColourOnId, theme::onAccent(theme::amber()));
+
+    mixerButton.setColour(juce::TextButton::buttonColourId, theme::control());
+    mixerButton.setColour(juce::TextButton::textColourOffId, theme::cyan());
+
+    for (auto* combo : {&channelCombo, &modeCombo, &inputComboA, &inputComboB}) {
+        combo->setColour(juce::ComboBox::backgroundColourId, theme::control());
+        combo->setColour(juce::ComboBox::textColourId, theme::text());
+        combo->setColour(juce::ComboBox::arrowColourId, theme::dim());
+        combo->setColour(juce::ComboBox::outlineColourId, theme::border());
+    }
+
+    inputChip.setColour(juce::TextButton::buttonColourId, theme::control());
+    inputChip.setColour(juce::TextButton::buttonOnColourId, theme::line());
+    inputChip.setColour(juce::TextButton::textColourOffId, theme::text());
+    inputChip.setColour(juce::TextButton::textColourOnId, theme::text());
+
+    insertsHeader.setColour(juce::Label::textColourId, theme::dim());
+    chainMarker.setColour(juce::Label::backgroundColourId, theme::cyan());
+
+    noEditorLabel.setColour(juce::Label::textColourId, theme::text());
+    noEditorBypass.setColour(juce::TextButton::buttonColourId, theme::control());
+    noEditorBypass.setColour(juce::TextButton::buttonOnColourId, theme::amber());
+    noEditorBypass.setColour(juce::TextButton::textColourOffId, theme::text());
+    noEditorBypass.setColour(juce::TextButton::textColourOnId, theme::onAccent(theme::amber()));
+
+    emptyLabel.setColour(juce::Label::textColourId, theme::dim());
+
+    const auto& outputs = audioEngine.getOutputs();
+    for (int i = 0; i < outputButtons.size() && i < static_cast<int>(outputs.size()); ++i) {
+        auto* btn = outputButtons[i];
+        const auto chipOn = theme::stripColour(outputs[static_cast<std::size_t>(i)]->colourHue);
+        btn->setColour(juce::TextButton::buttonColourId, theme::control());
+        btn->setColour(juce::TextButton::buttonOnColourId, chipOn);
+        btn->setColour(juce::TextButton::textColourOffId, theme::text());
+        btn->setColour(juce::TextButton::textColourOnId, theme::onAccent(chipOn));
+    }
+
+    sourceList.repaint();
+    repaint();
 }
 
 RackView::~RackView() {
@@ -3545,10 +3627,11 @@ void RackView::SourceRowList::paint(juce::Graphics& g) {
         g.fillRoundedRectangle(row.toFloat().reduced(0.0f, 1.0f), 3.0f);
 
         auto text = row.reduced(6, 3);
-        g.setColour(theme::bg());
+        const auto onAccent = theme::onAccent(accent);
+        g.setColour(onAccent);
         g.setFont(theme::ui::bodyBoldFont());
         g.drawFittedText(names[i], text.removeFromTop(15), juce::Justification::centredLeft, 1);
-        g.setColour(theme::bg().withAlpha(0.75f));
+        g.setColour(onAccent.withAlpha(0.75f));
         g.setFont(theme::ui::captionFont());
         g.drawFittedText(devices[i], text, juce::Justification::centredLeft, 1);
         area.removeFromTop(theme::ui::kTightGap);
@@ -3636,10 +3719,10 @@ void RackView::refreshOutputButtons() {
         btn->setTooltip(outputs[i]->name);
         btn->setColour(juce::TextButton::buttonColourId, theme::control());
         // Active send lights in the output's own identity colour.
-        btn->setColour(juce::TextButton::buttonOnColourId,
-                       theme::stripColour(outputs[i]->colourHue));
+        const auto chipOn = theme::stripColour(outputs[i]->colourHue);
+        btn->setColour(juce::TextButton::buttonOnColourId, chipOn);
         btn->setColour(juce::TextButton::textColourOffId, theme::text());
-        btn->setColour(juce::TextButton::textColourOnId, theme::bg());
+        btn->setColour(juce::TextButton::textColourOnId, theme::onAccent(chipOn));
         const std::uint32_t outId = outputs[i]->id;
         // initial state
         bool on = false;
@@ -3953,10 +4036,10 @@ void RackView::paint(juce::Graphics& g) {
         theme::ui::drawPanel(g, bounds, fill, outline);
     };
 
-    drawPanel(leftArea, theme::panel().darker(0.08f), theme::border());
+    drawPanel(leftArea, theme::recessed(theme::panel(), 0.08f), theme::border());
     drawPanel(pluginArea, theme::panel(), theme::border());
-    drawPanel(centerArea, theme::bg().darker(0.16f), theme::line().withAlpha(0.8f));
-    drawPanel(rightArea, theme::panel().darker(0.08f), theme::border());
+    drawPanel(centerArea, theme::recessed(theme::bg(), 0.16f), theme::line().withAlpha(0.8f));
+    drawPanel(rightArea, theme::recessed(theme::panel(), 0.08f), theme::border());
 
     // Channel identity colour: the left strip panel carries the selected
     // channel/output's accent along its bottom edge, like the mixer strips.
@@ -3969,7 +4052,7 @@ void RackView::paint(juce::Graphics& g) {
         theme::drawStripAccent(g, leftArea, out->colourHue);
     // The touch strip paints its own panel; this keeps the column framed if it
     // is ever hidden (no chain selected).
-    drawPanel(touchArea, theme::panel().darker(0.08f), theme::border());
+    drawPanel(touchArea, theme::recessed(theme::panel(), 0.08f), theme::border());
 
     theme::ui::drawSectionCaption(g, { leftArea.getX() + 8, leftArea.getY() + 4, 70, 12 }, "INPUT");
     theme::ui::drawSectionCaption(g, { pluginArea.getX() + 8, pluginArea.getY() + 4, 80, 12 }, "INSERTS");

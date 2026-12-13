@@ -152,6 +152,30 @@ void LimiterWindow::paint(juce::Graphics& g) {
                .removeFromTop(theme::ui::kEffectHeaderH));
 }
 
+void LimiterWindow::lookAndFeelChanged() {
+    juce::DocumentWindow::lookAndFeelChanged();
+    setBackgroundColour(theme::bg());
+    theme::ui::styleTitleLabel(modeLabel);
+    theme::ui::styleButton(enableButton);
+    theme::ui::styleCombo(presetCombo);
+    for (auto* label : { &inputGainLabel, &ceilingLabel, &lookaheadLabel, &releaseLabel }) {
+        label->setColour(juce::Label::textColourId, theme::dim());
+    }
+    const auto restyleKnob = [](juce::Slider& slider, juce::Colour fill) {
+        slider.setColour(juce::Slider::rotarySliderFillColourId, fill);
+        slider.setColour(juce::Slider::rotarySliderOutlineColourId, theme::border());
+        slider.setColour(juce::Slider::textBoxTextColourId, theme::text());
+        slider.setColour(juce::Slider::textBoxBackgroundColourId, theme::control());
+        slider.setColour(juce::Slider::textBoxOutlineColourId, theme::line());
+    };
+    restyleKnob(inputGain, theme::cyan());
+    restyleKnob(ceiling, theme::green());
+    restyleKnob(lookahead, theme::amber());
+    restyleKnob(release, theme::violet());
+    content.repaint();
+    repaint();
+}
+
 void LimiterWindow::resized() {
     auto* installedContent = getContentComponent();
     if (installedContent == nullptr) return;

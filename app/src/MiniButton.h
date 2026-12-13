@@ -36,8 +36,8 @@ public:
         auto r = getLocalBounds().toFloat().reduced(0.5f);
         juce::Colour face = on ? theme::violet() : theme::control();
         if (!active) face = face.withAlpha(0.35f);
-        else if (hovered) face = face.brighter(0.1f);
-        if (pressed && active) face = face.darker(0.12f);
+        else if (hovered) face = theme::hover(face, 0.1f);
+        if (pressed && active) face = theme::pressed(face, 0.12f);
 
         g.setColour(face);
         g.fillRoundedRectangle(r, 3.0f);
@@ -50,7 +50,7 @@ public:
         }
 
         juce::Colour textColour = theme::text();
-        if (on) textColour = juce::Colour(0xff1b2229);
+        if (on) textColour = theme::onAccent(face);
         if (!active) textColour = theme::dim().withAlpha(0.5f);
         g.setColour(textColour);
         g.setFont(juce::Font(juce::FontOptions(fontSize, juce::Font::bold)));

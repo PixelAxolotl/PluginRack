@@ -49,6 +49,12 @@ IoView::IoView(AudioEngine& engine)
     selectTab(Tab::Inputs);
 }
 
+void IoView::lookAndFeelChanged() {
+    for (auto* tab : { &inputsTab, &outputsTab, &busesTab })
+        theme::ui::styleButton(*tab);
+    repaint();
+}
+
 void IoView::selectTab(Tab tab) {
     currentTab = tab;
     inputsTab.setToggleState(tab == Tab::Inputs, juce::dontSendNotification);

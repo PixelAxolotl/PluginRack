@@ -51,6 +51,7 @@ public:
     void setLiveScene(const juce::String& saveName, int sceneIndex);
     void resized() override;
     void paint(juce::Graphics& g) override;
+    void lookAndFeelChanged() override;
 
 private:
     // A chevron that matches the Patches view's disclosure control. Being a
@@ -78,6 +79,7 @@ private:
 
         void resized() override;
         void paint(juce::Graphics& g) override;
+        void lookAndFeelChanged() override;
         void mouseUp(const juce::MouseEvent& event) override;
         bool keyPressed(const juce::KeyPress& key) override;
 
@@ -120,6 +122,7 @@ private:
         void setMoveEnabled(bool canMoveUp, bool canMoveDown);
         void resized() override;
         void paint(juce::Graphics& g) override;
+        void lookAndFeelChanged() override;
         void mouseUp(const juce::MouseEvent& event) override;
         bool keyPressed(const juce::KeyPress& key) override;
 

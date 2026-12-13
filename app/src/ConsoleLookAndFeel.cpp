@@ -4,11 +4,15 @@
 #include "Theme.h"
 
 ConsoleLookAndFeel::ConsoleLookAndFeel() {
+    refreshColours();
+}
+
+void ConsoleLookAndFeel::refreshColours() {
     using namespace theme;
     setColour(juce::PopupMenu::backgroundColourId, panel());
     setColour(juce::PopupMenu::textColourId, text());
     setColour(juce::PopupMenu::highlightedBackgroundColourId, border());
-    setColour(juce::PopupMenu::highlightedTextColourId, bg());
+    setColour(juce::PopupMenu::highlightedTextColourId, text());
     setColour(juce::PopupMenu::headerTextColourId, dim());
 
     setColour(juce::AlertWindow::backgroundColourId, panel());
@@ -24,6 +28,20 @@ ConsoleLookAndFeel::ConsoleLookAndFeel() {
     setColour(juce::ScrollBar::backgroundColourId, bg());
     setColour(juce::ScrollBar::thumbColourId, line());
     setColour(juce::ScrollBar::trackColourId, bg());
+
+    // Keep JUCE default widget colours aligned with the active theme so
+    // dynamically created labels/editors (like slider text boxes) follow suit.
+    setColour(juce::Label::textColourId, text());
+    setColour(juce::TextButton::buttonColourId, control());
+    setColour(juce::TextButton::buttonOnColourId, green());
+    setColour(juce::TextButton::textColourOffId, text());
+    setColour(juce::TextButton::textColourOnId, onAccent(green()));
+    setColour(juce::TextEditor::backgroundColourId, control());
+    setColour(juce::TextEditor::textColourId, text());
+    setColour(juce::TextEditor::outlineColourId, border());
+    setColour(juce::TextEditor::focusedOutlineColourId, cyan());
+    setColour(juce::CaretComponent::caretColourId, text());
+    setColour(juce::ResizableWindow::backgroundColourId, bg());
 }
 
 void ConsoleLookAndFeel::drawRotarySlider(juce::Graphics& g, int x, int y, int width, int height,
@@ -42,7 +60,7 @@ void ConsoleLookAndFeel::drawRotarySlider(juce::Graphics& g, int x, int y, int w
     const auto outline = slider.findColour(juce::Slider::rotarySliderOutlineColourId);
     const auto fill = slider.findColour(juce::Slider::rotarySliderFillColourId);
 
-    g.setColour(theme::bg().brighter(0.08f));
+    g.setColour(theme::elevated(theme::bg(), 0.08f));
     g.fillEllipse(bounds);
     g.setColour(outline.withAlpha(0.9f));
     g.drawEllipse(bounds, 1.0f);
@@ -50,7 +68,7 @@ void ConsoleLookAndFeel::drawRotarySlider(juce::Graphics& g, int x, int y, int w
     juce::Path track;
     track.addArc(centre.x - arcRadius, centre.y - arcRadius, arcRadius * 2.0f, arcRadius * 2.0f,
                  rotaryStartAngle, rotaryEndAngle, true);
-    g.setColour(theme::control().brighter(0.15f));
+    g.setColour(theme::elevated(theme::control(), 0.15f));
     g.strokePath(track, juce::PathStrokeType(3.0f, juce::PathStrokeType::curved,
                                              juce::PathStrokeType::rounded));
 
@@ -61,17 +79,17 @@ void ConsoleLookAndFeel::drawRotarySlider(juce::Graphics& g, int x, int y, int w
     g.strokePath(active, juce::PathStrokeType(3.0f, juce::PathStrokeType::curved,
                                                juce::PathStrokeType::rounded));
 
-    g.setColour(theme::panel().brighter(0.22f));
+    g.setColour(theme::isLight() ? theme::strip() : theme::panel().brighter(0.22f));
     g.fillEllipse(centre.x - radius * 0.55f, centre.y - radius * 0.55f,
                   radius * 1.1f, radius * 1.1f);
-    g.setColour(theme::border().brighter(0.15f));
+    g.setColour(theme::elevated(theme::border(), 0.15f));
     g.drawEllipse(centre.x - radius * 0.55f, centre.y - radius * 0.55f,
                   radius * 1.1f, radius * 1.1f, 1.0f);
 
     juce::Line<float> indicator(centre.x, centre.y - radius * 0.42f,
                                 centre.x, centre.y - radius * 0.68f);
     indicator.applyTransform(juce::AffineTransform::rotation(angle, centre.x, centre.y));
-    g.setColour(fill.brighter(0.2f));
+    g.setColour(theme::isLight() ? fill.darker(0.15f) : fill.brighter(0.2f));
     g.drawLine(indicator, 2.0f);
 }
 
@@ -91,8 +109,8 @@ void ConsoleLookAndFeel::drawButtonBackground(juce::Graphics& g, juce::Button& b
                     ? button.findColour(juce::TextButton::buttonOnColourId, true)
                     : backgroundColour;
     if (!button.isEnabled()) face = face.withMultipliedAlpha(0.5f);
-    else if (shouldDrawButtonAsDown) face = face.darker(0.12f);
-    else if (shouldDrawButtonAsHighlighted) face = face.brighter(0.10f);
+    else if (shouldDrawButtonAsDown) face = theme::pressed(face, 0.12f);
+    else if (shouldDrawButtonAsHighlighted) face = theme::hover(face, 0.10f);
 
     const auto bounds = button.getLocalBounds().toFloat().reduced(0.5f);
     constexpr float radius = 3.0f;
@@ -125,7 +143,7 @@ void ConsoleLookAndFeel::drawLinearSlider(juce::Graphics& g, int x, int y, int w
     const auto fillColour = slider.findColour(juce::Slider::trackColourId);
     const auto thumbColour = slider.findColour(juce::Slider::thumbColourId);
 
-    g.setColour(trackColour.darker(0.35f));
+    g.setColour(theme::recessed(trackColour, 0.35f));
     g.fillRoundedRectangle(centreX - trackWidth * 0.5f, trackTop,
                            trackWidth, trackBottom - trackTop, 3.5f);
     g.setColour(theme::border().withAlpha(0.8f));
@@ -149,7 +167,7 @@ void ConsoleLookAndFeel::drawLinearSlider(juce::Graphics& g, int x, int y, int w
 
     const float thumbWidth = juce::jmin(34.0f, (float)width - 4.0f);
     const float thumbHeight = 12.0f;
-    g.setColour(theme::panel().brighter(0.18f));
+    g.setColour(theme::isLight() ? theme::strip() : theme::panel().brighter(0.18f));
     g.fillRoundedRectangle(centreX - thumbWidth * 0.5f, sliderPos - thumbHeight * 0.5f,
                            thumbWidth, thumbHeight, 3.0f);
     g.setColour(thumbColour);

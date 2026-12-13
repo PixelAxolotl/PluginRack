@@ -4,27 +4,106 @@
 
 namespace theme {
 
-// Dark slate-charcoal palette matching the design references: near-black
-// surfaces, muted panels, and the four saturated output accents (mint,
-// amber, cyan, violet) as the only bright colour on glass. Pink/red carry
-// active-state meaning.
-inline juce::Colour bg()        { return juce::Colour(0xff0a0c0e); }
-inline juce::Colour panel()     { return juce::Colour(0xff15181b); }
-inline juce::Colour strip()     { return juce::Colour(0xff1c1f22); }
-inline juce::Colour control()   { return juce::Colour(0xff25292d); }
-inline juce::Colour border()    { return juce::Colour(0xff34393f); }
-inline juce::Colour line()      { return juce::Colour(0xff4a5057); }
-inline juce::Colour text()      { return juce::Colour(0xffe8e8e8); }
-inline juce::Colour dim()       { return juce::Colour(0xff9a9a9a); }
-inline juce::Colour green()     { return juce::Colour(0xff2ee6a8); }
-inline juce::Colour deepGreen() { return juce::Colour(0xff1f9d73); }
-inline juce::Colour red()       { return juce::Colour(0xffff2d55); }
-inline juce::Colour amber()     { return juce::Colour(0xffffa500); }
-inline juce::Colour orange()    { return juce::Colour(0xffff8c00); }
-inline juce::Colour cyan()      { return juce::Colour(0xff14b8d4); }
-inline juce::Colour blue()      { return juce::Colour(0xff38bdf8); }
-inline juce::Colour violet()    { return juce::Colour(0xffa855f7); }
-inline juce::Colour pink()      { return juce::Colour(0xffec4899); }
+struct Palette {
+    bool isLight = false;
+    juce::Colour bg;
+    juce::Colour panel;
+    juce::Colour strip;
+    juce::Colour control;
+    juce::Colour border;
+    juce::Colour line;
+    juce::Colour text;
+    juce::Colour dim;
+    juce::Colour green;
+    juce::Colour deepGreen;
+    juce::Colour red;
+    juce::Colour amber;
+    juce::Colour orange;
+    juce::Colour cyan;
+    juce::Colour blue;
+    juce::Colour violet;
+    juce::Colour pink;
+};
+
+inline constexpr const char* kDarkId = "dark";
+inline constexpr const char* kLightId = "light";
+inline constexpr const char* kSystemId = "system";
+inline constexpr const char* kCustomPrefix = "custom:";
+
+struct ThemeInfo {
+    juce::String id;
+    juce::String name;
+    juce::File file;
+    bool isBuiltIn = false;
+};
+
+struct ParseResult {
+    bool ok = false;
+    Palette palette;
+    juce::String name;
+    juce::String warning;
+};
+
+struct ApplyResult {
+    juce::String requestedId;
+    juce::String resolvedId;
+    juce::String warning;
+    bool fellBackToDark = false;
+};
+
+Palette darkPalette();
+Palette lightPalette();
+
+const Palette& active();
+void setActivePalette(const Palette& palette);
+inline bool isLight() { return active().isLight; }
+
+// WCAG 2.1 relative luminance and contrast helpers.
+float relativeLuminance(juce::Colour colour);
+float contrastRatio(juce::Colour a, juce::Colour b);
+juce::Colour onAccent(juce::Colour background);
+
+// Polarity-aware surface adjustments: brighten on dark surfaces, darken on
+// light surfaces so hover/pressed/elevated states work in both themes.
+inline juce::Colour hover(juce::Colour base, float amount = 0.10f) {
+    return isLight() ? base.darker(amount) : base.brighter(amount);
+}
+inline juce::Colour pressed(juce::Colour base, float amount = 0.12f) {
+    return isLight() ? base.darker(amount * 1.6f) : base.darker(amount);
+}
+inline juce::Colour elevated(juce::Colour base, float amount = 0.12f) {
+    return isLight() ? base.darker(amount * 0.55f) : base.brighter(amount);
+}
+inline juce::Colour recessed(juce::Colour base, float amount = 0.12f) {
+    return isLight() ? base.darker(amount * 0.45f) : base.darker(amount);
+}
+
+// Custom JSON theme loading, discovery, and template export.
+juce::File themesDirectory();
+ParseResult parseThemeJson(const juce::String& jsonText, const juce::String& fallbackName = {});
+juce::String serializeThemeJson(const Palette& palette, const juce::String& name);
+std::vector<ThemeInfo> discoverThemes(const juce::File& dir = themesDirectory());
+ApplyResult loadAndApplyTheme(const juce::String& themeId, bool systemIsLight,
+                              const juce::File& dir = themesDirectory());
+
+// Active theme tokens. All 600+ UI call sites read through these accessors.
+inline juce::Colour bg()        { return active().bg; }
+inline juce::Colour panel()     { return active().panel; }
+inline juce::Colour strip()     { return active().strip; }
+inline juce::Colour control()   { return active().control; }
+inline juce::Colour border()    { return active().border; }
+inline juce::Colour line()      { return active().line; }
+inline juce::Colour text()      { return active().text; }
+inline juce::Colour dim()       { return active().dim; }
+inline juce::Colour green()     { return active().green; }
+inline juce::Colour deepGreen() { return active().deepGreen; }
+inline juce::Colour red()       { return active().red; }
+inline juce::Colour amber()     { return active().amber; }
+inline juce::Colour orange()    { return active().orange; }
+inline juce::Colour cyan()      { return active().cyan; }
+inline juce::Colour blue()      { return active().blue; }
+inline juce::Colour violet()    { return active().violet; }
+inline juce::Colour pink()      { return active().pink; }
 
 // Curated identity palette for per-strip colours (hue degrees). Fifteen hues
 // stay distinguishable across a large session; hex entry covers anything else.
@@ -36,6 +115,8 @@ inline const std::vector<float>& stripHues() {
 }
 
 inline juce::Colour stripColour(float hueDegrees) {
+    if (isLight())
+        return juce::Colour::fromHSV(hueDegrees / 360.0f, 0.78f, 0.72f, 1.0f);
     return juce::Colour::fromHSV(hueDegrees / 360.0f, 0.75f, 0.95f, 1.0f);
 }
 
@@ -259,7 +340,7 @@ inline void styleButton(juce::TextButton& button) {
     button.setColour(juce::TextButton::buttonColourId, control());
     button.setColour(juce::TextButton::buttonOnColourId, green());
     button.setColour(juce::TextButton::textColourOffId, theme::text());
-    button.setColour(juce::TextButton::textColourOnId, bg());
+    button.setColour(juce::TextButton::textColourOnId, onAccent(green()));
 }
 
 inline void styleCombo(juce::ComboBox& combo) {

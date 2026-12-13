@@ -21,6 +21,11 @@ public:
             if (safe != nullptr) delete safe;
         });
     }
+    void lookAndFeelChanged() override {
+        juce::DocumentWindow::lookAndFeelChanged();
+        setBackgroundColour(theme::panel());
+        repaint();
+    }
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(StripDialogWindow)
 };
 } // namespace
@@ -78,6 +83,13 @@ StripDialog::Body::Body(const juce::String& currentName, float currentHue,
     theme::ui::styleButton(cancelButton);
     addAndMakeVisible(okButton);
     addAndMakeVisible(cancelButton);
+}
+
+void StripDialog::Body::lookAndFeelChanged() {
+    theme::ui::styleButton(okButton);
+    theme::ui::styleButton(cancelButton);
+    for (auto* sw : swatches) sw->repaint();
+    repaint();
 }
 
 void StripDialog::Body::closeWindow() {

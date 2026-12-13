@@ -28,6 +28,7 @@ public:
 
     void paint(juce::Graphics& g) override;
     void resized() override;
+    void lookAndFeelChanged() override;
 
     void setView(AppView view);
     void setClockText(const juce::String& text, bool isWarning);
@@ -72,9 +73,11 @@ private:
     juce::TextButton saveButton{"Save"};
     juce::TextButton savesButton{"Saves"};
     juce::TextButton menuButton{"Menu"};
-    juce::Image logoImage; // logo_dark.png decoded once in the constructor
+    juce::Image logoImage;
     juce::String clockText;
     juce::Colour clockColour = theme::dim();
+    bool clockIsWarning = false;
+    bool saveDirty = false;
     juce::Rectangle<int> clockBounds;
     AppView currentView = AppView::Rack;
 
@@ -172,6 +175,7 @@ public:
 
     void resized() override;
     void paint(juce::Graphics& g) override;
+    void lookAndFeelChanged() override;
     void selectView(AppView view);
     // Visual-diagnostics support for --screenshot; production UI does not
     // expose these helpers to users.

@@ -19,12 +19,17 @@ public:
 
     void resized() override;
     void visibilityChanged() override;
+    void lookAndFeelChanged() override;
     void refresh();
 
     std::function<void(bool)> onCloseToTrayChanged;
     void setCloseToTrayEnabled(bool enabled);
     std::function<void(bool)> onLiveWarmEditorsChanged;
     void setLiveWarmEditorsEnabled(bool enabled);
+    std::function<void(const juce::String& themeId)> onThemeChanged;
+    void setActiveTheme(const juce::String& themeId, const juce::String& statusMessage = {},
+                        bool isWarning = false);
+    void refreshThemeChoices();
 
 private:
     void timerCallback() override;
@@ -148,6 +153,16 @@ private:
     juce::ToggleButton latencyCompensationToggle { "Latency compensation" };
     juce::TextButton clearFaultsButton { "Clear Fault Quarantine" };
     juce::Label faultsLabel;
+
+    juce::Label themeLabel { "", "Theme" };
+    juce::ComboBox themeCombo;
+    juce::TextButton openThemesFolderButton { "Open Folder" };
+    juce::TextButton reloadThemesButton { "Reload" };
+    juce::TextButton exportThemeButton { "Export Template" };
+    WrappedLabel themeStatusLabel;
+    std::vector<theme::ThemeInfo> discoveredThemes_;
+    juce::String activeThemeId_ { theme::kDarkId };
+    bool themeStatusIsWarning_ = false;
 
     juce::Label devicesLabel;
     juce::TextButton reloadAllButton { "Reload All Audio Devices" };

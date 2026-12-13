@@ -134,6 +134,27 @@ SideChainBar::SideChainBar(AudioEngine& engine) : audioEngine(engine) {
     startTimerHz(20);
 }
 
+void SideChainBar::lookAndFeelChanged() {
+    caption.setColour(juce::Label::textColourId, theme::dim());
+    for (auto* combo : {&sourceCombo, &sourceIdCombo, &tapCombo}) {
+        combo->setColour(juce::ComboBox::backgroundColourId, theme::control());
+        combo->setColour(juce::ComboBox::textColourId, theme::text());
+        combo->setColour(juce::ComboBox::arrowColourId, theme::dim());
+        combo->setColour(juce::ComboBox::outlineColourId, theme::border());
+    }
+    gainSlider.setColour(juce::Slider::trackColourId, theme::deepGreen());
+    gainSlider.setColour(juce::Slider::backgroundColourId, theme::strip());
+    gainSlider.setColour(juce::Slider::thumbColourId, theme::green());
+    gainSlider.setColour(juce::Slider::textBoxTextColourId, theme::text());
+    gainSlider.setColour(juce::Slider::textBoxBackgroundColourId, theme::control());
+    addBusButton.setColour(juce::TextButton::buttonColourId, theme::control());
+    addBusButton.setColour(juce::TextButton::textColourOffId, theme::cyan());
+    sourcesButton.setColour(juce::TextButton::buttonColourId, theme::control());
+    sourcesButton.setColour(juce::TextButton::textColourOffId, theme::text());
+    keyLevel.setColour(juce::Label::textColourId, theme::dim());
+    repaint();
+}
+
 void SideChainBar::timerCallback() {
     if (target == nullptr || selectedSource() == pluginrack::SideChainSource::None) {
         keyLevel.setText("Key -inf", juce::dontSendNotification);

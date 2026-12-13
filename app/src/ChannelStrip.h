@@ -34,6 +34,7 @@ public:
 
     void resized() override;
     void paint(juce::Graphics& g) override;
+    void lookAndFeelChanged() override;
     void refreshInserts();
     void refreshRouting();
     void rebuildRoutingButtons();
@@ -109,6 +110,7 @@ private:
     // the accent bar already paints from the live hue, so without this the
     // fader keeps its construction-time colour.
     void refreshColour();
+    void refreshThemeColours();
 
     AudioEngine::Channel& channel;
     AudioEngine& audioEngine;

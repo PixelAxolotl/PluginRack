@@ -178,12 +178,49 @@ MixerComponent::OutputStrip::OutputStrip(MeterTicker& ticker,
     muteButton.setColour(juce::TextButton::buttonColourId, theme::control());
     muteButton.setColour(juce::TextButton::buttonOnColourId, theme::red());
     muteButton.setColour(juce::TextButton::textColourOffId, theme::text());
+    muteButton.setColour(juce::TextButton::textColourOnId, theme::onAccent(theme::red()));
     muteButton.onClick = [this] {
         audioEngine.setOutputMuted(output.id, muteButton.getToggleState());
     };
     addAndMakeVisible(muteButton);
 
     refreshInserts();
+}
+
+void MixerComponent::OutputStrip::lookAndFeelChanged() {
+    if (!bus) {
+        modeCombo.setColour(juce::ComboBox::backgroundColourId, theme::control());
+        modeCombo.setColour(juce::ComboBox::textColourId, theme::text());
+        modeCombo.setColour(juce::ComboBox::arrowColourId, theme::dim());
+        modeCombo.setColour(juce::ComboBox::outlineColourId, theme::border());
+    }
+
+    vstHeader.setColour(juce::Label::textColourId, theme::violet());
+
+    gainSlider.setColour(juce::Slider::backgroundColourId, theme::strip());
+    gainSlider.setColour(juce::Slider::textBoxTextColourId, theme::text());
+    gainSlider.setColour(juce::Slider::textBoxBackgroundColourId, theme::control());
+    gainSlider.setColour(juce::Slider::textBoxOutlineColourId, theme::line());
+    appliedHue = -1.0f;
+    refreshColour();
+
+    trimSlider.setColour(juce::Slider::rotarySliderFillColourId, theme::green());
+    trimSlider.setColour(juce::Slider::rotarySliderOutlineColourId, theme::deepGreen());
+    trimSlider.setColour(juce::Slider::trackColourId, theme::green());
+    trimSlider.setColour(juce::Slider::backgroundColourId, theme::strip());
+    trimSlider.setColour(juce::Slider::thumbColourId, theme::green());
+    trimSlider.setColour(juce::Slider::textBoxTextColourId, theme::text());
+    trimSlider.setColour(juce::Slider::textBoxBackgroundColourId, theme::control());
+    trimSlider.setColour(juce::Slider::textBoxOutlineColourId, theme::line());
+
+    trimLabel.setColour(juce::Label::textColourId, theme::dim());
+
+    muteButton.setColour(juce::TextButton::buttonColourId, theme::control());
+    muteButton.setColour(juce::TextButton::buttonOnColourId, theme::red());
+    muteButton.setColour(juce::TextButton::textColourOffId, theme::text());
+    muteButton.setColour(juce::TextButton::textColourOnId, theme::onAccent(theme::red()));
+
+    repaint();
 }
 
 MixerComponent::OutputStrip::~OutputStrip() {
@@ -1127,6 +1164,17 @@ MixerComponent::MixerComponent(AudioEngine& engine)
     addAndMakeVisible(busPanel);
 
     rebuild();
+}
+
+void MixerComponent::lookAndFeelChanged() {
+    addChannelButton.setColour(juce::TextButton::buttonColourId, theme::control());
+    addChannelButton.setColour(juce::TextButton::textColourOffId, theme::text());
+    theme::ui::styleButton(addOutputButton);
+    theme::ui::styleButton(addBusButton);
+    masterHeader.setColour(juce::Label::textColourId, theme::dim().withAlpha(0.8f));
+    inputHeader.setColour(juce::Label::textColourId, theme::dim().withAlpha(0.8f));
+    busHeader.setColour(juce::Label::textColourId, theme::dim().withAlpha(0.8f));
+    repaint();
 }
 
 void MixerComponent::resized() {
