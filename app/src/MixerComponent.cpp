@@ -12,6 +12,7 @@ MixerComponent::OutputStrip::OutputStrip(MeterTicker& ticker,
                                                  AudioEngine::Output& outputState,
                                                  AudioEngine& engine, bool isBus)
     : output(outputState), audioEngine(engine), bus(isBus),
+      outputId_(outputState.id),
       meter(ticker, gainSlider, outputState.peakL, outputState.peakR, outputState.rmsL,
             outputState.rmsR) {
     deviceControl.setTitle(output.name);
@@ -1430,12 +1431,16 @@ ChannelStrip* MixerComponent::createChannelStrip(AudioEngine::Channel& ch) {
         if (const int idx = channelIndexForId(id); idx >= 0 && strips[idx] != nullptr) {
             strips[idx]->closeAllEffectWindows();
         }
+        // Drop the strip before the engine frees the Channel: the strip's meter
+        // and child controls hold references into it. Re-add it if the engine
+        // refuses (devices still opening, or this was the last channel).
+        removeChannelStrip(id);
         const auto err = audioEngine.removeChannel(id);
         if (err.isNotEmpty()) {
+            appendChannelStrip(id);
             juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon, "PluginRack", err);
             return;
         }
-        removeChannelStrip(id);
         notifyStripStructureChanged();
     };
     s->rebuildCallback = [this] {
@@ -1483,12 +1488,15 @@ MixerComponent::OutputStrip* MixerComponent::createOutputStrip(AudioEngine::Outp
         if (const int idx = outputIndexForId(id); idx >= 0 && outputStrips[idx] != nullptr) {
             outputStrips[idx]->closeAllEffectWindows();
         }
+        // Drop the strip before the engine frees the Output (same lifetime rule
+        // as the channel strip); restore it if the removal is refused.
+        removeOutputStrip(id);
         const auto err = audioEngine.removeOutput(id);
         if (err.isNotEmpty()) {
+            appendOutputStrip(id);
             juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon, "PluginRack", err);
             return;
         }
-        removeOutputStrip(id);
         notifyStripStructureChanged();
     };
     s->onInsertsChanged = [this] { notifyInsertsChanged(); };
@@ -1537,8 +1545,10 @@ MixerComponent::OutputStrip* MixerComponent::createBusStrip(AudioEngine::Bus& bu
         if (const int idx = busIndexForId(id); idx >= 0 && busStrips[idx] != nullptr) {
             busStrips[idx]->closeAllEffectWindows();
         }
-        audioEngine.removeBus(id);
+        // Drop the strip before the engine frees the Bus (same lifetime rule as
+        // the channel strip).
         removeBusStrip(id);
+        audioEngine.removeBus(id);
         notifyStripStructureChanged();
     };
     // Buses are not send targets (the routing chips list outputs), so a bus

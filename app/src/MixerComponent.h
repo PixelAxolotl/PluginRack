@@ -81,7 +81,9 @@ private:
         OutputStrip(MeterTicker& ticker, AudioEngine::Output& output, AudioEngine& engine,
                     bool isBus = false);
         ~OutputStrip() override;
-        std::uint32_t getOutputId() const noexcept { return output.id; }
+        // Cached at construction for the same reason as ChannelStrip: the
+        // board removes the strip by id while the engine frees the Output.
+        std::uint32_t getOutputId() const noexcept { return outputId_; }
         void resized() override;
         void paint(juce::Graphics& g) override;
         void refresh();
@@ -156,6 +158,7 @@ private:
         AudioEngine::Output& output;
             AudioEngine& audioEngine;
         const bool bus;
+        const std::uint32_t outputId_;
         float appliedHue = -1.0f;
         DeviceControl deviceControl;
         MiniButton removeOutputButton{juce::String::fromUTF8("\xc3\x97")};
