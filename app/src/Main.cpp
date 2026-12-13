@@ -1455,14 +1455,23 @@ public:
                 }
                 const auto deadline = juce::Time::getMillisecondCounterHiRes() + 500.0;
                 bool matched = false;
+                juce::String relayedText;
                 while (juce::Time::getMillisecondCounterHiRes() < deadline && !matched) {
-                    client.drainParameterEdits([&matched](int index, float value) {
-                        if (index == 0 && std::abs(value - 0.25f) < 0.01f) matched = true;
-                    });
+                    client.drainParameterEdits(
+                        [&matched, &relayedText](int index, float value, bool, bool,
+                                                 const juce::String& text) {
+                            if (index == 0 && std::abs(value - 0.25f) < 0.01f) {
+                                matched = true;
+                                relayedText = text;
+                            }
+                        });
                     if (!matched) juce::Thread::sleep(10);
                 }
                 finish(matched,
-                       matched ? "PASS - parameter 0 echoed 0.25"
+                       matched ? "PASS - parameter 0 echoed 0.25 (plugin text: "
+                                     + (relayedText.isEmpty() ? juce::String("<none>")
+                                                              : relayedText)
+                                     + ")"
                                : "FAIL - no echo of parameter 0 = 0.25 within 500 ms");
             });
             // No window, no devices: this diagnostic only exercises the UI host

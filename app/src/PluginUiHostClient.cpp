@@ -290,7 +290,8 @@ bool PluginUiHostClient::pushParameterToHost(int parameterIndex, float normalise
 }
 
 bool PluginUiHostClient::drainParameterEdits(
-    const std::function<void(int, float, bool gestureStart, bool gestureEnd)>& sink) {
+    const std::function<void(int, float, bool gestureStart, bool gestureEnd,
+                             const juce::String& text)>& sink) {
     if (uiParamSection.data() == nullptr) return false;
     auto* params = static_cast<pluginHostIpc::UiParamSection*>(uiParamSection.data());
     bool loss = false;
@@ -304,9 +305,12 @@ bool PluginUiHostClient::drainParameterEdits(
                 loss = true;
             }
             lastToAppSeq_ = msg.seq;
+            // The field is fixed-width and paramTextSet always terminates it;
+            // clamp anyway so a corrupted mapping cannot read past the slot.
+            const juce::String text(msg.text, static_cast<std::size_t>(pluginHostIpc::kParamTextBytes - 1));
             sink(static_cast<int>(msg.id), msg.value,
                  (msg.flags & pluginHostIpc::kParamFlagGestureActive) != 0,
-                 (msg.flags & pluginHostIpc::kParamFlagGestureEnd) != 0);
+                 (msg.flags & pluginHostIpc::kParamFlagGestureEnd) != 0, text);
         }
     }
     // A drop with no later message leaves produced ahead of consumed with
@@ -325,8 +329,11 @@ bool PluginUiHostClient::drainParameterEdits(
 
 void PluginUiHostClient::drainParameterEdits(const std::function<void(int, float)>& sink) {
     if (sink == nullptr) return;
-    drainParameterEdits(std::function<void(int, float, bool gestureStart, bool gestureEnd)>(
-        [&sink](int index, float value, bool, bool) { sink(index, value); }));
+    drainParameterEdits(
+        std::function<void(int, float, bool, bool, const juce::String&)>(
+            [&sink](int index, float value, bool, bool, const juce::String&) {
+                sink(index, value);
+            }));
 }
 
 juce::String PluginUiHostClient::stateAsBase64(int timeoutMs, juce::String& error) {

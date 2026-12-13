@@ -649,12 +649,12 @@ void PluginHost::timerCallback() {
     if (uiClient_ != nullptr) {
         const bool uiParamGap = uiClient_->drainParameterEdits(
             [this](int parameterIndex, float normalisedValue, bool gestureStart,
-                   bool gestureEnd) {
+                   bool gestureEnd, const juce::String& text) {
                 setChildParameter(parameterIndex, normalisedValue);
                 noteRemoteEditorEdit(gestureEnd);
                 if (remoteParamObserver_)
                     remoteParamObserver_(parameterIndex, normalisedValue, gestureStart,
-                                         gestureEnd);
+                                         gestureEnd, text);
             });
         if (uiParamGap) {
             // A lost edit may be the gesture end itself: release the strip's
@@ -894,7 +894,8 @@ void PluginHost::retryPendingUiHostParameters() {
 }
 
 void PluginHost::setRemoteParameterObserver(
-    std::function<void(int, float, bool gestureStart, bool gestureEnd)> observer) {
+    std::function<void(int, float, bool gestureStart, bool gestureEnd,
+                       const juce::String& text)> observer) {
     remoteParamObserver_ = std::move(observer);
 }
 

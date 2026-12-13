@@ -155,6 +155,12 @@ inline void packKeyBus(SharedAudioBlock& block, const float* keyL, const float* 
 constexpr std::uint32_t kParamFlagGestureActive = 1u << 0; // live edit in progress
 constexpr std::uint32_t kParamFlagGestureEnd = 1u << 1; // gesture released
 
+// Room for the plugin's own display text for one value ("-6.0 dB", "1.2 kHz").
+// The app has no instance for an isolated editor (child-only slot), so it can
+// never convert a normalised value into the plugin's scale itself; this field
+// is what lets the touch strip read like the plugin instead of 0..1.
+inline constexpr int kParamTextBytes = 32;
+
 struct ParamMsg {
     std::uint32_t id = 0;
     // Normalised 0..1, the domain AudioProcessorParameter reports. Carrying an
@@ -162,10 +168,26 @@ struct ParamMsg {
     float value = 0.0f;
     std::uint32_t flags = 0;
     std::uint32_t reserved = 0;
+    // Display text the sender's plugin printed for `value`; empty when the
+    // sender could not format it (see paramTextSet).
+    char text[kParamTextBytes] = {};
     // Monotonic per-ring counters: a gap tells the receiver a message was
     // dropped (ring full) and that a full state resync is needed.
     std::uint64_t seq = 0;
 };
+
+// Copies display text into a message, truncating to the field and always
+// terminating. Null or empty text clears the field, which tells the receiver
+// "no text for this value" instead of leaving the previous value's text behind.
+inline void paramTextSet(ParamMsg& msg, const char* text) noexcept {
+    std::size_t length = 0;
+    if (text != nullptr) {
+        while (length < static_cast<std::size_t>(kParamTextBytes - 1) && text[length] != '\0')
+            ++length;
+        std::memcpy(msg.text, text, length);
+    }
+    msg.text[length] = '\0';
+}
 
 constexpr int kParamRingSlots = 512;
 static_assert((kParamRingSlots & (kParamRingSlots - 1)) == 0, "ring size must be a power of two");

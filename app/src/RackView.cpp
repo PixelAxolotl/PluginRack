@@ -2802,8 +2802,8 @@ void RackView::armRemoteKnobWatcher(PluginHost* host) {
         host->pushParameterToHost(index, value);
     });
     host->setRemoteParameterObserver([this](int index, float value, bool gestureStart,
-                                                bool gestureEnd) {
-        knobWatcher.setRemoteValue(index, value, gestureStart, gestureEnd);
+                                                bool gestureEnd, const juce::String& text) {
+        knobWatcher.setRemoteValue(index, value, gestureStart, gestureEnd, text);
     });
     host->setRemoteGestureResetObserver([this] { knobWatcher.resetRemoteGesture(); });
 }

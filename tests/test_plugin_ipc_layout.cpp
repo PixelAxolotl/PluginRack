@@ -41,6 +41,7 @@ TEST_CASE("param ring round-trips a message") {
     sent.id = 42;
     sent.value = 0.25f;
     sent.flags = kParamFlagGestureActive;
+    paramTextSet(sent, "-6.0 dB");
 
     REQUIRE(paramRingPush(ring, sent));
 
@@ -50,9 +51,33 @@ TEST_CASE("param ring round-trips a message") {
     CHECK(received.value == 0.25f);
     CHECK(received.flags == kParamFlagGestureActive);
     CHECK(received.seq == 1);
+    // The plugin's own display text rides with the value: the app has no
+    // instance to format a normalised value with.
+    CHECK(std::string(received.text) == "-6.0 dB");
 
     ParamMsg empty;
     CHECK_FALSE(paramRingPop(ring, empty));
+}
+
+TEST_CASE("param text truncates to the field and always terminates") {
+    ParamMsg msg;
+    CHECK(std::string(msg.text).empty());
+
+    paramTextSet(msg, "-12.0 dB");
+    CHECK(std::string(msg.text) == "-12.0 dB");
+
+    // A plugin longer than the field is cut, never overwritten past its end.
+    const std::string longText(200, 'x');
+    paramTextSet(msg, longText.c_str());
+    CHECK(std::string(msg.text).size() == static_cast<std::size_t>(kParamTextBytes - 1));
+    CHECK(msg.text[kParamTextBytes - 1] == '\0');
+
+    // Null and empty clear it, so a message never carries the previous
+    // value's text.
+    paramTextSet(msg, "");
+    CHECK(std::string(msg.text).empty());
+    paramTextSet(msg, nullptr);
+    CHECK(std::string(msg.text).empty());
 }
 
 TEST_CASE("param ring preserves order across a wrap") {

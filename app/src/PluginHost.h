@@ -212,11 +212,13 @@ public:
     // Observes edits the isolated editor made (knobs turned in the embedded
     // window). The timer drain calls it once per edit, after pushing the edit
     // to the DSP child. The rack sets it to forward into
-    // PluginKnobWatcher::setRemoteValue (including the gesture flag) so the
-    // touch strip follows the editor; it must never call back into
+    // PluginKnobWatcher::setRemoteValue (including the gesture flag and the
+    // plugin's own display text) so the touch strip follows the editor and
+    // reads in the plugin's scale; it must never call back into
     // pushParameterToHost. Message thread. Empty by default.
     void setRemoteParameterObserver(
-        std::function<void(int, float, bool gestureStart, bool gestureEnd)> observer);
+        std::function<void(int, float, bool gestureStart, bool gestureEnd,
+                           const juce::String& text)> observer);
     // Clears a gesture the isolated editor holds when a UI gap proves an edit
     // was lost (the gesture-end message itself may be the loss). The rack sets
     // it to PluginKnobWatcher::resetRemoteGesture. Message thread. Empty by
@@ -537,7 +539,8 @@ private:
     // Sees isolated-editor edits after the timer drain pushed them to the
     // child (see timerCallback). Set by the rack to the knob watcher; never
     // calls pushParameterToHost.
-    std::function<void(int, float, bool gestureStart, bool gestureEnd)> remoteParamObserver_;
+    std::function<void(int, float, bool gestureStart, bool gestureEnd,
+                       const juce::String& text)> remoteParamObserver_;
     std::function<void()> remoteGestureResetObserver_;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(PluginHost)

@@ -37,9 +37,12 @@ public:
     // callback (that would echo the editor's own change back into it). The
     // touch strip polls the stored value, so it follows the editor. With
     // gestureStart the parameter also becomes the strip's target, like a grab;
-    // gestureEnd releases it so a later grab can bind a new parameter.
+    // gestureEnd releases it so a later grab can bind a new parameter. `text`
+    // is the plugin's own display string for this value: the app holds no
+    // instance for an isolated editor, so this is the only way the strip can
+    // show the plugin's scale instead of the normalised 0..1 value.
     void setRemoteValue(int parameterIndex, float newValue, bool gestureStart = false,
-                        bool gestureEnd = false);
+                        bool gestureEnd = false, const juce::String& text = {});
     // Releases a held remote gesture without touching the stored values. The
     // host calls it through the gesture-reset observer when a UI gap proves an
     // edit was lost: the lost message may be the gesture end itself, and
@@ -67,6 +70,10 @@ private:
     // means the in-process path above is active.
     std::vector<RemoteParameter> remoteParameters;
     std::vector<float> remoteValues;
+    // The plugin's own display text per parameter, as last relayed by the
+    // editor. Empty until an edit arrives, which is when the strip falls back
+    // to the plain number.
+    std::vector<juce::String> remoteTexts;
     std::function<void(int, float)> remoteSetValue;
     int remoteIndexFor(int parameterIndex) const;
     void bindRemote(int parameterIndex);

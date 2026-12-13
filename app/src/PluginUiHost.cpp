@@ -381,12 +381,31 @@ struct UiParamListener final : public juce::AudioProcessorParameter::Listener {
 private:
     void push(int parameterIndex, float value, std::uint32_t flags) {
         if (params == nullptr || parameterIndex < 0) return;
+        // The plugin's own text for this value travels with it: the app has no
+        // instance to format the normalised value with. getText is a plugin
+        // call that can take the message manager lock, so it stays on the
+        // message thread - the editor's own gestures and the app drain both
+        // arrive there, and a note from any other thread carries no text.
+        const juce::String text =
+            juce::MessageManager::existsAndIsCurrentThread()
+                ? textFor(parameterIndex, value)
+                : juce::String();
         const juce::ScopedLock lock(pushLock);
         pluginHostIpc::ParamMsg msg;
         msg.id = static_cast<std::uint32_t>(parameterIndex);
         msg.value = juce::jlimit(0.0f, 1.0f, value);
         msg.flags = flags;
+        pluginHostIpc::paramTextSet(msg, text.toRawUTF8());
         pluginHostIpc::paramRingPush(params->toApp, msg);
+    }
+
+    juce::String textFor(int parameterIndex, float value) const {
+        if (plugin == nullptr) return {};
+        const auto& parameters = plugin->getParameters();
+        if (parameterIndex < 0 || parameterIndex >= parameters.size()) return {};
+        const auto* parameter = parameters[parameterIndex];
+        if (parameter == nullptr) return {};
+        return parameter->getText(value, pluginHostIpc::kParamTextBytes - 1);
     }
 
     float currentValue(int parameterIndex) const {

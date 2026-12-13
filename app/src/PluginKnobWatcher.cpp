@@ -23,6 +23,7 @@ void PluginKnobWatcher::setRemote(std::vector<RemoteParameter> descriptors,
     clear();
     remoteParameters = std::move(descriptors);
     remoteValues.assign(remoteParameters.size(), 0.0f);
+    remoteTexts.assign(remoteParameters.size(), juce::String());
     for (std::size_t i = 0; i < remoteParameters.size(); ++i)
         remoteValues[i] =
             juce::jlimit(0.0f, 1.0f, remoteParameters[i].defaultValue);
@@ -30,12 +31,19 @@ void PluginKnobWatcher::setRemote(std::vector<RemoteParameter> descriptors,
 }
 
 void PluginKnobWatcher::setRemoteValue(int parameterIndex, float newValue, bool gestureStart,
-                                         bool gestureEnd) {
-    post([parameterIndex, newValue, gestureStart, gestureEnd](PluginKnobWatcher& watcher) {
+                                         bool gestureEnd, const juce::String& text) {
+    post([parameterIndex, newValue, gestureStart, gestureEnd, text](PluginKnobWatcher& watcher) {
         const int slot = watcher.remoteIndexFor(parameterIndex);
         if (slot < 0) return;
-        watcher.remoteValues[static_cast<std::size_t>(slot)] =
-            juce::jlimit(0.0f, 1.0f, newValue);
+        const auto index = static_cast<std::size_t>(slot);
+        watcher.remoteValues[index] = juce::jlimit(0.0f, 1.0f, newValue);
+        // Keep the plugin's own text beside the value: the app has no
+        // instance to format a normalised value with, so once this is set the
+        // strip reads in the plugin's scale ("-6.0 dB", "1.2 kHz"). An empty
+        // text leaves the previous one in place, so a gesture-only message
+        // does not blank the readout.
+        if (text.isNotEmpty() && index < watcher.remoteTexts.size())
+            watcher.remoteTexts[index] = text;
         // Our own strip moves must not be mistaken for knob grabs; an incoming
         // editor edit is not ours, but the same window keeps the in-process
         // value fallback below from stealing the target back.
@@ -94,7 +102,12 @@ void PluginKnobWatcher::bindRemote(int parameterIndex) {
         if (!state->alive) return juce::String("--");
         if (slot < 0 || static_cast<std::size_t>(slot) >= remoteValues.size())
             return juce::String("--");
-        return juce::String(remoteValues[static_cast<std::size_t>(slot)], 2);
+        const auto index = static_cast<std::size_t>(slot);
+        // The plugin's own text when it has relayed any, else the normalised
+        // value as a bare number.
+        if (index < remoteTexts.size() && remoteTexts[index].isNotEmpty())
+            return remoteTexts[index];
+        return juce::String(remoteValues[index], 2);
     };
     dial.defaultProportion =
         juce::jlimit(0.0, 1.0, static_cast<double>(descriptor.defaultValue));
@@ -124,6 +137,7 @@ void PluginKnobWatcher::clear() {
     instance = nullptr;
     remoteParameters.clear();
     remoteValues.clear();
+    remoteTexts.clear();
     remoteSetValue = nullptr;
 
     shared->alive = false; // any dial still pointing at a parameter goes inert
