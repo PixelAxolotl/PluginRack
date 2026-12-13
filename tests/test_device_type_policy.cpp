@@ -200,3 +200,43 @@ TEST_CASE("deviceTypeNameForCacheMode maps recorded cache modes and full type na
     CHECK(pluginrack::deviceTypeNameForCacheMode("unknown_mode").empty());
     CHECK(pluginrack::deviceTypeNameForCacheMode("DirectSound").empty());
 }
+
+TEST_CASE("inputDependsOnClockPass allows independent WASAPI inputs alongside ASIO outputs",
+          "[device_type_policy]") {
+    CHECK_FALSE(pluginrack::inputDependsOnClockPass(
+        "USB Mic", "Speakers", false, false, true, true));
+    CHECK_FALSE(pluginrack::inputDependsOnClockPass(
+        "USB Mic", "ASIO4ALL", false, false, true, false));
+    CHECK_FALSE(pluginrack::inputDependsOnClockPass(
+        "", "", false, false, false, false));
+}
+
+TEST_CASE("inputDependsOnClockPass serializes inputs matching the clock endpoint",
+          "[device_type_policy]") {
+    CHECK(pluginrack::inputDependsOnClockPass(
+        "Speakers", "Speakers", false, false, false, false));
+    CHECK(pluginrack::inputDependsOnClockPass(
+        "M-Track ASIO", "M-Track ASIO", true, false, false, false));
+}
+
+TEST_CASE("inputDependsOnClockPass serializes ASIO inputs only when an output may be ASIO",
+          "[device_type_policy]") {
+    CHECK(pluginrack::inputDependsOnClockPass(
+        "ASIO Input", "ASIO Output", true, false, true, false));
+    CHECK(pluginrack::inputDependsOnClockPass(
+        "ASIO Input", "System Default", true, false, false, true));
+    CHECK_FALSE(pluginrack::inputDependsOnClockPass(
+        "ASIO Input", "Speakers", true, false, false, false));
+}
+
+TEST_CASE("inputDependsOnClockPass serializes System Default input when outputs may be ASIO or match clock",
+          "[device_type_policy]") {
+    CHECK(pluginrack::inputDependsOnClockPass(
+        "System Default", "System Default", false, true, false, false));
+    CHECK(pluginrack::inputDependsOnClockPass(
+        "System Default", "System Default", false, true, false, true));
+    CHECK(pluginrack::inputDependsOnClockPass(
+        "System Default", "ASIO Output", false, true, true, false));
+    CHECK_FALSE(pluginrack::inputDependsOnClockPass(
+        "System Default", "Speakers", false, true, false, false));
+}

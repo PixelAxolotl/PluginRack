@@ -142,4 +142,19 @@ inline std::vector<std::string_view> deviceTypeOrderWithHint(StreamRole role,
     return order;
 }
 
+// Returns true when an input probe must wait for the output/clock pass to
+// finish before opening: either it shares the clock endpoint, or it may
+// contend with a single-client ASIO output.
+inline bool inputDependsOnClockPass(std::string_view inputName,
+                                    std::string_view clockName,
+                                    bool inputIsAsio,
+                                    bool inputIsSystemDefault,
+                                    bool anyAsioOutput,
+                                    bool defaultMayBeAsio) noexcept {
+    if (!clockName.empty() && inputName == clockName) return true;
+    if ((inputIsAsio || inputIsSystemDefault) && (anyAsioOutput || defaultMayBeAsio))
+        return true;
+    return false;
+}
+
 } // namespace pluginrack
