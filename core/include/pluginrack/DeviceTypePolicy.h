@@ -124,6 +124,21 @@ inline std::string_view deviceTypeNameForCacheMode(std::string_view mode) {
     return {};
 }
 
+// Selects the highest-precedence backend from policyOrder that is present in
+// reportedBackends, or empty if none match. Preserves policy precedence while
+// allowing callers to skip backends that do not carry the endpoint.
+inline std::string_view selectPreferredBackend(
+    const std::vector<std::string_view>& policyOrder,
+    const std::vector<std::string_view>& reportedBackends) {
+    for (const auto policyType : policyOrder) {
+        if (std::find(reportedBackends.begin(), reportedBackends.end(), policyType)
+            != reportedBackends.end()) {
+            return policyType;
+        }
+    }
+    return {};
+}
+
 // Reorders deviceTypeOrder(...) so a policy-allowed hint is probed first,
 // preserving the relative order of all other entries. Hints that are not in
 // the policy order (e.g. Exclusive for non-clock roles, or ASIO when

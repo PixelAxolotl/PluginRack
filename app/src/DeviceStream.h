@@ -14,6 +14,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <string_view>
 #include <vector>
 
 namespace DeviceEnumeration {
@@ -22,9 +23,12 @@ juce::StringArray outputs();
 // ASIO driver names only. Empty when this build has no ASIO support or no
 // driver is installed, which is exactly what "Force ASIO" needs to know.
 juce::StringArray asioDevices();
-// Returns the cached backend type name that reported deviceName during the
-// last enumeration pass, or empty if not cached (does not force a scan).
-juce::String preferredTypeFor(bool wantInput, const juce::String& deviceName);
+// Returns the highest-precedence backend type name from policyOrder that
+// reported deviceName during the last enumeration pass, or empty if not cached
+// or none match (does not force a scan).
+juce::String preferredTypeFor(bool wantInput,
+                              const juce::String& deviceName,
+                              const std::vector<std::string_view>& policyOrder);
 }
 
 // Closing an AudioDeviceManager deletes the underlying WASAPI device. That

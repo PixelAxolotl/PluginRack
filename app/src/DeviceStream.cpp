@@ -508,7 +508,12 @@ juce::String openWithPreferredType(juce::AudioDeviceManager& manager,
     // is worse than a strip that goes silent with a clear error.
     // The order itself comes from the shared policy so the clock can reach ASIO
     // first while captures and extra outputs stay on shareable types.
-    const auto hintStd = preferredBackendHint.toStdString();
+    juce::String effectiveHint = preferredBackendHint;
+    if (effectiveHint.isEmpty() && preferredDeviceName.isNotEmpty()) {
+        const auto policyOrder = pluginrack::deviceTypeOrder(role, preferExclusive, asioAvailable());
+        effectiveHint = DeviceEnumeration::preferredTypeFor(wantInput, preferredDeviceName, policyOrder);
+    }
+    const auto hintStd = effectiveHint.toStdString();
     juce::StringArray typeOrder;
     for (const auto name : pluginrack::deviceTypeOrderWithHint(
              role, preferExclusive, asioAvailable(), hintStd))
@@ -758,8 +763,8 @@ struct EnumerationSnapshot {
     juce::StringArray inputs;
     juce::StringArray outputs;
     juce::StringArray asio;
-    std::map<juce::String, juce::String> inputBackendByName;
-    std::map<juce::String, juce::String> outputBackendByName;
+    std::map<juce::String, juce::StringArray> inputBackendsByName;
+    std::map<juce::String, juce::StringArray> outputBackendsByName;
     juce::int64 timeMs = 0;
     bool valid = false;
 };
@@ -793,11 +798,11 @@ const EnumerationSnapshot& ensureSnapshotLocked() {
 
         for (const auto& name : type->getDeviceNames(true)) {
             if (!next.inputs.contains(name)) next.inputs.add(name);
-            next.inputBackendByName.emplace(name, typeName);
+            next.inputBackendsByName[name].addIfNotAlreadyThere(typeName);
         }
         for (const auto& name : type->getDeviceNames(false)) {
             if (!next.outputs.contains(name)) next.outputs.add(name);
-            next.outputBackendByName.emplace(name, typeName);
+            next.outputBackendsByName[name].addIfNotAlreadyThere(typeName);
         }
 
 #if JUCE_ASIO
@@ -817,8 +822,15 @@ const EnumerationSnapshot& ensureSnapshotLocked() {
         if (auto type = std::unique_ptr<juce::AudioIODeviceType>(
                 juce::AudioIODeviceType::createAudioIODeviceType_ASIO())) {
             type->scanForDevices();
-            auto asioNames = type->getDeviceNames(false);
-            if (asioNames.isEmpty()) asioNames = type->getDeviceNames(true);
+            const auto asioInputs = type->getDeviceNames(true);
+            const auto asioOutputs = type->getDeviceNames(false);
+            for (const auto& name : asioInputs) {
+                next.inputBackendsByName[name].addIfNotAlreadyThere(asioTypeName);
+            }
+            for (const auto& name : asioOutputs) {
+                next.outputBackendsByName[name].addIfNotAlreadyThere(asioTypeName);
+            }
+            const auto& asioNames = asioOutputs.isEmpty() ? asioInputs : asioOutputs;
             for (const auto& name : asioNames) {
                 if (!next.asio.contains(name)) next.asio.add(name);
             }
@@ -841,7 +853,7 @@ const EnumerationSnapshot& ensureSnapshotLocked() {
         const auto loopbackTypeName = loopbackType.getTypeName();
         for (const auto& name : loopbackType.getDeviceNames(true)) {
             if (!next.inputs.contains(name)) next.inputs.add(name);
-            next.inputBackendByName.emplace(name, loopbackTypeName);
+            next.inputBackendsByName[name].addIfNotAlreadyThere(loopbackTypeName);
         }
     }
 
@@ -873,13 +885,23 @@ juce::StringArray asioDevices() {
 #endif
 }
 
-juce::String preferredTypeFor(bool wantInput, const juce::String& deviceName) {
-    if (deviceName.isEmpty()) return {};
+juce::String preferredTypeFor(bool wantInput,
+                              const juce::String& deviceName,
+                              const std::vector<std::string_view>& policyOrder) {
+    if (deviceName.isEmpty() || policyOrder.empty()) return {};
     const juce::ScopedLock sl(snapshotLock);
     if (!snapshot.valid) return {};
-    const auto& map = wantInput ? snapshot.inputBackendByName : snapshot.outputBackendByName;
+    const auto& map = wantInput ? snapshot.inputBackendsByName : snapshot.outputBackendsByName;
     const auto it = map.find(deviceName);
-    return it != map.end() ? it->second : juce::String();
+    if (it == map.end()) return {};
+
+    std::vector<std::string_view> reported;
+    reported.reserve(static_cast<std::size_t>(it->second.size()));
+    for (const auto& typeName : it->second) {
+        reported.emplace_back(typeName.toRawUTF8());
+    }
+    const auto selected = pluginrack::selectPreferredBackend(policyOrder, reported);
+    return selected.empty() ? juce::String() : deviceTypeName(selected);
 }
 }
 

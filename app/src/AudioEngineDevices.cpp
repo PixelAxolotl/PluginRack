@@ -2094,22 +2094,28 @@ juce::String AudioEngine::lookupBackendHint(const juce::String& endpoint, bool w
     if (endpoint.isEmpty() || isSystemDefaultName(endpoint) || isSilentDeviceName(endpoint))
         return {};
 
-    if (!modeCacheBypass_.load(std::memory_order_relaxed)) {
-        std::optional<pluginrack::EndpointCapabilities> entry;
-        {
-            const juce::ScopedLock lock(deviceCacheLock_);
-            entry = deviceCache_.lookupUsable(endpoint.toStdString(),
-                                              juce::Time::currentTimeMillis());
-        }
-        if (entry.has_value()) {
-            const auto mapped = pluginrack::deviceTypeNameForCacheMode(entry->mode);
-            if (!mapped.empty()) {
-                return juce::String(mapped.data(), static_cast<int>(mapped.size()));
-            }
-        }
-    }
+    if (modeCacheBypass_.load(std::memory_order_relaxed))
+        return {};
 
-    return DeviceEnumeration::preferredTypeFor(wantInput, endpoint);
+    std::optional<pluginrack::EndpointCapabilities> entry;
+    {
+        const juce::ScopedLock lock(deviceCacheLock_);
+        entry = deviceCache_.lookupUsable(endpoint.toStdString(),
+                                          juce::Time::currentTimeMillis());
+    }
+    if (!entry.has_value())
+        return {};
+
+    const bool matchesDirection = wantInput ? (entry->inputChannels > 0)
+                                            : (entry->outputChannels > 0);
+    if (!matchesDirection)
+        return {};
+
+    const auto mapped = pluginrack::deviceTypeNameForCacheMode(entry->mode);
+    if (mapped.empty())
+        return {};
+
+    return juce::String(mapped.data(), static_cast<int>(mapped.size()));
 }
 
 void AudioEngine::applyHealthThresholdsToStreams() {

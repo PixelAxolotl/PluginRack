@@ -240,3 +240,59 @@ TEST_CASE("inputDependsOnClockPass serializes System Default input when outputs 
     CHECK_FALSE(pluginrack::inputDependsOnClockPass(
         "System Default", "Speakers", false, true, false, false));
 }
+
+TEST_CASE("selectPreferredBackend respects policy precedence for multi-backend WASAPI endpoints",
+          "[device_type_policy]") {
+    // JUCE enumerates plain "Windows Audio" before Low Latency and Exclusive.
+    const Order wasapiReported = {
+        DeviceTypeNames::shared,
+        DeviceTypeNames::exclusive,
+        DeviceTypeNames::sharedLowLatency,
+    };
+
+    // Clock (non-exclusive, ASIO available): skips ASIO, picks Low Latency (not Shared).
+    const auto clockPolicy = pluginrack::deviceTypeOrder(StreamRole::Clock, false, true);
+    const auto clockHint = pluginrack::selectPreferredBackend(clockPolicy, wasapiReported);
+    CHECK(clockHint == DeviceTypeNames::sharedLowLatency);
+    const auto clockHintedOrder =
+        pluginrack::deviceTypeOrderWithHint(StreamRole::Clock, false, true, clockHint);
+    CHECK(clockHintedOrder.front() == DeviceTypeNames::sharedLowLatency);
+
+    // Clock with preferExclusive: picks Exclusive.
+    const auto exclPolicy = pluginrack::deviceTypeOrder(StreamRole::Clock, true, true);
+    CHECK(pluginrack::selectPreferredBackend(exclPolicy, wasapiReported) ==
+          DeviceTypeNames::exclusive);
+
+    // Input and non-clock Output: picks Shared.
+    for (const auto role : {StreamRole::Input, StreamRole::Output}) {
+        const auto policy = pluginrack::deviceTypeOrder(role, false, true);
+        CHECK(pluginrack::selectPreferredBackend(policy, wasapiReported) ==
+              DeviceTypeNames::shared);
+    }
+}
+
+TEST_CASE("selectPreferredBackend skips irrelevant backends for ASIO-only endpoints",
+          "[device_type_policy]") {
+    const Order asioReported = {DeviceTypeNames::asio};
+
+    for (const auto role : {StreamRole::Clock, StreamRole::Input, StreamRole::Output}) {
+        const auto policy = pluginrack::deviceTypeOrder(role, false, true);
+        const auto hint = pluginrack::selectPreferredBackend(policy, asioReported);
+        CHECK(hint == DeviceTypeNames::asio);
+        const auto order = pluginrack::deviceTypeOrderWithHint(role, false, true, hint);
+        CHECK(order.front() == DeviceTypeNames::asio);
+    }
+
+    // When ASIO is unavailable in the build, policy omits ASIO so no hint is returned.
+    const auto noAsioPolicy = pluginrack::deviceTypeOrder(StreamRole::Clock, false, false);
+    CHECK(pluginrack::selectPreferredBackend(noAsioPolicy, asioReported).empty());
+}
+
+TEST_CASE("selectPreferredBackend returns empty when no reported backend matches policy",
+          "[device_type_policy]") {
+    const auto policy = pluginrack::deviceTypeOrder(StreamRole::Input, false, true);
+    CHECK(pluginrack::selectPreferredBackend(policy, {}).empty());
+    CHECK(pluginrack::selectPreferredBackend({}, {DeviceTypeNames::shared}).empty());
+    CHECK(pluginrack::selectPreferredBackend(policy, {"DirectSound"}).empty());
+    CHECK(pluginrack::selectPreferredBackend(policy, {DeviceTypeNames::exclusive}).empty());
+}
