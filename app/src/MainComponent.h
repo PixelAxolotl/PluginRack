@@ -3,6 +3,7 @@
 #include <JuceHeader.h>
 
 #include <atomic>
+#include <cstdint>
 #include <functional>
 #include <optional>
 
@@ -89,6 +90,9 @@ public:
     void setView(AppView view);
     AppView getView() const { return currentView; }
     void refreshViews();
+    void refreshSavesView();
+    void clearMixerDirty() noexcept { clearViewDirty(AppView::Mixer); }
+    void markMixerDirty() noexcept { markViewDirty(AppView::Mixer); }
     void setLiveScene(const juce::String& saveName, int sceneIndex) {
         savesView.setLiveScene(saveName, sceneIndex);
     }
@@ -141,6 +145,13 @@ public:
     void releaseOrphanedEditor() { rackView.releaseOrphanedDockedEditor(); }
 
 private:
+    static constexpr std::uint32_t viewBit(AppView view) noexcept {
+        return std::uint32_t{1} << static_cast<std::uint32_t>(view);
+    }
+    void markViewDirty(AppView view) noexcept { dirtyViews_ |= viewBit(view); }
+    bool isViewDirty(AppView view) const noexcept { return (dirtyViews_ & viewBit(view)) != 0u; }
+    void clearViewDirty(AppView view) noexcept { dirtyViews_ &= ~viewBit(view); }
+
     AudioEngine& audioEngine;
     MixerComponent& mixerView;
     RackView rackView;
@@ -149,6 +160,7 @@ private:
     SavesView savesView;
     SettingsView settingsView;
     AppView currentView = AppView::Rack;
+    std::uint32_t dirtyViews_ = 0x3Fu;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(ViewRouter)
 };
@@ -265,7 +277,7 @@ private:
                                  const pluginrack::Scene* liveScene = nullptr);
     void showMenu();
     void showAudioErrors();
-    void refreshViews();
+    void refreshViews(bool rebuildMixer = true);
     void showError(const juce::String& message);
     void timerCallback() override;
 

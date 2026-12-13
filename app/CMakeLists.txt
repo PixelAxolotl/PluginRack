@@ -192,6 +192,8 @@ if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
     juce_generate_juce_header(pluginrack_app_tests)
 
     target_sources(pluginrack_app_tests PRIVATE
+        tests/test_analyzer_tap.cpp
+        tests/test_strip_creation.cpp
         tests/test_engine_harness.cpp
         tests/test_mono_output.cpp
         tests/test_mono_routing.cpp

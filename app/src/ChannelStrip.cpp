@@ -29,6 +29,7 @@ ChannelStrip::ChannelStrip(MeterTicker& ticker, AudioEngine::Channel& channelSta
                            AudioEngine& engine)
     : channel(channelState),
       audioEngine(engine),
+      channelId_(channelState.id),
       levelMeter(ticker, faderSlider, channelState.peakL, channelState.peakR,
                  channelState.rmsL, channelState.rmsR, &channelState.lufs) {
     deviceControl.setTitle(channel.name);

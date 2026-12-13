@@ -24,6 +24,9 @@ public:
     // Strips hold references to engine state, so callers rebuild after any
     // structural change (add/remove/restore) and before the strips die.
     void rebuild();
+    // Marks all three tabs dirty and clears every board so hidden strips never
+    // hold dangling references to removed engine channels or outputs.
+    void markDirtyAndClearHidden();
     // Device assignments changed in the engine (a background open finished);
     // update the strips in place instead of rebuilding them.
     void refreshDeviceStrips();
@@ -54,6 +57,9 @@ private:
     MixerComponent busesBoard;
 
     Tab currentTab = Tab::Inputs;
+    bool inputsDirty_ = true;
+    bool outputsDirty_ = true;
+    bool busesDirty_ = true;
 
     // Untested-hardware caveats, drawn under the boards. Kept in the paint so a
     // long sentence needs no label sizing rules of its own.
