@@ -496,7 +496,8 @@ juce::String openWithPreferredType(juce::AudioDeviceManager& manager,
                                    juce::String& errorOut,
                                    bool preferExclusive,
                                    pluginrack::StreamRole role,
-                                   int duplexInputChannels) {
+                                   int duplexInputChannels,
+                                   const juce::String& preferredBackendHint = {}) {
     if (duplexInputChannels > 0) {
         wantInput = true;
         numInputChannels = juce::jmax(1, duplexInputChannels);
@@ -507,8 +508,10 @@ juce::String openWithPreferredType(juce::AudioDeviceManager& manager,
     // is worse than a strip that goes silent with a clear error.
     // The order itself comes from the shared policy so the clock can reach ASIO
     // first while captures and extra outputs stay on shareable types.
+    const auto hintStd = preferredBackendHint.toStdString();
     juce::StringArray typeOrder;
-    for (const auto name : pluginrack::deviceTypeOrder(role, preferExclusive, asioAvailable()))
+    for (const auto name : pluginrack::deviceTypeOrderWithHint(
+             role, preferExclusive, asioAvailable(), hintStd))
         typeOrder.add(deviceTypeName(name));
     // The synthetic loopback type is only reachable by its own name: no
     // backend order can select it, and its device name is unique.
@@ -749,93 +752,134 @@ void runOnMessageThreadAndWait(const std::function<void()>& fn) {
 
 namespace DeviceEnumeration {
 namespace {
-struct DeviceCache {
-    juce::StringArray names;
+constexpr juce::int64 kCacheTtlMs = 5000;
+
+struct EnumerationSnapshot {
+    juce::StringArray inputs;
+    juce::StringArray outputs;
+    juce::StringArray asio;
+    std::map<juce::String, juce::String> inputBackendByName;
+    std::map<juce::String, juce::String> outputBackendByName;
     juce::int64 timeMs = 0;
     bool valid = false;
 };
 
-DeviceCache& cacheFor(bool wantInputs) {
-    static DeviceCache inCache;
-    static DeviceCache outCache;
-    return wantInputs ? inCache : outCache;
-}
+// The lock is held across the scan on purpose: two ASIOInit calls on the same
+// driver can overlap and fail, and an empty result reads as "no ASIO" to the
+// device opener (which must serialize an ASIO clock). The message-thread timer
+// and the opener worker share this single-pass snapshot.
+juce::CriticalSection snapshotLock;
+EnumerationSnapshot snapshot;
 
-juce::CriticalSection cacheLock;
-
-juce::StringArray enumerate(bool wantInputs) {
+const EnumerationSnapshot& ensureSnapshotLocked() {
     const auto now = juce::Time::currentTimeMillis();
-    {
-        const juce::ScopedLock sl(cacheLock);
-        auto& c = cacheFor(wantInputs);
-        if (c.valid && (now - c.timeMs) < 5000) {
-            return c.names;
-        }
+    if (snapshot.valid && (now - snapshot.timeMs) < kCacheTtlMs) {
+        return snapshot;
     }
 
+    EnumerationSnapshot next;
     juce::AudioDeviceManager manager;
     juce::OwnedArray<juce::AudioIODeviceType> types;
     manager.createAudioDeviceTypes(types);
-    // Capture-only loopback is offered next to the real endpoints; it is not
-    // a backend the manager knows about, so the list adds it explicitly.
-    if (wantInputs) types.add(new WasapiLoopbackDeviceType());
 
-    juce::StringArray names;
+#if JUCE_ASIO
+    bool sawAsio = false;
+    const auto asioTypeName = deviceTypeName(pluginrack::DeviceTypeNames::asio);
+#endif
+
     for (auto* type : types) {
         type->scanForDevices();
-        for (const auto& name : type->getDeviceNames(wantInputs)) {
-            if (!names.contains(name)) names.add(name);
+        const auto typeName = type->getTypeName();
+
+        for (const auto& name : type->getDeviceNames(true)) {
+            if (!next.inputs.contains(name)) next.inputs.add(name);
+            next.inputBackendByName.emplace(name, typeName);
+        }
+        for (const auto& name : type->getDeviceNames(false)) {
+            if (!next.outputs.contains(name)) next.outputs.add(name);
+            next.outputBackendByName.emplace(name, typeName);
+        }
+
+#if JUCE_ASIO
+        if (typeName == asioTypeName) {
+            sawAsio = true;
+            auto asioNames = type->getDeviceNames(false);
+            if (asioNames.isEmpty()) asioNames = type->getDeviceNames(true);
+            for (const auto& name : asioNames) {
+                if (!next.asio.contains(name)) next.asio.add(name);
+            }
+        }
+#endif
+    }
+
+#if JUCE_ASIO
+    if (!sawAsio) {
+        if (auto type = std::unique_ptr<juce::AudioIODeviceType>(
+                juce::AudioIODeviceType::createAudioIODeviceType_ASIO())) {
+            type->scanForDevices();
+            auto asioNames = type->getDeviceNames(false);
+            if (asioNames.isEmpty()) asioNames = type->getDeviceNames(true);
+            for (const auto& name : asioNames) {
+                if (!next.asio.contains(name)) next.asio.add(name);
+            }
         }
     }
-    names.sort(true);
-
-    {
-        const juce::ScopedLock sl(cacheLock);
-        auto& c = cacheFor(wantInputs);
-        c.names = names;
-        c.timeMs = now;
-        c.valid = true;
+    next.asio.sort(true);
+    // A transient scan failure must not erase a known-good list: the opener
+    // serializes ASIO clocks, so a wrong "no ASIO" is the costly direction.
+    if (next.asio.isEmpty() && !snapshot.asio.isEmpty()) {
+        next.asio = snapshot.asio;
     }
-    return names;
+#endif
+
+    // Capture-only loopback is offered next to the real endpoints; it is not
+    // a backend the manager knows about, so the list adds it explicitly for
+    // inputs only (WasapiLoopbackDeviceType::getDeviceNames ignores its flag).
+    {
+        WasapiLoopbackDeviceType loopbackType;
+        loopbackType.scanForDevices();
+        const auto loopbackTypeName = loopbackType.getTypeName();
+        for (const auto& name : loopbackType.getDeviceNames(true)) {
+            if (!next.inputs.contains(name)) next.inputs.add(name);
+            next.inputBackendByName.emplace(name, loopbackTypeName);
+        }
+    }
+
+    next.inputs.sort(true);
+    next.outputs.sort(true);
+    next.timeMs = now;
+    next.valid = true;
+    snapshot = std::move(next);
+    return snapshot;
 }
+} // namespace
+
+juce::StringArray inputs() {
+    const juce::ScopedLock sl(snapshotLock);
+    return ensureSnapshotLocked().inputs;
 }
 
-juce::StringArray inputs() { return enumerate(true); }
-juce::StringArray outputs() { return enumerate(false); }
+juce::StringArray outputs() {
+    const juce::ScopedLock sl(snapshotLock);
+    return ensureSnapshotLocked().outputs;
+}
 
 juce::StringArray asioDevices() {
 #if JUCE_ASIO
-    // Scanning ASIO probes the driver, so cache it briefly: "Force ASIO" asks
-    // on every UI timer tick. The lock is held across the scan on purpose:
-    // two ASIOInit calls on the same driver can overlap and fail, and an empty
-    // result reads as "no ASIO" to the device opener (which must serialize an
-    // ASIO clock). The message-thread timer and the opener worker share this.
-    static juce::CriticalSection lock;
-    static juce::StringArray cached;
-    static juce::int64 cachedAt = 0;
-    const auto now = juce::Time::currentTimeMillis();
-    const juce::ScopedLock sl(lock);
-    if (cachedAt != 0 && (now - cachedAt) < 5000) return cached;
-    juce::StringArray names;
-    if (auto type = std::unique_ptr<juce::AudioIODeviceType>(
-            juce::AudioIODeviceType::createAudioIODeviceType_ASIO())) {
-        type->scanForDevices();
-        names = type->getDeviceNames(false);
-        if (names.isEmpty()) names = type->getDeviceNames(true);
-        names.sort(true);
-    }
-    // A transient scan failure must not erase a known-good list: the opener
-    // serializes ASIO clocks, so a wrong "no ASIO" is the costly direction.
-    if (names.isEmpty() && !cached.isEmpty()) {
-        cachedAt = now;
-        return cached;
-    }
-    cached = names;
-    cachedAt = now;
-    return names;
+    const juce::ScopedLock sl(snapshotLock);
+    return ensureSnapshotLocked().asio;
 #else
     return {};
 #endif
+}
+
+juce::String preferredTypeFor(bool wantInput, const juce::String& deviceName) {
+    if (deviceName.isEmpty()) return {};
+    const juce::ScopedLock sl(snapshotLock);
+    if (!snapshot.valid) return {};
+    const auto& map = wantInput ? snapshot.inputBackendByName : snapshot.outputBackendByName;
+    const auto it = map.find(deviceName);
+    return it != map.end() ? it->second : juce::String();
 }
 }
 
@@ -858,7 +902,8 @@ juce::String InputCapture::open(const juce::String& preferredDeviceName,
                                int renderBlockFrames,
                                int readDelayBlocks,
                                bool preferExclusive,
-                               int capacityReserveFrames) {
+                               int capacityReserveFrames,
+                               const juce::String& preferredBackendHint) {
     close();
     inputError.clear();
 
@@ -869,7 +914,7 @@ juce::String InputCapture::open(const juce::String& preferredDeviceName,
                                               numInputChannels, 0,
                                               engineSampleRate, requestedBufferSize, errorOut,
                                               preferExclusive, pluginrack::StreamRole::Input,
-                                              0);
+                                              0, preferredBackendHint);
     if (activeDeviceType_.isEmpty()) {
         return errorOut;
     }
@@ -1344,7 +1389,8 @@ juce::String OutputPlayback::open(const juce::String& preferredDeviceName,
                                   bool preferExclusive,
                                   int renderBlockFrames,
                                   pluginrack::StreamRole role,
-                                  int duplexInputChannels) {
+                                  int duplexInputChannels,
+                                  const juce::String& preferredBackendHint) {
     close();
     closing_.store(false, std::memory_order_relaxed);
     deviceStopped_.store(false, std::memory_order_relaxed);
@@ -1359,7 +1405,7 @@ juce::String OutputPlayback::open(const juce::String& preferredDeviceName,
                                               0, 2 + pairOffset_,
                                               engineSampleRate, requestedBufferSize, errorOut,
                                               preferExclusive, role,
-                                              duplexInputChannels);
+                                              duplexInputChannels, preferredBackendHint);
     if (activeDeviceType_.isEmpty() && pairOffset_ > 0) {
         // The endpoint refuses a wider open (a stereo pair in shared mode is
         // the usual case). Fall back to stereo and let the write path play
@@ -1369,7 +1415,7 @@ juce::String OutputPlayback::open(const juce::String& preferredDeviceName,
                                                   0, 2,
                                                   engineSampleRate, requestedBufferSize, errorOut,
                                                   preferExclusive, role,
-                                                  duplexInputChannels);
+                                                  duplexInputChannels, preferredBackendHint);
     }
     if (activeDeviceType_.isEmpty()) {
         return errorOut;

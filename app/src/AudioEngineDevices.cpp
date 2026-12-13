@@ -13,6 +13,7 @@
 #include <pluginrack/AudioDeviceProbe.h>
 #include <pluginrack/ChainOrder.h>
 #include <pluginrack/ClockFailover.h>
+#include <pluginrack/DeviceTypePolicy.h>
 #include <pluginrack/DspMath.h>
 #include <pluginrack/InputBufferPolicy.h>
 #include <pluginrack/InputFollowPolicy.h>
@@ -440,14 +441,15 @@ juce::String AudioEngine::setChannelInputDeviceImpl(std::uint32_t channelId, con
     };
     auto openResult = std::make_shared<InputOpenResult>();
     const auto openName = isSystemDefaultName(deviceName) ? juce::String() : deviceName;
+    const auto backendHint = lookupBackendHint(openName, /*wantInput*/ true);
     const bool autoBuffer = requestedInputBufferSize_.load() == 0;
     const int openBudget = deadline ? deadline->remainingMs() : kDeviceOpenTimeoutMs;
     std::shared_ptr<std::atomic<bool>> openDone;
     const bool openFinished = runBoundedOpen(
         openBudget,
-        [capture, previousCapture = std::move(previousCapture), openResult, openName, requestedRate,
-         needed, bufferRequest, renderBlockFrames, useLowLatencyInput, inputPreferExclusive,
-         capacityReserveFrames, autoBuffer]() mutable {
+        [capture, previousCapture = std::move(previousCapture), openResult, openName, backendHint,
+         requestedRate, needed, bufferRequest, renderBlockFrames, useLowLatencyInput,
+         inputPreferExclusive, capacityReserveFrames, autoBuffer]() mutable {
             // Release the endpoint before opening it again: a single-client
             // driver refuses the second open while the old stream runs.
             if (previousCapture != nullptr) {
@@ -460,7 +462,7 @@ juce::String AudioEngine::setChannelInputDeviceImpl(std::uint32_t channelId, con
             juce::String err;
             auto openErr = capture->open(openName, requestedRate, needed, err, bufferRequest,
                                          renderBlockFrames, useLowLatencyInput ? 1 : 2,
-                                         inputPreferExclusive, capacityReserveFrames);
+                                         inputPreferExclusive, capacityReserveFrames, backendHint);
             if (openErr.isNotEmpty() && autoBuffer && bufferRequest > 0) {
                 // This device will not follow the engine's period. Its own
                 // default is still valid, just less predictable; better than
@@ -468,7 +470,7 @@ juce::String AudioEngine::setChannelInputDeviceImpl(std::uint32_t channelId, con
                 err.clear();
                 openErr = capture->open(openName, requestedRate, needed, err, 0,
                                         renderBlockFrames, useLowLatencyInput ? 1 : 2,
-                                        inputPreferExclusive, capacityReserveFrames);
+                                        inputPreferExclusive, capacityReserveFrames, backendHint);
             }
             openResult->error = openErr;
             openResult->probeMs = static_cast<int>(std::lround(
@@ -1002,12 +1004,13 @@ juce::String AudioEngine::setOutputDeviceImpl(std::uint32_t outputId, const juce
     auto openResult = std::make_shared<OutputOpenResult>();
     const auto role = isClock ? pluginrack::StreamRole::Clock
                               : pluginrack::StreamRole::Output;
+    const auto backendHint = lookupBackendHint(openName, /*wantInput*/ false);
     const int openBudget = deadline ? deadline->remainingMs() : kDeviceOpenTimeoutMs;
     std::shared_ptr<std::atomic<bool>> openDone;
     const bool openFinished = runBoundedOpen(
         openBudget,
         [playbackHolder, prevHolder, retired = std::move(duplexRetiredCaptures), openResult,
-         openName, engineRate, outputBufferRequest,
+         openName, backendHint, engineRate, outputBufferRequest,
          targetBlocks, primeBlocks, preferExclusive, renderBlockFrames, role,
          duplexInputs]() mutable {
             // Release the retired captures before the duplex open so a
@@ -1022,7 +1025,7 @@ juce::String AudioEngine::setOutputDeviceImpl(std::uint32_t outputId, const juce
             const auto openStartMs = juce::Time::getMillisecondCounterHiRes();
             auto openErr = playback.open(openName, engineRate, err, outputBufferRequest,
                                          targetBlocks, primeBlocks, preferExclusive,
-                                         renderBlockFrames, role, duplexInputs);
+                                         renderBlockFrames, role, duplexInputs, backendHint);
             int usedDuplex = duplexInputs;
             if (openErr.isNotEmpty() && usedDuplex > 0) {
                 // This endpoint has no usable input side, or another client
@@ -1031,7 +1034,7 @@ juce::String AudioEngine::setOutputDeviceImpl(std::uint32_t outputId, const juce
                 err.clear();
                 openErr = playback.open(openName, engineRate, err, outputBufferRequest,
                                         targetBlocks, primeBlocks, preferExclusive,
-                                        renderBlockFrames, role, 0);
+                                        renderBlockFrames, role, 0, backendHint);
                 usedDuplex = 0;
             }
             openResult->error = openErr;
@@ -2049,6 +2052,28 @@ std::optional<pluginrack::EndpointCapabilities> AudioEngine::cachedCapabilities(
     const juce::ScopedLock lock(deviceCacheLock_);
     return deviceCache_.lookupUsable(endpoint.toStdString(),
                                      juce::Time::currentTimeMillis());
+}
+
+juce::String AudioEngine::lookupBackendHint(const juce::String& endpoint, bool wantInput) const {
+    if (endpoint.isEmpty() || isSystemDefaultName(endpoint) || isSilentDeviceName(endpoint))
+        return {};
+
+    if (!modeCacheBypass_.load(std::memory_order_relaxed)) {
+        std::optional<pluginrack::EndpointCapabilities> entry;
+        {
+            const juce::ScopedLock lock(deviceCacheLock_);
+            entry = deviceCache_.lookupUsable(endpoint.toStdString(),
+                                              juce::Time::currentTimeMillis());
+        }
+        if (entry.has_value()) {
+            const auto mapped = pluginrack::deviceTypeNameForCacheMode(entry->mode);
+            if (!mapped.empty()) {
+                return juce::String(mapped.data(), static_cast<int>(mapped.size()));
+            }
+        }
+    }
+
+    return DeviceEnumeration::preferredTypeFor(wantInput, endpoint);
 }
 
 void AudioEngine::applyHealthThresholdsToStreams() {

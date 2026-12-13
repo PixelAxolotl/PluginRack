@@ -1548,6 +1548,9 @@ private:
     // Fresh cache entry only; a stale one is ignored and the live probe runs.
     std::optional<pluginrack::EndpointCapabilities> cachedCapabilities(
         const juce::String& endpoint) const;
+    // Advisory backend type name for openWithPreferredType(). Skips deviceCache_
+    // when modeCacheBypass_ is set so explicit reloads re-probe live order.
+    juce::String lookupBackendHint(const juce::String& endpoint, bool wantInput) const;
     // Pushes the current health thresholds into every open stream tracker.
     void applyHealthThresholdsToStreams();
 

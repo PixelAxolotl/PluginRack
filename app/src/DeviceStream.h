@@ -22,6 +22,9 @@ juce::StringArray outputs();
 // ASIO driver names only. Empty when this build has no ASIO support or no
 // driver is installed, which is exactly what "Force ASIO" needs to know.
 juce::StringArray asioDevices();
+// Returns the cached backend type name that reported deviceName during the
+// last enumeration pass, or empty if not cached (does not force a scan).
+juce::String preferredTypeFor(bool wantInput, const juce::String& deviceName);
 }
 
 // Closing an AudioDeviceManager deletes the underlying WASAPI device. That
@@ -134,7 +137,9 @@ public:
                       // still be negotiating. Sizes the ring only: it must not
                       // reach the read delay, which stays tied to the real
                       // render block or it turns straight into input latency.
-                      int capacityReserveFrames = 0);
+                      int capacityReserveFrames = 0,
+                      // Advisory backend type name to probe first (policy-gated).
+                      const juce::String& preferredBackendHint = {});
     void close();
 
     double getSampleRate() const { return sampleRate; }
@@ -321,7 +326,9 @@ public:
                       // driver client serves the clock and its inputs. The
                       // callback then renders and writes straight into the
                       // device buffer: no input ring, no output FIFO.
-                      int duplexInputChannels = 0);
+                      int duplexInputChannels = 0,
+                      // Advisory backend type name to probe first (policy-gated).
+                      const juce::String& preferredBackendHint = {});
     void close();
 
     double getSampleRate() const { return sampleRate; }
