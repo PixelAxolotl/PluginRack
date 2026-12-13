@@ -727,7 +727,7 @@ public:
     // change inputChannels/layout must re-assign the device or call this.
     void prepareInputs();
 
-    void addChannel();
+    std::uint32_t addChannel();
     // Removes a channel and its routes. Returns an empty string on success, or
     // the reason the change was refused: the startup opener holds Channel*
     // across a device probe, and the scene validator needs at least one
@@ -742,7 +742,7 @@ public:
     // the same handle. Routes and EQ windows address outputs by id/scene-order,
     // so a move only reshuffles the scene order.
     void moveOutput(std::uint32_t outputId, int targetIndex);
-    void addOutput();
+    std::uint32_t addOutput();
     juce::String removeOutput(std::uint32_t outputId);
     juce::String setChannelInputDevice(std::uint32_t channelId, const juce::String& deviceName);
     // Names a capture device on a strip without opening it: the caller batches
@@ -810,7 +810,7 @@ public:
     // post-fader; bus routes into outputs are additive, so a channel can feed
     // the dry output and one or more buses in parallel. A bus with no routes is
     // key-only, which is what the old aux bus became in schema 9.
-    std::uint32_t addBus(const juce::String& name);
+    std::uint32_t addBus(const juce::String& name = {});
     void removeBus(std::uint32_t busId);
     // Sends and routes are sparse: created by the first non-off edit, erased
     // when set back to kSendOffDb. Creation past the scene cap is refused.

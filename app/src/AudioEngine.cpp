@@ -1920,113 +1920,140 @@ void AudioEngine::moveOutput(std::uint32_t outputId, int targetIndex) {
     bumpStructureRevision();
 }
 
-void AudioEngine::addChannel() {
-    if (isOpeningDevices()) return;
-    const juce::ScopedLock lock(stateLock);
-    // The validator caps channels; a strip created past the cap made the whole
-    // scene unsaveable, so refuse here where the user can see it is not added.
-    if (channels.size() >= pluginrack::kMaxChannels) return;
+std::uint32_t AudioEngine::addChannel() {
+    if (isOpeningDevices()) return 0;
+    double sampleRate = 48000.0;
+    int blockSize = 512;
+    {
+        const juce::ScopedLock lock(stateLock);
+        // The validator caps channels; a strip created past the cap made the whole
+        // scene unsaveable, so refuse here where the user can see it is not added.
+        if (channels.size() >= pluginrack::kMaxChannels) return 0;
+        sampleRate = currentSampleRate;
+        blockSize = currentBufferSize;
+    }
+
     auto channel = std::make_unique<Channel>();
-    channel->id = nextChannelId++;
-    channel->name = "Channel " + juce::String(channel->id);
     channel->sourceKind = pluginrack::SourceKind::Hardware;
     channel->layout = pluginrack::ChannelLayout::Stereo;
     channel->inputChannels = {0, 1};
     channel->chain = defaultChain();
-    // Identity colour: a random hue from the curated palette so every strip
-    // is distinguishable from birth; editable later from the rename dialog.
-    {
-        juce::Random rng(juce::Time::currentTimeMillis()
-                         ^ static_cast<juce::int64>(channel->id * 2654435761u));
-        channel->colourHue = theme::randomStripHue(rng);
-    }
-    channel->buffer.setSize(2, currentBufferSize);
+    channel->buffer.setSize(2, blockSize);
     channel->buffer.clear();
-    channel->preInsertTap.setSize(2, currentBufferSize);
+    channel->preInsertTap.setSize(2, blockSize);
     channel->preInsertTap.clear();
-    channel->postFaderTap.setSize(2, currentBufferSize);
+    channel->postFaderTap.setSize(2, blockSize);
     channel->postFaderTap.clear();
-    channel->outputTapRing.prepare(pluginrack::kMaxTapDelaySamples + currentBufferSize + 2);
+    channel->outputTapRing.prepare(pluginrack::kMaxTapDelaySamples + blockSize + 2);
     // Preallocate the EQ so internal bands match the member mirror: a strip
     // created mid-session is usable the moment the UI un-bypasses it.
-    channel->eq.prepare(currentSampleRate);
+    audioengine_detail::prepareStripProcessors(*channel, sampleRate);
     channel->eq.setBands(channel->eqBands);
     channel->eq.setDelayMs(channel->eqDelayMs);
-    channel->effectProcessors.reserve(channel->effects.size());
-    for (const auto& effect : channel->effects) {
-        pluginrack::DynamicsProcessor processor;
-        processor.prepare(currentSampleRate);
-        processor.setEffect(effect);
-        channel->effectProcessors.push_back(std::move(processor));
+
+    std::uint32_t createdId = 0;
+    {
+        const juce::ScopedLock lock(stateLock);
+        if (channels.size() < pluginrack::kMaxChannels) {
+            if (currentBufferSize != blockSize) {
+                channel->buffer.setSize(2, currentBufferSize);
+                channel->buffer.clear();
+                channel->preInsertTap.setSize(2, currentBufferSize);
+                channel->preInsertTap.clear();
+                channel->postFaderTap.setSize(2, currentBufferSize);
+                channel->postFaderTap.clear();
+                channel->outputTapRing.prepare(pluginrack::kMaxTapDelaySamples + currentBufferSize + 2);
+            }
+            if (currentSampleRate != sampleRate) {
+                audioengine_detail::prepareStripProcessors(*channel, currentSampleRate);
+            }
+            channel->id = nextChannelId++;
+            channel->name = "Channel " + juce::String(channel->id);
+            // Identity colour: a random hue from the curated palette so every strip
+            // is distinguishable from birth; editable later from the rename dialog.
+            {
+                juce::Random rng(juce::Time::currentTimeMillis()
+                                 ^ static_cast<juce::int64>(channel->id * 2654435761u));
+                channel->colourHue = theme::randomStripHue(rng);
+            }
+            meters.observeChannel(channel->id, 0.0f);
+            for (const auto& output : outputs) {
+                auto route = std::make_unique<Route>();
+                route->channelId = channel->id;
+                route->outputId = output->id;
+                const float g = output == outputs.front() ? 0.0f : kSendOffDb;
+                route->sendGainDbL = g;
+                route->sendGainDbR = g;
+                routes.push_back(std::move(route));
+            }
+            createdId = channel->id;
+            channels.push_back(std::move(channel));
+            // The new strip gets its plan before render can see it: an empty chain
+            // still has the default Dynamics effect and the unchained EQ to run.
+            rebuildRenderPlan(*channels.back(), currentSampleRate);
+            refreshAllSideChainCachesLocked();
+            bumpStructureRevision();
+        }
     }
-    meters.observeChannel(channel->id, 0.0f);
-    for (const auto& e : channel->multibandEffects) { pluginrack::MultibandProcessor pr; pr.prepare(currentSampleRate); pr.setEffect(e); channel->multibandProcessors.push_back(std::move(pr)); }
-    for (const auto& e : channel->deEsserEffects) { pluginrack::DeEsserProcessor pr; pr.prepare(currentSampleRate); pr.setEffect(e); channel->deEsserProcessors.push_back(std::move(pr)); }
-    for (const auto& e : channel->limiterEffects) { pluginrack::LimiterProcessor pr; pr.prepare(currentSampleRate); pr.setEffect(e); channel->limiterProcessors.push_back(std::move(pr)); }
-for (const auto& e : channel->feedbackSuppressorEffects) { pluginrack::FeedbackSuppressorProcessor pr; pr.prepare(currentSampleRate); pr.setEffect(e); channel->feedbackSuppressorProcessors.push_back(std::move(pr)); }
-    for (const auto& e : channel->spectralDenoiserEffects) { pluginrack::SpectralDenoiserProcessor pr; pr.prepare(currentSampleRate); pr.setEffect(e); channel->spectralDenoiserProcessors.push_back(std::move(pr)); }
-    for (const auto& output : outputs) {
-        auto route = std::make_unique<Route>();
-        route->channelId = channel->id;
-        route->outputId = output->id;
-        const float g = output == outputs.front() ? 0.0f : kSendOffDb;
-        route->sendGainDbL = g;
-        route->sendGainDbR = g;
-        routes.push_back(std::move(route));
-    }
-    channels.push_back(std::move(channel));
-    // The new strip gets its plan before render can see it: an empty chain
-    // still has the default Dynamics effect and the unchained EQ to run.
-    rebuildRenderPlan(*channels.back(), currentSampleRate);
-    refreshAllSideChainCachesLocked();
-    bumpStructureRevision();
+    return createdId;
 }
 
-void AudioEngine::addOutput() {
-    if (isOpeningDevices()) return;
-    const juce::ScopedLock lock(stateLock);
-    if (outputs.size() >= pluginrack::kMaxOutputs) return;
-    auto output = std::make_unique<Output>();
-    output->id = nextOutputId++;
-    if (output->id <= 5) output->name = "A" + juce::String(output->id);
-    else if (output->id <= 8) output->name = "B" + juce::String(output->id - 5);
-    else output->name = "Output " + juce::String(output->id);
-    output->buffer.setSize(2, currentBufferSize);
-    output->buffer.clear();
+std::uint32_t AudioEngine::addOutput() {
+    if (isOpeningDevices()) return 0;
+    double sampleRate = 48000.0;
+    int blockSize = 512;
     {
-        juce::Random rng(juce::Time::currentTimeMillis()
-                         ^ static_cast<juce::int64>(output->id * 40503u));
-        output->colourHue = theme::randomStripHue(rng);
+        const juce::ScopedLock lock(stateLock);
+        if (outputs.size() >= pluginrack::kMaxOutputs) return 0;
+        sampleRate = currentSampleRate;
+        blockSize = currentBufferSize;
     }
+
+    auto output = std::make_unique<Output>();
+    output->buffer.setSize(2, blockSize);
+    output->buffer.clear();
     output->chain = defaultChain();
-    output->eq.prepare(currentSampleRate);
+    audioengine_detail::prepareStripProcessors(*output, sampleRate);
     output->eq.setBands(output->eqBands);
     output->eq.setDelayMs(output->eqDelayMs);
-    output->effectProcessors.reserve(output->effects.size());
-    for (const auto& effect : output->effects) {
-        pluginrack::DynamicsProcessor processor;
-        processor.prepare(currentSampleRate);
-        processor.setEffect(effect);
-        output->effectProcessors.push_back(std::move(processor));
+
+    std::uint32_t createdId = 0;
+    {
+        const juce::ScopedLock lock(stateLock);
+        if (outputs.size() < pluginrack::kMaxOutputs) {
+            if (currentBufferSize != blockSize) {
+                output->buffer.setSize(2, currentBufferSize);
+                output->buffer.clear();
+            }
+            if (currentSampleRate != sampleRate) {
+                audioengine_detail::prepareStripProcessors(*output, currentSampleRate);
+            }
+            output->id = nextOutputId++;
+            if (output->id <= 5) output->name = "A" + juce::String(output->id);
+            else if (output->id <= 8) output->name = "B" + juce::String(output->id - 5);
+            else output->name = "Output " + juce::String(output->id);
+            {
+                juce::Random rng(juce::Time::currentTimeMillis()
+                                 ^ static_cast<juce::int64>(output->id * 40503u));
+                output->colourHue = theme::randomStripHue(rng);
+            }
+            meters.observeOutput(output->id, 0.0f);
+            for (const auto& channel : channels) {
+                auto route = std::make_unique<Route>();
+                route->channelId = channel->id;
+                route->outputId = output->id;
+                route->sendGainDbL = kSendOffDb;
+                route->sendGainDbR = kSendOffDb;
+                routes.push_back(std::move(route));
+            }
+            createdId = output->id;
+            outputs.push_back(std::move(output));
+            rebuildRenderPlan(*outputs.back(), currentSampleRate);
+            refreshAllSideChainCachesLocked();
+            bumpStructureRevision();
+        }
     }
-    meters.observeOutput(output->id, 0.0f);
-    for (const auto& e : output->multibandEffects) { pluginrack::MultibandProcessor pr; pr.prepare(currentSampleRate); pr.setEffect(e); output->multibandProcessors.push_back(std::move(pr)); }
-    for (const auto& e : output->deEsserEffects) { pluginrack::DeEsserProcessor pr; pr.prepare(currentSampleRate); pr.setEffect(e); output->deEsserProcessors.push_back(std::move(pr)); }
-    for (const auto& e : output->limiterEffects) { pluginrack::LimiterProcessor pr; pr.prepare(currentSampleRate); pr.setEffect(e); output->limiterProcessors.push_back(std::move(pr)); }
-for (const auto& e : output->feedbackSuppressorEffects) { pluginrack::FeedbackSuppressorProcessor pr; pr.prepare(currentSampleRate); pr.setEffect(e); output->feedbackSuppressorProcessors.push_back(std::move(pr)); }
-    for (const auto& e : output->spectralDenoiserEffects) { pluginrack::SpectralDenoiserProcessor pr; pr.prepare(currentSampleRate); pr.setEffect(e); output->spectralDenoiserProcessors.push_back(std::move(pr)); }
-    for (const auto& channel : channels) {
-        auto route = std::make_unique<Route>();
-        route->channelId = channel->id;
-        route->outputId = output->id;
-        route->sendGainDbL = kSendOffDb;
-        route->sendGainDbR = kSendOffDb;
-        routes.push_back(std::move(route));
-    }
-    outputs.push_back(std::move(output));
-    rebuildRenderPlan(*outputs.back(), currentSampleRate);
-    refreshAllSideChainCachesLocked();
-    bumpStructureRevision();
+    return createdId;
 }
 
 juce::String AudioEngine::removeOutput(std::uint32_t outputId) {
@@ -2631,46 +2658,60 @@ void AudioEngine::setPluginSideChain(std::uint32_t channelId, std::uint32_t inse
 }
 
 std::uint32_t AudioEngine::addBus(const juce::String& name) {
-    const juce::ScopedLock lock(stateLock);
-    if (buses.size() >= pluginrack::kMaxBuses) return 0;
+    double sampleRate = 48000.0;
+    int blockSize = 512;
+    {
+        const juce::ScopedLock lock(stateLock);
+        if (buses.size() >= pluginrack::kMaxBuses) return 0;
+        sampleRate = currentSampleRate;
+        blockSize = currentBufferSize;
+    }
+
     auto bus = std::make_unique<Bus>();
-    bus->id = nextOutputId++;
-    bus->name = name.isNotEmpty() ? name : ("Bus " + juce::String(bus->id));
-    bus->buffer.setSize(2, currentBufferSize);
-    bus->preInsertTap.setSize(2, currentBufferSize);
-    bus->postFaderTap.setSize(2, currentBufferSize);
+    bus->buffer.setSize(2, blockSize);
+    bus->preInsertTap.setSize(2, blockSize);
+    bus->postFaderTap.setSize(2, blockSize);
     bus->buffer.clear();
     bus->preInsertTap.clear();
     bus->postFaderTap.clear();
-    bus->compensation.prepare(pluginrack::kMaxTapDelaySamples + currentBufferSize + 2);
-    {
-        juce::Random rng(juce::Time::currentTimeMillis()
-                         ^ static_cast<juce::int64>(bus->id * 40503u));
-        bus->colourHue = theme::randomStripHue(rng);
-    }
+    bus->compensation.prepare(pluginrack::kMaxTapDelaySamples + blockSize + 2);
     bus->chain = defaultChain();
-    bus->eq.prepare(currentSampleRate);
+    audioengine_detail::prepareStripProcessors(*bus, sampleRate);
     bus->eq.setBands(bus->eqBands);
     bus->eq.setDelayMs(bus->eqDelayMs);
-    bus->effectProcessors.reserve(bus->effects.size());
-    for (const auto& effect : bus->effects) {
-        pluginrack::DynamicsProcessor processor;
-        processor.prepare(currentSampleRate);
-        processor.setEffect(effect);
-        bus->effectProcessors.push_back(std::move(processor));
+
+    std::uint32_t createdId = 0;
+    {
+        const juce::ScopedLock lock(stateLock);
+        if (buses.size() < pluginrack::kMaxBuses) {
+            if (currentBufferSize != blockSize) {
+                bus->buffer.setSize(2, currentBufferSize);
+                bus->preInsertTap.setSize(2, currentBufferSize);
+                bus->postFaderTap.setSize(2, currentBufferSize);
+                bus->buffer.clear();
+                bus->preInsertTap.clear();
+                bus->postFaderTap.clear();
+                bus->compensation.prepare(pluginrack::kMaxTapDelaySamples + currentBufferSize + 2);
+            }
+            if (currentSampleRate != sampleRate) {
+                audioengine_detail::prepareStripProcessors(*bus, currentSampleRate);
+            }
+            bus->id = nextOutputId++;
+            bus->name = name.isNotEmpty() ? name : ("Bus " + juce::String(bus->id));
+            {
+                juce::Random rng(juce::Time::currentTimeMillis()
+                                 ^ static_cast<juce::int64>(bus->id * 40503u));
+                bus->colourHue = theme::randomStripHue(rng);
+            }
+            meters.observeBus(bus->id, 0.0f);
+            createdId = bus->id;
+            buses.push_back(std::move(bus));
+            rebuildRenderPlan(*buses.back(), currentSampleRate);
+            refreshAllSideChainCachesLocked();
+            bumpStructureRevision();
+        }
     }
-    meters.observeBus(bus->id, 0.0f);
-    for (const auto& e : bus->multibandEffects) { pluginrack::MultibandProcessor pr; pr.prepare(currentSampleRate); pr.setEffect(e); bus->multibandProcessors.push_back(std::move(pr)); }
-    for (const auto& e : bus->deEsserEffects) { pluginrack::DeEsserProcessor pr; pr.prepare(currentSampleRate); pr.setEffect(e); bus->deEsserProcessors.push_back(std::move(pr)); }
-    for (const auto& e : bus->limiterEffects) { pluginrack::LimiterProcessor pr; pr.prepare(currentSampleRate); pr.setEffect(e); bus->limiterProcessors.push_back(std::move(pr)); }
-    for (const auto& e : bus->feedbackSuppressorEffects) { pluginrack::FeedbackSuppressorProcessor pr; pr.prepare(currentSampleRate); pr.setEffect(e); bus->feedbackSuppressorProcessors.push_back(std::move(pr)); }
-    for (const auto& e : bus->spectralDenoiserEffects) { pluginrack::SpectralDenoiserProcessor pr; pr.prepare(currentSampleRate); pr.setEffect(e); bus->spectralDenoiserProcessors.push_back(std::move(pr)); }
-    const std::uint32_t id = bus->id;
-    buses.push_back(std::move(bus));
-    rebuildRenderPlan(*buses.back(), currentSampleRate);
-    refreshAllSideChainCachesLocked();
-    bumpStructureRevision();
-    return id;
+    return createdId;
 }
 
 void AudioEngine::clearSideChainRefsLocked(pluginrack::SideChainSource source,
