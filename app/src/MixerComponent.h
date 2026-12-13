@@ -30,6 +30,7 @@ public:
     void setSections(Sections sections);
 
     void resized() override;
+    void lookAndFeelChanged() override;
     void rebuild();
     void appendChannelStrip(std::uint32_t id);
     void removeChannelStrip(std::uint32_t id);
@@ -86,6 +87,7 @@ private:
         std::uint32_t getOutputId() const noexcept { return outputId_; }
         void resized() override;
         void paint(juce::Graphics& g) override;
+        void lookAndFeelChanged() override;
         void refresh();
         // The gain slider takes the strip's identity colour, derived from the
         // output hue; a hue change after construction (a rename dialog, a

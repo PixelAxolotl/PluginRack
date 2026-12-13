@@ -41,19 +41,25 @@ juce::uint64 sceneFingerprint(const std::string& text) {
     return hash;
 }
 
-// The toolbar logo: the mint-on-dark app icon, decoded once and shared by
-// every ToolbarComponent. Binary data keeps it inside the exe, so the header
-// never depends on a loose file next to it.
+// The toolbar logo: dark and light app icons decoded once and shared by every
+// ToolbarComponent. Binary data keeps them inside the exe, so the header never
+// depends on a loose file next to it.
 juce::Image appLogoImage() {
-    static juce::Image cached;
-    if (cached.isNull()) {
-        int size = 0;
+    static juce::Image darkLogo;
+    static juce::Image lightLogo;
+    if (darkLogo.isNull()) {
         if (const auto* data = AppLogos::logo_dark_png; data != nullptr) {
-            size = AppLogos::logo_dark_pngSize;
-            cached = juce::ImageFileFormat::loadFrom(data, static_cast<size_t>(size));
+            darkLogo = juce::ImageFileFormat::loadFrom(
+                data, static_cast<size_t>(AppLogos::logo_dark_pngSize));
         }
     }
-    return cached;
+    if (lightLogo.isNull()) {
+        if (const auto* data = AppLogos::logo_light_png; data != nullptr) {
+            lightLogo = juce::ImageFileFormat::loadFrom(
+                data, static_cast<size_t>(AppLogos::logo_light_pngSize));
+        }
+    }
+    return theme::isLight() ? lightLogo : darkLogo;
 }
 
 struct RemovedTopology {
@@ -244,6 +250,7 @@ void ToolbarComponent::updateNavToggles() {
 
 void ToolbarComponent::setClockText(const juce::String& text, bool isWarning) {
     clockText = text;
+    clockIsWarning = isWarning;
     clockColour = isWarning ? theme::amber() : theme::dim();
     repaint();
 }
@@ -261,6 +268,7 @@ void ToolbarComponent::setHasError(bool hasError) {
 }
 
 void ToolbarComponent::setSaveState(const juce::String& saveName, bool dirty) {
+    saveDirty = dirty;
     saveButton.setButtonText(dirty ? "Save*" : "Save");
     saveButton.setColour(juce::TextButton::textColourOffId,
                          dirty ? theme::amber() : theme::text());
@@ -268,6 +276,25 @@ void ToolbarComponent::setSaveState(const juce::String& saveName, bool dirty) {
                                                       : "Save this rig under a new name";
     saveButton.setTooltip(target + " - stores the scene. Audio settings use Apply in Settings."
                           + (dirty ? " (unsaved edits)" : ""));
+}
+
+void ToolbarComponent::lookAndFeelChanged() {
+    logoImage = appLogoImage();
+    for (auto* b : { &racksButton, &mixerButton, &patchesButton, &ioButton,
+                     &savesButton, &settingsButton, &cancelRestoreButton,
+                     &saveButton, &snapshotButton, &menuButton, &errorButton }) {
+        theme::ui::styleButton(*b);
+    }
+    errorButton.setColour(juce::TextButton::textColourOffId, theme::red());
+    saveButton.setColour(juce::TextButton::textColourOffId,
+                         saveDirty ? theme::amber() : theme::text());
+    sceneSelector.setColour(juce::ComboBox::backgroundColourId, theme::control());
+    sceneSelector.setColour(juce::ComboBox::textColourId, theme::text());
+    sceneSelector.setColour(juce::ComboBox::arrowColourId, theme::dim());
+    sceneSelector.setColour(juce::ComboBox::outlineColourId, theme::border());
+    latencyLabel.setColour(juce::Label::textColourId, theme::dim());
+    clockColour = clockIsWarning ? theme::amber() : theme::dim();
+    repaint();
 }
 
 void ToolbarComponent::setSnapshotEnabled(bool enabled) {
@@ -948,6 +975,10 @@ juce::Component* MainComponent::focusDiagnosticsEffect(pluginrack::ChainItemType
     // show a trace instead of an empty pane. Then repaint both surfaces.
     feedDiagnosticsSignal(4097, 48000.0);
     return router.getRackView().getFocusedDiagnosticsEffect();
+}
+
+void MainComponent::lookAndFeelChanged() {
+    repaint();
 }
 
 void MainComponent::paint(juce::Graphics& g) {

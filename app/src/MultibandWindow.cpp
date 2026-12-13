@@ -531,6 +531,44 @@ void MultibandWindow::paint(juce::Graphics& g) {
                .removeFromTop(theme::ui::kEffectHeaderH));
 }
 
+void MultibandWindow::lookAndFeelChanged() {
+    juce::DocumentWindow::lookAndFeelChanged();
+    setBackgroundColour(theme::bg());
+    theme::ui::styleTitleLabel(modeLabel);
+    theme::ui::styleButton(enableButton);
+    theme::ui::styleButton(soloButton);
+    theme::ui::styleButton(muteButton);
+    theme::ui::styleButton(addBandButton);
+    theme::ui::styleButton(removeBandButton);
+    theme::ui::styleButton(autoMakeupButton);
+    theme::ui::styleCombo(presetCombo);
+    for (auto* label : { &analyzerLabel, &rtaOffsetLabel, &freqLabel, &qLabel, &thresholdLabel,
+                         &rangeLabel, &attackLabel, &releaseLabel, &holdLabel, &inputGainLabel,
+                         &outputGainLabel, &mixLabel, &lookaheadLabel }) {
+        label->setColour(juce::Label::textColourId, theme::dim());
+    }
+    const auto restyleKnob = [](juce::Slider& slider, juce::Colour fill) {
+        slider.setColour(juce::Slider::rotarySliderFillColourId, fill);
+        slider.setColour(juce::Slider::rotarySliderOutlineColourId, theme::border());
+        slider.setColour(juce::Slider::textBoxTextColourId, theme::text());
+        slider.setColour(juce::Slider::textBoxBackgroundColourId, theme::control());
+        slider.setColour(juce::Slider::textBoxOutlineColourId, theme::line());
+    };
+    restyleKnob(inputGain, theme::cyan());
+    restyleKnob(outputGain, theme::cyan());
+    restyleKnob(freq, theme::cyan());
+    restyleKnob(q, theme::green());
+    restyleKnob(threshold, theme::cyan());
+    restyleKnob(range, theme::green());
+    restyleKnob(attack, theme::amber());
+    restyleKnob(release, theme::violet());
+    restyleKnob(hold, theme::violet());
+    restyleKnob(mix, theme::amber());
+    restyleKnob(lookahead, theme::violet());
+    content.repaint();
+    repaint();
+}
+
 void MultibandWindow::resized() {
     auto* installedContent = getContentComponent();
     if (installedContent == nullptr) return;

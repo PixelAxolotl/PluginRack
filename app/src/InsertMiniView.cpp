@@ -29,7 +29,7 @@ bool reductionsMoved(const std::vector<float>& previous, const std::vector<float
 void paintReductionGauge(juce::Graphics& g, juce::Rectangle<int> gauge,
                          juce::Rectangle<int> caption, float reductionDb,
                          juce::Colour fillColour) {
-    g.setColour(theme::bg().darker(0.3f));
+    g.setColour(theme::recessed(theme::bg(), 0.3f));
     g.fillRoundedRectangle(gauge.toFloat(), 2.0f);
     const float fill = juce::jlimit(0.0f, 1.0f, reductionDb / kMaxReductionDb);
     if (fill > 0.0f) {

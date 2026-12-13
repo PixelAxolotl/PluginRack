@@ -38,7 +38,7 @@ juce::Rectangle<int> TouchSlideBar::trackBounds() const {
 }
 
 void TouchSlideBar::paint(juce::Graphics& g) {
-    theme::ui::drawPanel(g, getLocalBounds(), theme::panel().darker(0.08f), theme::border());
+    theme::ui::drawPanel(g, getLocalBounds(), theme::recessed(theme::panel(), 0.08f), theme::border());
 
     auto* dial = slider_touch::current();
     const bool live = dial != nullptr;

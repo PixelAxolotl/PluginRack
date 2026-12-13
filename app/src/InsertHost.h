@@ -221,6 +221,22 @@ public:
         addChildComponent(pairSecondButton);
     }
 
+    void lookAndFeelChanged() override {
+        indexLabel.setColour(juce::Label::textColourId, theme::dim());
+        delayLabel.setColour(juce::Label::textColourId, theme::dim());
+        if (addSlot) {
+            nameLabel.setColour(juce::Label::textColourId, theme::violet().withAlpha(0.75f));
+        } else if (builtIn) {
+            nameLabel.setColour(juce::Label::textColourId, theme::text());
+        } else if (insert != nullptr) {
+            nameLabel.setColour(juce::Label::textColourId,
+                                insert->failed.get() ? theme::red() : theme::text());
+        } else {
+            nameLabel.setColour(juce::Label::textColourId, theme::dim());
+        }
+        repaint();
+    }
+
     // sampleRateHz feeds the rack card's delay line only. Callers that leave it
     // out (mixer rows, tests) keep the single-line name with no delay.
     void setInsert(AudioEngine::InsertSlot* newInsert, double sampleRateHz = 0.0) {
@@ -247,7 +263,7 @@ public:
             const bool crashed = insert->failed.get();
             if (crashed) {
                 nameLabel.setText("Plugin crashed (" + juce::String::toHexString(insert->failExitCode.get()).paddedLeft('0', 8).toUpperCase() + ")", juce::dontSendNotification);
-                nameLabel.setColour(juce::Label::textColourId, juce::Colours::red);
+                nameLabel.setColour(juce::Label::textColourId, theme::red());
             }
             if (!crashed) nameLabel.setColour(juce::Label::textColourId, theme::text());
             nameLabel.setTooltip(insert->pluginName.isNotEmpty() ? insert->pluginName : insert->pluginPath);

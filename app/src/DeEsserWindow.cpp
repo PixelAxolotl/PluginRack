@@ -268,6 +268,34 @@ void DeEsserWindow::paint(juce::Graphics& g) {
                .removeFromTop(theme::ui::kEffectHeaderH));
 }
 
+void DeEsserWindow::lookAndFeelChanged() {
+    juce::DocumentWindow::lookAndFeelChanged();
+    setBackgroundColour(theme::bg());
+    theme::ui::styleTitleLabel(modeLabel);
+    theme::ui::styleButton(enableButton);
+    theme::ui::styleButton(modeButton);
+    theme::ui::styleCombo(presetCombo);
+    for (auto* label : { &analyzerLabel, &rtaOffsetLabel, &freqLabel, &qLabel, &thresholdLabel,
+                         &rangeLabel, &attackLabel, &releaseLabel }) {
+        label->setColour(juce::Label::textColourId, theme::dim());
+    }
+    const auto restyleKnob = [](juce::Slider& slider, juce::Colour fill) {
+        slider.setColour(juce::Slider::rotarySliderFillColourId, fill);
+        slider.setColour(juce::Slider::rotarySliderOutlineColourId, theme::border());
+        slider.setColour(juce::Slider::textBoxTextColourId, theme::text());
+        slider.setColour(juce::Slider::textBoxBackgroundColourId, theme::control());
+        slider.setColour(juce::Slider::textBoxOutlineColourId, theme::line());
+    };
+    restyleKnob(freq, theme::cyan());
+    restyleKnob(q, theme::violet());
+    restyleKnob(threshold, theme::cyan());
+    restyleKnob(range, theme::green());
+    restyleKnob(attack, theme::amber());
+    restyleKnob(release, theme::violet());
+    content.repaint();
+    repaint();
+}
+
 void DeEsserWindow::resized() {
     auto* installedContent = getContentComponent();
     if (installedContent == nullptr) return;

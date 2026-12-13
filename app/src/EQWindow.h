@@ -139,6 +139,7 @@ public:
     void closeButtonPressed() override;
     void resized() override;
     void paint(juce::Graphics& g) override;
+    void lookAndFeelChanged() override;
 
     std::function<void()> onCloseRequest;
 

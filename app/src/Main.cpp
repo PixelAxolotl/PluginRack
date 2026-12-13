@@ -8,6 +8,7 @@
 #include "MainComponent.h"
 #include "NamedEvent.h"
 #include "NamedSection.h"
+#include "NativeChrome.h"
 #include "PluginHost.h"
 #include "PluginHostIpc.h"
 #include "PluginLibrary.h"
@@ -192,21 +193,26 @@ class TrayIcon final : public juce::SystemTrayIconComponent {
 public:
     TrayIcon(std::function<void()> onShowWindow, std::function<void()> onQuit)
         : onShowWindow_(std::move(onShowWindow)), onQuit_(std::move(onQuit)) {
-        // Tray icon: the mint-on-dark logo, scaled to the tray size, so the
-        // notification area shows the app mark instead of a plain dot.
-        auto logo = juce::ImageFileFormat::loadFrom(
-            AppLogos::logo_dark_png, static_cast<size_t>(AppLogos::logo_dark_pngSize));
+        refreshLogo();
+        setIconTooltip("PluginRack");
+    }
+
+    void refreshLogo() {
+        const void* data = theme::isLight() ? static_cast<const void*>(AppLogos::logo_light_png)
+                                            : static_cast<const void*>(AppLogos::logo_dark_png);
+        const size_t size = theme::isLight() ? static_cast<size_t>(AppLogos::logo_light_pngSize)
+                                             : static_cast<size_t>(AppLogos::logo_dark_pngSize);
+        auto logo = juce::ImageFileFormat::loadFrom(data, size);
         if (logo.isValid())
             logo = logo.rescaled(32, 32, juce::Graphics::highResamplingQuality);
         else {
             logo = juce::Image(juce::Image::ARGB, 32, 32, true);
             juce::Graphics g(logo);
             g.fillAll(juce::Colours::transparentBlack);
-            g.setColour(juce::Colours::limegreen);
+            g.setColour(theme::green());
             g.fillEllipse(4.0f, 4.0f, 24.0f, 24.0f);
         }
         setIconImage(logo, logo);
-        setIconTooltip("PluginRack");
     }
 
     void mouseDown(const juce::MouseEvent& e) override {
@@ -242,19 +248,17 @@ private:
 class MainWindow final : public juce::DocumentWindow {
 public:
     MainWindow(bool closeToTray, bool liveWarmEditors,
+               const juce::String& initialThemeId,
+               const juce::String& initialThemeWarning,
+               bool initialThemeIsWarning,
                std::function<void(bool)> onCloseToTrayChanged,
-               std::function<void(bool)> onLiveWarmChanged)
-        : juce::DocumentWindow("PluginRack", juce::Colours::darkgrey, allButtons)
+               std::function<void(bool)> onLiveWarmChanged,
+               std::function<void(const juce::String&)> onThemeChanged)
+        : juce::DocumentWindow("PluginRack", theme::bg(), allButtons)
         , closeToTray_(closeToTray) {
         PluginUiHostClient::setKeepWarmAudioEnabled(liveWarmEditors);
         setUsingNativeTitleBar(true);
-        // Window icon: the mint-on-dark logo, so the taskbar and Alt-Tab show
-        // the app mark instead of the default JUCE icon.
-        if (const auto icon = juce::ImageFileFormat::loadFrom(
-                AppLogos::logo_dark_png,
-                static_cast<size_t>(AppLogos::logo_dark_pngSize));
-            icon.isValid())
-            setIcon(icon);
+        refreshWindowIcon();
         auto* content = new MainComponent();
         content->settings().onCloseToTrayChanged = [this, onCloseToTrayChanged](bool enabled) {
             closeToTray_ = enabled;
@@ -266,6 +270,8 @@ public:
             if (onLiveWarmChanged) onLiveWarmChanged(enabled);
         };
         content->settings().setLiveWarmEditorsEnabled(liveWarmEditors);
+        content->settings().onThemeChanged = std::move(onThemeChanged);
+        content->settings().setActiveTheme(initialThemeId, initialThemeWarning, initialThemeIsWarning);
         setContentOwned(content, true);
         trayIcon_ = std::make_unique<TrayIcon>(
             [this] {
@@ -276,12 +282,29 @@ public:
         setResizeLimits(1180, 700, 10000, 10000);
         centreWithSize(1600, 900);
         setVisible(true);
+        nativeChrome::applyWindowTitleBarTheme(*this, !theme::isLight());
         // Anchor floating editors and dialogs to this window's screen, so they
         // open on the monitor the app was moved to instead of the primary one.
         theme::ui::setAppWindowAnchor(this);
     }
 
     ~MainWindow() override { theme::ui::setAppWindowAnchor(nullptr); }
+
+    void refreshWindowIcon() {
+        const void* data = theme::isLight() ? static_cast<const void*>(AppLogos::logo_light_png)
+                                            : static_cast<const void*>(AppLogos::logo_dark_png);
+        const size_t size = theme::isLight() ? static_cast<size_t>(AppLogos::logo_light_pngSize)
+                                             : static_cast<size_t>(AppLogos::logo_dark_pngSize);
+        if (const auto icon = juce::ImageFileFormat::loadFrom(data, size); icon.isValid())
+            setIcon(icon);
+    }
+
+    void applyThemeVisuals() {
+        setBackgroundColour(theme::bg());
+        refreshWindowIcon();
+        if (trayIcon_ != nullptr) trayIcon_->refreshLogo();
+        nativeChrome::applyWindowTitleBarTheme(*this, !theme::isLight());
+    }
 
     void closeButtonPressed() override {
         if (closeToTray_) {
@@ -511,10 +534,13 @@ public:
             bool haveW = false;
             AppView shotView = AppView::Rack;
             juce::String shotEffect;
+            juce::String shotTheme = theme::kDarkId;
             for (int a = idx + 2; a < args.size(); ++a) {
                 const auto tok = args[a].toLowerCase();
                 if (tok.isEmpty()) continue;
-                if (tok == "mixer") shotView = AppView::Mixer;
+                if (tok == "--theme" && a + 1 < args.size()) {
+                    shotTheme = args[++a].unquoted();
+                } else if (tok == "mixer") shotView = AppView::Mixer;
                 else if (tok == "rack" || tok == "racks") shotView = AppView::Rack;
                 else if (tok == "io" || tok == "i/o") shotView = AppView::IO;
                 else if (tok == "saves") shotView = AppView::Saves;
@@ -527,6 +553,7 @@ public:
                     else shotH = juce::jmax(1, tok.getIntValue());
                 }
             }
+            theme::loadAndApplyTheme(shotTheme, nativeChrome::isSystemLightMode());
             lookAndFeel = std::make_unique<ConsoleLookAndFeel>();
             juce::LookAndFeel::setDefaultLookAndFeel(lookAndFeel.get());
             auto* comp = new MainComponent();
@@ -600,6 +627,22 @@ public:
             || args.contains("--test-ui-host-fault") || args.contains("--test-ui-host-audio")
             || args.contains("--test-plugin");
         if (!headlessDiagnostic) {
+            juce::PropertiesFile::Options storageOptions;
+            storageOptions.applicationName = "PluginRack";
+            storageOptions.filenameSuffix = ".settings";
+            storageOptions.folderName = "PluginRack";
+            storageOptions.osxLibrarySubFolder = "Application Support";
+            properties.setStorageParameters(storageOptions);
+            const bool closeToTray =
+                properties.getUserSettings()->getBoolValue("closeToTray", true);
+            const bool liveWarmEditors =
+                properties.getUserSettings()->getBoolValue("liveWarmEditors", false);
+            activeThemeId =
+                properties.getUserSettings()->getValue("theme", theme::kDarkId);
+            const auto initialTheme =
+                theme::loadAndApplyTheme(activeThemeId, nativeChrome::isSystemLightMode());
+            activeThemeId = initialTheme.requestedId;
+
             lookAndFeel = std::make_unique<ConsoleLookAndFeel>();
             juce::LookAndFeel::setDefaultLookAndFeel(lookAndFeel.get());
             tooltipWindow = std::make_unique<juce::TooltipWindow>(nullptr, 100);
@@ -611,18 +654,11 @@ public:
             // about to open the devices and owns them: child hosts and scanners run
             // this executable too and must not rewrite machine-wide endpoint state.
             DeviceStream::restoreOriginalEndpointFormats();
-            juce::PropertiesFile::Options storageOptions;
-            storageOptions.applicationName = "PluginRack";
-            storageOptions.filenameSuffix = ".settings";
-            storageOptions.folderName = "PluginRack";
-            storageOptions.osxLibrarySubFolder = "Application Support";
-            properties.setStorageParameters(storageOptions);
-            const bool closeToTray =
-                properties.getUserSettings()->getBoolValue("closeToTray", true);
-            const bool liveWarmEditors =
-                properties.getUserSettings()->getBoolValue("liveWarmEditors", false);
+
             mainWindow = std::make_unique<MainWindow>(
                 closeToTray, liveWarmEditors,
+                initialTheme.requestedId, initialTheme.warning,
+                initialTheme.fellBackToDark || initialTheme.warning.isNotEmpty(),
                 [this](bool enabled) {
                     properties.getUserSettings()->setValue("closeToTray", enabled);
                     properties.getUserSettings()->saveIfNeeded();
@@ -630,6 +666,15 @@ public:
                 [this](bool enabled) {
                     properties.getUserSettings()->setValue("liveWarmEditors", enabled);
                     properties.getUserSettings()->saveIfNeeded();
+                },
+                [this](const juce::String& themeId) {
+                    applyThemeLive(themeId, true);
+                });
+
+            systemThemeWatcher = std::make_unique<nativeChrome::SystemThemeWatcher>(
+                [this](bool) {
+                    if (activeThemeId == theme::kSystemId)
+                        applyThemeLive(theme::kSystemId, false);
                 });
         }
 
@@ -1973,10 +2018,41 @@ public:
     }
 
 private:
+    void applyThemeLive(const juce::String& themeId, bool persist) {
+        const auto result = theme::loadAndApplyTheme(themeId, nativeChrome::isSystemLightMode());
+        activeThemeId = result.requestedId;
+        if (persist) {
+            if (auto* settings = properties.getUserSettings()) {
+                settings->setValue("theme", activeThemeId);
+                settings->saveIfNeeded();
+            }
+        }
+        if (lookAndFeel != nullptr) lookAndFeel->refreshColours();
+
+        auto& desktop = juce::Desktop::getInstance();
+        for (int i = 0; i < desktop.getNumComponents(); ++i) {
+            if (auto* top = desktop.getComponent(i)) {
+                nativeChrome::applyWindowTitleBarTheme(*top, !theme::isLight());
+                top->sendLookAndFeelChange();
+                top->repaint();
+            }
+        }
+        if (mainWindow != nullptr) {
+            mainWindow->applyThemeVisuals();
+            if (auto* mainComp = dynamic_cast<MainComponent*>(mainWindow->getContentComponent())) {
+                mainComp->settings().setActiveTheme(
+                    result.requestedId, result.warning,
+                    result.fellBackToDark || result.warning.isNotEmpty());
+            }
+        }
+    }
+
     std::unique_ptr<juce::Logger> fileLogger;
     juce::ApplicationProperties properties;
     std::unique_ptr<ConsoleLookAndFeel> lookAndFeel;
     std::unique_ptr<juce::TooltipWindow> tooltipWindow;
+    std::unique_ptr<nativeChrome::SystemThemeWatcher> systemThemeWatcher;
+    juce::String activeThemeId { theme::kDarkId };
     std::unique_ptr<MainWindow> mainWindow;
 };
 

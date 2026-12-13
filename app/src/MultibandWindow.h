@@ -24,6 +24,7 @@ public:
     ~MultibandWindow() override = default;
     void resized() override;
     void paint(juce::Graphics& g) override;
+    void lookAndFeelChanged() override;
     void timerCallback() override;
     void setBypassed(bool bypassed);
     void closeButtonPressed() override { if (onClose) onClose(); }

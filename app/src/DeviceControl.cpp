@@ -38,8 +38,8 @@ void DeviceControl::updateTooltip() {
 void DeviceControl::paint(juce::Graphics& g) {
     auto r = getLocalBounds().toFloat().reduced(0.5f);
     juce::Colour face = theme::control();
-    if (hovered) face = theme::control().brighter(0.08f);
-    if (pressed) face = theme::control().darker(0.08f);
+    if (hovered) face = theme::hover(theme::control(), 0.08f);
+    if (pressed) face = theme::pressed(theme::control(), 0.08f);
 
     g.setColour(face);
     g.fillRoundedRectangle(r, 4.0f);
