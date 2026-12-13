@@ -18,13 +18,13 @@ constexpr int kCardHeaderH = 30;
 // Dashed bezier: build the curve once, then let JUCE cut it along its arc
 // length so every dash is the same size regardless of curve length.
 void drawDashedCubic(juce::Graphics& g, juce::Point<float> from, juce::Point<float> to,
-                     juce::Colour colour, float bow) {
-    const float midX = (from.x + to.x) * 0.5f;
+                     juce::Colour colour, float bow, float c1x, float c2x) {
+    // One continuous sweep: out of the source port, one bend, eased into the
+    // pad. `bow` sinks both handles together to dip below whatever lies
+    // between.
     juce::Path curve;
     curve.startNewSubPath(from);
-    // Standard S-curve: horizontal handles at each end. `bow` shifts both
-    // handles down together to clear a bus pill without flattening the curve.
-    curve.cubicTo(midX, from.y + bow, midX, to.y + bow, to.x, to.y);
+    curve.cubicTo(c1x, from.y + bow, c2x, to.y + bow, to.x, to.y);
 
     static constexpr float kDashes[] = { 9.0f, 6.0f };
     juce::Path dashed;
@@ -37,13 +37,12 @@ void drawDashedCubic(juce::Graphics& g, juce::Point<float> from, juce::Point<flo
 }
 
 float distanceToCubic(juce::Point<float> from, juce::Point<float> to,
-                      juce::Point<float> point, float bow) {
-    const float midX = (from.x + to.x) * 0.5f;
+                      juce::Point<float> point, float bow, float c1x, float c2x) {
     float best = 1.0e9f;
     for (int i = 0; i <= 48; ++i) {
         const float t = static_cast<float>(i) / 48.0f;
         const float u = 1.0f - t;
-        const float x = u*u*u*from.x + 3.0f*u*u*t*midX + 3.0f*u*t*t*midX + t*t*t*to.x;
+        const float x = u*u*u*from.x + 3.0f*u*u*t*c1x + 3.0f*u*t*t*c2x + t*t*t*to.x;
         const float y = u*u*u*from.y + 3.0f*u*u*t*(from.y + bow)
                         + 3.0f*u*t*t*(to.y + bow) + t*t*t*to.y;
         best = juce::jmin(best, juce::Point<float>(x, y).getDistanceFrom(point));
@@ -69,6 +68,35 @@ juce::String chainItemLabel(const AudioEngine::Channel& channel,
     case pluginrack::ChainItemType::SpectralDenoiser: return "Spectral Denoiser";
     case pluginrack::ChainItemType::Dynamics: {
         for (const auto& effect : channel.effects) {
+            if (effect.id == item.id) {
+                return effect.type == pluginrack::DynamicsEffectType::Compressor
+                           ? "Compressor" : "Gate";
+            }
+        }
+        return "Dynamics";
+    }
+    }
+    return "Item";
+}
+
+juce::String chainItemLabel(const AudioEngine::Output& strip,
+                            const pluginrack::ChainItem& item) {
+    switch (item.type) {
+    case pluginrack::ChainItemType::Insert:
+        for (const auto& insert : strip.inserts) {
+            if (insert->id == item.id) {
+                return insert->pluginName.isNotEmpty() ? insert->pluginName : "VST";
+            }
+        }
+        return "VST";
+    case pluginrack::ChainItemType::Eq: return "EQ";
+    case pluginrack::ChainItemType::Multiband: return "Multiband Comp";
+    case pluginrack::ChainItemType::DeEsser: return "De-esser";
+    case pluginrack::ChainItemType::Limiter: return "Limiter";
+    case pluginrack::ChainItemType::FeedbackSuppressor: return "Feedback Suppressor";
+    case pluginrack::ChainItemType::SpectralDenoiser: return "Spectral Denoiser";
+    case pluginrack::ChainItemType::Dynamics: {
+        for (const auto& effect : strip.effects) {
             if (effect.id == item.id) {
                 return effect.type == pluginrack::DynamicsEffectType::Compressor
                            ? "Compressor" : "Gate";
@@ -112,33 +140,30 @@ void PatchesView::paintCanvas(juce::Graphics& g) {
     const auto cableVisible = [this, sel](const Cable& cable) {
         if (sel < 0) return true;
         const bool input = selection.kind == Selection::Kind::Input
-                           && cable.kind != Cable::Kind::BusToOutput
+                           && (cable.kind == Cable::Kind::InputToOutput
+                               || cable.kind == Cable::Kind::InputToBus)
                            && cable.from == sel;
         const bool bus = selection.kind == Selection::Kind::Bus
                          && ((cable.kind == Cable::Kind::InputToBus && cable.to == sel)
                              || (cable.kind == Cable::Kind::BusToOutput
-                                 && cable.from == sel));
+                                 && cable.from == sel)
+                             || (cable.kind == Cable::Kind::BusToBus
+                                 && (cable.from == sel || cable.to == sel)));
         const bool output = selection.kind == Selection::Kind::Output
-                            && cable.kind != Cable::Kind::InputToBus
+                            && (cable.kind == Cable::Kind::InputToOutput
+                                || cable.kind == Cable::Kind::BusToOutput)
                             && cable.to == sel;
         return input || bus || output;
     };
     for (const auto& cable : cables) {
         if (!cableVisible(cable)) continue;
-        juce::Point<float> to;
-        if (cable.kind == Cable::Kind::InputToBus) {
-            if (cable.to < 0 || cable.to >= static_cast<int>(buses.size())) continue;
-            to = buses[static_cast<std::size_t>(cable.to)].portIn.toFloat();
-        } else if (cable.kind == Cable::Kind::BusToOutput) {
-            if (cable.to < 0 || cable.to >= static_cast<int>(outputs.size())) continue;
-            to = outputs[static_cast<std::size_t>(cable.to)].port.toFloat();
-        } else {
-            if (cable.to < 0 || cable.to >= static_cast<int>(outputs.size())) continue;
-            to = outputs[static_cast<std::size_t>(cable.to)].port.toFloat();
-        }
-        drawDashedCubic(g, sourcePoint(cable).toFloat(), to, cable.colour,
-                        cableBow(sourcePoint(cable).toFloat(), to,
-                                      cable.kind == Cable::Kind::InputToBus ? cable.to : -1));
+        const juce::Point<float> to = destPoint(cable).toFloat();
+        if (to.isOrigin()) continue;
+        // The curve dips below whatever lies between the ports.
+        const auto sp = sourcePoint(cable).toFloat();
+        float c1x = 0.0f, c2x = 0.0f;
+        cableHandles(sp, to, &c1x, &c2x);
+        drawDashedCubic(g, sp, to, cable.colour, cableBow(sp, to), c1x, c2x);
     }
 
     // Pills for buses and outputs; inputs either a pill or an expanded card.
@@ -150,8 +175,16 @@ void PatchesView::paintCanvas(juce::Graphics& g) {
         g.drawRoundedRectangle(node.box.toFloat().reduced(0.5f), 8.0f, selected ? 2.5f : 2.0f);
         g.setColour(selected ? theme::bg() : accent);
         g.setFont(theme::ui::bodyBoldFont());
-        g.drawText(node.name.toUpperCase(), node.box.reduced(10, 0),
+        g.drawText(node.name.toUpperCase(), node.box.reduced(10, 0).withTrimmedRight(20),
                    juce::Justification::centred, true);
+        // Down chevron: the pill opens into its tap card.
+        const int cx = node.box.getRight() - 15;
+        const int cy = node.box.getCentreY();
+        juce::Path chevron;
+        chevron.startNewSubPath(static_cast<float>(cx - 5), static_cast<float>(cy - 3));
+        chevron.lineTo(static_cast<float>(cx), static_cast<float>(cy + 3));
+        chevron.lineTo(static_cast<float>(cx + 5), static_cast<float>(cy - 3));
+        g.strokePath(chevron, juce::PathStrokeType(1.8f));
         g.setColour(accent);
         const auto paintSocket = [&g, selected](juce::Point<int> p) {
             if (selected)
@@ -163,15 +196,20 @@ void PatchesView::paintCanvas(juce::Graphics& g) {
         if (node.portIn.x != 0) paintSocket(node.portIn);
     };
     const auto paintPills = [&paintPill](const auto& nodes, int selectedIndex) {
-        for (int i = 0; i < static_cast<int>(nodes.size()); ++i)
+        for (int i = 0; i < static_cast<int>(nodes.size()); ++i) {
+            // An expanded node paints its card instead; painting the pill
+            // first leaves its centred title ghosting through the card.
+            if (nodes[static_cast<std::size_t>(i)].expanded) continue;
             paintPill(nodes[static_cast<std::size_t>(i)], selectedIndex == i);
+        }
     };
 
     for (int i = 0; i < static_cast<int>(inputs.size()); ++i) {
         const auto& node = inputs[static_cast<std::size_t>(i)];
         if (node.expanded) {
             paintInputCard(g, node,
-                           selection.kind == Selection::Kind::Input && sel == i);
+                           selection.kind == Selection::Kind::Input && sel == i,
+                           Selection::Kind::Input);
         } else {
             const auto accent = theme::stripColour(node.hue);
             const bool selected = selection.kind == Selection::Kind::Input && sel == i;
@@ -199,16 +237,36 @@ void PatchesView::paintCanvas(juce::Graphics& g) {
                 g.drawEllipse(node.port.x - 5.0f, node.port.y - 5.0f, 10.0f, 10.0f, 1.5f);
         }
     }
-    paintPills(buses, selection.kind == Selection::Kind::Bus ? sel : -1);
-    paintPills(outputs, selection.kind == Selection::Kind::Output ? sel : -1);
+    paintPills(buses, -1);
+    paintPills(outputs, -1);
+    for (int i = 0; i < static_cast<int>(buses.size()); ++i) {
+        const auto& node = buses[static_cast<std::size_t>(i)];
+        if (node.expanded) {
+            paintInputCard(g, node,
+                           selection.kind == Selection::Kind::Bus && sel == i,
+                           Selection::Kind::Bus);
+        }
+    }
+    for (int i = 0; i < static_cast<int>(outputs.size()); ++i) {
+        const auto& node = outputs[static_cast<std::size_t>(i)];
+        if (node.expanded) {
+            paintInputCard(g, node,
+                           selection.kind == Selection::Kind::Output && sel == i,
+                           Selection::Kind::Output);
+        }
+    }
 
     if (dragging) {
         juce::Point<int> from;
         if (dragFromBus) {
-            if (dragIndex >= 0 && dragIndex < static_cast<int>(buses.size()))
-                from = buses[static_cast<std::size_t>(dragIndex)].port;
-            else
+            if (dragIndex >= 0 && dragIndex < static_cast<int>(buses.size())) {
+                const auto& node = buses[static_cast<std::size_t>(dragIndex)];
+                from = dragSocket >= 0 && dragSocket < static_cast<int>(node.sockets.size())
+                           ? node.sockets[static_cast<std::size_t>(dragSocket)].pos
+                           : node.port;
+            } else {
                 return;
+            }
         } else {
             if (dragIndex < 0 || dragIndex >= static_cast<int>(inputs.size())) return;
             const auto& node = inputs[static_cast<std::size_t>(dragIndex)];
@@ -217,23 +275,52 @@ void PatchesView::paintCanvas(juce::Graphics& g) {
                        : node.port;
         }
         const auto previewColour = theme::stripColour(200.0f);
-        drawDashedCubic(g, from.toFloat(), dragPos.toFloat(), previewColour,
-                        cableBow(from.toFloat(), dragPos.toFloat(), -1));
+        // Magnetic preview: the cable ends where the drop would land — the
+        // same resolver the drop commits, so an invalid target (self, cycle)
+        // rubber-bands instead of snapping.
+        const std::uint32_t previewSourceId =
+            (dragFromBus && dragIndex >= 0 && dragIndex < static_cast<int>(buses.size()))
+                ? buses[static_cast<std::size_t>(dragIndex)].id
+                : (dragIndex >= 0 && dragIndex < static_cast<int>(inputs.size())
+                       ? inputs[static_cast<std::size_t>(dragIndex)].id
+                       : 0);
+        const auto previewTarget = resolveDropTarget(dragPos, dragFromBus, previewSourceId);
+        const juce::Point<int> landing =
+            previewTarget.valid ? previewTarget.anchor : dragPos;
+        float c1x = 0.0f, c2x = 0.0f;
+        cableHandles(from.toFloat(), landing.toFloat(), &c1x, &c2x);
+        drawDashedCubic(g, from.toFloat(), landing.toFloat(), previewColour,
+                        cableBow(from.toFloat(), landing.toFloat()), c1x, c2x);
 
         // Compatible drop targets: buses and outputs for an input socket,
-        // outputs only for a bus.
+        // buses and outputs for a bus socket.
         g.setColour(theme::text().withAlpha(0.7f));
         const auto highlight = [&g](juce::Point<int> p) {
             g.drawEllipse(static_cast<float>(p.x) - 7.5f, static_cast<float>(p.y) - 7.5f,
                           15.0f, 15.0f, 1.5f);
         };
-        for (const auto& bus : buses) highlight(bus.portIn);
-        if (!dragFromBus)
-            for (const auto& output : outputs) highlight(output.port);
+        // Compatible drop targets: buses and outputs for an input socket,
+        // buses and outputs for a bus socket. Expanded cards offer their row
+        // pads instead of the header port, which is what the drop resolves.
+        for (const auto& bus : buses) {
+            if (!bus.expanded) {
+                highlight(bus.portIn);
+                continue;
+            }
+            for (const auto& dest : bus.destSockets) highlight(dest.pos);
+        }
+        for (const auto& output : outputs) {
+            if (!output.expanded) {
+                highlight(output.port);
+                continue;
+            }
+            for (const auto& dest : output.destSockets) highlight(dest.pos);
+        }
     }
 }
 
-void PatchesView::paintInputCard(juce::Graphics& g, const Node& node, bool selected) {
+void PatchesView::paintInputCard(juce::Graphics& g, const Node& node, bool selected,
+                                  Selection::Kind column) {
     const auto accent = theme::stripColour(node.hue);
     g.setColour(selected ? accent.withAlpha(0.18f) : theme::panel());
     g.fillRoundedRectangle(node.box.toFloat(), 10.0f);
@@ -246,13 +333,13 @@ void PatchesView::paintInputCard(juce::Graphics& g, const Node& node, bool selec
                node.box.withTrimmedLeft(kCardPad).withHeight(kCardHeaderH),
                juce::Justification::centredLeft, true);
 
-    // Collapse chevron, top-right.
+    // Collapse chevron, top-right: points up because the card is open.
     const int cx = node.box.getRight() - 18;
     const int cy = node.box.getY() + kCardHeaderH / 2;
     juce::Path chevron;
-    chevron.startNewSubPath(static_cast<float>(cx - 5), static_cast<float>(cy - 3));
-    chevron.lineTo(static_cast<float>(cx), static_cast<float>(cy + 3));
-    chevron.lineTo(static_cast<float>(cx + 5), static_cast<float>(cy - 3));
+    chevron.startNewSubPath(static_cast<float>(cx - 5), static_cast<float>(cy + 3));
+    chevron.lineTo(static_cast<float>(cx), static_cast<float>(cy - 3));
+    chevron.lineTo(static_cast<float>(cx + 5), static_cast<float>(cy + 3));
     g.strokePath(chevron, juce::PathStrokeType(1.8f));
 
     const auto& channel = audioEngine.getChannels();
@@ -274,13 +361,26 @@ void PatchesView::paintInputCard(juce::Graphics& g, const Node& node, bool selec
                                      .withY(rowY).withHeight(kPointH),
                    juce::Justification::centredLeft, true);
 
-        int latency = 0;
-        for (const auto& ch : channel) {
-            if (ch->id == node.id) {
-                latency = audioEngine.stripTapLatencySamples(*ch, socket.tap);
-                break;
+    int latency = 0;
+    // One column, one list: ids are only unique within a kind, and a real
+    // zero must not fall through to another strip's figure.
+    const auto latencyIn = [&](const auto& strips) {
+        for (const auto& strip : strips) {
+            if (strip->id == node.id) {
+                return audioEngine.stripTapLatencySamples(*strip, socket.tap);
             }
         }
+        return 0;
+    };
+    switch (column) {
+        case Selection::Kind::Input: latency = latencyIn(channel); break;
+        case Selection::Kind::Bus:
+            latency = latencyIn(audioEngine.getBuses());
+            break;
+        case Selection::Kind::Output:
+            latency = latencyIn(audioEngine.getOutputs());
+            break;
+    }
         const bool addsLatency = latency > previousLatency;
         previousLatency = latency;
         const double ms = 1000.0 * static_cast<double>(latency) / sampleRate;
@@ -295,6 +395,148 @@ void PatchesView::paintInputCard(juce::Graphics& g, const Node& node, bool selec
         g.setColour(accent);
         g.drawEllipse(socket.pos.x - 5.0f, socket.pos.y - 5.0f, 10.0f, 10.0f, 1.5f);
     }
+    paintDestSockets(g, node);
+}
+
+void PatchesView::paintDestSockets(juce::Graphics& g, const Node& node) {
+    // A bus shows a landing pad per row on the left edge; outputs already
+    // show their rows there (their sockets are the pads), so only buses
+    // need extra circles. Inputs take no patches and show none. The legacy
+    // sum lands on the Input pad, so no card-level anchor is drawn.
+    if (node.destSockets.size() != node.sockets.size()) return;
+    for (std::size_t i = 0; i < node.destSockets.size(); ++i) {
+        const auto& dest = node.destSockets[i];
+        const auto& socket = node.sockets[i];
+        if (dest.pos == socket.pos) continue;
+        g.setColour(theme::stripColour(node.hue));
+        g.drawEllipse(dest.pos.x - 5.0f, dest.pos.y - 5.0f, 10.0f, 10.0f, 1.5f);
+    }
+}
+
+juce::Point<int> PatchesView::destSocketPoint(const Node& node,
+                                             const pluginrack::Tap& tap) const {
+    for (const auto& socket : node.destSockets) {
+        if (socket.tap.kind != tap.kind) continue;
+        if (tap.kind != pluginrack::Tap::Kind::Item) return socket.pos;
+        if (socket.tap.itemId != tap.itemId) continue;
+        if (tap.hasItemType && socket.tap.itemType != tap.itemType) continue;
+        return socket.pos;
+    }
+    return {};
+}
+
+juce::Point<int> PatchesView::destPoint(const Cable& cable) const {
+    // The landing pad when the target card is open (the Input pad doubles
+    // as the legacy sum); the card port only when collapsed and pad-less.
+    const bool toBus =
+        cable.kind == Cable::Kind::InputToBus || cable.kind == Cable::Kind::BusToBus;
+    if (cable.to < 0) return {};
+    if (toBus) {
+        if (cable.to >= static_cast<int>(buses.size())) return {};
+        const auto& node = buses[static_cast<std::size_t>(cable.to)];
+        if (node.expanded) {
+            const auto p = destSocketPoint(node, cable.destTap);
+            if (!p.isOrigin()) return p;
+        }
+        return node.portIn;
+    }
+    if (cable.to >= static_cast<int>(outputs.size())) return {};
+    const auto& node = outputs[static_cast<std::size_t>(cable.to)];
+    if (node.expanded) {
+        const auto p = destSocketPoint(node, cable.destTap);
+        if (!p.isOrigin()) return p;
+    }
+    return node.port;
+}
+
+PatchesView::DropTarget PatchesView::resolveDropTarget(juce::Point<int> pos, bool fromBus,
+                                                             std::uint32_t sourceId) const {
+    constexpr int kMagnetR = 18;
+    const auto nearestPad = [&pos](const Node& node) -> const Socket* {
+        const Socket* best = nullptr;
+        int bestD = kMagnetR * kMagnetR;
+        for (const auto& dest : node.destSockets) {
+            const int d = dest.pos.getDistanceSquaredFrom(pos);
+            if (d < bestD) {
+                bestD = d;
+                best = &dest;
+            }
+        }
+        return best;
+    };
+    DropTarget target;
+    // Pads sit outside their card and can overlap a neighbour's body, so
+    // every pad wins over every body: check all pads first, then bodies.
+    for (int i = 0; i < static_cast<int>(outputs.size()) && !target.valid; ++i) {
+        const auto& node = outputs[static_cast<std::size_t>(i)];
+        if (!node.expanded) continue;
+        if (const auto* pad = nearestPad(node)) {
+            target.valid = true;
+            target.toBus = false;
+            target.index = i;
+            target.destTap = pad->tap;
+            target.anchor = pad->pos;
+        }
+    }
+    for (int i = 0; i < static_cast<int>(buses.size()) && !target.valid; ++i) {
+        const auto& node = buses[static_cast<std::size_t>(i)];
+        if (!node.expanded) continue;
+        if (const auto* pad = nearestPad(node)) {
+            target.valid = true;
+            target.toBus = true;
+            target.index = i;
+            target.destTap = pad->tap;
+            target.anchor = pad->pos;
+        }
+    }
+    for (int i = 0; i < static_cast<int>(outputs.size()) && !target.valid; ++i) {
+        const auto& node = outputs[static_cast<std::size_t>(i)];
+        if (node.expanded) {
+            if (node.box.contains(pos)) {
+                // Body drop is the legacy sum; anchor its pad so the paint
+                // matches the commit.
+                target.valid = true;
+                target.toBus = false;
+                target.index = i;
+                target.anchor = node.destSockets.empty() ? node.port
+                                                         : node.destSockets[0].pos;
+            }
+        } else if (node.box.contains(pos) || node.port.getDistanceFrom(pos) <= kMagnetR) {
+            target.valid = true;
+            target.toBus = false;
+            target.index = i;
+            target.anchor = node.port;
+        }
+    }
+    for (int i = 0; i < static_cast<int>(buses.size()) && !target.valid; ++i) {
+        const auto& node = buses[static_cast<std::size_t>(i)];
+        if (node.expanded) {
+            if (node.box.contains(pos)
+                || node.portIn.getDistanceFrom(pos) <= kMagnetR) {
+                target.valid = true;
+                target.toBus = true;
+                target.index = i;
+                target.anchor = node.destSockets.empty() ? node.portIn
+                                                         : node.destSockets[0].pos;
+            }
+        } else if (node.box.contains(pos) || node.portIn.getDistanceFrom(pos) <= kMagnetR
+                   || node.port.getDistanceFrom(pos) <= kMagnetR) {
+            // The body and either port take the drop; the landing is the
+            // legacy sum either way, so the anchor stays on the input edge.
+            target.valid = true;
+            target.toBus = true;
+            target.index = i;
+            target.anchor = node.portIn;
+        }
+    }
+    // Self and cycle rejection lives here so the magnet agrees with the
+    // drop: an invalid target rubber-bands instead of snapping.
+    if (target.valid && target.toBus && fromBus) {
+        const auto targetId = buses[static_cast<std::size_t>(target.index)].id;
+        if (targetId == sourceId || audioEngine.busBusWouldCycle(sourceId, targetId))
+            target.valid = false;
+    }
+    return target;
 }
 
 juce::Point<int> PatchesView::socketPoint(const Node& node,
@@ -312,9 +554,12 @@ juce::Point<int> PatchesView::socketPoint(const Node& node,
 }
 
 juce::Point<int> PatchesView::sourcePoint(const Cable& cable) const {
-    if (cable.kind == Cable::Kind::BusToOutput) {
-        if (cable.from >= 0 && cable.from < static_cast<int>(buses.size()))
-            return buses[static_cast<std::size_t>(cable.from)].port;
+    if (cable.kind == Cable::Kind::BusToOutput || cable.kind == Cable::Kind::BusToBus) {
+        if (cable.from >= 0 && cable.from < static_cast<int>(buses.size())) {
+            const auto& node = buses[static_cast<std::size_t>(cable.from)];
+            if (node.expanded) return socketPoint(node, cable.tap);
+            return node.port;
+        }
         return {};
     }
     if (cable.from < 0 || cable.from >= static_cast<int>(inputs.size())) return {};
@@ -323,19 +568,57 @@ juce::Point<int> PatchesView::sourcePoint(const Cable& cable) const {
     return node.port;
 }
 
-float PatchesView::cableBow(juce::Point<float> from, juce::Point<float> to,
-                            int skipBus) const {
-    const float midX = (from.x + to.x) * 0.5f;
+void PatchesView::cableHandles(juce::Point<float> from, juce::Point<float> to,
+                               float* c1x, float* c2x) const {
+    const float dx = to.x >= from.x ? to.x - from.x : from.x - to.x;
+    // Small floor so same-side drops run near-straight instead of ballooning.
+    const float h = juce::jlimit(4.0f, 120.0f, dx * 0.5f);
+    // A landing on a right-edge port is entered from the right; threading it
+    // from the left would cross its own card and max the dip out. Right-edge
+    // anchors are expanded-output row pads; everything else lands on a left
+    // edge or a collapsed port.
+    bool enterRight = false;
+    for (const auto& n : outputs) {
+        if (!n.expanded) continue;
+        for (const auto& dest : n.destSockets) {
+            if (dest.pos.toFloat().getDistanceSquaredFrom(to) <= 24.0f * 24.0f) {
+                enterRight = true;
+                break;
+            }
+        }
+        if (enterRight) break;
+    }
+    for (const auto& n : buses) {
+        if (!n.expanded
+            && n.port.toFloat().getDistanceSquaredFrom(to) <= 24.0f * 24.0f) {
+            enterRight = true;
+            break;
+        }
+    }
+    *c1x = from.x + h;
+    *c2x = enterRight ? to.x + h : to.x - h;
+}
+
+float PatchesView::cableBow(juce::Point<float> from,
+                            juce::Point<float> to) const {
+    float c1x = 0.0f, c2x = 0.0f;
+    cableHandles(from, to, &c1x, &c2x);
     const auto crosses = [&](float bow) {
         for (int i = 0; i <= 64; ++i) {
             const float t = static_cast<float>(i) / 64.0f;
             const float u = 1.0f - t;
-            const float x = u*u*u*from.x + 3.0f*u*u*t*midX + 3.0f*u*t*t*midX
+            const float x = u*u*u*from.x + 3.0f*u*u*t*c1x + 3.0f*u*t*t*c2x
                             + t*t*t*to.x;
             const float y = u*u*u*from.y + 3.0f*u*u*t*(from.y + bow)
                             + 3.0f*u*t*t*(to.y + bow) + t*t*t*to.y;
+            // Only the port neighbourhoods are excused: a curve that stays
+            // inside a card past them is a real clip. Whole boxes count, so
+            // the dip grows until the sweep truly clears the stack.
+            const float fdx = x - from.x, fdy = y - from.y;
+            const float tdx = x - to.x, tdy = y - to.y;
+            if (fdx * fdx + fdy * fdy < 24.0f * 24.0f) continue;
+            if (tdx * tdx + tdy * tdy < 24.0f * 24.0f) continue;
             for (int b = 0; b < static_cast<int>(buses.size()); ++b) {
-                if (b == skipBus) continue;
                 if (buses[static_cast<std::size_t>(b)].box.toFloat().expanded(8.0f)
                         .contains(x, y))
                     return true;
@@ -354,18 +637,13 @@ void PatchesView::canvasMouseDown(const juce::MouseEvent& e) {
 
     if (e.mods.isPopupMenu()) {
         for (const auto& cable : cables) {
-            juce::Point<float> to;
-            if (cable.kind == Cable::Kind::InputToBus) {
-                if (cable.to < 0 || cable.to >= static_cast<int>(buses.size())) continue;
-                to = buses[static_cast<std::size_t>(cable.to)].portIn.toFloat();
-            } else {
-                if (cable.to < 0 || cable.to >= static_cast<int>(outputs.size())) continue;
-                to = outputs[static_cast<std::size_t>(cable.to)].port.toFloat();
-            }
+            const juce::Point<float> to = destPoint(cable).toFloat();
+            if (to.isOrigin()) continue;
             const auto from = sourcePoint(cable).toFloat();
-            const int skip = cable.kind == Cable::Kind::InputToBus ? cable.to : -1;
+            float c1x = 0.0f, c2x = 0.0f;
+            cableHandles(from, to, &c1x, &c2x);
             if (distanceToCubic(from, to, pos.toFloat(),
-                                cableBow(from, to, skip)) < 7.0f) {
+                                cableBow(from, to), c1x, c2x) < 7.0f) {
                 deleteCable(cable);
                 return;
             }
@@ -396,8 +674,23 @@ void PatchesView::canvasMouseDown(const juce::MouseEvent& e) {
             return;
         }
     }
+    // Bus sockets start a tap drag when expanded; the pill port starts an
+    // Output-tap drag. Otherwise the body moves the column (header toggles).
     for (int i = 0; i < static_cast<int>(buses.size()); ++i) {
-        if (buses[static_cast<std::size_t>(i)].port.getDistanceFrom(pos) <= 9) {
+        auto& node = buses[static_cast<std::size_t>(i)];
+        if (node.expanded) {
+            for (int s = 0; s < static_cast<int>(node.sockets.size()); ++s) {
+                if (node.sockets[static_cast<std::size_t>(s)].pos.getDistanceFrom(pos) <= 9) {
+                    dragging = true;
+                    dragFromBus = true;
+                    dragIndex = i;
+                    dragSocket = s;
+                    dragPos = pos;
+                    return;
+                }
+            }
+        }
+        if (node.port.getDistanceFrom(pos) <= 9) {
             dragging = true;
             dragFromBus = true;
             dragIndex = i;
@@ -406,13 +699,56 @@ void PatchesView::canvasMouseDown(const juce::MouseEvent& e) {
             return;
         }
     }
+    // Landing pads are drop-only: clicking one selects the strip instead of
+    // toggling the card, so picking a row never collapses it underneath.
+    for (int i = 0; i < static_cast<int>(buses.size()); ++i) {
+        const auto& node = buses[static_cast<std::size_t>(i)];
+        if (!node.expanded) continue;
+        for (const auto& dest : node.destSockets) {
+            if (dest.pos.getDistanceFrom(pos) <= 9) {
+                selection = {Selection::Kind::Bus, node.id};
+                updateStatusText();
+                canvasContent.repaint();
+                return;
+            }
+        }
+    }
+    for (int i = 0; i < static_cast<int>(outputs.size()); ++i) {
+        const auto& node = outputs[static_cast<std::size_t>(i)];
+        if (!node.expanded) continue;
+        for (const auto& dest : node.destSockets) {
+            if (dest.pos.getDistanceFrom(pos) <= 9) {
+                selection = {Selection::Kind::Output, node.id};
+                updateStatusText();
+                canvasContent.repaint();
+                return;
+            }
+        }
+    }
     // Dragging the bus body reorders the bus column.
     for (int i = 0; i < static_cast<int>(buses.size()); ++i) {
         const auto& box = buses[static_cast<std::size_t>(i)].box;
         if (box.contains(pos)) {
+            // Header toggles, body drags — same rule collapsed or expanded
+            // (Q2-A). A press that never moves keeps click behavior (Q3-A),
+            // so a collapsed pill still opens on click.
+            const bool onHeader =
+                buses[static_cast<std::size_t>(i)].expanded
+                && pos.y <= buses[static_cast<std::size_t>(i)].box.getY() + kCardHeaderH;
+            if (onHeader) {
+                if (!expandedBuses.erase(i)) expandedBuses.insert(i);
+                selection = {Selection::Kind::Bus, buses[static_cast<std::size_t>(i)].id};
+                updateStatusText();
+                updateLayout();
+                return;
+            }
             draggingBus = true;
             dragBusIndex = i;
+            dragBusMoved = false;
+            dragBusPressPos = pos;
             dragBusGrabOffset = pos.y - box.getY();
+            dragBusGrabOffsetX = pos.x - box.getX();
+            keepVisibleBusId = buses[static_cast<std::size_t>(i)].id;
             selection = {Selection::Kind::Bus, buses[static_cast<std::size_t>(i)].id};
             updateStatusText();
             repaint();
@@ -426,6 +762,15 @@ void PatchesView::canvasMouseDown(const juce::MouseEvent& e) {
         return kNoMatch;
     };
     if (const int i = hit(outputs); i >= 0) {
+        const bool onHeader = outputs[static_cast<std::size_t>(i)].expanded
+            || pos.y <= outputs[static_cast<std::size_t>(i)].box.getY() + kCardHeaderH;
+        if (onHeader) {
+            if (!expandedOutputs.erase(i)) expandedOutputs.insert(i);
+            selection = {Selection::Kind::Output, outputs[static_cast<std::size_t>(i)].id};
+            updateStatusText();
+            updateLayout();
+            return;
+        }
         selection = {Selection::Kind::Output, outputs[static_cast<std::size_t>(i)].id};
         updateStatusText();
         canvasContent.repaint();
@@ -438,7 +783,7 @@ void PatchesView::canvasMouseDown(const juce::MouseEvent& e) {
         const bool onHeader = pos.y <= inputs[static_cast<std::size_t>(i)].box.getY()
                                           + kCardHeaderH;
         if (!inputs[static_cast<std::size_t>(i)].expanded || onHeader)
-            expandedInput = expandedInput == i ? -1 : i;
+            if (!expandedInputs.erase(i)) expandedInputs.insert(i);
         selection = {Selection::Kind::Input, inputs[static_cast<std::size_t>(i)].id};
         updateStatusText();
         updateLayout();
@@ -454,11 +799,17 @@ void PatchesView::canvasMouseDown(const juce::MouseEvent& e) {
 void PatchesView::canvasMouseDrag(const juce::MouseEvent& e) {
     if (draggingBus) {
         dragPos = e.getPosition();
-        if (dragBusIndex >= 0 && dragBusIndex < static_cast<int>(buses.size())) {
+        if (!dragBusMoved
+            && dragPos.getDistanceSquaredFrom(dragBusPressPos) > 16) {
+            dragBusMoved = true; // ~4px: click stays a click, drag is a drag
+        }
+        if (dragBusMoved && dragBusIndex >= 0
+            && dragBusIndex < static_cast<int>(buses.size())) {
             const auto id = buses[static_cast<std::size_t>(dragBusIndex)].id;
-            // Move freely while dragging so the stack can be reordered; the
-            // spacing rules are applied when the drag ends.
+            // Free placement while dragging (Q1-A); updateLayout clamps the
+            // card into the middle band.
             busY[id] = juce::jmax(0, dragPos.y - dragBusGrabOffset);
+            busX[id] = dragPos.x - dragBusGrabOffsetX;
             updateLayout();
         }
         return;
@@ -471,57 +822,112 @@ void PatchesView::canvasMouseDrag(const juce::MouseEvent& e) {
 void PatchesView::canvasMouseUp(const juce::MouseEvent& e) {
     if (draggingBus) {
         draggingBus = false;
-        // The drag may have crossed other pills; settle the whole column in
-        // drop order, giving every bus at least one row pitch of separation.
-        struct Placed {
-            std::uint32_t id;
-            int y;
-        };
-        std::vector<Placed> placed;
-        placed.reserve(buses.size());
-        for (std::size_t i = 0; i < buses.size(); ++i) {
-            const auto id = buses[i].id;
-            const auto saved = busY.find(id);
-            placed.push_back({id, saved != busY.end()
-                                      ? saved->second
-                                      : 8 + kRowH / 2 + static_cast<int>(i) * kRowH});
-        }
-        std::stable_sort(placed.begin(), placed.end(),
-                         [](const Placed& a, const Placed& b) { return a.y < b.y; });
-        if (!placed.empty()) {
-            if (placed.front().y < 0) placed.front().y = 0;
-            for (std::size_t i = 1; i < placed.size(); ++i) {
-                placed[i].y = juce::jmax(placed[i].y, placed[i - 1].y + kRowH);
-            }
-            for (const auto& p : placed) busY[p.id] = p.y;
-        }
+        const int movedIndex = dragBusIndex;
         dragBusIndex = -1;
+        // A press that never moved is a click: a collapsed pill opens, an
+        // expanded body just selects.
+        if (!dragBusMoved && movedIndex >= 0
+            && movedIndex < static_cast<int>(buses.size())
+            && !buses[static_cast<std::size_t>(movedIndex)].expanded) {
+            expandedBuses.insert(movedIndex);
+            updateLayout();
+            canvasContent.repaint();
+            return;
+        }
         updateLayout();
+        if (dragBusMoved && movedIndex >= 0
+            && movedIndex < static_cast<std::size_t>(buses.size())) {
+            // The moved card snaps to the nearest spot that overlaps nothing.
+            // Only the dropped card shifts; the rest of the canvas never moves.
+            const auto clashes = [&](const juce::Rectangle<int>& r) {
+                for (std::size_t j = 0; j < buses.size(); ++j) {
+                    if (static_cast<int>(j) == movedIndex) continue;
+                    if (r.expanded(8, 8).intersects(buses[j].box)) return true;
+                }
+                return false;
+            };
+            const auto spot = buses[static_cast<std::size_t>(movedIndex)].box;
+            if (clashes(spot)) {
+                const auto movedId = buses[static_cast<std::size_t>(movedIndex)].id;
+                const int bw = spot.getWidth(), bh = spot.getHeight();
+                const int ox = spot.getX(), oy = spot.getY();
+                int bestX = ox, bestY = oy;
+                bool found = false;
+                // Rings around the drop point, 8px apart; each ring tries
+                // straight up/down first so the card keeps its column when it
+                // can, then sides, then diagonals.
+                for (int r = 8; r <= 1600 && !found; r += 8) {
+                    const int cand[8][2] = {{0, -r}, {0, r}, {-r, 0}, {r, 0},
+                                             {-r, -r}, {r, -r}, {-r, r}, {r, r}};
+                    int bestD = std::numeric_limits<int>::max();
+                    for (const auto& c : cand) {
+                        const int cx = clampedBusX(ox + c[0]);
+                        const int cy = juce::jmax(8, oy + c[1]);
+                        const juce::Rectangle<int> rc(cx, cy, bw, bh);
+                        if (clashes(rc)) continue;
+                        const int dx = cx - ox, dy = cy - oy;
+                        if (const int d = dx * dx + dy * dy; d < bestD) {
+                            bestD = d;
+                            bestX = cx;
+                            bestY = cy;
+                            found = true;
+                        }
+                    }
+                }
+                if (found) {
+                    busX[movedId] = bestX;
+                    busY[movedId] = bestY;
+                    updateLayout();
+                }
+            }
+        }
         canvasContent.repaint();
         return;
     }
     if (!dragging) return;
     const auto pos = e.getPosition();
-    const auto targetOutput = [&pos, this]() {
-        for (int i = 0; i < static_cast<int>(outputs.size()); ++i) {
-            const auto& node = outputs[static_cast<std::size_t>(i)];
-            if (node.box.contains(pos) || node.port.getDistanceFrom(pos) <= 18) return i;
-        }
-        return kNoMatch;
-    };
-    const auto targetBus = [&pos, this]() {
-        for (int i = 0; i < static_cast<int>(buses.size()); ++i) {
-            const auto& node = buses[static_cast<std::size_t>(i)];
-            if (node.box.contains(pos) || node.portIn.getDistanceFrom(pos) <= 18) return i;
-        }
-        return kNoMatch;
-    };
+    const std::uint32_t sourceId =
+        (dragFromBus && dragIndex >= 0 && dragIndex < static_cast<int>(buses.size()))
+            ? buses[static_cast<std::size_t>(dragIndex)].id
+            : (dragIndex >= 0 && dragIndex < static_cast<int>(inputs.size())
+                   ? inputs[static_cast<std::size_t>(dragIndex)].id
+                   : 0);
+    // One resolver for target, landing tap, and painted endpoint: the magnet,
+    // the commit, and the cable paint cannot disagree. Self and cyclic
+    // bus targets come back invalid and drop nothing.
+    const auto target = resolveDropTarget(pos, dragFromBus, sourceId);
 
     if (dragFromBus) {
-        const int oi = targetOutput();
-        if (oi >= 0 && dragIndex >= 0) {
-            audioEngine.setBusRoute(buses[static_cast<std::size_t>(dragIndex)].id,
+        if (dragIndex < 0 || dragIndex >= static_cast<int>(buses.size())) {
+            dragging = false;
+            dragIndex = -1;
+            dragSocket = -1;
+            rebuild();
+            return;
+        }
+        const auto& node = buses[static_cast<std::size_t>(dragIndex)];
+        pluginrack::Tap tap;
+        if (dragSocket >= 0 && dragSocket < static_cast<int>(node.sockets.size())) {
+            tap = node.sockets[static_cast<std::size_t>(dragSocket)].tap;
+        } else {
+            // No row grabbed: the cable leaves the whole strip, so it taps
+            // the post-chain output — same rule as input pills. A destination
+            // still lands the input sum unless a pad names a row.
+            tap.kind = pluginrack::Tap::Kind::Output;
+        }
+        if (target.valid && !target.toBus) {
+            const int oi = target.index;
+            audioEngine.setBusRoute(node.id,
                                     outputs[static_cast<std::size_t>(oi)].id, 0.0f, 0.0f);
+            audioEngine.setBusRouteTap(node.id,
+                                       outputs[static_cast<std::size_t>(oi)].id, tap);
+            audioEngine.setBusRouteDestTap(
+                node.id, outputs[static_cast<std::size_t>(oi)].id, target.destTap);
+        } else if (target.valid && target.toBus) {
+            const auto toId = buses[static_cast<std::size_t>(target.index)].id;
+            audioEngine.setBusBusSend(node.id, toId, 0.0f, 0.0f);
+            audioEngine.setBusBusSendTap(node.id, toId, tap);
+            audioEngine.setBusBusSendDestTap(node.id, toId, target.destTap);
         }
     } else if (dragIndex >= 0) {
         const auto& input = inputs[static_cast<std::size_t>(dragIndex)];
@@ -531,11 +937,17 @@ void PatchesView::canvasMouseUp(const juce::MouseEvent& e) {
         } else {
             tap.kind = pluginrack::Tap::Kind::Output;
         }
-        if (const int oi = targetOutput(); oi >= 0) {
+        if (target.valid && !target.toBus) {
+            const int oi = target.index;
             audioEngine.connectSend(input.id, outputs[static_cast<std::size_t>(oi)].id, tap);
-        } else if (const int bi = targetBus(); bi >= 0) {
+            audioEngine.setSendDestTap(
+                input.id, outputs[static_cast<std::size_t>(oi)].id, target.destTap);
+        } else if (target.valid && target.toBus) {
+            const int bi = target.index;
             audioEngine.setBusSend(input.id, buses[static_cast<std::size_t>(bi)].id, 0.0f, 0.0f);
             audioEngine.setBusSendTap(input.id, buses[static_cast<std::size_t>(bi)].id, tap);
+            audioEngine.setBusSendDestTap(
+                input.id, buses[static_cast<std::size_t>(bi)].id, target.destTap);
         }
     }
 
@@ -552,6 +964,12 @@ void PatchesView::deleteCable(const Cable& cable) {
         audioEngine.setBusSend(inputs[static_cast<std::size_t>(cable.from)].id,
                                buses[static_cast<std::size_t>(cable.to)].id,
                                AudioEngine::kSendOffDb, AudioEngine::kSendOffDb);
+    } else if (cable.kind == Cable::Kind::BusToBus) {
+        if (cable.from < 0 || cable.from >= static_cast<int>(buses.size())
+            || cable.to < 0 || cable.to >= static_cast<int>(buses.size())) return;
+        audioEngine.setBusBusSend(buses[static_cast<std::size_t>(cable.from)].id,
+                                  buses[static_cast<std::size_t>(cable.to)].id,
+                                  AudioEngine::kSendOffDb, AudioEngine::kSendOffDb);
     } else if (cable.kind == Cable::Kind::BusToOutput) {
         if (cable.from < 0 || cable.from >= static_cast<int>(buses.size())
             || cable.to < 0 || cable.to >= static_cast<int>(outputs.size())) return;
@@ -588,14 +1006,31 @@ void PatchesView::updateStatusText() {
                      + (selectedIndex() >= 0 ? " - showing selected" : ""));
 }
 
+int PatchesView::clampedBusX(int x) const {
+    const int viewW = juce::jmax(0, canvasViewport.getWidth());
+    const int w = juce::jmax(viewW, 3 * (kSidePad + kLabelW) + 60);
+    const int bandMin = w / 4;
+    const int bandMax = w * 3 / 4 - (kLabelW + 20);
+    if (bandMax < bandMin) return (w - (kLabelW + 20)) / 2;
+    return juce::jlimit(bandMin, bandMax, x);
+}
+
+void PatchesView::PatchViewport::visibleAreaChanged(const juce::Rectangle<int>&) {
+    owner.updateLayout();
+}
+
 void PatchesView::updateLayout() {
+    if (inUpdateLayout) return;
+    inUpdateLayout = true;
     int y = 8;
     for (std::size_t i = 0; i < inputs.size(); ++i) {
         auto& node = inputs[i];
-        node.expanded = static_cast<int>(i) == expandedInput;
+        node.expanded = expandedInputs.count(static_cast<int>(i)) > 0;
         if (!node.expanded) {
-            node.box = {kSidePad, y, kLabelW, kPillH};
-            node.port = {kSidePad + kLabelW + 10, y + kPillH / 2};
+            // Same width as the open card, so expanding never reflows the
+            // column mid-drag.
+            node.box = {kSidePad, y, kLabelW + 20, kPillH};
+            node.port = {node.box.getRight() + 10, y + kPillH / 2};
             y += kRowH;
         } else {
             const int cardH = kCardHeaderH + kCardPad * 2
@@ -617,26 +1052,165 @@ void PatchesView::updateLayout() {
     const int viewW = juce::jmax(0, canvasViewport.getWidth());
     const int w = juce::jmax(viewW, 3 * (kSidePad + kLabelW) + 60);
     int contentH = juce::jmax(y + 16, canvasViewport.getHeight());
-    const int busX = (w - kLabelW) / 2;
+    // Free placement (Q1-A): the bus lives in the middle 50% of the canvas
+    // width, measured from the center — never out near the side columns,
+    // where stacked vertical cables turn into one unreadable line. Cards
+    // share one width so the clamp holds in both states.
+    const int busCardW = kLabelW + 20;
     for (std::size_t i = 0; i < buses.size(); ++i) {
         auto& bus = buses[i];
-        const auto saved = busY.find(bus.id);
+        bus.expanded = expandedBuses.count(static_cast<int>(i)) > 0;
+        const auto savedY = busY.find(bus.id);
         // Default sits in the gap between input rows, not on a row.
-        const int ry = saved != busY.end() ? saved->second
-                                           : 8 + kRowH / 2 + static_cast<int>(i) * kRowH;
-        bus.box = {busX, ry, kLabelW, kPillH};
-        bus.portIn = {busX - 10, ry + kPillH / 2};
-        bus.port = {busX + kLabelW + 10, ry + kPillH / 2};
-        contentH = juce::jmax(contentH, ry + kPillH + 16);
+        int ry = juce::jmax(8, savedY != busY.end() ? savedY->second
+                                            : 8 + kRowH / 2 + static_cast<int>(i) * kRowH);
+        const auto savedX = busX.find(bus.id);
+        int rx = clampedBusX(savedX != busX.end() ? savedX->second
+                                                       : (w - busCardW) / 2);
+        const int cardH = !bus.expanded ? kPillH
+            : kCardHeaderH + kCardPad * 2
+              + static_cast<int>(bus.sockets.size()) * kPointH;
+        if (bus.id == keepVisibleBusId && keepVisibleBusId != 0) {
+            // The touched card must not render clipped: if the visible
+            // viewport cuts its top or sides, shift the DISPLAYED corner just
+            // enough to fit. A bottom overflow is left alone — the canvas
+            // grows for it, and lifting the card would clip its header
+            // against the editor top. busX/busY keep the home spot, so the
+            // card moves back on its own when it fits there again.
+            const juce::Rectangle<int> want(rx, ry, busCardW, cardH);
+            const auto viewPos = canvasViewport.getViewPosition();
+            const juce::Rectangle<int> view(
+                viewPos.x, viewPos.y,
+                juce::jmax(1, canvasViewport.getViewWidth()),
+                juce::jmax(1, canvasViewport.getViewHeight()));
+            if (!view.contains(want)) {
+                int nx = rx, ny = ry;
+                if (want.getY() < view.getY()) ny = view.getY(); // top clipped: move down
+                if (want.getX() < view.getX()) nx = view.getX();
+                if (want.getRight() > view.getRight())
+                    nx = view.getRight() - busCardW;
+                rx = juce::jmax(0, nx);
+                ry = juce::jmax(8, ny);
+            }
+        }
+        if (!bus.expanded) {
+            bus.box = {rx, ry, busCardW, kPillH};
+            bus.portIn = {rx - 10, ry + kPillH / 2};
+            bus.port = {bus.box.getRight() + 10, ry + kPillH / 2};
+            contentH = juce::jmax(contentH, ry + kPillH + 16);
+        } else {
+            bus.box = {rx, ry, busCardW, cardH};
+            bus.portIn = {rx - 10, ry + kCardHeaderH / 2};
+            for (std::size_t s = 0; s < bus.sockets.size(); ++s) {
+                bus.sockets[s].pos = {
+                    bus.box.getRight() + 10,
+                    bus.box.getY() + kCardHeaderH + kCardPad
+                        + static_cast<int>(s) * kPointH + kPointH / 2};
+            }
+            bus.destSockets.resize(bus.sockets.size());
+            for (std::size_t s = 0; s < bus.sockets.size(); ++s) {
+                bus.destSockets[s].tap = bus.sockets[s].tap;
+                bus.destSockets[s].pos = {
+                    bus.box.getX() - 10, bus.sockets[s].pos.y};
+            }
+            bus.port = bus.sockets.empty()
+                           ? juce::Point<int>{bus.box.getRight() + 10, bus.box.getCentreY()}
+                           : bus.sockets.back().pos;
+            contentH = juce::jmax(contentH, ry + cardH + 16);
+        }
     }
-    contentH = juce::jmax(contentH, 8 + static_cast<int>(outputs.size()) * kRowH + 16);
-    canvasContent.setSize(w, contentH);
+    // Expanding grows a card in place, so it can land on a neighbour (BUS 14
+    // over BUS 15). Shove the overlap aside with the smallest clearing move,
+    // down first. Display-only like the keep-in-view nudge: busX/busY never
+    // change, so collapse puts everything back.
+    const auto shiftBusNode = [](Node& n, int dx, int dy) {
+        const juce::Point<int> d(dx, dy);
+        n.box.translate(dx, dy);
+        n.port += d;
+        n.portIn += d;
+        for (auto& s : n.sockets) s.pos += d;
+        for (auto& s : n.destSockets) s.pos += d;
+    };
+    constexpr int kPushGap = 8;
+    for (int pass = 0; pass < static_cast<int>(buses.size()) * 2 + 4; ++pass) {
+        bool moved = false;
+        for (std::size_t a = 0; a < buses.size(); ++a) {
+            for (std::size_t b = a + 1; b < buses.size(); ++b) {
+                const bool aKeep = buses[a].expanded, bKeep = buses[b].expanded;
+                if (!aKeep && !bKeep) continue; // collapsed pair: snap-on-drop owns it
+                std::size_t keeper = a, mover = b;
+                if (buses[a].id == keepVisibleBusId && keepVisibleBusId != 0) {
+                    keeper = a; mover = b;
+                } else if (buses[b].id == keepVisibleBusId && keepVisibleBusId != 0) {
+                    keeper = b; mover = a;
+                } else if (aKeep != bKeep) {
+                    keeper = aKeep ? a : b;
+                    mover = aKeep ? b : a;
+                } // both expanded: the lower index keeps
+                if (draggingBus
+                    && (static_cast<int>(mover) == dragBusIndex
+                        || static_cast<int>(keeper) == dragBusIndex)) {
+                    continue; // the pointer owns the dragged card; snap handles the drop
+                }
+                const auto& k = buses[keeper].box;
+                auto& m = buses[mover].box;
+                if (!k.expanded(kPushGap, kPushGap).intersects(m)) continue;
+                // The overlap always clears downward — the canvas grows, so
+                // down never runs out of room. Up is off the table: lifting a
+                // card clips its header against the editor top. Sideways only
+                // when it clears sooner than going down.
+                const int down = k.getBottom() + kPushGap - m.getY();
+                const int right = k.getRight() + kPushGap - m.getX();
+                const int left = m.getRight() + kPushGap - k.getX();
+                int dx = 0, dy = down, best = down;
+                if (right < best) { best = right; dx = right; dy = 0; }
+                if (left < best) { best = left; dx = -left; dy = 0; }
+                if (dx == 0 && dy == 0) continue;
+                shiftBusNode(buses[mover], dx, dy);
+                // Respect the editor bounds: never above the canvas top, never
+                // outside the middle band.
+                auto& mb = buses[mover].box;
+                const int fixX = clampedBusX(mb.getX());
+                const int fixY = juce::jmax(8, mb.getY());
+                if (fixX != mb.getX() || fixY != mb.getY())
+                    shiftBusNode(buses[mover], fixX - mb.getX(), fixY - mb.getY());
+                contentH = juce::jmax(contentH, buses[mover].box.getBottom() + 16);
+                moved = true;
+            }
+        }
+        if (!moved) break;
+    }
+    // Single resize at the end: sizing once with the full extent (outputs
+    // included) avoids toggling the scrollbar mid-layout.
+    int oy = 8;
     for (std::size_t i = 0; i < outputs.size(); ++i) {
-        const int ry = 8 + static_cast<int>(i) * kRowH;
-        outputs[i].box = {w - kSidePad - kLabelW, ry, kLabelW, kPillH};
-        outputs[i].port = {w - kSidePad - kLabelW - 10, ry + kPillH / 2};
+        auto& node = outputs[i];
+        node.expanded = expandedOutputs.count(static_cast<int>(i)) > 0;
+        if (!node.expanded) {
+            node.box = {w - kSidePad - kLabelW - 20, oy, kLabelW + 20, kPillH};
+            node.port = {node.box.getX() - 10, oy + kPillH / 2};
+            oy += kRowH;
+        } else {
+            const int cardH = kCardHeaderH + kCardPad * 2
+                              + static_cast<int>(node.sockets.size()) * kPointH;
+            node.box = {w - kSidePad - kLabelW - 20, oy, kLabelW + 20, cardH};
+            node.port = {node.box.getX() - 10, node.box.getY() + kCardHeaderH / 2};
+            node.destSockets.resize(node.sockets.size());
+            for (std::size_t s = 0; s < node.sockets.size(); ++s) {
+                node.sockets[s].pos = {
+                    node.box.getX() - 10,
+                    node.box.getY() + kCardHeaderH + kCardPad
+                        + static_cast<int>(s) * kPointH + kPointH / 2};
+                node.destSockets[s].tap = node.sockets[s].tap;
+                node.destSockets[s].pos = node.sockets[s].pos;
+            }
+            oy += cardH + 8;
+        }
     }
+    contentH = juce::jmax(contentH, juce::jmax(oy + 16, canvasViewport.getHeight()));
+    canvasContent.setSize(w, contentH);
     canvasContent.repaint();
+    inUpdateLayout = false;
 }
 
 void PatchesView::resized() {
@@ -691,6 +1265,27 @@ void PatchesView::rebuild() {
         node.id = bus->id;
         node.name = bus->name;
         node.hue = bus->colourHue;
+        Socket inputSocket;
+        inputSocket.tap.kind = pluginrack::Tap::Kind::Input;
+        inputSocket.label = "Input";
+        node.sockets.push_back(inputSocket);
+        for (std::size_t i = 0; i < bus->chain.size(); ++i) {
+            const auto& item = bus->chain[i];
+            if (static_cast<int>(i) != pluginrack::firstChainItemIndex(bus->chain, item))
+                continue;
+            Socket socket;
+            socket.tap.kind = pluginrack::Tap::Kind::Item;
+            socket.tap.itemId = item.id;
+            socket.tap.hasItemType = true;
+            socket.tap.itemType = item.type;
+            socket.label = chainItemLabel(*bus, item);
+            node.sockets.push_back(socket);
+        }
+        Socket outputSocket;
+        outputSocket.tap.kind = pluginrack::Tap::Kind::Output;
+        outputSocket.label = "Output";
+        node.sockets.push_back(outputSocket);
+        node.destSockets = node.sockets;
         buses.push_back(std::move(node));
     }
     for (const auto& out : outList) {
@@ -698,6 +1293,27 @@ void PatchesView::rebuild() {
         node.id = out->id;
         node.name = out->name;
         node.hue = out->colourHue;
+        Socket inputSocket;
+        inputSocket.tap.kind = pluginrack::Tap::Kind::Input;
+        inputSocket.label = "Input";
+        node.sockets.push_back(inputSocket);
+        for (std::size_t i = 0; i < out->chain.size(); ++i) {
+            const auto& item = out->chain[i];
+            if (static_cast<int>(i) != pluginrack::firstChainItemIndex(out->chain, item))
+                continue;
+            Socket socket;
+            socket.tap.kind = pluginrack::Tap::Kind::Item;
+            socket.tap.itemId = item.id;
+            socket.tap.hasItemType = true;
+            socket.tap.itemType = item.type;
+            socket.label = chainItemLabel(*out, item);
+            node.sockets.push_back(socket);
+        }
+        Socket outputSocket;
+        outputSocket.tap.kind = pluginrack::Tap::Kind::Output;
+        outputSocket.label = "Output";
+        node.sockets.push_back(outputSocket);
+        node.destSockets = node.sockets;
         outputs.push_back(std::move(node));
     }
 
@@ -731,6 +1347,7 @@ void PatchesView::rebuild() {
             cable.from = ci;
             cable.to = oi;
             cable.tap = audioEngine.getSendTap(channelId, outputId);
+            cable.destTap = audioEngine.getSendDestTap(channelId, outputId);
             cable.colour = theme::stripColour(
                 outList[static_cast<std::size_t>(oi)]->colourHue);
             cables.push_back(cable);
@@ -748,6 +1365,7 @@ void PatchesView::rebuild() {
         cable.from = ci;
         cable.to = bi;
         cable.tap = audioEngine.getBusSendTap(send->channelId, send->busId);
+        cable.destTap = audioEngine.getBusSendDestTap(send->channelId, send->busId);
         cable.colour = theme::stripColour(
             audioEngine.getBuses()[static_cast<std::size_t>(bi)]->colourHue);
         cables.push_back(cable);
@@ -763,8 +1381,27 @@ void PatchesView::rebuild() {
         cable.kind = Cable::Kind::BusToOutput;
         cable.from = bi;
         cable.to = oi;
+        cable.tap = audioEngine.getBusRouteTap(route->busId, route->outputId);
+        cable.destTap = audioEngine.getBusRouteDestTap(route->busId, route->outputId);
         cable.colour = theme::stripColour(
             outList[static_cast<std::size_t>(oi)]->colourHue);
+        cables.push_back(cable);
+    }
+    for (const auto& send : audioEngine.getBusBusSends()) {
+        if (send->sendGainDbL.get() <= AudioEngine::kSendOffDb
+            && send->sendGainDbR.get() <= AudioEngine::kSendOffDb)
+            continue;
+        const int fi = indexOfBus(send->fromBusId);
+        const int ti = indexOfBus(send->toBusId);
+        if (fi < 0 || ti < 0) continue;
+        Cable cable;
+        cable.kind = Cable::Kind::BusToBus;
+        cable.from = fi;
+        cable.to = ti;
+        cable.tap = audioEngine.getBusBusSendTap(send->fromBusId, send->toBusId);
+        cable.destTap = audioEngine.getBusBusSendDestTap(send->fromBusId, send->toBusId);
+        cable.colour = theme::stripColour(
+            audioEngine.getBuses()[static_cast<std::size_t>(ti)]->colourHue);
         cables.push_back(cable);
     }
 

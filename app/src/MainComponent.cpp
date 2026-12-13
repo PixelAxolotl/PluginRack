@@ -125,6 +125,9 @@ void mirrorTopology(pluginrack::Scene& base, const pluginrack::Scene& live) {
     std::erase_if(base.busRoutes, [&](const pluginrack::BusRoute& route) {
         return !hasBus(route.busId) || !hasOutput(route.outputId);
     });
+    std::erase_if(base.busBusSends, [&](const pluginrack::BusBusSend& send) {
+        return !hasBus(send.fromBusId) || !hasBus(send.toBusId);
+    });
 
     const auto resetSideChains = [&](auto& strips) {
         for (auto& strip : strips) {
@@ -1415,6 +1418,87 @@ void MainComponent::captureSnapshotWithLive(pluginrack::Scene liveScene) {
                     [&](const pluginrack::Bus& candidate) { return candidate.id == liveBus.id; });
                 if (!known) document->base.buses.push_back(liveBus);
             }
+            // A row added to a known strip since the save is not in the base
+            // yet. Sync the strip topology (chain, slots, effect rows) so a
+            // patch landing on a new row validates against the base instead
+            // of being pruned as a missing row. Names, gains, devices and
+            // input mappings are the saved rig and stay untouched.
+            const auto syncStripTopology = [&](auto& baseStrip, const auto& liveStrip) {
+                baseStrip.chain = liveStrip.chain;
+                baseStrip.inserts = liveStrip.inserts;
+                baseStrip.effects = liveStrip.effects;
+                baseStrip.multibandEffects = liveStrip.multibandEffects;
+                baseStrip.deEsserEffects = liveStrip.deEsserEffects;
+                baseStrip.limiterEffects = liveStrip.limiterEffects;
+                baseStrip.feedbackSuppressorEffects = liveStrip.feedbackSuppressorEffects;
+                baseStrip.spectralDenoiserEffects = liveStrip.spectralDenoiserEffects;
+            };
+            // A row the live rig deleted can strand a saved cable that names
+            // it. Retarget those taps to the live delete-path fallbacks so
+            // the base still validates after the sync above.
+            const auto strandedIn = [&](const pluginrack::Tap& tap,
+                                        const std::vector<pluginrack::ChainItem>& chain) {
+                return tap.kind == pluginrack::Tap::Kind::Item
+                    && pluginrack::firstChainItemIndex(chain, tap) < 0;
+            };
+            const auto syncKnownStrips = [&](auto& baseStrips, const auto& liveStrips,
+                                             auto repairEdges) {
+                for (const auto& liveStrip : liveStrips) {
+                    for (auto& baseStrip : baseStrips) {
+                        if (baseStrip.id != liveStrip.id) continue;
+                        syncStripTopology(baseStrip, liveStrip);
+                        repairEdges(baseStrip);
+                        break;
+                    }
+                }
+            };
+            syncKnownStrips(document->base.channels, live->channels,
+                            [&](const pluginrack::Channel& channel) {
+                                for (auto& route : document->base.routes) {
+                                    if (route.channelId == channel.id
+                                        && strandedIn(route.tap, channel.chain))
+                                        route.tap.kind = pluginrack::Tap::Kind::Output;
+                                }
+                                for (auto& send : document->base.busSends) {
+                                    if (send.channelId == channel.id
+                                        && strandedIn(send.tap, channel.chain))
+                                        send.tap.kind = pluginrack::Tap::Kind::Output;
+                                }
+                            });
+            syncKnownStrips(document->base.outputs, live->outputs,
+                            [&](const pluginrack::Output& output) {
+                                for (auto& route : document->base.routes) {
+                                    if (route.outputId == output.id
+                                        && strandedIn(route.destTap, output.chain))
+                                        route.destTap.kind = pluginrack::Tap::Kind::Input;
+                                }
+                                for (auto& send : document->base.busRoutes) {
+                                    if (send.outputId == output.id
+                                        && strandedIn(send.destTap, output.chain))
+                                        send.destTap.kind = pluginrack::Tap::Kind::Input;
+                                }
+                            });
+            syncKnownStrips(document->base.buses, live->buses,
+                            [&](const pluginrack::Bus& bus) {
+                                for (auto& send : document->base.busSends) {
+                                    if (send.busId == bus.id
+                                        && strandedIn(send.destTap, bus.chain))
+                                        send.destTap.kind = pluginrack::Tap::Kind::Input;
+                                }
+                                for (auto& route : document->base.busRoutes) {
+                                    if (route.busId == bus.id
+                                        && strandedIn(route.tap, bus.chain))
+                                        route.tap.kind = pluginrack::Tap::Kind::Output;
+                                }
+                                for (auto& send : document->base.busBusSends) {
+                                    if (send.toBusId == bus.id
+                                        && strandedIn(send.destTap, bus.chain))
+                                        send.destTap.kind = pluginrack::Tap::Kind::Input;
+                                    if (send.fromBusId == bus.id
+                                        && strandedIn(send.tap, bus.chain))
+                                        send.tap.kind = pluginrack::Tap::Kind::Output;
+                                }
+                            });
             for (const auto& liveSend : live->busSends) {
                 const bool known = std::any_of(
                     document->base.busSends.begin(), document->base.busSends.end(),
@@ -1432,6 +1516,21 @@ void MainComponent::captureSnapshotWithLive(pluginrack::Scene liveScene) {
                                candidate.outputId == liveRoute.outputId;
                     });
                 if (!known) document->base.busRoutes.push_back(liveRoute);
+            }
+            for (const auto& liveSend : live->busBusSends) {
+                const bool known = std::any_of(
+                    document->base.busBusSends.begin(), document->base.busBusSends.end(),
+                    [&](const pluginrack::BusBusSend& candidate) {
+                        return candidate.fromBusId == liveSend.fromBusId &&
+                               candidate.toBusId == liveSend.toBusId;
+                    });
+                // Same rule as the recall merge: a live edge that would close
+                // a cycle against the stored edges is dropped, or the next
+                // save would fail validation.
+                if (!known && !pluginrack::busBusEdgeClosesCycle(
+                                  document->base.busBusSends, liveSend.fromBusId,
+                                  liveSend.toBusId))
+                    document->base.busBusSends.push_back(liveSend);
             }
 
             // Deleting a strip from the base must also clean the scenes that

@@ -191,6 +191,7 @@ pluginrack::Scene AudioEngine::makeScene(bool includePluginState) const {
             savedRoute.sendGainDbR = rightDb;
         }
         savedRoute.tap = route->tap;
+        savedRoute.destTap = route->destTap;
         scene.routes.push_back(std::move(savedRoute));
     }
     for (auto* bus : busRefs) {
@@ -209,6 +210,7 @@ pluginrack::Scene AudioEngine::makeScene(bool includePluginState) const {
         const float rightDb = send->sendGainDbR.get();
         if (rightDb != savedSend.sendGainDb) savedSend.sendGainDbR = rightDb;
         savedSend.tap = send->tap;
+        savedSend.destTap = send->destTap;
         scene.busSends.push_back(std::move(savedSend));
     }
     for (auto* route : busRouteRefs) {
@@ -218,7 +220,23 @@ pluginrack::Scene AudioEngine::makeScene(bool includePluginState) const {
         savedRoute.sendGainDb = route->sendGainDbL.get();
         const float rightDb = route->sendGainDbR.get();
         if (rightDb != savedRoute.sendGainDb) savedRoute.sendGainDbR = rightDb;
+        savedRoute.tap = route->tap;
+        savedRoute.destTap = route->destTap;
         scene.busRoutes.push_back(std::move(savedRoute));
+    }
+    {
+        const juce::ScopedLock lock(stateLock);
+        for (const auto& send : busBusSends) {
+            pluginrack::BusBusSend saved;
+            saved.fromBusId = send->fromBusId;
+            saved.toBusId = send->toBusId;
+            saved.sendGainDb = send->sendGainDbL.get();
+            const float rightDb = send->sendGainDbR.get();
+            if (rightDb != saved.sendGainDb) saved.sendGainDbR = rightDb;
+            saved.tap = send->tap;
+            saved.destTap = send->destTap;
+            scene.busBusSends.push_back(std::move(saved));
+        }
     }
 
     // The tuning the session runs with travels with the save, so loading it
@@ -527,14 +545,25 @@ juce::String AudioEngine::applySceneValues(const pluginrack::Scene& scene,
         setSendGainL(route.channelId, route.outputId, route.sendGainDb);
         setSendGainR(route.channelId, route.outputId,
                      route.sendGainDbR.value_or(route.sendGainDb));
+        setSendDestTap(route.channelId, route.outputId, route.destTap);
     }
     for (const auto& send : scene.busSends) {
         setBusSend(send.channelId, send.busId, send.sendGainDb,
                    send.sendGainDbR.value_or(send.sendGainDb));
+        setBusSendTap(send.channelId, send.busId, send.tap);
+        setBusSendDestTap(send.channelId, send.busId, send.destTap);
     }
     for (const auto& route : scene.busRoutes) {
         setBusRoute(route.busId, route.outputId, route.sendGainDb,
                     route.sendGainDbR.value_or(route.sendGainDb));
+        setBusRouteTap(route.busId, route.outputId, route.tap);
+        setBusRouteDestTap(route.busId, route.outputId, route.destTap);
+    }
+    for (const auto& send : scene.busBusSends) {
+        setBusBusSend(send.fromBusId, send.toBusId, send.sendGainDb,
+                      send.sendGainDbR.value_or(send.sendGainDb));
+        setBusBusSendTap(send.fromBusId, send.toBusId, send.tap);
+        setBusBusSendDestTap(send.fromBusId, send.toBusId, send.destTap);
     }
 
     // State recall can change a plugin's reported latency (look-ahead modes,
@@ -918,9 +947,19 @@ void AudioEngine::prepareRestoreStrips(SceneRestoreJob& job, int frames, double 
         bus->sideChainPostTap.setSize(2, restoreFrames, false, false, false);
         bus->sideChainPostTap.clear();
         bus->compensation.prepare(pluginrack::kMaxTapDelaySamples + restoreFrames + 2);
+        bus->outputTapRing.prepare(pluginrack::kMaxTapDelaySamples + restoreFrames + 2);
         audioengine_detail::prepareStripProcessors(*bus, rate);
         for (auto& insert : bus->inserts) {
             insert->sideChainBuffer.setSize(2, restoreFrames, false, false, false);
+        }
+        for (const auto& route : job.busRoutes) {
+            if (route->busId == bus->id) ensureTapPoint(*bus, route->tap);
+        }
+        for (const auto& send : job.busBusSends) {
+            if (send->fromBusId == bus->id) ensureTapPoint(*bus, send->tap);
+        }
+        for (auto& point : bus->tapPoints) {
+            point.ring.prepare(pluginrack::kMaxTapDelaySamples + restoreFrames + 2);
         }
     }
 }
@@ -989,6 +1028,7 @@ juce::String AudioEngine::commitSceneRestoreWholeRig() {
     std::vector<std::unique_ptr<Bus>> oldBuses;
     std::vector<std::unique_ptr<BusSend>> oldBusSends;
     std::vector<std::unique_ptr<BusRoute>> oldBusRoutes;
+    std::vector<std::unique_ptr<BusBusSend>> oldBusBusSends;
     std::vector<std::unique_ptr<Route>> oldRoutes;
     std::map<juce::String, SharedInputCapture> retiredCaptures;
     std::vector<OutputPlayback*> oldPlaybacks;
@@ -1040,12 +1080,14 @@ juce::String AudioEngine::commitSceneRestoreWholeRig() {
         oldBuses = std::move(buses);
         oldBusSends = std::move(busSends);
         oldBusRoutes = std::move(busRoutes);
+        oldBusBusSends = std::move(busBusSends);
         channels = std::move(mergedChannels);
         outputs = std::move(mergedOutputs);
         buses = std::move(job.buses);
         routes = std::move(job.routes);
         busSends = std::move(job.busSends);
         busRoutes = std::move(job.busRoutes);
+        busBusSends = std::move(job.busBusSends);
         // Tap rings and tap points were prepared with the job strips above;
         // their latency figures are recomputed by the plan rebuild below.
         // The staged strips were built without a plan: resolve every chain and
@@ -1166,6 +1208,7 @@ juce::String AudioEngine::commitSceneRestorePerStrip() {
     std::vector<std::unique_ptr<Bus>> oldBuses;
     std::vector<std::unique_ptr<BusSend>> oldBusSends;
     std::vector<std::unique_ptr<BusRoute>> oldBusRoutes;
+    std::vector<std::unique_ptr<BusBusSend>> oldBusBusSends;
     std::vector<std::unique_ptr<Route>> oldRoutes;
     std::map<juce::String, SharedInputCapture> retiredCaptures;
     std::vector<OutputPlayback*> oldPlaybacks;
@@ -1221,11 +1264,13 @@ juce::String AudioEngine::commitSceneRestorePerStrip() {
         oldBuses = std::move(buses);
         oldBusSends = std::move(busSends);
         oldBusRoutes = std::move(busRoutes);
+        oldBusBusSends = std::move(busBusSends);
         outputs = std::move(mergedOutputs);
         buses = std::move(mergedBuses);
         routes = std::move(job.routes);
         busSends = std::move(job.busSends);
         busRoutes = std::move(job.busRoutes);
+        busBusSends = std::move(job.busBusSends);
         // Every plan caches route and tap indexes into the vectors just
         // replaced, so all of them are re-resolved. Only the strip *element*
         // swap is per strip; plan resolution never is.

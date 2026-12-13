@@ -157,6 +157,83 @@ TEST_CASE("v3 scene with default flat EQ is valid") {
     REQUIRE(pluginrack::validate(scene).empty());
 }
 
+TEST_CASE("a bus-bus cycle is rejected exactly once") {
+    pluginrack::Scene scene = makeValidScene();
+    pluginrack::Bus a;
+    a.id = 2;
+    a.name = "a";
+    pluginrack::Bus b;
+    b.id = 3;
+    b.name = "b";
+    scene.buses.push_back(a);
+    scene.buses.push_back(b);
+    pluginrack::BusBusSend ab;
+    ab.fromBusId = 2;
+    ab.toBusId = 3;
+    pluginrack::BusBusSend ba;
+    ba.fromBusId = 3;
+    ba.toBusId = 2;
+    scene.busBusSends.push_back(ab);
+    scene.busBusSends.push_back(ba);
+    const std::vector<pluginrack::SceneError> errors = pluginrack::validate(scene);
+    int cycles = 0;
+    for (const auto& error : errors) {
+        if (error.message.find("cycle") != std::string::npos) ++cycles;
+    }
+    REQUIRE(cycles == 1);
+}
+
+TEST_CASE("a bus-bus self-loop reports one error, not two") {
+    pluginrack::Scene scene = makeValidScene();
+    pluginrack::Bus a;
+    a.id = 2;
+    a.name = "a";
+    scene.buses.push_back(a);
+    pluginrack::BusBusSend loop;
+    loop.fromBusId = 2;
+    loop.toBusId = 2;
+    scene.busBusSends.push_back(loop);
+    const std::vector<pluginrack::SceneError> errors = pluginrack::validate(scene);
+    REQUIRE(errors.size() == 1);
+    REQUIRE(errors[0].message.find("own bus") != std::string::npos);
+}
+
+TEST_CASE("a self-loop beside a two-node cycle reports one error each") {
+    // Guards the self-loop DFS skip: skipping the whole search whenever a
+    // self-loop exists would swallow the A->B->A cycle, and collapsing both
+    // into one diagnostic would hide which edge to cut.
+    pluginrack::Scene scene = makeValidScene();
+    pluginrack::Bus a;
+    a.id = 2;
+    a.name = "a";
+    pluginrack::Bus b;
+    b.id = 3;
+    b.name = "b";
+    scene.buses.push_back(a);
+    scene.buses.push_back(b);
+    pluginrack::BusBusSend loop;
+    loop.fromBusId = 2;
+    loop.toBusId = 2;
+    pluginrack::BusBusSend ab;
+    ab.fromBusId = 2;
+    ab.toBusId = 3;
+    pluginrack::BusBusSend ba;
+    ba.fromBusId = 3;
+    ba.toBusId = 2;
+    scene.busBusSends.push_back(loop);
+    scene.busBusSends.push_back(ab);
+    scene.busBusSends.push_back(ba);
+    const std::vector<pluginrack::SceneError> errors = pluginrack::validate(scene);
+    int selfLoops = 0;
+    int cycles = 0;
+    for (const auto& error : errors) {
+        if (error.message.find("own bus") != std::string::npos) ++selfLoops;
+        if (error.message.find("cycle") != std::string::npos) ++cycles;
+    }
+    REQUIRE(selfLoops == 1);
+    REQUIRE(cycles == 1);
+}
+
 TEST_CASE("scene rejects out-of-range eq band parameters") {
     pluginrack::Scene scene = makeValidScene();
     scene.schemaVersion = 3;

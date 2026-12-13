@@ -26,6 +26,7 @@ inline constexpr std::size_t kMaxOutputs = 32;
 inline constexpr std::size_t kMaxChannels = 64;
 inline constexpr std::size_t kMaxBusSends = 1024;
 inline constexpr std::size_t kMaxBusRoutes = 512;
+inline constexpr std::size_t kMaxBusBusSends = 512;
 // Channel -> output routes; lent to the live engine so connectSend cannot
 // exceed what the validator accepts.
 inline constexpr std::size_t kMaxRoutes = 1024;

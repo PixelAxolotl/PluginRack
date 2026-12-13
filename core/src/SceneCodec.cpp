@@ -728,6 +728,10 @@ void to_json(nlohmann::json& j, const Route& route) {
     if (route.tap.kind != Tap::Kind::Output) {
         j["tap"] = route.tap;
     }
+    // Historical whole-strip landing is Input; only a chosen row is written.
+    if (route.destTap.kind != Tap::Kind::Input) {
+        j["destTap"] = route.destTap;
+    }
 }
 
 void from_json(const nlohmann::json& j, Route& route) {
@@ -740,6 +744,9 @@ void from_json(const nlohmann::json& j, Route& route) {
     }
     if (j.contains("tap")) {
         j.at("tap").get_to(route.tap);
+    }
+    if (j.contains("destTap")) {
+        j.at("destTap").get_to(route.destTap);
     }
 }
 
@@ -755,6 +762,9 @@ void to_json(nlohmann::json& j, const BusSend& send) {
     if (send.tap.kind != Tap::Kind::Output) {
         j["tap"] = send.tap;
     }
+    if (send.destTap.kind != Tap::Kind::Input) {
+        j["destTap"] = send.destTap;
+    }
 }
 
 void from_json(const nlohmann::json& j, BusSend& send) {
@@ -768,6 +778,9 @@ void from_json(const nlohmann::json& j, BusSend& send) {
     if (j.contains("tap")) {
         j.at("tap").get_to(send.tap);
     }
+    if (j.contains("destTap")) {
+        j.at("destTap").get_to(send.destTap);
+    }
 }
 
 void to_json(nlohmann::json& j, const BusRoute& route) {
@@ -779,6 +792,12 @@ void to_json(nlohmann::json& j, const BusRoute& route) {
     if (route.sendGainDbR.has_value()) {
         j["sendGainDbR"] = *route.sendGainDbR;
     }
+    if (route.tap.kind != Tap::Kind::Output) {
+        j["tap"] = route.tap;
+    }
+    if (route.destTap.kind != Tap::Kind::Input) {
+        j["destTap"] = route.destTap;
+    }
 }
 
 void from_json(const nlohmann::json& j, BusRoute& route) {
@@ -788,6 +807,45 @@ void from_json(const nlohmann::json& j, BusRoute& route) {
     route.sendGainDb = j.value("sendGainDb", 0.0f);
     if (j.contains("sendGainDbR")) {
         route.sendGainDbR = j.value("sendGainDbR", route.sendGainDb);
+    }
+    if (j.contains("tap")) {
+        j.at("tap").get_to(route.tap);
+    }
+    if (j.contains("destTap")) {
+        j.at("destTap").get_to(route.destTap);
+    }
+}
+
+void to_json(nlohmann::json& j, const BusBusSend& send) {
+    j = nlohmann::json{
+        {"fromBusId", send.fromBusId},
+        {"toBusId", send.toBusId},
+        {"sendGainDb", send.sendGainDb},
+    };
+    if (send.sendGainDbR.has_value()) {
+        j["sendGainDbR"] = *send.sendGainDbR;
+    }
+    if (send.tap.kind != Tap::Kind::Output) {
+        j["tap"] = send.tap;
+    }
+    if (send.destTap.kind != Tap::Kind::Input) {
+        j["destTap"] = send.destTap;
+    }
+}
+
+void from_json(const nlohmann::json& j, BusBusSend& send) {
+    send = BusBusSend{};
+    j.at("fromBusId").get_to(send.fromBusId);
+    j.at("toBusId").get_to(send.toBusId);
+    send.sendGainDb = j.value("sendGainDb", 0.0f);
+    if (j.contains("sendGainDbR")) {
+        send.sendGainDbR = j.value("sendGainDbR", send.sendGainDb);
+    }
+    if (j.contains("tap")) {
+        j.at("tap").get_to(send.tap);
+    }
+    if (j.contains("destTap")) {
+        j.at("destTap").get_to(send.destTap);
     }
 }
 
@@ -887,6 +945,7 @@ std::string toJson(const Scene& scene) {
     if (!scene.buses.empty()) j["buses"] = scene.buses;
     if (!scene.busSends.empty()) j["busSends"] = scene.busSends;
     if (!scene.busRoutes.empty()) j["busRoutes"] = scene.busRoutes;
+    if (!scene.busBusSends.empty()) j["busBusSends"] = scene.busBusSends;
     if (scene.audio.has_value()) j["audio"] = *scene.audio;
     return j.dump();
 }
@@ -924,6 +983,9 @@ SceneLoadResult fromJson(std::string_view text) {
             }
             if (j.contains("busRoutes")) {
                 j.at("busRoutes").get_to(scene.busRoutes);
+            }
+            if (schemaVersion >= 20 && j.contains("busBusSends")) {
+                j.at("busBusSends").get_to(scene.busBusSends);
             }
         } else if (schemaVersion == 8 && j.contains("auxBuses")) {
             std::vector<AuxBus> legacy;

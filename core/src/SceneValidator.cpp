@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -602,6 +603,11 @@ std::vector<SceneError> validate(const Scene& scene) {
                           "scene has " + std::to_string(scene.busRoutes.size()) +
                               " bus routes, expected at most 512"});
     }
+    if (scene.busBusSends.size() > kMaxBusBusSends) {
+        errors.push_back({SceneErrorCode::ValueOutOfRange, 0,
+                          "scene has " + std::to_string(scene.busBusSends.size()) +
+                              " bus-bus sends, expected at most 512"});
+    }
     if (scene.bufferFrames < kMinBufferFrames || scene.bufferFrames > kMaxBufferFrames) {
         errors.push_back({SceneErrorCode::ValueOutOfRange, 0,
                           "bufferFrames " + std::to_string(scene.bufferFrames) +
@@ -659,7 +665,10 @@ std::vector<SceneError> validate(const Scene& scene) {
 
     std::unordered_set<std::uint32_t> outputIds;
     outputIds.reserve(scene.outputs.size() * 2 + 1);
+    std::unordered_map<std::uint32_t, const Output*> outputById;
+    outputById.reserve(scene.outputs.size() * 2 + 1);
     for (const Output& output : scene.outputs) {
+        outputById.emplace(output.id, &output);
         if (output.id == 0) {
             errors.push_back(
                 {SceneErrorCode::ValueOutOfRange, 0, "output id must not be zero"});
@@ -688,7 +697,10 @@ std::vector<SceneError> validate(const Scene& scene) {
     // id set is needed by sends and by inserts keyed off a bus.
     std::unordered_set<std::uint32_t> busIds;
     busIds.reserve(scene.buses.size() * 2 + 1);
+    std::unordered_map<std::uint32_t, const Bus*> busById;
+    busById.reserve(scene.buses.size() * 2 + 1);
     for (const Bus& bus : scene.buses) {
+        busById.emplace(bus.id, &bus);
         if (bus.id == 0) {
             errors.push_back({SceneErrorCode::ValueOutOfRange, 0, "bus id must not be zero"});
         } else if (!busIds.insert(bus.id).second) {
@@ -807,6 +819,33 @@ std::vector<SceneError> validate(const Scene& scene) {
                               std::to_string(tap.itemId)});
     };
 
+    // Destination taps name a row in the receiving strip: same rule as the
+    // source tap, checked against the destination chain.
+    const auto checkBusTap = [&](std::uint32_t busId, const Tap& tap, const std::string& what) {
+        if (tap.kind != Tap::Kind::Item) return;
+        const auto bus = busById.find(busId);
+        if (bus == busById.end()) return;
+        for (const ChainItem& item : bus->second->chain) {
+            if (item.id == tap.itemId && (!tap.hasItemType || item.type == tap.itemType)) return;
+        }
+        errors.push_back({SceneErrorCode::UnknownTapItem, busId,
+                          what + " tap references unknown chain item " +
+                              std::to_string(tap.itemId)});
+    };
+
+    const auto checkOutputTap = [&](std::uint32_t outputId, const Tap& tap,
+                                    const std::string& what) {
+        if (tap.kind != Tap::Kind::Item) return;
+        const auto output = outputById.find(outputId);
+        if (output == outputById.end()) return;
+        for (const ChainItem& item : output->second->chain) {
+            if (item.id == tap.itemId && (!tap.hasItemType || item.type == tap.itemType)) return;
+        }
+        errors.push_back({SceneErrorCode::UnknownTapItem, outputId,
+                          what + " tap references unknown chain item " +
+                              std::to_string(tap.itemId)});
+    };
+
     std::unordered_set<std::uint64_t> routePairs;
     routePairs.reserve(scene.routes.size() * 2 + 1);
     for (const Route& route : scene.routes) {
@@ -853,6 +892,9 @@ std::vector<SceneError> validate(const Scene& scene) {
         checkTap(route.channelId, route.tap,
                  "route (" + std::to_string(route.channelId) + ", " +
                      std::to_string(route.outputId) + ")");
+        checkOutputTap(route.outputId, route.destTap,
+                       "route (" + std::to_string(route.channelId) + ", " +
+                           std::to_string(route.outputId) + ") destination");
     }
 
     std::unordered_set<std::uint64_t> busSendPairs;
@@ -900,6 +942,9 @@ std::vector<SceneError> validate(const Scene& scene) {
         checkTap(send.channelId, send.tap,
                  "bus send (" + std::to_string(send.channelId) + ", " +
                      std::to_string(send.busId) + ")");
+        checkBusTap(send.busId, send.destTap,
+                    "bus send (" + std::to_string(send.channelId) + ", " +
+                        std::to_string(send.busId) + ") destination");
     }
 
     std::unordered_set<std::uint64_t> busRoutePairs;
@@ -943,6 +988,91 @@ std::vector<SceneError> validate(const Scene& scene) {
                               "bus route (" + std::to_string(route.busId) + ", " +
                                   std::to_string(route.outputId) +
                                   ") sendGainDbR out of range [-60, 12]"});
+        }
+        checkBusTap(route.busId, route.tap,
+                    "bus route (" + std::to_string(route.busId) + ", " +
+                        std::to_string(route.outputId) + ")");
+        checkOutputTap(route.outputId, route.destTap,
+                       "bus route (" + std::to_string(route.busId) + ", " +
+                           std::to_string(route.outputId) + ") destination");
+    }
+
+    std::unordered_set<std::uint64_t> busBusPairs;
+    busBusPairs.reserve(scene.busBusSends.size() * 2 + 1);
+    for (const BusBusSend& send : scene.busBusSends) {
+        if (send.fromBusId == 0 || send.toBusId == 0) {
+            errors.push_back({SceneErrorCode::ValueOutOfRange, send.fromBusId,
+                              "bus-bus send ids must not be zero"});
+        }
+        const std::uint64_t pair =
+            (static_cast<std::uint64_t>(send.fromBusId) << 32) | send.toBusId;
+        if (!busBusPairs.insert(pair).second) {
+            errors.push_back({SceneErrorCode::DuplicateBusSend, send.fromBusId,
+                              "duplicate bus-bus send (" + std::to_string(send.fromBusId) +
+                                  ", " + std::to_string(send.toBusId) + ")"});
+        }
+        if (send.fromBusId != 0 && !busIds.contains(send.fromBusId)) {
+            errors.push_back({SceneErrorCode::UnknownBusInSend, send.fromBusId,
+                              "bus-bus send references unknown bus " +
+                                  std::to_string(send.fromBusId)});
+        }
+        if (send.toBusId != 0 && !busIds.contains(send.toBusId)) {
+            errors.push_back({SceneErrorCode::UnknownBusInSend, send.toBusId,
+                              "bus-bus send references unknown bus " +
+                                  std::to_string(send.toBusId)});
+        }
+        if (send.fromBusId != 0 && send.fromBusId == send.toBusId) {
+            errors.push_back({SceneErrorCode::ValueOutOfRange, send.fromBusId,
+                              "bus-bus send (" + std::to_string(send.fromBusId) + ", " +
+                                  std::to_string(send.toBusId) + ") taps its own bus"});
+        }
+        if (!std::isfinite(send.sendGainDb) || send.sendGainDb < kMinGainDb ||
+            send.sendGainDb > kMaxGainDb) {
+            errors.push_back({SceneErrorCode::ValueOutOfRange, send.fromBusId,
+                              "bus-bus send (" + std::to_string(send.fromBusId) + ", " +
+                                  std::to_string(send.toBusId) +
+                                  ") sendGainDb out of range [-60, 12]"});
+        }
+        if (send.sendGainDbR.has_value() &&
+            (!std::isfinite(*send.sendGainDbR) || *send.sendGainDbR < kMinGainDb ||
+             *send.sendGainDbR > kMaxGainDb)) {
+            errors.push_back({SceneErrorCode::ValueOutOfRange, send.fromBusId,
+                              "bus-bus send (" + std::to_string(send.fromBusId) + ", " +
+                                  std::to_string(send.toBusId) +
+                                  ") sendGainDbR out of range [-60, 12]"});
+        }
+        checkBusTap(send.fromBusId, send.tap,
+                    "bus-bus send (" + std::to_string(send.fromBusId) + ", " +
+                        std::to_string(send.toBusId) + ")");
+        checkBusTap(send.toBusId, send.destTap,
+                    "bus-bus send (" + std::to_string(send.fromBusId) + ", " +
+                        std::to_string(send.toBusId) + ") destination");
+    }
+    if (!scene.busBusSends.empty()) {
+        std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> adj;
+        adj.reserve(scene.busBusSends.size() * 2 + 1);
+        for (const auto& send : scene.busBusSends) {
+            // Self-loops get their own error above; keep them out of the
+            // cycle search so one bad edge is not reported twice.
+            if (send.fromBusId == send.toBusId) continue;
+            adj[send.fromBusId].push_back(send.toBusId);
+        }
+        std::unordered_map<std::uint32_t, int> state;
+        std::function<bool(std::uint32_t)> dfs = [&](std::uint32_t id) {
+            state[id] = 1;
+            for (std::uint32_t next : adj[id]) {
+                if (state[next] == 1) return true;
+                if (state[next] == 0 && dfs(next)) return true;
+            }
+            state[id] = 2;
+            return false;
+        };
+        for (const auto& [id, _] : adj) {
+            if (state[id] == 0 && dfs(id)) {
+                errors.push_back({SceneErrorCode::ValueOutOfRange, id,
+                                  "bus-bus sends contain a cycle"});
+                break;
+            }
         }
     }
 

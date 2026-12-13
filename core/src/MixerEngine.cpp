@@ -160,6 +160,16 @@ bool MixerEngine::prepare(const Scene& scene, int maxBlockFrames, std::string* e
         cache.sendGainR = dbToLinear(route.sendGainDbR.value_or(route.sendGainDb));
         busRoutes_.push_back(cache);
     }
+    busBusSends_.clear();
+    busBusSends_.reserve(scene.busBusSends.size());
+    for (const BusBusSend& send : scene.busBusSends) {
+        BusBusSendCache cache;
+        cache.fromBusIndex = busIndex[send.fromBusId];
+        cache.toBusIndex = busIndex[send.toBusId];
+        cache.sendGainL = dbToLinear(send.sendGainDb);
+        cache.sendGainR = dbToLinear(send.sendGainDbR.value_or(send.sendGainDb));
+        busBusSends_.push_back(cache);
+    }
 
     const int maxFrames = maxBlockFrames < 0 ? 0 : maxBlockFrames;
     maxBlockFrames_ = maxFrames;
@@ -173,11 +183,33 @@ bool MixerEngine::prepare(const Scene& scene, int maxBlockFrames, std::string* e
     busBuffers_.assign(buses_.size() * stereoFrames, 0.0f);
 
     insertChains_.clear();
+    // Slot order must follow chain row order. Joins run slot prefixes and
+    // bill slot ranges by entry index, so a row move that leaves the inserts
+    // vector behind would run (and bill) the wrong VSTs around the join.
+    // The live engine walks rows and finds each insert by id, so it never
+    // sees this; sorting here keeps the offline mirror on the same order.
+    // Rows own the order, the vector only owns the instances: a slot no row
+    // names is skipped, matching the live plan (which builds steps per row),
+    // instead of running unbilled at the strip end.
+    const auto insertsInRowOrder = [](const auto& strip) {
+        std::vector<pluginrack::InsertSlot> ordered;
+        ordered.reserve(strip.inserts.size());
+        for (const auto& item : strip.chain) {
+            if (item.type != pluginrack::ChainItemType::Insert) continue;
+            for (const auto& slot : strip.inserts) {
+                if (slot.id == item.id) {
+                    ordered.push_back(slot);
+                    break;
+                }
+            }
+        }
+        return ordered;
+    };
     if (pluginFactory_ != nullptr) {
         insertChains_.reserve(scene.channels.size());
         for (const Channel& channel : scene.channels) {
             insertChains_.push_back(std::make_unique<InsertChain>(
-                channel.inserts, *pluginFactory_, scene.sampleRate, maxFrames,
+                insertsInRowOrder(channel), *pluginFactory_, scene.sampleRate, maxFrames,
                 scrubEnabled_));
         }
     }
@@ -186,7 +218,7 @@ bool MixerEngine::prepare(const Scene& scene, int maxBlockFrames, std::string* e
         outputInsertChains_.reserve(scene.outputs.size());
         for (const Output& output : scene.outputs) {
             outputInsertChains_.push_back(std::make_unique<InsertChain>(
-                output.inserts, *pluginFactory_, scene.sampleRate, maxFrames,
+                insertsInRowOrder(output), *pluginFactory_, scene.sampleRate, maxFrames,
                 scrubEnabled_));
         }
     }
@@ -195,10 +227,41 @@ bool MixerEngine::prepare(const Scene& scene, int maxBlockFrames, std::string* e
         busInsertChains_.reserve(scene.buses.size());
         for (const Bus& bus : scene.buses) {
             busInsertChains_.push_back(std::make_unique<InsertChain>(
-                bus.inserts, *pluginFactory_, scene.sampleRate, maxFrames,
+                insertsInRowOrder(bus), *pluginFactory_, scene.sampleRate, maxFrames,
                 scrubEnabled_));
         }
     }
+    // Slot position per chain row for the render row walk: a live-insert
+    // row names its position in the row-ordered slot list, every other row
+    // runs as a strip step. Stale inserts (no slot) and built-ins take -1.
+    // The id travels along so a row with no chain object (no factory)
+    // still pushes its Item tap as a wire instead of going silent.
+    const auto rowSlotsFor = [](const auto& strip) {
+        std::vector<RowSlot> slots(strip.chain.size(), RowSlot{});
+        int s = 0;
+        for (std::size_t r = 0; r < strip.chain.size(); ++r) {
+            if (strip.chain[r].type != pluginrack::ChainItemType::Insert) continue;
+            slots[r].id = strip.chain[r].id;
+            for (const auto& slot : strip.inserts) {
+                if (slot.id == strip.chain[r].id) {
+                    slots[r].slot = s++;
+                    break;
+                }
+            }
+        }
+        return slots;
+    };
+    channelRowSlots_.clear();
+    channelRowSlots_.reserve(scene.channels.size());
+    for (const Channel& channel : scene.channels)
+        channelRowSlots_.push_back(rowSlotsFor(channel));
+    outputRowSlots_.clear();
+    outputRowSlots_.reserve(scene.outputs.size());
+    for (const Output& output : scene.outputs)
+        outputRowSlots_.push_back(rowSlotsFor(output));
+    busRowSlots_.clear();
+    busRowSlots_.reserve(scene.buses.size());
+    for (const Bus& bus : scene.buses) busRowSlots_.push_back(rowSlotsFor(bus));
 
     dsp_ = std::make_unique<DspState>();
     dsp_->channels.reserve(scene.channels.size());
@@ -268,6 +331,16 @@ bool MixerEngine::prepare(const Scene& scene, int maxBlockFrames, std::string* e
                 if (const auto index = findByEffectId(strip.limiterEffects, item.id)) {
                     added = limiterLatencySamples(strip.limiterEffects[*index], sampleRate);
                 }
+            } else if (item.type == ChainItemType::Multiband) {
+                // Live bills multiband lookahead the same way; without this a
+                // lookahead row is silent in the alignment and every path
+                // through it arrives early.
+                if (const auto index = findByEffectId(strip.multibandEffects, item.id)) {
+                    const auto& fx = strip.multibandEffects[*index];
+                    added = fx.bypassed
+                                  ? 0
+                                  : multibandLatencySamples(fx, sampleRate);
+                }
             } else if (item.type == ChainItemType::SpectralDenoiser) {
                 if (const auto index = findByEffectId(strip.spectralDenoiserEffects, item.id)) {
                     added = spectralDenoiserLatencySamples(
@@ -311,7 +384,10 @@ bool MixerEngine::prepare(const Scene& scene, int maxBlockFrames, std::string* e
                 return i;
             }
         }
-        return 0;
+        // Every looked-up tap is registered by the addTap passes above, so a
+        // miss cannot happen; the sentinel keeps a future caller from silently
+        // reading tap 0 (or off the end of an empty vector) if that changes.
+        return static_cast<std::size_t>(-1);
     };
 
     channelTaps_.assign(scene.channels.size(), {});
@@ -354,56 +430,338 @@ bool MixerEngine::prepare(const Scene& scene, int maxBlockFrames, std::string* e
     }
 
     busLatencies_.assign(scene.buses.size(), 0);
+    std::vector<std::unordered_map<std::uint64_t, int>> busItemLatency(scene.buses.size());
     for (std::size_t b = 0; b < scene.buses.size(); ++b) {
-        std::unordered_map<std::uint64_t, int> itemLatency;
         busLatencies_[b] = computeStripLatency(
             scene.buses[b],
             b < busInsertChains_.size() ? busInsertChains_[b].get() : nullptr,
             scene.sampleRate,
-            itemLatency);
+            busItemLatency[b]);
+    }
+    // Outputs need the same figures: a destination join partway down an
+    // output chain travels only the rows below it.
+    std::vector<int> outLatencies(scene.outputs.size(), 0);
+    std::vector<std::unordered_map<std::uint64_t, int>> outItemLatency(scene.outputs.size());
+    for (std::size_t o = 0; o < scene.outputs.size(); ++o) {
+        outLatencies[o] = computeStripLatency(
+            scene.outputs[o],
+            o < outputInsertChains_.size() ? outputInsertChains_[o].get() : nullptr,
+            scene.sampleRate,
+            outItemLatency[o]);
+    }
+    busTaps_.assign(scene.buses.size(), {});
+    for (const BusRoute& route : scene.busRoutes) {
+        const std::size_t b = static_cast<std::size_t>(busIndex[route.busId]);
+        addTap(busTaps_[b], pluginrack::resolveItemTap(scene.buses[b].chain, route.tap));
+    }
+    for (const BusBusSend& send : scene.busBusSends) {
+        const std::size_t f = static_cast<std::size_t>(busIndex[send.fromBusId]);
+        addTap(busTaps_[f], pluginrack::resolveItemTap(scene.buses[f].chain, send.tap));
+    }
+    for (std::size_t b = 0; b < scene.buses.size(); ++b) {
+        for (TapState& state : busTaps_[b]) {
+            if (state.tap.kind == Tap::Kind::Input) {
+                state.latencySamples = 0;
+            } else if (state.tap.kind == Tap::Kind::Output) {
+                state.latencySamples = busLatencies_[b];
+            } else {
+                const int row =
+                    pluginrack::firstChainItemIndex(scene.buses[b].chain, state.tap);
+                int latency = busLatencies_[b];
+                if (row >= 0) {
+                    const ChainItem& item = scene.buses[b].chain[static_cast<std::size_t>(row)];
+                    const auto it = busItemLatency[b].find(itemTapKey(item.type, item.id));
+                    if (it != busItemLatency[b].end()) latency = it->second;
+                }
+                state.latencySamples = latency;
+            }
+            state.ring.prepare(ringCapacity);
+        }
     }
 
-    // PDC aligns plugin processing latency only: the user's EQ delay is an
-    // intentional timing offset, so it is subtracted from the alignment
-    // figures even though it stays in the tap latency the strip itself bills.
+    // Destination joins: a pad names the row the feed ENTERS, so it flows
+    // through that row and everything below it. Render runs rows in chain
+    // order, so a join waits only for the rows above it, and its downstream
+    // travel bills the entry row and everything below. Slot order follows
+    // row order. Output joins travel nothing.
+    struct ResolvedJoin {
+        DestFeedPoint point;
+        int downstream = 0;
+        bool direct = true; // Input landing: the historical pre-chain sum
+    };
+    const auto resolveJoin =
+        [&](const Strip& strip, const InsertChain* chain,
+            int total, const std::unordered_map<std::uint64_t, int>& rowLat,
+            const Tap& destTap) -> ResolvedJoin {
+        const Tap t = pluginrack::resolveItemTap(strip.chain, destTap);
+        // Downstream travel counts every real sample below the join,
+        // including the EQ delay line: a feed joining at or above the EQ
+        // row traverses it (the line is in the strip's audio path), so
+        // shedding it underpads the exit and splits the copy off its
+        // direct by the EQ delay. No shed anywhere on this path.
+        if (t.kind == Tap::Kind::Input) {
+            return {{-1, false}, total, true};
+        }
+        if (t.kind == Tap::Kind::Output) {
+            return {{-1, true}, 0, false};
+        }
+        const int row = pluginrack::firstChainItemIndex(strip.chain, t);
+        if (row < 0) {
+            return {{-1, false}, total, true}; // vanished row
+        }
+        const ChainItem& item = strip.chain[static_cast<std::size_t>(row)];
+        // The render walk runs rows in chain order, so a join only needs its
+        // entry row: everything above it has run, whatever mix of built-ins
+        // and VST slots those rows hold. A stale Insert row (slot gone)
+        // still owns a step, like buildStrip. The slot position comes from
+        // the row order itself, not the InsertChain object, so a row without
+        // a chain (no factory) still lands — and bills — at its own row
+        // instead of falling back to the pre-chain sum.
+        const auto slotEntry = [&](std::uint32_t id) {
+            int s = 0;
+            for (const auto& item : strip.chain) {
+                if (item.type != pluginrack::ChainItemType::Insert) continue;
+                bool named = false;
+                for (const auto& slot : strip.inserts) {
+                    if (slot.id == item.id) {
+                        named = true;
+                        break;
+                    }
+                }
+                if (item.id == id) return named ? s : -1;
+                if (named) ++s;
+            }
+            return -1;
+        };
+        if (item.type == ChainItemType::Insert) {
+            const int entry = slotEntry(item.id);
+            if (entry < 0) {
+                return {{-1, false}, total, true};
+            }
+            // The entry slot plus everything below it: slots at and below
+            // the entry in slot order, built-in rows below via the
+            // cumulative figures. The EQ delay line below the entry is real
+            // travel, matching the built-in path and live.
+            const auto key = itemTapKey(item.type, item.id);
+            const auto rit = rowLat.find(key);
+            const int rowLatEntry = rit != rowLat.end() ? rit->second : total;
+            const int entryLat = chain != nullptr ? chain->latencySamples(item.id) : 0;
+            const int after = std::max(0, total - rowLatEntry + entryLat);
+            return {{row, false}, after, false};
+        }
+        const auto it = rowLat.find(itemTapKey(item.type, item.id));
+        if (it == rowLat.end()) {
+            return {{-1, false}, total, true};
+        }
+        // rowLatency bills through the entry row; the feed enters before it,
+        // so its own row latency travels too, including an EQ line at or
+        // below the entry.
+        const int rowLatency = it->second;
+        int ownRow = rowLatency;
+        if (row > 0) {
+            const ChainItem& prev = strip.chain[static_cast<std::size_t>(row) - 1];
+            const auto pit = rowLat.find(itemTapKey(prev.type, prev.id));
+            if (pit != rowLat.end()) ownRow = rowLatency - pit->second;
+        }
+        const int down = total - (rowLatency - ownRow);
+        return {{row, false}, std::max(0, down), false};
+    };
+
+    // Resolve every destination join before the alignment pass: the figures
+    // below need each feed's downstream travel.
+    std::vector<ResolvedJoin> routeJoin(scene.routes.size());
+    std::vector<ResolvedJoin> busSendJoin(scene.busSends.size());
+    std::vector<ResolvedJoin> busRouteJoin(scene.busRoutes.size());
+    std::vector<ResolvedJoin> busBusJoin(scene.busBusSends.size());
+    for (std::size_t i = 0; i < scene.routes.size(); ++i) {
+        const std::size_t o = static_cast<std::size_t>(outputIndex[scene.routes[i].outputId]);
+        routes_[i].destTap =
+            pluginrack::resolveItemTap(scene.outputs[o].chain, scene.routes[i].destTap);
+        routeJoin[i] = resolveJoin(
+            scene.outputs[o],
+            o < outputInsertChains_.size() ? outputInsertChains_[o].get() : nullptr,
+            outLatencies[o], outItemLatency[o],
+            routes_[i].destTap);
+    }
+    for (std::size_t i = 0; i < scene.busSends.size(); ++i) {
+        const std::size_t b = static_cast<std::size_t>(busIndex[scene.busSends[i].busId]);
+        busSends_[i].destTap =
+            pluginrack::resolveItemTap(scene.buses[b].chain, scene.busSends[i].destTap);
+        busSendJoin[i] = resolveJoin(
+            scene.buses[b],
+            b < busInsertChains_.size() ? busInsertChains_[b].get() : nullptr,
+            busLatencies_[b], busItemLatency[b],
+            busSends_[i].destTap);
+    }
+    for (std::size_t i = 0; i < scene.busRoutes.size(); ++i) {
+        const std::size_t o = static_cast<std::size_t>(outputIndex[scene.busRoutes[i].outputId]);
+        busRoutes_[i].destTap =
+            pluginrack::resolveItemTap(scene.outputs[o].chain, scene.busRoutes[i].destTap);
+        busRouteJoin[i] = resolveJoin(
+            scene.outputs[o],
+            o < outputInsertChains_.size() ? outputInsertChains_[o].get() : nullptr,
+            outLatencies[o], outItemLatency[o],
+            busRoutes_[i].destTap);
+    }
+    for (std::size_t i = 0; i < scene.busBusSends.size(); ++i) {
+        const std::size_t b = static_cast<std::size_t>(busIndex[scene.busBusSends[i].toBusId]);
+        busBusSends_[i].destTap =
+            pluginrack::resolveItemTap(scene.buses[b].chain, scene.busBusSends[i].destTap);
+        busBusJoin[i] = resolveJoin(
+            scene.buses[b],
+            b < busInsertChains_.size() ? busInsertChains_[b].get() : nullptr,
+            busLatencies_[b], busItemLatency[b],
+            busBusSends_[i].destTap);
+    }
+
+    // Group non-Input joins into per-strip feed buffers, then order each
+    // strip's joins by chain position for the segmented render.
+    busFeedPoints_.assign(scene.buses.size(), {});
+    outputFeedPoints_.assign(scene.outputs.size(), {});
+    const auto feedIndex = [](std::vector<DestFeedPoint>& points, const DestFeedPoint& p) {
+        for (std::size_t i = 0; i < points.size(); ++i) {
+            if (points[i] == p) return i;
+        }
+        points.push_back(p);
+        return points.size() - 1;
+    };
+    for (std::size_t i = 0; i < scene.routes.size(); ++i) {
+        if (routeJoin[i].direct) continue;
+        const std::size_t o = static_cast<std::size_t>(outputIndex[scene.routes[i].outputId]);
+        routes_[i].destFeed = feedIndex(outputFeedPoints_[o], routeJoin[i].point);
+        routes_[i].destJoinsFeed = true;
+    }
+    for (std::size_t i = 0; i < scene.busSends.size(); ++i) {
+        if (busSendJoin[i].direct) continue;
+        const std::size_t b = static_cast<std::size_t>(busIndex[scene.busSends[i].busId]);
+        busSends_[i].destFeed = feedIndex(busFeedPoints_[b], busSendJoin[i].point);
+        busSends_[i].destJoinsFeed = true;
+    }
+    for (std::size_t i = 0; i < scene.busRoutes.size(); ++i) {
+        if (busRouteJoin[i].direct) continue;
+        const std::size_t o = static_cast<std::size_t>(outputIndex[scene.busRoutes[i].outputId]);
+        busRoutes_[i].destFeed = feedIndex(outputFeedPoints_[o], busRouteJoin[i].point);
+        busRoutes_[i].destJoinsFeed = true;
+    }
+    for (std::size_t i = 0; i < scene.busBusSends.size(); ++i) {
+        if (busBusJoin[i].direct) continue;
+        const std::size_t b = static_cast<std::size_t>(busIndex[scene.busBusSends[i].toBusId]);
+        busBusSends_[i].destFeed = feedIndex(busFeedPoints_[b], busBusJoin[i].point);
+        busBusSends_[i].destJoinsFeed = true;
+    }
+    const auto orderFeeds = [](std::vector<DestFeedPoint>& points) {
+        std::vector<std::size_t> order(points.size());
+        for (std::size_t i = 0; i < points.size(); ++i) order[i] = i;
+        std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+            if (points[a].postFader != points[b].postFader)
+                return !points[a].postFader && points[b].postFader;
+            return points[a].joinRow < points[b].joinRow;
+        });
+        return order;
+    };
+    busFeedOrder_.assign(scene.buses.size(), {});
+    outputFeedOrder_.assign(scene.outputs.size(), {});
+    for (std::size_t b = 0; b < scene.buses.size(); ++b)
+        busFeedOrder_[b] = orderFeeds(busFeedPoints_[b]);
+    for (std::size_t o = 0; o < scene.outputs.size(); ++o)
+        outputFeedOrder_[o] = orderFeeds(outputFeedPoints_[o]);
+    busFeedBase_.assign(scene.buses.size(), 0);
+    outputFeedBase_.assign(scene.outputs.size(), 0);
+    {
+        std::size_t base = 0;
+        for (std::size_t b = 0; b < scene.buses.size(); ++b) {
+            busFeedBase_[b] = base;
+            base += busFeedPoints_[b].size();
+        }
+        busFeedBuffers_.assign(base * static_cast<std::size_t>(maxFrames) * 2, 0.0f);
+        base = 0;
+        for (std::size_t o = 0; o < scene.outputs.size(); ++o) {
+            outputFeedBase_[o] = base;
+            base += outputFeedPoints_[o].size();
+        }
+        outputFeedBuffers_.assign(base * static_cast<std::size_t>(maxFrames) * 2, 0.0f);
+    }
+    // Source arrival figures: a channel feed leaves with the channel's
+    // alignment; a bus feed leaves with the bus exit figure T below.
     std::vector<int> channelAlignment(scene.channels.size(), 0);
     for (std::size_t c = 0; c < scene.channels.size(); ++c) {
         const auto& strip = scene.channels[c];
         channelAlignment[c] = channelLatencies[c]
             - eqLatencySamples(strip.eqEnabled, false, strip.eqDelayMs, scene.sampleRate);
     }
-    std::vector<int> busAlignment(scene.buses.size(), 0);
-    for (std::size_t b = 0; b < scene.buses.size(); ++b) {
-        const auto& strip = scene.buses[b];
-        busAlignment[b] = busLatencies_[b]
-            - eqLatencySamples(strip.eqEnabled, false, strip.eqDelayMs, scene.sampleRate);
-    }
 
-    // Each bus pads its sends to the longest channel feeding it; each output
-    // pads every path that lands on it to the longest one there. A bus that
-    // feeds a low-latency monitor therefore never stretches another output.
-    std::vector<int> busIncoming(scene.buses.size(), 0);
-    for (const BusSend& send : scene.busSends) {
-        const std::size_t b = static_cast<std::size_t>(busIndex[send.busId]);
-        const std::size_t c = static_cast<std::size_t>(channelIndex[send.channelId]);
-        busIncoming[b] = std::max(busIncoming[b], channelAlignment[c]);
+    // Bus exit figures and the topo render order. T_b is the aligned exit of
+    // bus b: the max over its feeds of (arrival + that feed's downstream
+    // travel in b). A bus-bus feed's arrival is the source bus exit, so T
+    // propagates forward along the topo order; the validator rejects cycles,
+    // and a cyclic scene keeps the partial order with the rest appended.
+    std::vector<int> busExit(scene.buses.size(), 0);
+    for (std::size_t i = 0; i < scene.busSends.size(); ++i) {
+        const std::size_t b = static_cast<std::size_t>(busIndex[scene.busSends[i].busId]);
+        const std::size_t c = static_cast<std::size_t>(channelIndex[scene.busSends[i].channelId]);
+        busExit[b] = std::max(busExit[b], channelAlignment[c] + busSendJoin[i].downstream);
+    }
+    busProcessOrder_.clear();
+    busProcessOrder_.reserve(scene.buses.size());
+    {
+        std::vector<int> indegree(scene.buses.size(), 0);
+        std::vector<std::vector<std::size_t>> edges(scene.buses.size());
+        for (const auto& send : busBusSends_) {
+            edges[send.fromBusIndex].push_back(send.toBusIndex);
+            indegree[send.toBusIndex]++;
+        }
+        std::vector<std::size_t> queue;
+        for (std::size_t b = 0; b < scene.buses.size(); ++b)
+            if (indegree[b] == 0) queue.push_back(b);
+        for (std::size_t head = 0; head < queue.size(); ++head) {
+            const std::size_t b = queue[head];
+            busProcessOrder_.push_back(b);
+            for (const std::size_t to : edges[b]) {
+                if (--indegree[to] == 0) queue.push_back(to);
+            }
+        }
+        for (std::size_t b = 0; b < scene.buses.size(); ++b) {
+            if (std::find(busProcessOrder_.begin(), busProcessOrder_.end(), b)
+                == busProcessOrder_.end()) {
+                busProcessOrder_.push_back(b);
+            }
+        }
+    }
+    // Propagate along the render order: a predecessor settles before its
+    // successors, so one pass settles every DAG. Cycles keep the max found.
+    for (const std::size_t b : busProcessOrder_) {
+        for (std::size_t i = 0; i < scene.busBusSends.size(); ++i) {
+            const BusBusSendCache& probe = busBusSends_[i];
+            if (probe.fromBusIndex != b) continue;
+            busExit[probe.toBusIndex] = std::max(
+                busExit[probe.toBusIndex], busExit[b] + busBusJoin[i].downstream);
+        }
     }
     std::vector<int> outputMax(scene.outputs.size(), 0);
-    for (const Route& route : scene.routes) {
-        const std::size_t o = static_cast<std::size_t>(outputIndex[route.outputId]);
-        const std::size_t c = static_cast<std::size_t>(channelIndex[route.channelId]);
-        outputMax[o] = std::max(outputMax[o], channelAlignment[c]);
+    for (std::size_t i = 0; i < scene.routes.size(); ++i) {
+        const RouteCache& probe = routes_[i];
+        outputMax[probe.outputIndex] =
+            std::max(outputMax[probe.outputIndex],
+                     channelAlignment[probe.channelIndex] + routeJoin[i].downstream);
     }
-    for (const BusRoute& route : scene.busRoutes) {
-        const std::size_t o = static_cast<std::size_t>(outputIndex[route.outputId]);
-        const std::size_t b = static_cast<std::size_t>(busIndex[route.busId]);
-        outputMax[o] = std::max(outputMax[o], busIncoming[b] + busAlignment[b]);
+    for (std::size_t i = 0; i < scene.busRoutes.size(); ++i) {
+        const BusRouteCache& probe = busRoutes_[i];
+        outputMax[probe.outputIndex] =
+            std::max(outputMax[probe.outputIndex],
+                     busExit[probe.busIndex] + busRouteJoin[i].downstream);
     }
 
     busCompensation_.clear();
     busCompensation_.resize(scene.buses.size());
-    for (DelayRing& ring : busCompensation_) {
-        ring.prepare(ringCapacity);
+    // The compensation ring only serves buses nobody tapped: a tapped bus
+    // reads its own tap rings (or the finished buffer), so preparing a second
+    // ring for it would push memory nobody reads. Unprepared rings no-op on
+    // push and read silence, and the render path only reads compensation for
+    // tap-less buses, so leaving those rings cold is safe.
+    for (std::size_t b = 0; b < busCompensation_.size(); ++b) {
+        const bool tapped =
+            b < busTaps_.size() && !busTaps_[b].empty();
+        if (!tapped) busCompensation_[b].prepare(ringCapacity);
     }
 
     for (std::size_t i = 0; i < scene.routes.size(); ++i) {
@@ -412,9 +770,10 @@ bool MixerEngine::prepare(const Scene& scene, int maxBlockFrames, std::string* e
         cache.tapIndex = findTap(
             taps, pluginrack::resolveItemTap(
                       scene.channels[cache.channelIndex].chain, scene.routes[i].tap));
-        const int tapLatency = taps[cache.tapIndex].latencySamples;
+        const int tapLatency =
+            cache.tapIndex < taps.size() ? taps[cache.tapIndex].latencySamples : 0;
         const int extra = outputMax[cache.outputIndex]
-                        - channelAlignment[cache.channelIndex];
+                        - (channelAlignment[cache.channelIndex] + routeJoin[i].downstream);
         cache.delaySamples = clampDelay(
             channelLatencies[cache.channelIndex] - tapLatency + std::max(0, extra));
     }
@@ -424,17 +783,38 @@ bool MixerEngine::prepare(const Scene& scene, int maxBlockFrames, std::string* e
         cache.tapIndex = findTap(
             taps, pluginrack::resolveItemTap(
                       scene.channels[cache.channelIndex].chain, scene.busSends[i].tap));
-        const int tapLatency = taps[cache.tapIndex].latencySamples;
-        const int extra = busIncoming[cache.busIndex]
-                        - channelAlignment[cache.channelIndex];
+        const int tapLatency =
+            cache.tapIndex < taps.size() ? taps[cache.tapIndex].latencySamples : 0;
+        const int extra = busExit[cache.busIndex]
+                        - (channelAlignment[cache.channelIndex] + busSendJoin[i].downstream);
         cache.delaySamples = clampDelay(
             channelLatencies[cache.channelIndex] - tapLatency + std::max(0, extra));
     }
     for (std::size_t i = 0; i < scene.busRoutes.size(); ++i) {
         BusRouteCache& cache = busRoutes_[i];
-        const int path = busIncoming[cache.busIndex] + busAlignment[cache.busIndex];
+        const std::vector<TapState>& taps = busTaps_[cache.busIndex];
+        cache.tapIndex = findTap(
+            taps, pluginrack::resolveItemTap(
+                      scene.buses[cache.busIndex].chain, scene.busRoutes[i].tap));
+        const int tapLatency = taps.size() <= cache.tapIndex ? busLatencies_[cache.busIndex]
+                                            : taps[cache.tapIndex].latencySamples;
+        const int extra = outputMax[cache.outputIndex]
+                        - (busExit[cache.busIndex] + busRouteJoin[i].downstream);
         cache.delaySamples = clampDelay(
-            std::max(0, outputMax[cache.outputIndex] - path));
+            busLatencies_[cache.busIndex] - tapLatency + std::max(0, extra));
+    }
+    for (std::size_t i = 0; i < scene.busBusSends.size(); ++i) {
+        BusBusSendCache& cache = busBusSends_[i];
+        const std::vector<TapState>& taps = busTaps_[cache.fromBusIndex];
+        cache.tapIndex = findTap(
+            taps, pluginrack::resolveItemTap(
+                      scene.buses[cache.fromBusIndex].chain, scene.busBusSends[i].tap));
+        const int tapLatency = taps.size() <= cache.tapIndex ? busLatencies_[cache.fromBusIndex]
+                                            : taps[cache.tapIndex].latencySamples;
+        const int extra = busExit[cache.toBusIndex]
+                        - (busExit[cache.fromBusIndex] + busBusJoin[i].downstream);
+        cache.delaySamples = clampDelay(
+            busLatencies_[cache.fromBusIndex] - tapLatency + std::max(0, extra));
     }
     return true;
 }
@@ -605,7 +985,22 @@ MixerEngine::StripDsp MixerEngine::buildStrip(const Strip& source, double sample
 void MixerEngine::processStrip(StripDsp& strip, float* left, float* right, int frames,
                                void (*afterStep)(void*, ChainItemType, std::uint32_t),
                                void* ctx) {
-    for (const Step& step : strip.steps) {
+    processStripRange(strip, left, right, frames, 0, strip.steps.size(), afterStep, ctx);
+}
+
+void MixerEngine::processStripRange(StripDsp& strip, float* left, float* right, int frames,
+                                    std::size_t begin, std::size_t end,
+                                    void (*afterStep)(void*, ChainItemType, std::uint32_t),
+                                    void* ctx) {
+    const std::size_t count = strip.steps.size();
+    if (begin >= count) {
+        return;
+    }
+    if (end > count) {
+        end = count;
+    }
+    for (std::size_t s = begin; s < end; ++s) {
+        const Step& step = strip.steps[s];
         switch (step.type) {
         case ChainItemType::Dynamics:
             if (step.index < strip.dynamics.size()) strip.dynamics[step.index].process(left, right, frames);
@@ -740,6 +1135,11 @@ void MixerEngine::render(std::span<const AudioBlock> channelInputs,
             accRight[i] = 0.0f;
         }
     }
+    // Destination feed buffers hold mid/post-chain joins; the strip walk
+    // adds them at their join points below.
+    std::fill(busFeedBuffers_.begin(), busFeedBuffers_.end(), 0.0f);
+    std::fill(outputFeedBuffers_.begin(), outputFeedBuffers_.end(), 0.0f);
+    const std::size_t feedStride = static_cast<std::size_t>(maxFrames) * 2;
 
     int blockFrames = 0;
     for (std::size_t c = 0; c < numChannels; ++c) {
@@ -831,37 +1231,68 @@ void MixerEngine::render(std::span<const AudioBlock> channelInputs,
             pushTapKind(channelTaps_[c], Tap::Kind::Input, 0,
                         scratchLeft, scratchRight, frames);
         }
-        // The strip's EQ and built-in chain are pre-fader and run before
-        // inserts and gain/pan. The lock only spans the run so bypass and
-        // band swaps never race a live filter.
-        if (dsp_ != nullptr && c < dsp_->channels.size()) {
-            TapPush push{c < channelTaps_.size() ? &channelTaps_[c] : nullptr,
-                         scratchLeft, scratchRight, frames};
-            std::scoped_lock lock(dsp_->mutex);
-            processStrip(dsp_->channels[c], scratchLeft, scratchRight, frames,
-                         c < channelTaps_.size() ? &MixerEngine::pushItemTap : nullptr,
-                         &push);
-        }
-        // The built-in chain is an insert too: quarantine anything it emitted
-        // before the VST chain and the fader see it.
-        if (scrubEnabled_) {
-            scrubbedSamples_ += static_cast<std::uint64_t>(
-                scrubNonFinite(scratchLeft, scratchRight, frames));
-        }
-        if (c < insertChains_.size() && insertChains_[c] != nullptr) {
-            float* scratchPtrs[2] = {scratchLeft, scratchRight};
-            AudioBlock scratchBlock{scratchPtrs, 2, frames};
-            TapPush push{c < channelTaps_.size() ? &channelTaps_[c] : nullptr,
-                         scratchLeft, scratchRight, frames};
-            insertChains_[c]->process(
-                scratchBlock,
-                c < channelTaps_.size() ? &MixerEngine::pushInsertTap : nullptr, &push);
-            // The chain scrubs after each VST; scrub the strip boundary as
-            // well so a plugin that wrote past its block cannot leak.
+        // One row walk in chain order: a VST row runs its slot, every other
+        // row runs its strip step. The lock only spans the run so bypass and
+        // band swaps never race a live filter. Taps captured mid-walk see
+        // the same order the row-cumulative billing assumes: built-ins first
+        // would capture a row below a VST before that VST has run.
+        InsertChain* chVst =
+            c < insertChains_.size() ? insertChains_[c].get() : nullptr;
+        // Prepare fills one row map per strip, so this is only empty on a
+        // path that never prepared; an empty map runs no rows, like a strip
+        // with no chain.
+        static const std::vector<RowSlot> kNoRows;
+        const std::vector<RowSlot>& chRowSlot =
+            c < channelRowSlots_.size() ? channelRowSlots_[c] : kNoRows;
+        float* scratchPtrs[2] = {scratchLeft, scratchRight};
+        AudioBlock scratchBlock{scratchPtrs, 2, frames};
+        TapPush push{c < channelTaps_.size() ? &channelTaps_[c] : nullptr,
+                     scratchLeft, scratchRight, frames};
+        std::unique_lock<std::mutex> chDspLock;
+        if (dsp_ != nullptr) chDspLock = std::unique_lock<std::mutex>(dsp_->mutex);
+        std::size_t chStep = 0;
+        const std::size_t chSteps =
+            (dsp_ != nullptr && c < dsp_->channels.size())
+                ? dsp_->channels[c].steps.size()
+                : 0;
+        for (std::size_t r = 0; r < chRowSlot.size(); ++r) {
+            const int slot = chRowSlot[r].slot;
+            if (slot >= 0 && chVst != nullptr) {
+                chVst->processSlotRange(
+                    scratchBlock, static_cast<std::size_t>(slot),
+                    static_cast<std::size_t>(slot) + 1,
+                    c < channelTaps_.size() ? &MixerEngine::pushInsertTap : nullptr, &push);
+            } else if (slot >= 0) {
+                // No chain object (no factory): the row is a wire — nothing
+                // processes, but the Item tap still captures the signal at
+                // this chain position instead of going silent.
+                if (c < channelTaps_.size())
+                    pushInsertTap(&push, chRowSlot[r].id);
+            } else if (chStep < chSteps) {
+                processStripRange(dsp_->channels[c], scratchLeft, scratchRight, frames,
+                                  chStep, chStep + 1,
+                                  c < channelTaps_.size() ? &MixerEngine::pushItemTap : nullptr,
+                                  &push);
+                ++chStep;
+            }
+            // Quarantine each row before the next sees it, like the
+            // strip-boundary scrub below.
             if (scrubEnabled_) {
                 scrubbedSamples_ += static_cast<std::uint64_t>(
                     scrubNonFinite(scratchLeft, scratchRight, frames));
             }
+        }
+        // Steps past every row: the EQ fallback buildStrip appends when no
+        // Eq row owns it.
+        if (chStep < chSteps) {
+            processStripRange(dsp_->channels[c], scratchLeft, scratchRight, frames,
+                              chStep, chSteps,
+                              c < channelTaps_.size() ? &MixerEngine::pushItemTap : nullptr,
+                              &push);
+        }
+        if (scrubEnabled_) {
+            scrubbedSamples_ += static_cast<std::uint64_t>(
+                scrubNonFinite(scratchLeft, scratchRight, frames));
         }
         if (silenced || cache.gain == 0.0f) {
             for (int i = 0; i < frames; ++i) {
@@ -912,20 +1343,30 @@ void MixerEngine::render(std::span<const AudioBlock> channelInputs,
             scratch_.data() + (route.channelIndex * 2) * static_cast<std::size_t>(maxFrames);
         const float* scratchRight = scratchLeft + maxFrames;
         const bool tapped = route.channelIndex < channelTaps_.size() &&
+                            route.tapIndex < channelTaps_[route.channelIndex].size() &&
                             (route.delaySamples > 0 ||
                              channelTaps_[route.channelIndex][route.tapIndex].tap.kind !=
                                  Tap::Kind::Output);
         if (tapped) {
             float* tapLeft = tapScratch_.data();
             float* tapRight = tapLeft + maxFrames;
+            // The ring holds the channel's own frames; a shorter reader
+            // starts its window that many samples later so sample zero
+            // still reads the block head instead of its tail.
             channelTaps_[route.channelIndex][route.tapIndex].ring.read(
-                route.delaySamples, tapLeft, tapRight, frames);
+                route.delaySamples + (channelFrames - frames), tapLeft, tapRight, frames);
             scratchLeft = tapLeft;
             scratchRight = tapRight;
         }
         float* accLeft =
             accumulators_.data() + (route.outputIndex * 2) * static_cast<std::size_t>(maxFrames);
         float* accRight = accLeft + maxFrames;
+        if (route.destJoinsFeed) {
+            float* feed = outputFeedBuffers_.data()
+                        + (outputFeedBase_[route.outputIndex] + route.destFeed) * feedStride;
+            accLeft = feed;
+            accRight = feed + maxFrames;
+        }
         for (int i = 0; i < frames; ++i) {
             accLeft[i] += scratchLeft[i] * route.sendGainL;
             accRight[i] += scratchRight[i] * route.sendGainR;
@@ -959,73 +1400,188 @@ void MixerEngine::render(std::span<const AudioBlock> channelInputs,
             scratch_.data() + (send.channelIndex * 2) * static_cast<std::size_t>(maxFrames);
         const float* scratchRight = scratchLeft + maxFrames;
         const bool tapped = send.channelIndex < channelTaps_.size() &&
+                            send.tapIndex < channelTaps_[send.channelIndex].size() &&
                             (send.delaySamples > 0 ||
                              channelTaps_[send.channelIndex][send.tapIndex].tap.kind !=
                                  Tap::Kind::Output);
         if (tapped) {
             float* tapLeft = tapScratch_.data();
             float* tapRight = tapLeft + maxFrames;
+            // Same head-alignment as the route read: the ring holds the
+            // channel's own frames, not the bus block's.
             channelTaps_[send.channelIndex][send.tapIndex].ring.read(
-                send.delaySamples, tapLeft, tapRight, frames);
+                send.delaySamples + (channelFrames - frames), tapLeft, tapRight, frames);
             scratchLeft = tapLeft;
             scratchRight = tapRight;
         }
         float* busLeft =
             busBuffers_.data() + (send.busIndex * 2) * static_cast<std::size_t>(maxFrames);
         float* busRight = busLeft + maxFrames;
+        if (send.destJoinsFeed) {
+            float* feed = busFeedBuffers_.data()
+                        + (busFeedBase_[send.busIndex] + send.destFeed) * feedStride;
+            busLeft = feed;
+            busRight = feed + maxFrames;
+        }
         for (int i = 0; i < frames; ++i) {
             busLeft[i] += scratchLeft[i] * send.sendGainL;
             busRight[i] += scratchRight[i] * send.sendGainR;
         }
     }
-    if (dsp_ != nullptr) {
-        std::scoped_lock lock(dsp_->mutex);
-        for (std::size_t b = 0; b < numBuses; ++b) {
-            if (b >= dsp_->buses.size()) {
+    // Buses run in topo order so a bus-bus feed reads a source the same
+    // block already built. Each bus sums its channel sends (above) plus its
+    // bus feeds, then runs trim, strip, inserts and fader, publishing its
+    // taps as it goes. No allocation here: the order lives in prepare.
+    const bool useOrder = busProcessOrder_.size() == numBuses;
+    for (std::size_t k = 0; k < numBuses; ++k) {
+        const std::size_t b = useOrder ? busProcessOrder_[k] : k;
+        for (const BusBusSendCache& send : busBusSends_) {
+            if (send.toBusIndex != b || send.fromBusIndex >= numBuses) {
                 continue;
+            }
+            if (send.sendGainL == 0.0f && send.sendGainR == 0.0f) {
+                continue;
+            }
+            const bool tapped = send.fromBusIndex < busTaps_.size()
+                                && !busTaps_[send.fromBusIndex].empty()
+                                && send.tapIndex < busTaps_[send.fromBusIndex].size()
+                                && (send.delaySamples > 0
+                                    || busTaps_[send.fromBusIndex][send.tapIndex].tap.kind
+                                           != Tap::Kind::Output);
+            const float* feedLeft =
+                busBuffers_.data() + (send.fromBusIndex * 2) * static_cast<std::size_t>(maxFrames);
+            const float* feedRight = feedLeft + maxFrames;
+            if (tapped) {
+                float* tapLeft = tapScratch_.data();
+                float* tapRight = tapLeft + maxFrames;
+                busTaps_[send.fromBusIndex][send.tapIndex].ring.read(
+                    send.delaySamples, tapLeft, tapRight, blockFrames);
+                feedLeft = tapLeft;
+                feedRight = tapRight;
             }
             float* busLeft =
                 busBuffers_.data() + (b * 2) * static_cast<std::size_t>(maxFrames);
             float* busRight = busLeft + maxFrames;
-            const float trim = b < buses_.size() ? buses_[b].trim : 1.0f;
-            if (trim != 1.0f) {
-                for (int i = 0; i < blockFrames; ++i) {
-                    busLeft[i] *= trim;
-                    busRight[i] *= trim;
-                }
+            if (send.destJoinsFeed) {
+                float* feed = busFeedBuffers_.data()
+                            + (busFeedBase_[send.toBusIndex] + send.destFeed) * feedStride;
+                busLeft = feed;
+                busRight = feed + maxFrames;
             }
-            processStrip(dsp_->buses[b], busLeft, busRight, blockFrames);
+            for (int i = 0; i < blockFrames; ++i) {
+                busLeft[i] += feedLeft[i] * send.sendGainL;
+                busRight[i] += feedRight[i] * send.sendGainR;
+            }
+        }
+        float* busLeft =
+            busBuffers_.data() + (b * 2) * static_cast<std::size_t>(maxFrames);
+        float* busRight = busLeft + maxFrames;
+        const float trim = b < buses_.size() ? buses_[b].trim : 1.0f;
+        if (trim != 1.0f) {
+            for (int i = 0; i < blockFrames; ++i) {
+                busLeft[i] *= trim;
+                busRight[i] *= trim;
+            }
+        }
+        if (b < busTaps_.size()) {
+            pushTapKind(busTaps_[b], Tap::Kind::Input, 0, busLeft, busRight, blockFrames);
+        }
+        // One row walk in chain order: each row runs its slot or its strip
+        // step, and destination feeds join before their row runs. Taps
+        // captured mid-walk see the same order the row-cumulative billing
+        // assumes.
+        TapPush busPush{b < busTaps_.size() ? &busTaps_[b] : nullptr,
+                        busLeft, busRight, blockFrames};
+        float* busChainPtrs[2] = {busLeft, busRight};
+        AudioBlock busBlock{busChainPtrs, 2, blockFrames};
+        const std::size_t busSteps =
+            (dsp_ != nullptr && b < dsp_->buses.size()) ? dsp_->buses[b].steps.size() : 0;
+        InsertChain* busVst =
+            b < busInsertChains_.size() ? busInsertChains_[b].get() : nullptr;
+        static const std::vector<RowSlot> kNoBusRows;
+        static const std::vector<std::size_t> kNoBusOrder;
+        const std::vector<RowSlot>& busRowSlot =
+            b < busRowSlots_.size() ? busRowSlots_[b] : kNoBusRows;
+        std::unique_lock<std::mutex> busDspLock;
+        if (dsp_ != nullptr) busDspLock = std::unique_lock<std::mutex>(dsp_->mutex);
+        const auto joinBusFeed = [&](std::size_t k) {
+            float* feed = busFeedBuffers_.data()
+                        + (busFeedBase_[b] + k) * feedStride;
+            for (int i = 0; i < blockFrames; ++i) {
+                busLeft[i] += feed[i];
+                busRight[i] += feed[maxFrames + i];
+            }
+        };
+        const std::vector<std::size_t>& busOrder =
+            b < busFeedOrder_.size() ? busFeedOrder_[b] : kNoBusOrder;
+        std::size_t busFeedCursor = 0;
+        std::size_t busStep = 0;
+        for (std::size_t r = 0; r < busRowSlot.size(); ++r) {
+            while (busFeedCursor < busOrder.size()
+                   && !busFeedPoints_[b][busOrder[busFeedCursor]].postFader
+                   && busFeedPoints_[b][busOrder[busFeedCursor]].joinRow
+                          == static_cast<int>(r)) {
+                joinBusFeed(busOrder[busFeedCursor++]);
+            }
+            const int slot = busRowSlot[r].slot;
+            if (slot >= 0 && busVst != nullptr) {
+                busVst->processSlotRange(
+                    busBlock, static_cast<std::size_t>(slot),
+                    static_cast<std::size_t>(slot) + 1,
+                    b < busTaps_.size() ? &MixerEngine::pushInsertTap : nullptr,
+                    b < busTaps_.size() ? &busPush : nullptr);
+            } else if (slot >= 0) {
+                // No chain object (no factory): the row is a wire — nothing
+                // processes, but the Item tap still captures the signal at
+                // this chain position instead of going silent.
+                if (b < busTaps_.size()) pushInsertTap(&busPush, busRowSlot[r].id);
+            } else if (busStep < busSteps) {
+                processStripRange(dsp_->buses[b], busLeft, busRight, blockFrames,
+                                  busStep, busStep + 1,
+                                  b < busTaps_.size() ? &MixerEngine::pushItemTap : nullptr,
+                                  b < busTaps_.size() ? &busPush : nullptr);
+                ++busStep;
+            }
             if (scrubEnabled_) {
                 scrubbedSamples_ += static_cast<std::uint64_t>(
                     scrubNonFinite(busLeft, busRight, blockFrames));
             }
         }
-    }
-    for (std::size_t b = 0; b < numBuses; ++b) {
-        if (b >= busInsertChains_.size() || busInsertChains_[b] == nullptr) {
-            continue;
+        // Steps past every row: the EQ fallback buildStrip appends when no
+        // Eq row owns it.
+        if (busStep < busSteps) {
+            processStripRange(dsp_->buses[b], busLeft, busRight, blockFrames,
+                              busStep, busSteps,
+                              b < busTaps_.size() ? &MixerEngine::pushItemTap : nullptr,
+                              b < busTaps_.size() ? &busPush : nullptr);
+            if (scrubEnabled_) {
+                scrubbedSamples_ += static_cast<std::uint64_t>(
+                    scrubNonFinite(busLeft, busRight, blockFrames));
+            }
         }
-        float* busLeft =
-            busBuffers_.data() + (b * 2) * static_cast<std::size_t>(maxFrames);
-        float* busRight = busLeft + maxFrames;
-        float* chainPtrs[2] = {busLeft, busRight};
-        AudioBlock busBlock{chainPtrs, 2, blockFrames};
-        busInsertChains_[b]->process(busBlock);
-        if (scrubEnabled_) {
-            scrubbedSamples_ += static_cast<std::uint64_t>(
-                scrubNonFinite(busLeft, busRight, blockFrames));
-        }
-    }
-    for (std::size_t b = 0; b < numBuses; ++b) {
         const BusCache& cache = buses_[b];
-        float* busLeft =
-            busBuffers_.data() + (b * 2) * static_cast<std::size_t>(maxFrames);
-        float* busRight = busLeft + maxFrames;
         const float gain = cache.muted ? 0.0f : cache.gain;
-        float busPeak = 0.0f;
         for (int i = 0; i < blockFrames; ++i) {
             busLeft[i] *= gain;
             busRight[i] *= gain;
+        }
+        // Post-fader joins land after the fader, so a muted bus stays silent.
+        // They also land after the last scrub, so quarantine the feed span
+        // first: an Input tap can inject raw input here.
+        if (!cache.muted && b < busFeedOrder_.size()) {
+            for (const std::size_t fk : busFeedOrder_[b]) {
+                if (!busFeedPoints_[b][fk].postFader) continue;
+                if (scrubEnabled_) {
+                    float* feed = busFeedBuffers_.data()
+                                + (busFeedBase_[b] + fk) * feedStride;
+                    scrubbedSamples_ += static_cast<std::uint64_t>(
+                        scrubNonFinite(feed, feed + maxFrames, blockFrames));
+                }
+                joinBusFeed(fk);
+            }
+        }
+        float busPeak = 0.0f;
+        for (int i = 0; i < blockFrames; ++i) {
             const float left = std::fabs(busLeft[i]);
             const float right = std::fabs(busRight[i]);
             if (left > busPeak) {
@@ -1037,6 +1593,11 @@ void MixerEngine::render(std::span<const AudioBlock> channelInputs,
         }
         if (b < busIds_.size()) {
             meters_.observeBusRealtime(busIds_[b], busPeak);
+        }
+        // The Output tap observes post-fader including Output-point joins, so
+        // a tapped and an untapped Output read see the same signal.
+        if (b < busTaps_.size()) {
+            pushTapKind(busTaps_[b], Tap::Kind::Output, 0, busLeft, busRight, blockFrames);
         }
         if (b < busCompensation_.size()) {
             busCompensation_[b].push(busLeft, busRight, blockFrames);
@@ -1052,59 +1613,146 @@ void MixerEngine::render(std::span<const AudioBlock> channelInputs,
         const int outputFrames =
             clampFrames(outputBlocks[route.outputIndex].numFrames, maxFrames);
         const int frames = outputFrames < blockFrames ? outputFrames : blockFrames;
+        const bool tapped = route.busIndex < busTaps_.size()
+                            && !busTaps_[route.busIndex].empty()
+                            && route.tapIndex < busTaps_[route.busIndex].size()
+                            && (route.delaySamples > 0
+                                || busTaps_[route.busIndex][route.tapIndex].tap.kind
+                                       != Tap::Kind::Output);
         const float* busLeft =
             busBuffers_.data() + (route.busIndex * 2) * static_cast<std::size_t>(maxFrames);
         const float* busRight = busLeft + maxFrames;
-        if (route.delaySamples > 0 && route.busIndex < busCompensation_.size()) {
+        if (tapped) {
+            float* tapLeft = tapScratch_.data();
+            float* tapRight = tapLeft + maxFrames;
+            // Bus taps hold full bus blocks; a shorter output starts its
+            // window that many samples later so sample zero still reads the
+            // block head instead of its tail.
+            busTaps_[route.busIndex][route.tapIndex].ring.read(
+                route.delaySamples + (blockFrames - frames), tapLeft, tapRight, frames);
+            busLeft = tapLeft;
+            busRight = tapRight;
+        } else if (route.delaySamples > 0 && route.busIndex < busCompensation_.size()) {
             float* tapLeft = tapScratch_.data();
             float* tapRight = tapLeft + maxFrames;
             busCompensation_[route.busIndex].read(
-                route.delaySamples, tapLeft, tapRight, frames);
+                route.delaySamples + (blockFrames - frames), tapLeft, tapRight, frames);
             busLeft = tapLeft;
             busRight = tapRight;
         }
         float* accLeft = accumulators_.data() +
                          (route.outputIndex * 2) * static_cast<std::size_t>(maxFrames);
         float* accRight = accLeft + maxFrames;
+        if (route.destJoinsFeed) {
+            float* feed = outputFeedBuffers_.data()
+                        + (outputFeedBase_[route.outputIndex] + route.destFeed) * feedStride;
+            accLeft = feed;
+            accRight = feed + maxFrames;
+        }
         for (int i = 0; i < frames; ++i) {
             accLeft[i] += busLeft[i] * route.sendGainL;
             accRight[i] += busRight[i] * route.sendGainR;
         }
     }
 
-    // Output EQ is pre-master-write and runs before the output insert
-    // chains, mirroring the channel tap. Bypassed outputs are untouched.
-    if (dsp_ != nullptr) {
-        std::scoped_lock lock(dsp_->mutex);
-        for (std::size_t o = 0; o < numOutputs; ++o) {
-            const int frames = clampFrames(outputBlocks[o].numFrames, maxFrames);
-            float* accLeft =
-                accumulators_.data() + (o * 2) * static_cast<std::size_t>(maxFrames);
-            float* accRight = accLeft + maxFrames;
-            if (o < dsp_->outputs.size()) {
-                processStrip(dsp_->outputs[o], accLeft, accRight, frames);
+    // Output strips run one row walk like buses: destination feeds join
+    // before their row in chain order, then fader and post-fader joins.
+    // Outputs own no taps, so the walk needs no tap callbacks.
+    for (std::size_t o = 0; o < numOutputs; ++o) {
+        const int frames = clampFrames(outputBlocks[o].numFrames, maxFrames);
+        float* accLeft =
+            accumulators_.data() + (o * 2) * static_cast<std::size_t>(maxFrames);
+        float* accRight = accLeft + maxFrames;
+        const std::size_t outSteps =
+            (dsp_ != nullptr && o < dsp_->outputs.size()) ? dsp_->outputs[o].steps.size() : 0;
+        InsertChain* outVst =
+            o < outputInsertChains_.size() ? outputInsertChains_[o].get() : nullptr;
+        static const std::vector<RowSlot> kNoOutRows;
+        static const std::vector<std::size_t> kNoOutOrder;
+        const std::vector<RowSlot>& outRowSlot =
+            o < outputRowSlots_.size() ? outputRowSlots_[o] : kNoOutRows;
+        const std::vector<std::size_t>& outOrder =
+            o < outputFeedOrder_.size() ? outputFeedOrder_[o] : kNoOutOrder;
+        float* outChainPtrs[2] = {accLeft, accRight};
+        AudioBlock outChainBlock{outChainPtrs, 2, frames};
+        std::unique_lock<std::mutex> outDspLock;
+        if (dsp_ != nullptr) outDspLock = std::unique_lock<std::mutex>(dsp_->mutex);
+        const auto joinOutFeed = [&](std::size_t k) {
+            float* feed = outputFeedBuffers_.data()
+                        + (outputFeedBase_[o] + k) * feedStride;
+            for (int i = 0; i < frames; ++i) {
+                accLeft[i] += feed[i];
+                accRight[i] += feed[maxFrames + i];
+            }
+        };
+        std::size_t outFeedCursor = 0;
+        std::size_t outStep = 0;
+        for (std::size_t r = 0; r < outRowSlot.size(); ++r) {
+            while (outFeedCursor < outOrder.size()
+                   && !outputFeedPoints_[o][outOrder[outFeedCursor]].postFader
+                   && outputFeedPoints_[o][outOrder[outFeedCursor]].joinRow
+                          == static_cast<int>(r)) {
+                joinOutFeed(outOrder[outFeedCursor++]);
+            }
+            const int slot = outRowSlot[r].slot;
+            if (slot >= 0 && outVst != nullptr) {
+                outVst->processSlotRange(outChainBlock,
+                                         static_cast<std::size_t>(slot),
+                                         static_cast<std::size_t>(slot) + 1,
+                                         nullptr, nullptr);
+            } else if (slot < 0 && outStep < outSteps) {
+                processStripRange(dsp_->outputs[o], accLeft, accRight, frames,
+                                  outStep, outStep + 1);
+                ++outStep;
             }
             if (scrubEnabled_) {
                 scrubbedSamples_ += static_cast<std::uint64_t>(
                     scrubNonFinite(accLeft, accRight, frames));
             }
         }
-    }
-
-    for (std::size_t o = 0; o < numOutputs; ++o) {
-        if (o >= outputInsertChains_.size() || outputInsertChains_[o] == nullptr) {
-            continue;
+        // Steps past every row: the EQ fallback buildStrip appends when no
+        // Eq row owns it.
+        if (outStep < outSteps) {
+            processStripRange(dsp_->outputs[o], accLeft, accRight, frames,
+                              outStep, outSteps);
+            if (scrubEnabled_) {
+                scrubbedSamples_ += static_cast<std::uint64_t>(
+                    scrubNonFinite(accLeft, accRight, frames));
+            }
         }
-        const int frames = clampFrames(outputBlocks[o].numFrames, maxFrames);
-        float* accLeft =
-            accumulators_.data() + (o * 2) * static_cast<std::size_t>(maxFrames);
-        float* accRight = accLeft + maxFrames;
-        float* chainPtrs[2] = {accLeft, accRight};
-        AudioBlock chainBlock{chainPtrs, 2, frames};
-        outputInsertChains_[o]->process(chainBlock);
-        if (scrubEnabled_) {
-            scrubbedSamples_ += static_cast<std::uint64_t>(
-                scrubNonFinite(accLeft, accRight, frames));
+
+        // Fader, then post-fader joins. A muted or disabled output stays
+        // silent including its joins; an unmuted zero-gain fader still passes
+        // post-fader joins, which land after the fader by definition.
+        const bool outMuted = o < outputMuted_.size() && outputMuted_[o] != 0;
+        const bool outDisabled = o < disabledOutputs_.size() && disabledOutputs_[o] != 0;
+        const float outGain =
+            outMuted ? 0.0f : (o < outputGains_.size() ? outputGains_[o] : 1.0f);
+        if (outDisabled || outMuted) {
+            for (int i = 0; i < frames; ++i) {
+                accLeft[i] = 0.0f;
+                accRight[i] = 0.0f;
+            }
+        } else {
+            for (int i = 0; i < frames; ++i) {
+                accLeft[i] *= outGain;
+                accRight[i] *= outGain;
+            }
+            if (o < outputFeedOrder_.size()) {
+                for (const std::size_t k : outputFeedOrder_[o]) {
+                    if (!outputFeedPoints_[o][k].postFader) continue;
+                    // Post-fader joins land after the last scrub, so
+                    // quarantine the feed span first: an Input tap can
+                    // inject raw input here.
+                    if (scrubEnabled_) {
+                        float* feed = outputFeedBuffers_.data()
+                                    + (outputFeedBase_[o] + k) * feedStride;
+                        scrubbedSamples_ += static_cast<std::uint64_t>(
+                            scrubNonFinite(feed, feed + maxFrames, frames));
+                    }
+                    joinOutFeed(k);
+                }
+            }
         }
     }
 
@@ -1114,13 +1762,12 @@ void MixerEngine::render(std::span<const AudioBlock> channelInputs,
         const float* accLeft =
             accumulators_.data() + (o * 2) * static_cast<std::size_t>(maxFrames);
         const float* accRight = accLeft + maxFrames;
-        const bool outMuted = o < outputMuted_.size() && outputMuted_[o] != 0;
-        const float outGain =
-            outMuted ? 0.0f : (o < outputGains_.size() ? outputGains_[o] : 1.0f);
+        // The fader and post-fader joins above already produced the final
+        // mix in the accumulators; this loop only meters and copies.
         float outputPeak = 0.0f;
         for (int i = 0; i < frames; ++i) {
-            const float left = std::fabs(accLeft[i] * outGain);
-            const float right = std::fabs(accRight[i] * outGain);
+            const float left = std::fabs(accLeft[i]);
+            const float right = std::fabs(accRight[i]);
             if (left > outputPeak) {
                 outputPeak = left;
             }
@@ -1136,24 +1783,24 @@ void MixerEngine::render(std::span<const AudioBlock> channelInputs,
         }
         const bool disabled = o < disabledOutputs_.size() && disabledOutputs_[o] != 0;
         if (output.numChannels >= 1 && output.channels[0] != nullptr) {
-            if (disabled || outGain == 0.0f) {
+            if (disabled) {
                 for (int i = 0; i < frames; ++i) {
                     output.channels[0][i] = 0.0f;
                 }
             } else {
                 for (int i = 0; i < frames; ++i) {
-                    output.channels[0][i] = accLeft[i] * outGain;
+                    output.channels[0][i] = accLeft[i];
                 }
             }
         }
         if (output.numChannels >= 2 && output.channels[1] != nullptr) {
-            if (disabled || outGain == 0.0f) {
+            if (disabled) {
                 for (int i = 0; i < frames; ++i) {
                     output.channels[1][i] = 0.0f;
                 }
             } else {
                 for (int i = 0; i < frames; ++i) {
-                    output.channels[1][i] = accRight[i] * outGain;
+                    output.channels[1][i] = accRight[i];
                 }
             }
         }

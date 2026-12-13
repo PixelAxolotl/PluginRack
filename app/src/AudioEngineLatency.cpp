@@ -43,11 +43,109 @@ void AudioEngine::refreshLatencyAlignmentLocked() {
     for (auto& bus : buses) {
         bus->cachedIncomingLatencySamples = 0;
         bus->cachedMaxPathLatencySamples = 0;
+        bus->cachedExitLatencySamples = bus != nullptr
+            ? alignmentLatencySamples(*bus, currentSampleRate > 0.0 ? currentSampleRate : 48000.0)
+            : 0;
     }
+    const double rate = currentSampleRate > 0.0 ? currentSampleRate : 48000.0;
 
-    // A bus input is padded to its longest incoming channel path, so the send
-    // sum does not inherit the send order. Only channels actually sending here
-    // count; a channel routed elsewhere never stretches this bus.
+    // A destination tap resolves to the join it lands on: -1 is the legacy
+    // pre-chain sum, -2 the post-fader wire, otherwise the completed-step
+    // count at which the feed is added — the chain row's own index, so the
+    // feed enters before that row and flows through it (the render plan maps
+    // rows 1:1 to steps). An Item tap with no chain row falls back to the
+    // pre-chain sum, which is also what a legacy scene (no destTap stored)
+    // resolves to, so untouched routing bills exactly as before.
+    const auto resolveDestStep = [](const Output& strip, const pluginrack::Tap& tap) {
+        using Kind = pluginrack::Tap::Kind;
+        if (tap.kind == Kind::Output) return -2;
+        if (tap.kind != Kind::Item) return -1;
+        const int row = pluginrack::firstChainItemIndex(strip.chain, tap);
+        return row >= 0 ? row : -1;
+    };
+
+    struct FeedRef {
+        int step = -1; // resolveDestStep encoding
+        int arrival = 0;
+        int* feedIndex = nullptr;
+        int* downstream = nullptr;
+    };
+
+    // Collect the join points a strip's feeds land on, size its feed buffer,
+    // and hand each send its feed slot plus the downstream travel the render
+    // delay math pads against. Requires stateLock (writes strip/send plans).
+    const auto buildDestJoins = [&](Output& strip, std::vector<FeedRef>& feeds) {
+        // Joins address render steps by chain-row index (see resolveDestStep),
+        // so the plan is only valid while the render plan maps rows 1:1. An
+        // empty plan is the not-yet-built state staged restores publish
+        // before rebuilding (the rebuild loops below fill every plan before
+        // render can rely on the joins); anything built must match exactly.
+        jassert(strip.renderSteps.empty()
+                || strip.renderSteps.size() == strip.chain.size());
+        std::vector<AudioEngine::Output::DestJoin> joins;
+        for (const auto& feed : feeds) {
+            if (feed.step < 0 && feed.step != -2) continue;
+            AudioEngine::Output::DestJoin join;
+            join.postFader = (feed.step == -2);
+            join.stepAfter = join.postFader ? 0 : feed.step;
+            bool seen = false;
+            for (const auto& have : joins)
+                if (have.postFader == join.postFader && have.stepAfter == join.stepAfter)
+                    seen = true;
+            if (!seen) joins.push_back(join);
+        }
+        std::sort(joins.begin(), joins.end(), [](const auto& a, const auto& b) {
+            if (a.postFader != b.postFader) return !a.postFader;
+            return a.stepAfter < b.stepAfter;
+        });
+        strip.destJoins = std::move(joins);
+        const int frames = juce::jmax(1, strip.buffer.getNumSamples());
+        const int wantChannels = static_cast<int>(strip.destJoins.size()) * 2;
+        if (wantChannels == 0) {
+            strip.destFeedBuffer.setSize(0, 0, false, false, false);
+        } else if (strip.destFeedBuffer.getNumChannels() != wantChannels
+                   || strip.destFeedBuffer.getNumSamples() != frames) {
+            strip.destFeedBuffer.setSize(wantChannels, frames, false, true, true);
+        }
+        for (auto& feed : feeds) {
+            if (feed.step < 0 && feed.step != -2) {
+                *feed.feedIndex = -1;
+                // Legacy pre-chain landing: the feed traverses the whole
+                // strip, EQ delay line included, mirroring the offline
+                // resolveJoin Input branch (which bills the full total, not
+                // the alignment figure that sheds the intentional EQ offset).
+                *feed.downstream = chainLatencySamples(strip, rate);
+                continue;
+            }
+            const bool postFader = (feed.step == -2);
+            const int stepAfter = postFader ? 0 : feed.step;
+            int index = -1;
+            for (int i = 0; i < static_cast<int>(strip.destJoins.size()); ++i) {
+                if (strip.destJoins[static_cast<std::size_t>(i)].postFader == postFader
+                    && strip.destJoins[static_cast<std::size_t>(i)].stepAfter == stepAfter) {
+                    index = i;
+                    break;
+                }
+            }
+            *feed.feedIndex = index;
+            *feed.downstream = postFader ? 0 : destDownstreamSamples(strip, stepAfter, rate);
+        }
+    };
+
+    const auto findChannel = [&](std::uint32_t id) -> Channel* {
+        for (auto& channel : channels)
+            if (channel != nullptr && channel->id == id) return channel.get();
+        return nullptr;
+    };
+    const auto findBus = [&](std::uint32_t id) -> std::pair<Output*, std::size_t> {
+        for (std::size_t i = 0; i < buses.size(); ++i)
+            if (buses[i] != nullptr && buses[i]->id == id) return {buses[i].get(), i};
+        return {nullptr, buses.size()};
+    };
+
+    // Bus sends land on the destination bus. Resolve their strip indexes
+    // once here instead of every render block (P01); the feed joins and
+    // exits resolve per bus in build order below.
     for (const auto& send : busSends) {
         const auto channel = std::find_if(channels.begin(), channels.end(),
                                           [&send](const auto& c) {
@@ -63,57 +161,259 @@ void AudioEngine::refreshLatencyAlignmentLocked() {
             std::distance(channels.begin(), channel));
         send->cachedBusIndex = static_cast<std::size_t>(
             std::distance(buses.begin(), bus));
-        (*bus)->cachedIncomingLatencySamples =
-            juce::jmax((*bus)->cachedIncomingLatencySamples,
-                       (*channel)->cachedAlignmentLatencySamples);
+        // A restore can reuse a live strip whose routing changed: the new
+        // edge may read a tap the strip never allocated a point for, so
+        // ensure it here instead of relying on the set-time path alone.
+        if (*channel != nullptr) ensureTapPoint(**channel, send->tap);
     }
 
-    // An output's mix point pads every path that lands on it to the longest
-    // one: a direct channel route, or a bus route carrying the bus input plus
-    // its chain. Outputs with no bus routes keep their direct latency.
-    for (const auto& route : routes) {
-        const auto channel = std::find_if(channels.begin(), channels.end(),
-                                          [&route](const auto& c) {
-                                              return c != nullptr && c->id == route->channelId;
-                                          });
-        const auto output = std::find_if(outputs.begin(), outputs.end(),
-                                         [&route](const auto& o) {
-                                             return o != nullptr && o->id == route->outputId;
-                                         });
-        if (channel == channels.end() || output == outputs.end()) continue;
-        route->cachedChannelIndex = static_cast<std::size_t>(
-            std::distance(channels.begin(), channel));
-        route->cachedOutputIndex = static_cast<std::size_t>(
-            std::distance(outputs.begin(), output));
-        (*output)->cachedMaxPathLatencySamples =
-            juce::jmax((*output)->cachedMaxPathLatencySamples,
-                       (*channel)->cachedAlignmentLatencySamples);
+    // Bus-bus sends land pre-chain on the destination bus. Resolve their
+    // indexes here, allocate the source tap, and build the topological build
+    // order render walks so a feed lands before its destination runs.
+    busProcessOrder.clear();
+    busProcessOrder.reserve(buses.size());
+    for (std::size_t i = 0; i < buses.size(); ++i) busProcessOrder.push_back(i);
+    {
+        std::unordered_map<std::uint32_t, std::size_t> busPos;
+        for (std::size_t i = 0; i < buses.size(); ++i)
+            if (buses[i] != nullptr) busPos[buses[i]->id] = i;
+        for (const auto& send : busBusSends) {
+            const auto from = busPos.find(send->fromBusId);
+            const auto to = busPos.find(send->toBusId);
+            if (from == busPos.end() || to == busPos.end()) continue;
+            send->cachedFromIndex = from->second;
+            send->cachedToIndex = to->second;
+            if (buses[from->second] != nullptr)
+                ensureTapPoint(*buses[from->second], send->tap);
+        }
+        // Kahn order over the bus-bus DAG; a cycle (legacy scene) keeps
+        // insertion order for the leftover buses.
+        std::vector<std::size_t> indegree(buses.size(), 0);
+        std::vector<std::vector<std::size_t>> edges(buses.size());
+        for (const auto& send : busBusSends) {
+            const auto from = busPos.find(send->fromBusId);
+            const auto to = busPos.find(send->toBusId);
+            if (from == busPos.end() || to == busPos.end()) continue;
+            if (from->second == to->second) continue;
+            edges[from->second].push_back(to->second);
+            indegree[to->second]++;
+        }
+        std::vector<std::size_t> queue;
+        for (std::size_t i = 0; i < buses.size(); ++i)
+            if (indegree[i] == 0) queue.push_back(i);
+        std::vector<std::size_t> order;
+        order.reserve(buses.size());
+        for (std::size_t q = 0; q < queue.size(); ++q) {
+            const std::size_t cur = queue[q];
+            order.push_back(cur);
+            for (std::size_t next : edges[cur]) {
+                if (indegree[next] > 0 && --indegree[next] == 0)
+                    queue.push_back(next);
+            }
+        }
+        if (order.size() == buses.size()) {
+            busProcessOrder = std::move(order);
+        } else {
+            // Cycle fallback: keep Kahn prefix, then leftovers in order.
+            std::vector<char> seen(buses.size(), 0);
+            for (std::size_t i : order) seen[i] = 1;
+            busProcessOrder = std::move(order);
+            for (std::size_t i = 0; i < buses.size(); ++i)
+                if (!seen[i]) busProcessOrder.push_back(i);
+        }
+        // A bus exit is the longest path arriving at its mix point: channel
+        // alignment for direct sends, the upstream bus exit for bus-bus
+        // feeds, each plus the feed's downstream travel to its join. Buses
+        // build in topological order so an upstream exit is final before use.
+        // A bus with no feeds keeps its own alignment figure, matching the
+        // old path math exactly when every destTap is the legacy Input.
+        for (std::size_t bi : busProcessOrder) {
+            if (bi >= buses.size() || buses[bi] == nullptr) continue;
+            Output& bus = *buses[bi];
+            std::vector<FeedRef> feeds;
+            feeds.reserve(busSends.size() + busBusSends.size());
+            for (const auto& send : busSends) {
+                if (send->busId != bus.id) continue;
+                Channel* channel = findChannel(send->channelId);
+                if (channel == nullptr) continue;
+                feeds.push_back({resolveDestStep(bus, send->destTap),
+                                 channel->cachedAlignmentLatencySamples,
+                                 &send->cachedDestFeedIndex, &send->cachedDestDownstream});
+            }
+            for (const auto& send : busBusSends) {
+                if (send->toBusId != bus.id) continue;
+                const auto from = busPos.find(send->fromBusId);
+                if (from == busPos.end() || buses[from->second] == nullptr) continue;
+                feeds.push_back({resolveDestStep(bus, send->destTap),
+                                 buses[from->second]->cachedExitLatencySamples,
+                                 &send->cachedDestFeedIndex, &send->cachedDestDownstream});
+            }
+            buildDestJoins(bus, feeds);
+            // The exit is the longest path arriving at the mix point. With
+            // feeds it is exactly the max over their arrivals plus each
+            // feed's downstream travel — starting from the chain figure
+            // would bill rows every feed bypasses (a post-fader-only bus
+            // would charge its whole chain). Without feeds the old figure
+            // stands, matching the legacy all-Input math exactly.
+            int exit = feeds.empty() ? bus.cachedExitLatencySamples : 0;
+            for (const auto& feed : feeds)
+                exit = juce::jmax(exit, feed.arrival + *feed.downstream);
+            bus.cachedExitLatencySamples = exit;
+        }
+        // Allocate tapped bus-out rings for bus routes.
+        for (const auto& route : busRoutes) {
+            const auto it = busPos.find(route->busId);
+            if (it == busPos.end() || buses[it->second] == nullptr) continue;
+            ensureTapPoint(*buses[it->second], route->tap);
+        }
     }
-    for (const auto& route : busRoutes) {
-        const auto bus = std::find_if(buses.begin(), buses.end(),
-                                      [&route](const auto& b) {
-                                          return b != nullptr && b->id == route->busId;
-                                      });
-        const auto output = std::find_if(outputs.begin(), outputs.end(),
-                                         [&route](const auto& o) {
-                                             return o != nullptr && o->id == route->outputId;
-                                         });
-        if (bus == buses.end() || output == outputs.end()) continue;
-        route->cachedBusIndex = static_cast<std::size_t>(
-            std::distance(buses.begin(), bus));
-        route->cachedOutputIndex = static_cast<std::size_t>(
-            std::distance(outputs.begin(), output));
-        const int path = (*bus)->cachedIncomingLatencySamples
-                       + (*bus)->cachedAlignmentLatencySamples;
-        (*output)->cachedMaxPathLatencySamples =
-            juce::jmax((*output)->cachedMaxPathLatencySamples, path);
+    // An output's exit pads every path that lands on it to the longest one:
+    // a direct channel route, or a bus route carrying the bus exit. Each
+    // feed's downstream travel to its own join counts, so a mid-chain join
+    // stretches shorter paths less than a pre-chain one. Outputs with no
+    // feeds keep a zero exit, as before.
+    for (auto& output : outputs) {
+        if (output == nullptr) continue;
+        std::vector<FeedRef> feeds;
+        feeds.reserve(routes.size() + busRoutes.size());
+        for (const auto& route : routes) {
+            if (route->outputId != output->id) continue;
+            Channel* channel = findChannel(route->channelId);
+            if (channel == nullptr) continue;
+            route->cachedChannelIndex = 0;
+            ensureTapPoint(*channel, route->tap);
+            for (std::size_t i = 0; i < channels.size(); ++i) {
+                if (channels[i] != nullptr && channels[i]->id == route->channelId) {
+                    route->cachedChannelIndex = i;
+                    break;
+                }
+            }
+            for (std::size_t i = 0; i < outputs.size(); ++i) {
+                if (outputs[i] != nullptr && outputs[i]->id == route->outputId) {
+                    route->cachedOutputIndex = i;
+                    break;
+                }
+            }
+            feeds.push_back({resolveDestStep(*output, route->destTap),
+                             channel->cachedAlignmentLatencySamples,
+                             &route->cachedDestFeedIndex, &route->cachedDestDownstream});
+        }
+        for (const auto& route : busRoutes) {
+            if (route->outputId != output->id) continue;
+            const auto bus = findBus(route->busId);
+            if (bus.first == nullptr) continue;
+            route->cachedBusIndex = bus.second;
+            for (std::size_t i = 0; i < outputs.size(); ++i) {
+                if (outputs[i] != nullptr && outputs[i]->id == route->outputId) {
+                    route->cachedOutputIndex = i;
+                    break;
+                }
+            }
+            feeds.push_back({resolveDestStep(*output, route->destTap),
+                             bus.first->cachedExitLatencySamples,
+                             &route->cachedDestFeedIndex, &route->cachedDestDownstream});
+        }
+        buildDestJoins(*output, feeds);
+        int exit = 0;
+        for (const auto& feed : feeds)
+            exit = juce::jmax(exit, feed.arrival + *feed.downstream);
+        output->cachedMaxPathLatencySamples = exit;
     }
 
     int required = 0;
     for (const auto& output : outputs)
         required = juce::jmax(required, output->cachedMaxPathLatencySamples);
     latencyCompensationRequiredSamples_.store(required, std::memory_order_relaxed);
-    latencyCompensationIncomplete_.store(required > pluginrack::kMaxTapDelaySamples,
+    // The cap warning measures what the rings are actually asked for, not the
+    // longest path: a long chain every feed shares needs no padding, so its
+    // length alone must not cry wolf. This mirrors the four render reads
+    // pre-clamp; a silent feed reads nothing and asks for nothing.
+    int maxWant = 0;
+    if (latencyCompensation_.load()) {
+        const auto channelTapLat = [&](const Channel& channel,
+                                       const pluginrack::Tap& tap) {
+            using Kind = pluginrack::Tap::Kind;
+            if (tap.kind == Kind::Input) return 0;
+            if (tap.kind == Kind::Item) {
+                const auto* point = findTapPoint(channel, tap);
+                return point != nullptr ? point->cachedLatencySamples : 0;
+            }
+            return channel.cachedChainLatencySamples;
+        };
+        const auto busTapLat = [&](const Output& bus, const pluginrack::Tap& tap) {
+            using Kind = pluginrack::Tap::Kind;
+            if (tap.kind == Kind::Input) return 0;
+            if (tap.kind == Kind::Item) {
+                const auto* point = findTapPoint(bus, tap);
+                return point != nullptr ? point->cachedLatencySamples : 0;
+            }
+            return bus.cachedChainLatencySamples;
+        };
+        const auto liveFeed = [&](const auto& feed) {
+            return decibelsToGain(feed->sendGainDbL.get()) != 0.0f
+                || decibelsToGain(feed->sendGainDbR.get()) != 0.0f;
+        };
+        for (const auto& send : busSends) {
+            if (!liveFeed(send)) continue;
+            if (send->cachedChannelIndex >= channels.size()
+                || send->cachedBusIndex >= buses.size())
+                continue;
+            const auto& source = channels[send->cachedChannelIndex];
+            const auto& bus = buses[send->cachedBusIndex];
+            if (source == nullptr || bus == nullptr) continue;
+            maxWant = juce::jmax(maxWant,
+                                 juce::jmax(0, source->cachedChainLatencySamples
+                                                   - channelTapLat(*source, send->tap))
+                                     + juce::jmax(0, bus->cachedExitLatencySamples
+                                                         - source->cachedAlignmentLatencySamples
+                                                         - send->cachedDestDownstream));
+        }
+        for (const auto& send : busBusSends) {
+            if (!liveFeed(send)) continue;
+            if (send->cachedFromIndex >= buses.size() || send->cachedToIndex >= buses.size())
+                continue;
+            const auto& source = buses[send->cachedFromIndex];
+            const auto& bus = buses[send->cachedToIndex];
+            if (source == nullptr || bus == nullptr) continue;
+            maxWant = juce::jmax(maxWant,
+                                 juce::jmax(0, source->cachedChainLatencySamples
+                                                   - busTapLat(*source, send->tap))
+                                     + juce::jmax(0, bus->cachedExitLatencySamples
+                                                         - source->cachedExitLatencySamples
+                                                         - send->cachedDestDownstream));
+        }
+        for (const auto& route : routes) {
+            if (!liveFeed(route)) continue;
+            if (route->cachedChannelIndex >= channels.size()
+                || route->cachedOutputIndex >= outputs.size())
+                continue;
+            const auto& source = channels[route->cachedChannelIndex];
+            const auto& output = outputs[route->cachedOutputIndex];
+            if (source == nullptr || output == nullptr) continue;
+            maxWant = juce::jmax(maxWant,
+                                 juce::jmax(0, source->cachedChainLatencySamples
+                                                   - channelTapLat(*source, route->tap))
+                                     + juce::jmax(0, output->cachedMaxPathLatencySamples
+                                                         - source->cachedAlignmentLatencySamples
+                                                         - route->cachedDestDownstream));
+        }
+        for (const auto& route : busRoutes) {
+            if (!liveFeed(route)) continue;
+            if (route->cachedBusIndex >= buses.size()
+                || route->cachedOutputIndex >= outputs.size())
+                continue;
+            const auto& source = buses[route->cachedBusIndex];
+            const auto& output = outputs[route->cachedOutputIndex];
+            if (source == nullptr || output == nullptr) continue;
+            maxWant = juce::jmax(maxWant,
+                                 juce::jmax(0, source->cachedChainLatencySamples
+                                                   - busTapLat(*source, route->tap))
+                                     + juce::jmax(0, output->cachedMaxPathLatencySamples
+                                                         - source->cachedExitLatencySamples
+                                                         - route->cachedDestDownstream));
+        }
+    }
+    latencyCompensationIncomplete_.store(maxWant > pluginrack::kMaxTapDelaySamples,
                                          std::memory_order_relaxed);
 }
 
@@ -320,6 +620,33 @@ int AudioEngine::stripTapLatencySamples(const Channel& channel,
     const juce::ScopedLock lock(stateLock);
     return tapLatencySamples(
         channel, tap, currentSampleRate > 0.0 ? currentSampleRate : 48000.0);
+}
+
+int AudioEngine::stripTapLatencySamples(const Output& strip,
+                                        const pluginrack::Tap& tap) const {
+    const juce::ScopedLock lock(stateLock);
+    return tapLatencySamples(
+        strip, tap, currentSampleRate > 0.0 ? currentSampleRate : 48000.0);
+}
+
+int AudioEngine::tapLatencySamples(const Output& bus, const pluginrack::Tap& tap,
+                                   double sampleRate) {
+    using Kind = pluginrack::Tap::Kind;
+    if (tap.kind == Kind::Input) {
+        return 0;
+    }
+    if (tap.kind == Kind::Item) {
+        const int index = pluginrack::firstChainItemIndex(bus.chain, tap);
+        if (index >= 0) {
+            int total = 0;
+            for (int i = 0; i <= index; ++i) {
+                total += chainItemLatencySamples(
+                    bus, bus.chain[static_cast<std::size_t>(i)], sampleRate);
+            }
+            return total;
+        }
+    }
+    return chainLatencySamples(bus, sampleRate);
 }
 
 void AudioEngine::setLatencyCompensationEnabled(bool enabled) {
