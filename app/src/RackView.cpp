@@ -3739,26 +3739,31 @@ void RackView::refreshOutputButtons() {
     const auto* ch = currentChannel();
     const auto* out = currentOutput();
     const auto& outputs = audioEngine.getOutputs();
+    const auto& buses = audioEngine.getBuses();
 
     // With an output selected the column shows its inputs instead of the sends
     // (an output has no sends of its own): which channels feed it, and the
     // device each of those channels is receiving from.
     refreshSourceList();
     outputHeader.setText(isSelectedBus() ? "Inputs / Outputs"
-                                         : (out != nullptr ? "Inputs" : "Output"),
+                                         : (out != nullptr ? "Inputs" : "Output / Bus"),
                          juce::dontSendNotification);
 
-    for (size_t i = 0; i < outputs.size(); ++i) {
-        auto* btn = outputButtons.add(new juce::TextButton(outputs[i]->name));
-        btn->setClickingTogglesState(true);
-        btn->setTooltip(outputs[i]->name);
-        btn->setColour(juce::TextButton::buttonColourId, theme::control());
-        // Active send lights in the output's own identity colour.
-        const auto chipOn = theme::stripColour(outputs[i]->colourHue);
-        btn->setColour(juce::TextButton::buttonOnColourId, chipOn);
-        btn->setColour(juce::TextButton::textColourOffId, theme::text());
-        btn->setColour(juce::TextButton::textColourOnId, theme::onAccent(chipOn));
-        const std::uint32_t outId = outputs[i]->id;
+    const auto styleChip = [](juce::TextButton& btn, float hue) {
+        btn.setClickingTogglesState(true);
+        btn.setColour(juce::TextButton::buttonColourId, theme::control());
+        // Active send lights in the destination's own identity colour.
+        const auto chipOn = theme::stripColour(hue);
+        btn.setColour(juce::TextButton::buttonOnColourId, chipOn);
+        btn.setColour(juce::TextButton::textColourOffId, theme::text());
+        btn.setColour(juce::TextButton::textColourOnId, theme::onAccent(chipOn));
+    };
+
+    for (const auto& output : outputs) {
+        auto* btn = outputButtons.add(new juce::TextButton(output->name));
+        styleChip(*btn, output->colourHue);
+        btn->setTooltip(output->name);
+        const std::uint32_t outId = output->id;
         // initial state
         bool on = false;
         if (ch != nullptr) {
@@ -3766,12 +3771,37 @@ void RackView::refreshOutputButtons() {
             on = g > -30.0f;
         }
         btn->setToggleState(on, juce::dontSendNotification);
-        const int idx = (int)i;
-        btn->onClick = [this, outId, idx] {
+        btn->onClick = [this, btn, outId] {
             if (currentChannel() == nullptr) return;
-            auto* b = outputButtons[idx];
-            const bool on = b->getToggleState();
+            const bool on = btn->getToggleState();
             audioEngine.setSendGain((std::uint32_t)selectedId, outId, on ? 0.0f : -60.0f);
+        };
+        outputHolder.addAndMakeVisible(*btn);
+    }
+
+    // Buses are Output objects with their own ids, so they route like an
+    // output here: a chip sends the selected channel into the bus.
+    for (const auto& bus : buses) {
+        const std::uint32_t busId = bus->id;
+        auto* btn = outputButtons.add(new juce::TextButton(bus->name + " (bus)"));
+        styleChip(*btn, bus->colourHue);
+        btn->setTooltip(bus->name);
+        bool on = false;
+        if (ch != nullptr) {
+            for (const auto& send : audioEngine.getBusSends()) {
+                if (send != nullptr && send->channelId == ch->id && send->busId == busId
+                    && (send->sendGainDbL.get() > AudioEngine::kSendAudibleDb
+                        || send->sendGainDbR.get() > AudioEngine::kSendAudibleDb)) {
+                    on = true;
+                    break;
+                }
+            }
+        }
+        btn->setToggleState(on, juce::dontSendNotification);
+        btn->onClick = [this, btn, busId] {
+            if (currentChannel() == nullptr) return;
+            const float gain = btn->getToggleState() ? 0.0f : AudioEngine::kSendOffDb;
+            audioEngine.setBusSend((std::uint32_t)selectedId, busId, gain, gain);
         };
         outputHolder.addAndMakeVisible(*btn);
     }

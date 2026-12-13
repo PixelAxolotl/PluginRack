@@ -38,7 +38,7 @@ PluginRack gives streamers, podcasters, musicians, and creators a Voicemeeter-st
    - Click an empty slot in the insert chain to load a **Built-In effect** or any installed **VST3** plugin.
    - Click a loaded card to show its controls in the editor bay, right-click to bypass or remove it, and drag its six-dot handle to reorder the chain.
 4. **Route inputs to outputs**
-   - Use the **send chips** on any channel strip in **Mixer** or **Racks** to control how much of that channel goes to each output, or switch to **Patches** to drag cables visually.
+   - Open **Racks** and use the send chips in the **Output / Bus** column to toggle the selected channel into each output or bus, or switch to **Patches** to drag cables visually.
 5. **Save your session**
    - Click **Save** in the top bar (or open **Saves**) to store your setup. Use **Snapshot** in the top bar to save alternate mix presets inside the same rig.
 
@@ -50,8 +50,8 @@ The top toolbar switches between six views:
 
 | View | What it's for |
 | --- | --- |
-| **Racks** | Focus on one channel, bus, or output at a time: input/fader controls, reorderable insert chain with live thumbnails, the docked plugin editor, side-chain bar, and routing sends. |
-| **Mixer** | Classic console view showing all Input channels, Aux Buses, and Outputs side by side with faders, meters, mute/solo, and quick send chips. |
+| **Racks** | Focus on one channel, bus, or output at a time: input/fader controls, reorderable insert chain with live thumbnails, the docked plugin editor, side-chain bar, and send chips for every output and bus. |
+| **Mixer** | Classic console view showing all Input channels, Aux Buses, and Outputs side by side with faders, meters, mute/solo, and add/remove buttons. |
 | **Patches** | Visual node-and-cable routing map. Drag from an input (or an expanded mid-chain tap point) to a bus or output to connect; right-click a cable to remove it; click a node to focus its connections. |
 | **I/O** | Focused device-patching view split into **Inputs**, **Outputs**, and **Buses** tabs—handy for large setups and picking stereo output channel pairs (**From**). |
 | **Saves** | Manage named saves, load previous sessions or autosaves, set your startup default (**DEF**), and manage mix **Snapshots** inside a save. |

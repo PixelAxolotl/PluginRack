@@ -51,8 +51,8 @@ The top toolbar switches between six views and hosts **Snapshot**, the **Scenes*
   1. Strip controls (name, device selector, input mapping, trim, pan, gain fader, meter, mute/solo).
   2. Insert chain (EQ, built-in effects, and up to 64 VST3 inserts per strip). Every filled card shows a live read-only thumbnail: EQ shows its curve and spectrum, Dynamics shows both transfer curves and gain-reduction bar, Multiband Comp and De-esser show spectrum traces, Limiter shows its ceiling line and GR bar, and VST3 cards show a scaled capture of their editor. Drag any card's six-dot grip to reorder the chain (a cyan bar marks the drop target).
   3. Docked editor bay (plus the **Side chain** bar above it when a VST3 insert is focused). Clicking a card opens it in this bay—the only place an insert can be edited. For VST3 plugins that support host content scaling, the bay scales the UI proportionally to fit without cropping; plugins without scaling support stay at their native size, center in the bay, and are clipped to it rather than spilling over the neighbouring columns. A plugin that resizes its own UI after docking is re-fitted from its new size, so it always stays inside the bay.
-  4. Output routing toggles/send controls plus the **TOUCH SLIDE** bar, which automatically tracks the last-touched rotary dial for smooth vertical dragging, mouse-wheel nudging, or double-click reset.
-- **Mixer** — All Input channels, Aux Buses, and Output strips side by side with add/remove buttons (`+ Ch`, `+ Out`, `+ Bus`), faders, meters, mute/solo, and per-cell send chips. Drag a strip's six-dot grip to reorder strips in its row. Double-click a strip to jump to its **Racks** page.
+  4. Output routing toggles for every output and bus (each chip toggles the selected channel's send) plus the **TOUCH SLIDE** bar, which automatically tracks the last-touched rotary dial for smooth vertical dragging, mouse-wheel nudging, or double-click reset.
+- **Mixer** — All Input channels, Aux Buses, and Output strips side by side with add/remove buttons (`+ Ch`, `+ Out`, `+ Bus`), faders, meters, and mute/solo. Drag a strip's six-dot grip to reorder strips in its row. Double-click a strip to jump to its **Racks** page. Channel sends are not shown on the strips: toggle them in the **Racks** Output / Bus column or wire them in **Patches**.
 - **Patches** — Visual signal-flow canvas with Inputs on the left, Aux Buses in the middle, and Outputs on the right:
   - Dashed curved cables represent active sends (gain above `-60 dB`).
   - Click a node to isolate and highlight only its connections; click an input node to expand its card and reveal individual **tap points** (`Input`, each effect/VST3 row in its chain, and `Output`).
@@ -70,7 +70,7 @@ The top toolbar switches between six views and hosts **Snapshot**, the **Scenes*
 - **Channel strips:** Input trim (`-12` to `+12 dB`), gain fader (`-60` to `+12 dB`), pan, mute, solo, peak + RMS/LUFS metering, and **MONO** / **ST** layout (mono inputs are upmixed to stereo for processing).
 - **Physical input mapping & splitting:** Click a channel strip's input chip to change its physical input channel(s) or switch between `MONO` and `ST`. Use the split button on a strip to split multi-channel physical inputs into individual mono channel strips.
 - **Renaming & color-coding:** Right-click a strip header to rename it and choose its accent hue.
-- **Many-to-many routing:** Every channel can feed any output or aux bus with an independent per-send level, adjustable from strip send chips or wired visually in **Patches**. Because an empty scene is invalid, the last remaining channel strip cannot be removed.
+- **Many-to-many routing:** Every channel can feed any output or aux bus with an independent per-send level, toggled from the **Racks** send chips or wired visually in **Patches**. Because an empty scene is invalid, the last remaining channel strip cannot be removed.
 
 ---
 

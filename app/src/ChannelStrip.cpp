@@ -158,8 +158,6 @@ ChannelStrip::ChannelStrip(MeterTicker& ticker, AudioEngine::Channel& channelSta
     addAndMakeVisible(panKnob);
     panKnob.setName("Pan");
 
-    rebuildRoutingButtons();
-
     faderSlider.setSliderStyle(juce::Slider::LinearVertical);
     faderSlider.setTextBoxStyle(juce::Slider::TextBoxAbove, false, 64, 20);
     faderSlider.setRange(-60.0, 12.0, 0.1);
@@ -189,7 +187,6 @@ ChannelStrip::ChannelStrip(MeterTicker& ticker, AudioEngine::Channel& channelSta
 
     refreshThemeColours();
     refreshInserts();
-    refreshRouting();
     refreshInput();
 }
 
@@ -239,24 +236,6 @@ void ChannelStrip::refreshThemeColours() {
     soloButton.setColour(juce::TextButton::buttonOnColourId, theme::amber());
     soloButton.setColour(juce::TextButton::textColourOffId, theme::text());
     soloButton.setColour(juce::TextButton::textColourOnId, theme::onAccent(theme::amber()));
-
-    const auto& outputs = audioEngine.getOutputs();
-    for (int i = 0; i < routingButtons.size() && i < static_cast<int>(routingOutputIds.size()); ++i) {
-        auto* btn = routingButtons[i];
-        const std::uint32_t outputId = routingOutputIds[static_cast<size_t>(i)];
-        float hue = 0.0f;
-        for (const auto& output : outputs) {
-            if (output->id == outputId) {
-                hue = output->colourHue;
-                break;
-            }
-        }
-        const auto chipOn = theme::stripColour(hue);
-        btn->setColour(juce::TextButton::buttonColourId, theme::control());
-        btn->setColour(juce::TextButton::buttonOnColourId, chipOn);
-        btn->setColour(juce::TextButton::textColourOffId, theme::text());
-        btn->setColour(juce::TextButton::textColourOnId, theme::onAccent(chipOn));
-    }
 
     repaint();
 }
@@ -708,28 +687,13 @@ void ChannelStrip::resized() {
     // Unified built-in and VST chain: 3 built-ins + the live inserts.
     // The rows give height back before they squeeze the fader out of the strip.
     vstHeader.setBounds(area.removeFromTop(14));
-    const int routingRows = juce::jmax(1, ((int)routingButtons.size() + 3) / 4);
-    const int reservedBelow = routingRows * 20 + theme::ui::kSpace1 + 150; // routing + fader
+    const int reservedBelow = theme::ui::kSpace1 + 150; // fader
     const int rowCount = juce::jmax(1, slots.size());
     const int chainSpace = juce::jmax(0, area.getHeight() - theme::ui::kSpace1 - reservedBelow);
     const int slotH = juce::jlimit(14, 20, (chainSpace - 2 * rowCount) / rowCount);
     for (int i = 0; i < (int)slots.size(); ++i) {
         slots[i]->setBounds(area.removeFromTop(slotH));
         area.removeFromTop(theme::ui::kTightGap);
-    }
-    area.removeFromTop(theme::ui::kSpace1);
-
-    // routing buttons (compact)
-    const int rows = juce::jmax(1, ((int)routingButtons.size() + 3) / 4);
-    const int routingHeight = rows * 20;
-    auto routingArea = area.removeFromTop(routingHeight);
-    const int cellW = juce::jmax(1, routingArea.getWidth() / 4);
-    for (int i = 0; i < (int)routingButtons.size(); ++i) {
-        const int row = i / 4;
-        const int col = i % 4;
-        routingButtons[i]->setBounds(routingArea.getX() + col * cellW + 1,
-                                    routingArea.getY() + row * 20,
-                                    juce::jmax(1, cellW - 2), 18);
     }
     area.removeFromTop(theme::ui::kSpace1);
 
@@ -838,22 +802,6 @@ void ChannelStrip::refreshInserts() {
         vstHeader.setText("VST RACK", juce::dontSendNotification);
     }
     repaint();
-}
-
-void ChannelStrip::refreshRouting() {
-    const auto& outputs = audioEngine.getOutputs();
-    for (int i = 0; i < (int)routingButtons.size(); ++i) {
-        bool on = false;
-        bool enabled = false;
-        if (i < (int)routingOutputIds.size() && i < (int)outputs.size()) {
-            const float g = audioEngine.getSendGain(channel.id, routingOutputIds[i]);
-            on = g > AudioEngine::kSendAudibleDb;
-            if (on) lastOnSendGain[routingOutputIds[i]] = g;
-            enabled = true;
-        }
-        routingButtons[i]->setEnabled(enabled);
-        routingButtons[i]->setToggleState(on, juce::dontSendNotification);
-    }
 }
 
 void ChannelStrip::rebuildInputCombos(int count) {
@@ -1269,45 +1217,6 @@ void ChannelStrip::refreshAfterInsertChange() {
         auto callback = safe->onInsertsChanged;
         if (callback) callback();
     });
-}
-
-void ChannelStrip::rebuildRoutingButtons() {
-    for (auto* btn : routingButtons) removeChildComponent(btn);
-    routingButtons.clear();
-    routingOutputIds.clear();
-
-    for (const auto& output : audioEngine.getOutputs()) {
-        juce::String label = output->name;
-        if (label.startsWithIgnoreCase("Output ")) {
-            label = label.substring(7).trim();
-        }
-
-        auto* btn = routingButtons.add(new juce::TextButton(label));
-        btn->setClickingTogglesState(true);
-        btn->setColour(juce::TextButton::buttonColourId, theme::control());
-        // Active chip lights in the output's own identity colour.
-        const auto chipOn = theme::stripColour(output->colourHue);
-        btn->setColour(juce::TextButton::buttonOnColourId, chipOn);
-        btn->setColour(juce::TextButton::textColourOffId, theme::text());
-        btn->setColour(juce::TextButton::textColourOnId, theme::onAccent(chipOn));
-
-        const std::uint32_t outputId = output->id;
-        routingOutputIds.push_back(outputId);
-        btn->onClick = [this, btn, outputId] {
-            if (btn->getToggleState()) {
-                const auto remembered = lastOnSendGain.find(outputId);
-                audioEngine.setSendGain(channel.id, outputId,
-                                        remembered != lastOnSendGain.end() ? remembered->second : 0.0f);
-            } else {
-                const float g = audioEngine.getSendGain(channel.id, outputId);
-                if (g > AudioEngine::kSendAudibleDb) lastOnSendGain[outputId] = g;
-                audioEngine.setSendGain(channel.id, outputId, AudioEngine::kSendOffDb);
-            }
-        };
-        addAndMakeVisible(*btn);
-    }
-
-    refreshRouting();
 }
 
 void ChannelStrip::paint(juce::Graphics& g) {

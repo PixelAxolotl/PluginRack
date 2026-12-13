@@ -1497,8 +1497,8 @@ ChannelStrip* MixerComponent::createChannelStrip(AudioEngine::Channel& ch) {
         if (onStructureChanged) onStructureChanged();
     };
     s->onInsertsChanged = [this] { notifyInsertsChanged(); };
-    // A rename is applied to this strip already; the routing chips list
-    // output names, not channel names, so nothing else on the board moves.
+    // A rename is applied to this strip already; the rest of the board only
+    // shows channel names, so it needs the light refresh, not a rebuild.
     s->onRenamed = [this] { notifyInsertsChanged(); };
     s->onSelected = [this, id] {
         if (onSelectionChanged) onSelectionChanged(static_cast<int>(id), false);
@@ -1548,14 +1548,7 @@ MixerComponent::OutputStrip* MixerComponent::createOutputStrip(AudioEngine::Outp
         notifyStripStructureChanged();
     };
     s->onInsertsChanged = [this] { notifyInsertsChanged(); };
-    s->onRenamed = [this] {
-        // Every channel strip's routing chips are labelled with the output
-        // names, so an output rename refreshes those chips in place. The
-        // strips themselves stay alive, keeping their effect windows open.
-        for (auto* strip : strips)
-            if (strip != nullptr) strip->rebuildRoutingButtons();
-        notifyInsertsChanged();
-    };
+    s->onRenamed = [this] { notifyInsertsChanged(); };
     s->onDeviceChanged = [this] {
         // Only output strips carry the clock dot; refreshing inputs here
         // would needlessly resize their combos.
@@ -1599,8 +1592,8 @@ MixerComponent::OutputStrip* MixerComponent::createBusStrip(AudioEngine::Bus& bu
         audioEngine.removeBus(id);
         notifyStripStructureChanged();
     };
-    // Buses are not send targets (the routing chips list outputs), so a bus
-    // rename only has to refresh the mirrored views.
+    // Buses have no device or clock, so a bus rename only has to refresh the
+    // mirrored views.
     s->onInsertsChanged = [this] { notifyInsertsChanged(); };
     s->onRenamed = [this] { notifyInsertsChanged(); };
     s->onSelected = [this, id] {
@@ -1642,8 +1635,6 @@ void MixerComponent::appendOutputStrip(std::uint32_t id) {
     for (const auto& out : audioEngine.getOutputs()) {
         if (out->id == id) {
             createOutputStrip(*out);
-            for (auto* strip : strips)
-                if (strip != nullptr) strip->rebuildRoutingButtons();
             resized();
             return;
         }
@@ -1654,8 +1645,6 @@ void MixerComponent::removeOutputStrip(std::uint32_t id) {
     const int idx = outputIndexForId(id);
     if (idx < 0) return;
     outputStrips.remove(idx);
-    for (auto* strip : strips)
-        if (strip != nullptr) strip->rebuildRoutingButtons();
     resized();
 }
 
