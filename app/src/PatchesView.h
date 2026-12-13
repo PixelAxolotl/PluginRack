@@ -19,6 +19,7 @@ public:
 
     void resized() override;
     void paint(juce::Graphics& g) override;
+    void lookAndFeelChanged() override;
     void rebuild();
 
     // Cable clearance: how far the S-curve's handles dip to clear the cards

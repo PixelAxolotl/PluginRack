@@ -458,6 +458,68 @@ SettingsView::SettingsView(AudioEngine& engine)
     faultsLabel.setColour(juce::Label::textColourId, theme::dim());
     add(faultsLabel);
 
+    themeLabel.setFont(theme::ui::bodyFont());
+    themeLabel.setColour(juce::Label::textColourId, theme::dim());
+    themeLabel.setJustificationType(juce::Justification::centredRight);
+    themeLabel.setTooltip("UI colour theme. Custom JSON themes live in %APPDATA%\\PluginRack\\themes.");
+    add(themeLabel);
+
+    theme::ui::styleCombo(themeCombo);
+    themeCombo.setTooltip("Switch between built-in Dark, Light, Follow Windows System, or custom JSON themes.");
+    themeCombo.setScrollWheelEnabled(false);
+    themeCombo.onChange = [this] {
+        const int idx = themeCombo.getSelectedId() - 1;
+        if (idx >= 0 && idx < static_cast<int>(discoveredThemes_.size())) {
+            const auto selectedId = discoveredThemes_[static_cast<size_t>(idx)].id;
+            activeThemeId_ = selectedId;
+            if (onThemeChanged) onThemeChanged(selectedId);
+        }
+    };
+    add(themeCombo);
+
+    theme::ui::styleButton(openThemesFolderButton);
+    openThemesFolderButton.setTooltip("Open the custom themes folder in File Explorer.");
+    openThemesFolderButton.onClick = [this] {
+        auto dir = theme::themesDirectory();
+        dir.createDirectory();
+        dir.revealToUser();
+    };
+    add(openThemesFolderButton);
+
+    theme::ui::styleButton(reloadThemesButton);
+    reloadThemesButton.setTooltip("Rescan the themes folder and reload the active theme.");
+    reloadThemesButton.onClick = [this] {
+        refreshThemeChoices();
+        if (onThemeChanged) onThemeChanged(activeThemeId_);
+    };
+    add(reloadThemesButton);
+
+    theme::ui::styleButton(exportThemeButton);
+    exportThemeButton.setTooltip("Save the current palette as a starter JSON file in the themes folder.");
+    exportThemeButton.onClick = [this] {
+        auto dir = theme::themesDirectory();
+        if (!dir.createDirectory()) {
+            setActiveTheme(activeThemeId_, "Could not create themes folder: " + dir.getFullPathName(), true);
+            return;
+        }
+        const auto baseName = theme::isLight() ? "custom-light-template" : "custom-dark-template";
+        juce::File target = dir.getChildFile(juce::String(baseName) + ".json");
+        for (int suffix = 2; target.existsAsFile() && suffix < 100; ++suffix)
+            target = dir.getChildFile(juce::String(baseName) + "-" + juce::String(suffix) + ".json");
+
+        const auto json = theme::serializeThemeJson(theme::active(), target.getFileNameWithoutExtension());
+        if (target.replaceWithText(json)) {
+            refreshThemeChoices();
+            setActiveTheme(activeThemeId_, "Exported template: " + target.getFileName(), false);
+        } else {
+            setActiveTheme(activeThemeId_, "Could not write " + target.getFileName(), true);
+        }
+    };
+    add(exportThemeButton);
+
+    add(themeStatusLabel);
+    refreshThemeChoices();
+
     // AUDIO DEVICES
     devicesLabel.setText("AUDIO DEVICES", juce::dontSendNotification);
     styleCaption(devicesLabel);
@@ -502,6 +564,102 @@ void SettingsView::setCloseToTrayEnabled(bool enabled) {
 
 void SettingsView::setLiveWarmEditorsEnabled(bool enabled) {
     liveWarmEditorsToggle.setToggleState(enabled, juce::dontSendNotification);
+}
+
+void SettingsView::refreshThemeChoices() {
+    discoveredThemes_ = theme::discoverThemes();
+    themeCombo.clear(juce::dontSendNotification);
+
+    bool addedCustomSep = false;
+    int selectedItemId = 1;
+    for (size_t i = 0; i < discoveredThemes_.size(); ++i) {
+        const auto& info = discoveredThemes_[i];
+        if (!info.isBuiltIn && !addedCustomSep) {
+            themeCombo.addSeparator();
+            addedCustomSep = true;
+        }
+        const int itemId = static_cast<int>(i) + 1;
+        themeCombo.addItem(info.name, itemId);
+        if (info.id == activeThemeId_) selectedItemId = itemId;
+    }
+    themeCombo.setSelectedId(selectedItemId, juce::dontSendNotification);
+}
+
+void SettingsView::setActiveTheme(const juce::String& themeId, const juce::String& statusMessage,
+                                  bool isWarning) {
+    activeThemeId_ = themeId.isNotEmpty() ? themeId : juce::String(theme::kDarkId);
+    themeStatusIsWarning_ = isWarning;
+    refreshThemeChoices();
+    if (setWrappedText(themeStatusLabel, statusMessage,
+                       isWarning ? theme::amber() : theme::dim())) {
+        layoutBodyToFit();
+    }
+}
+
+void SettingsView::lookAndFeelChanged() {
+    auto restyleCaption = [](juce::Label& l) {
+        l.setColour(juce::Label::textColourId, theme::dim().withAlpha(0.85f));
+    };
+    restyleCaption(statusCaption);
+    restyleCaption(clockStatCaption);
+    restyleCaption(latencyStatCaption);
+    restyleCaption(bufferStatCaption);
+    restyleCaption(bufferCaption);
+    restyleCaption(roundTripLabel);
+    restyleCaption(tuningLabel);
+    restyleCaption(appCaption);
+    restyleCaption(devicesLabel);
+
+    clockStatValue.setColour(juce::Label::textColourId, theme::text());
+    latencyStatValue.setColour(juce::Label::textColourId, theme::text());
+    bufferStatValue.setColour(juce::Label::textColourId, theme::text());
+    theme::ui::styleBetaLabel(roundTripBeta);
+    theme::ui::styleBetaLabel(tuningBeta);
+
+    for (auto* lbl : { &inputBufferSizeLabel, &outputBufferSizeLabel, &listenLabel,
+                       &probeCapLabel, &healthSensitivityLabel, &rackThumbnailsLabel,
+                       &peakHoldLabel, &faultsLabel, &themeLabel, &measuredDetailLabel,
+                       &renderLoadLabel }) {
+        lbl->setColour(juce::Label::textColourId, theme::dim());
+    }
+    measuredLabel.setColour(juce::Label::textColourId, theme::text());
+    pendingLabel.setColour(juce::Label::textColourId, theme::amber());
+    themeStatusLabel.setText(themeStatusLabel.getText(),
+                             themeStatusIsWarning_ ? theme::amber() : theme::dim(),
+                             themeStatusLabel.getFont());
+    if (auto* note = dynamic_cast<WrappedLabel*>(body.findChildWithID("sharedModeNote")))
+        note->setText(note->getText(), theme::dim(), note->getFont());
+
+    for (auto* combo : { &inputBufferSizeCombo, &outputBufferSizeCombo, &listenCombo,
+                         &healthSensitivityCombo, &rackThumbnailFpsCombo, &peakHoldCombo,
+                         &themeCombo }) {
+        theme::ui::styleCombo(*combo);
+    }
+    for (auto* btn : { &applyButton, &revertButton, &measureButton, &profileButton,
+                       &forceAsioButton, &meterReadoutButton, &clearFaultsButton,
+                       &openThemesFolderButton, &reloadThemesButton, &exportThemeButton,
+                       &reloadAllButton }) {
+        theme::ui::styleButton(*btn);
+    }
+    for (auto* toggle : { &lowLatencyInputToggle, &exclusiveToggle, &lowLatencyOutputsToggle,
+                          &minimalClockFifoToggle, &fullDuplexToggle, &probeCapToggle,
+                          &slicedRenderToggle, &scrubToggle, &healthReloadToggle,
+                          &closeToTrayToggle, &liveWarmEditorsToggle, &latencyCompensationToggle,
+                          &autoReloadToggle }) {
+        theme::ui::styleToggle(*toggle);
+    }
+    for (auto* toggle : reloadDeviceToggles)
+        theme::ui::styleToggle(*toggle);
+
+    probeCapChannels.setColour(juce::Slider::textBoxTextColourId, theme::text());
+    probeCapChannels.setColour(juce::Slider::textBoxBackgroundColourId, theme::control());
+    probeCapChannels.setColour(juce::Slider::textBoxOutlineColourId, theme::border());
+    probeCapChannels.setColour(juce::Slider::thumbColourId, theme::cyan());
+    probeCapChannels.setColour(juce::Slider::trackColourId, theme::cyan());
+    probeCapChannels.setColour(juce::Slider::backgroundColourId, theme::control());
+
+    body.repaint();
+    repaint();
 }
 
 void SettingsView::refresh() {
@@ -1283,7 +1441,12 @@ int SettingsView::layoutBody(int width) {
     // APP
     {
         const int panelTop = startSection(appCaption, nullptr);
-        const int panelH = pad + 3 * theme::ui::kControlH + 2 * kRowGap + pad;
+        const int themeStatusH = themeStatusLabel.getText().isEmpty()
+                                     ? 0
+                                     : WrappedLabel::heightFor(themeStatusLabel.getText(), innerW,
+                                                               themeStatusLabel.getFont());
+        const int panelH = pad + 4 * theme::ui::kControlH + 3 * kRowGap
+                           + (themeStatusH > 0 ? kRowGap + themeStatusH : 0) + pad;
         const auto panel = juce::Rectangle<int>(0, panelTop, width, panelH);
         auto inner = panel.reduced(pad);
         const int halfW = (innerW - kRowGap) / 2;
@@ -1312,6 +1475,24 @@ int SettingsView::layoutBody(int width) {
         inner.removeFromTop(kRowGap);
         auto row3 = inner.removeFromTop(theme::ui::kControlH);
         liveWarmEditorsToggle.setBounds(row3.removeFromLeft(360));
+
+        inner.removeFromTop(kRowGap);
+        auto row4 = inner.removeFromTop(theme::ui::kControlH);
+        themeLabel.setBounds(row4.removeFromLeft(theme::ui::kLabelW));
+        themeCombo.setBounds(row4.removeFromLeft(210));
+        row4.removeFromLeft(kRowGap);
+        openThemesFolderButton.setBounds(row4.removeFromLeft(96));
+        row4.removeFromLeft(kRowGap);
+        reloadThemesButton.setBounds(row4.removeFromLeft(70));
+        row4.removeFromLeft(kRowGap);
+        exportThemeButton.setBounds(row4.removeFromLeft(116));
+
+        if (themeStatusH > 0) {
+            inner.removeFromTop(kRowGap);
+            themeStatusLabel.setBounds(inner.removeFromTop(themeStatusH));
+        } else {
+            themeStatusLabel.setBounds({});
+        }
         endSection(panel);
     }
 

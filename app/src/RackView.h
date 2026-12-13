@@ -41,6 +41,7 @@ public:
     void resized() override;
     void paint(juce::Graphics& g) override;
     void paintOverChildren(juce::Graphics& g) override;
+    void lookAndFeelChanged() override;
     void visibilityChanged() override;
     void rebuild();
     void mouseDown(const juce::MouseEvent& e) override;

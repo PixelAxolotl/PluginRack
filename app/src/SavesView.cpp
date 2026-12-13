@@ -106,6 +106,15 @@ SavesView::SaveRowComponent::SaveRowComponent(const juce::String& displayName, c
     setWantsKeyboardFocus(true);
 }
 
+void SavesView::SaveRowComponent::lookAndFeelChanged() {
+    nameLabel.setColour(juce::Label::textColourId, isReadOnly ? theme::dim() : theme::text());
+    metaLabel.setColour(juce::Label::textColourId, theme::dim());
+    for (auto* button : {&defButton, &renameButton, &deleteButton, &loadButton})
+        theme::ui::styleButton(*button);
+    deleteButton.setColour(juce::TextButton::textColourOffId, theme::red());
+    repaint();
+}
+
 void SavesView::SaveRowComponent::setDefaultActive(bool isDefaultIn) {
     isDefault = isDefaultIn;
     defButton.setToggleState(isDefault, juce::dontSendNotification);
@@ -273,6 +282,18 @@ SavesView::SceneRowComponent::SceneRowComponent(const juce::String& sceneName, b
     setWantsKeyboardFocus(true);
 }
 
+void SavesView::SceneRowComponent::lookAndFeelChanged() {
+    nameLabel.setColour(juce::Label::textColourId,
+                        recallable ? theme::text() : theme::dim());
+    stateLabel.setColour(juce::Label::textColourId, theme::amber());
+    for (auto* button : {&recallButton, &defaultButton, &renameButton, &duplicateButton,
+                         &upButton, &downButton, &deleteButton}) {
+        theme::ui::styleButton(*button);
+    }
+    deleteButton.setColour(juce::TextButton::textColourOffId, theme::red());
+    repaint();
+}
+
 void SavesView::SceneRowComponent::setActive(bool isActive) {
     if (active == isActive) return;
     active = isActive;
@@ -380,6 +401,10 @@ SavesView::SavesView(std::function<juce::String(const pluginrack::Scene&, std::f
 }
 
 SavesView::~SavesView() = default;
+
+void SavesView::lookAndFeelChanged() {
+    repaint();
+}
 
 void SavesView::rebuild() {
     const auto names = SceneBridge::getSaveNames();

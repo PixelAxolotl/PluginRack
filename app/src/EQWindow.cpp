@@ -609,6 +609,31 @@ void EQWindow::paint(juce::Graphics& g) {
     theme::ui::drawWindowHeader(g, getLocalBounds().reduced(theme::ui::kEffectPad).removeFromTop(36));
 }
 
+void EQWindow::lookAndFeelChanged() {
+    juce::DocumentWindow::lookAndFeelChanged();
+    setBackgroundColour(theme::bg());
+    theme::ui::styleTitleLabel(titleLabel);
+    theme::ui::styleCombo(presetCombo);
+    theme::ui::styleButton(enableButton);
+    stereoTag.setColour(juce::Label::textColourId, theme::dim());
+    for (auto* label : { &freqLabel, &gainLabel, &qLabel, &delayLabel, &slopeLabel,
+                         &analyzerLabel, &rtaOffsetLabel }) {
+        label->setColour(juce::Label::textColourId, theme::dim());
+    }
+    const auto restyleKnob = [](juce::Slider& slider, juce::Colour fill, juce::Colour outline) {
+        slider.setColour(juce::Slider::rotarySliderFillColourId, fill);
+        slider.setColour(juce::Slider::rotarySliderOutlineColourId, outline);
+        slider.setColour(juce::Slider::textBoxTextColourId, theme::text());
+        slider.setColour(juce::Slider::textBoxBackgroundColourId, theme::control());
+        slider.setColour(juce::Slider::textBoxOutlineColourId, theme::line());
+    };
+    restyleKnob(freqKnob, theme::cyan(), theme::border());
+    restyleKnob(gainKnob, theme::green(), theme::deepGreen());
+    restyleKnob(qKnob, theme::violet(), theme::border());
+    restyleKnob(delayKnob, theme::amber(), theme::border());
+    repaint();
+}
+
 void EQWindow::resized() {
     // With a native title bar the component bounds *are* the content area.
     auto area = getLocalBounds().reduced(theme::ui::kEffectPad);

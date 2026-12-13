@@ -134,25 +134,33 @@ public:
     // Task 6 analyzer tap: when an EQ window turns the spectrum on, render()
     // memcpy-copies the block around its EQ call into these fixed rings; the
     // window's UI-thread timer snapshot-copies a ring and runs the FFT there.
-    // Audio-thread work is mode-gated and allocation-free (rings are sized at
-    // strip construction); analyzer math never touches the audio thread. The
-    // rings are shared, so both sides copy under ringLock: the audio side only
-    // try-locks and skips the visual write when the UI holds it, which means
-    // render never waits on the UI and the UI only waits for one memcpy.
+    // Audio-thread work is mode-gated and allocation-free (rings are lazily
+    // allocated on the UI thread in setMode() on first activation); analyzer
+    // math never touches the audio thread. The rings are shared, so both sides
+    // copy under ringLock: the audio side only try-locks and skips the visual
+    // write when the UI holds it, which means render never waits on the UI and
+    // the UI only waits for one memcpy.
     struct AnalyzerTap {
         static constexpr int kSamples = analyzer::kFftSize;
         static constexpr std::uint32_t kOff = 0;  // mirrors EQWindow::kAnalyzerOff
         static constexpr std::uint32_t kPre = 1;
         static constexpr std::uint32_t kPost = 2; // mirrors EQWindow::kAnalyzerPost
 
-        // JUCE leaves fresh AudioBuffer samples undefined; snapshot() can
-        // read the rings before the first writeTap, so start them silent.
-        AnalyzerTap() {
-            pre.clear();
-            post.clear();
-        }
+        AnalyzerTap() = default;
 
-        void setMode(std::uint32_t newMode) noexcept {
+        // UI thread only: lazily allocates and zeroes the rings on first
+        // non-kOff activation, then publishes mode. Turning off keeps the
+        // allocated rings without deallocating.
+        void setMode(std::uint32_t newMode) {
+            if (newMode != kOff) {
+                const juce::SpinLock::ScopedLockType lock(ringLock);
+                if (pre.getNumSamples() < kSamples || post.getNumSamples() < kSamples) {
+                    pre.setSize(2, kSamples, false, true, false);
+                    post.setSize(2, kSamples, false, true, false);
+                    preWrite.set(0);
+                    postWrite.set(0);
+                }
+            }
             mode.set(newMode);
         }
         // Audio thread: copy the block into the ring of the tapped side.
@@ -161,8 +169,8 @@ public:
         // side into destL/destR; dest capacity is assumed to be maxFrames.
         void snapshot(bool postEq, float* destL, float* destR, int maxFrames) const noexcept;
 
-        juce::AudioBuffer<float> pre{ 2, kSamples };
-        juce::AudioBuffer<float> post{ 2, kSamples };
+        juce::AudioBuffer<float> pre;
+        juce::AudioBuffer<float> post;
         juce::Atomic<std::uint32_t> mode{ kOff };
         juce::Atomic<std::uint32_t> preWrite{ 0 };  // next write index (ring cursor)
         juce::Atomic<std::uint32_t> postWrite{ 0 };
@@ -781,7 +789,7 @@ public:
     // change inputChannels/layout must re-assign the device or call this.
     void prepareInputs();
 
-    void addChannel();
+    std::uint32_t addChannel();
     // Removes a channel and its routes. Returns an empty string on success, or
     // the reason the change was refused: the startup opener holds Channel*
     // across a device probe, and the scene validator needs at least one
@@ -796,7 +804,7 @@ public:
     // the same handle. Routes and EQ windows address outputs by id/scene-order,
     // so a move only reshuffles the scene order.
     void moveOutput(std::uint32_t outputId, int targetIndex);
-    void addOutput();
+    std::uint32_t addOutput();
     juce::String removeOutput(std::uint32_t outputId);
     juce::String setChannelInputDevice(std::uint32_t channelId, const juce::String& deviceName);
     // Names a capture device on a strip without opening it: the caller batches
@@ -864,7 +872,7 @@ public:
     // post-fader; bus routes into outputs are additive, so a channel can feed
     // the dry output and one or more buses in parallel. A bus with no routes is
     // key-only, which is what the old aux bus became in schema 9.
-    std::uint32_t addBus(const juce::String& name);
+    std::uint32_t addBus(const juce::String& name = {});
     void removeBus(std::uint32_t busId);
     // Sends and routes are sparse: created by the first non-off edit, erased
     // when set back to kSendOffDb. Creation past the scene cap is refused.
@@ -974,8 +982,7 @@ public:
     // the background opener; silent outputs just store it for later.
     void setOutputFirstChannel(std::uint32_t outputId, int firstChannel);
     int getOutputFirstChannel(std::uint32_t outputId) const;
-    // Physical channels the open device exposes; 0 when nothing is open, so
-    // the picker can fall back to a fixed list.
+    // Physical channels the open device exposes; 0 when nothing is open.
     int getOutputDeviceChannelCount(std::uint32_t outputId) const;
 
     // EQ API mirroring core MixerEngine: setChannelEq/setOutputEq swap bands
@@ -1240,6 +1247,21 @@ public:
     int getSceneRestoreTotal() const noexcept {
         return restoreTotal_.load(std::memory_order_relaxed);
     }
+
+    // RAII guard that batches device-cache.json writes while active. Nested
+    // guards reference-count via deviceCacheBatchDepth_ and flush once when
+    // the outermost guard exits if any entry was recorded.
+    struct DeviceCacheBatchGuard {
+        explicit DeviceCacheBatchGuard(AudioEngine& engine);
+        ~DeviceCacheBatchGuard();
+        DeviceCacheBatchGuard(const DeviceCacheBatchGuard&) = delete;
+        DeviceCacheBatchGuard& operator=(const DeviceCacheBatchGuard&) = delete;
+        DeviceCacheBatchGuard(DeviceCacheBatchGuard&&) = delete;
+        DeviceCacheBatchGuard& operator=(DeviceCacheBatchGuard&&) = delete;
+
+    private:
+        AudioEngine& engine_;
+    };
 
 private:
     class DeviceOpenThread;
@@ -1667,9 +1689,15 @@ private:
                                   int inputChannels, int outputChannels,
                                   double sampleRate, int bufferSize, int probeMs,
                                   const juce::String& mode);
+    // Persists deviceCache_ to disk and clears deviceCacheDirty_. Requires
+    // deviceCacheLock_ to be held by the caller.
+    void flushDeviceCacheLocked();
     // Fresh cache entry only; a stale one is ignored and the live probe runs.
     std::optional<pluginrack::EndpointCapabilities> cachedCapabilities(
         const juce::String& endpoint) const;
+    // Advisory backend type name for openWithPreferredType(). Skips deviceCache_
+    // when modeCacheBypass_ is set so explicit reloads re-probe live order.
+    juce::String lookupBackendHint(const juce::String& endpoint, bool wantInput) const;
     // Pushes the current health thresholds into every open stream tracker.
     void applyHealthThresholdsToStreams();
 
@@ -1780,6 +1808,8 @@ private:
     pluginrack::ReclaimGate reclaimGate_;
     mutable juce::CriticalSection deviceCacheLock_;
     pluginrack::DeviceCache deviceCache_;
+    int deviceCacheBatchDepth_ = 0;
+    bool deviceCacheDirty_ = false;
 
     // Background device opener (startup path). Kept last so its lifetime ends
     // before the strips it reports on.

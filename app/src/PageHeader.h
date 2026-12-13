@@ -42,6 +42,12 @@ public:
         g.drawHorizontalLine(getHeight() - 1, 0.0f, (float)getWidth());
     }
 
+    void lookAndFeelChanged() override {
+        titleLabel.setColour(juce::Label::textColourId, theme::text());
+        statusLabel.setColour(juce::Label::textColourId, theme::dim());
+        repaint();
+    }
+
 private:
     juce::Label titleLabel;
     juce::Label statusLabel;

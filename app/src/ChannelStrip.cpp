@@ -29,6 +29,7 @@ ChannelStrip::ChannelStrip(MeterTicker& ticker, AudioEngine::Channel& channelSta
                            AudioEngine& engine)
     : channel(channelState),
       audioEngine(engine),
+      channelId_(channelState.id),
       levelMeter(ticker, faderSlider, channelState.peakL, channelState.peakR,
                  channelState.rmsL, channelState.rmsR, &channelState.lufs) {
     deviceControl.setTitle(channel.name);
@@ -37,10 +38,6 @@ ChannelStrip::ChannelStrip(MeterTicker& ticker, AudioEngine::Channel& channelSta
     // The strip header carries the name and the device; the input chip below
     // states which physical inputs it listens to and turns into the mapping
     // controls when clicked.
-    inputChip.setColour(juce::TextButton::buttonColourId, theme::control());
-    inputChip.setColour(juce::TextButton::buttonOnColourId, theme::line());
-    inputChip.setColour(juce::TextButton::textColourOffId, theme::text());
-    inputChip.setColour(juce::TextButton::textColourOnId, theme::text());
     inputChip.setClickingTogglesState(true);
     inputChip.setTooltip("Input channels - click to change");
     inputChip.onClick = [this] {
@@ -115,27 +112,22 @@ ChannelStrip::ChannelStrip(MeterTicker& ticker, AudioEngine::Channel& channelSta
     modeCombo.addItem("Stereo", 2);
     inputComboA.setTooltip("Physical input for this channel (1-based)");
     inputComboB.setTooltip("Physical input for the right side (1-based)");
-    const auto styleCombo = [this](juce::ComboBox& combo) {
+    const auto setupCombo = [this](juce::ComboBox& combo) {
         combo.setLookAndFeel(&noArrowLookAndFeel);
-        combo.setColour(juce::ComboBox::backgroundColourId, theme::control());
-        combo.setColour(juce::ComboBox::textColourId, theme::text());
-        combo.setColour(juce::ComboBox::outlineColourId, theme::border());
         combo.onChange = [this] { applyInputMapping(); };
         addAndMakeVisible(combo);
     };
-    styleCombo(modeCombo);
-    styleCombo(inputComboA);
-    styleCombo(inputComboB);
+    setupCombo(modeCombo);
+    setupCombo(inputComboA);
+    setupCombo(inputComboB);
 
     vstHeader.setJustificationType(juce::Justification::centredLeft);
     vstHeader.setFont(juce::Font(juce::FontOptions(10.0f, juce::Font::bold)));
-    vstHeader.setColour(juce::Label::textColourId, theme::violet());
     addAndMakeVisible(vstHeader);
 
     levelLabel.setText("TRIM", juce::dontSendNotification);
     levelLabel.setJustificationType(juce::Justification::centred);
     levelLabel.setFont(juce::Font(juce::FontOptions(11.0f)));
-    levelLabel.setColour(juce::Label::textColourId, theme::dim());
     addAndMakeVisible(levelLabel);
 
     levelKnob.setSliderStyle(juce::Slider::RotaryVerticalDrag);
@@ -147,18 +139,12 @@ ChannelStrip::ChannelStrip(MeterTicker& ticker, AudioEngine::Channel& channelSta
     levelKnob.onValueChange = [this] {
         audioEngine.setChannelTrim(channel.id, static_cast<float>(levelKnob.getValue()));
     };
-    levelKnob.setColour(juce::Slider::rotarySliderFillColourId, theme::green());
-    levelKnob.setColour(juce::Slider::rotarySliderOutlineColourId, theme::deepGreen());
-    levelKnob.setColour(juce::Slider::textBoxTextColourId, theme::text());
-    levelKnob.setColour(juce::Slider::textBoxBackgroundColourId, theme::control());
-    levelKnob.setColour(juce::Slider::textBoxOutlineColourId, theme::line());
     addAndMakeVisible(levelKnob);
     levelKnob.setName("Trim");
 
     panLabel.setText("PAN", juce::dontSendNotification);
     panLabel.setJustificationType(juce::Justification::centred);
     panLabel.setFont(juce::Font(juce::FontOptions(11.0f)));
-    panLabel.setColour(juce::Label::textColourId, theme::dim());
     addAndMakeVisible(panLabel);
 
     panKnob.setSliderStyle(juce::Slider::RotaryVerticalDrag);
@@ -169,11 +155,6 @@ ChannelStrip::ChannelStrip(MeterTicker& ticker, AudioEngine::Channel& channelSta
     panKnob.onValueChange = [this] {
         audioEngine.setChannelPan(channel.id, static_cast<float>(panKnob.getValue()));
     };
-    panKnob.setColour(juce::Slider::rotarySliderFillColourId, theme::cyan());
-    panKnob.setColour(juce::Slider::rotarySliderOutlineColourId, theme::border());
-    panKnob.setColour(juce::Slider::textBoxTextColourId, theme::text());
-    panKnob.setColour(juce::Slider::textBoxBackgroundColourId, theme::control());
-    panKnob.setColour(juce::Slider::textBoxOutlineColourId, theme::line());
     addAndMakeVisible(panKnob);
     panKnob.setName("Pan");
 
@@ -188,13 +169,6 @@ ChannelStrip::ChannelStrip(MeterTicker& ticker, AudioEngine::Channel& channelSta
     faderSlider.onValueChange = [this] {
         audioEngine.setChannelGain(channel.id, static_cast<float>(faderSlider.getValue()));
     };
-    // Fader in the channel's own identity colour; refreshColour() keeps it in
-    // step with the live hue when the strip is renamed.
-    faderSlider.setColour(juce::Slider::backgroundColourId, theme::strip());
-    faderSlider.setColour(juce::Slider::textBoxTextColourId, theme::text());
-    faderSlider.setColour(juce::Slider::textBoxBackgroundColourId, theme::control());
-    faderSlider.setColour(juce::Slider::textBoxOutlineColourId, theme::line());
-    refreshColour();
     addAndMakeVisible(faderSlider);
     faderSlider.setName("Gain");
 
@@ -205,23 +179,90 @@ ChannelStrip::ChannelStrip(MeterTicker& ticker, AudioEngine::Channel& channelSta
         addAndMakeVisible(*b);
     }
     muteButton.setToggleState(channel.muted.get(), juce::dontSendNotification);
-    muteButton.setColour(juce::TextButton::buttonColourId, theme::control());
-    muteButton.setColour(juce::TextButton::buttonOnColourId, theme::red());
-    muteButton.setColour(juce::TextButton::textColourOffId, theme::text());
     muteButton.onClick = [this] {
         audioEngine.setChannelMuted(channel.id, muteButton.getToggleState());
     };
     soloButton.setToggleState(channel.soloed.get(), juce::dontSendNotification);
-    soloButton.setColour(juce::TextButton::buttonColourId, theme::control());
-    soloButton.setColour(juce::TextButton::buttonOnColourId, theme::amber());
-    soloButton.setColour(juce::TextButton::textColourOffId, theme::text());
     soloButton.onClick = [this] {
         audioEngine.setChannelSoloed(channel.id, soloButton.getToggleState());
     };
 
+    refreshThemeColours();
     refreshInserts();
     refreshRouting();
     refreshInput();
+}
+
+void ChannelStrip::refreshThemeColours() {
+    inputChip.setColour(juce::TextButton::buttonColourId, theme::control());
+    inputChip.setColour(juce::TextButton::buttonOnColourId, theme::line());
+    inputChip.setColour(juce::TextButton::textColourOffId, theme::text());
+    inputChip.setColour(juce::TextButton::textColourOnId, theme::text());
+
+    for (auto* combo : {&modeCombo, &inputComboA, &inputComboB}) {
+        combo->setColour(juce::ComboBox::backgroundColourId, theme::control());
+        combo->setColour(juce::ComboBox::textColourId, theme::text());
+        combo->setColour(juce::ComboBox::outlineColourId, theme::border());
+    }
+
+    vstHeader.setColour(juce::Label::textColourId, theme::violet());
+    levelLabel.setColour(juce::Label::textColourId, theme::dim());
+
+    levelKnob.setColour(juce::Slider::rotarySliderFillColourId, theme::green());
+    levelKnob.setColour(juce::Slider::rotarySliderOutlineColourId, theme::deepGreen());
+    levelKnob.setColour(juce::Slider::textBoxTextColourId, theme::text());
+    levelKnob.setColour(juce::Slider::textBoxBackgroundColourId, theme::control());
+    levelKnob.setColour(juce::Slider::textBoxOutlineColourId, theme::line());
+
+    panLabel.setColour(juce::Label::textColourId, theme::dim());
+    panKnob.setColour(juce::Slider::rotarySliderFillColourId, theme::cyan());
+    panKnob.setColour(juce::Slider::rotarySliderOutlineColourId, theme::border());
+    panKnob.setColour(juce::Slider::textBoxTextColourId, theme::text());
+    panKnob.setColour(juce::Slider::textBoxBackgroundColourId, theme::control());
+    panKnob.setColour(juce::Slider::textBoxOutlineColourId, theme::line());
+
+    // Fader in the channel's own identity colour; refreshColour() keeps it in
+    // step with the live hue when the strip is renamed or the theme changes.
+    faderSlider.setColour(juce::Slider::backgroundColourId, theme::strip());
+    faderSlider.setColour(juce::Slider::textBoxTextColourId, theme::text());
+    faderSlider.setColour(juce::Slider::textBoxBackgroundColourId, theme::control());
+    faderSlider.setColour(juce::Slider::textBoxOutlineColourId, theme::line());
+    appliedHue = -1.0f;
+    refreshColour();
+
+    muteButton.setColour(juce::TextButton::buttonColourId, theme::control());
+    muteButton.setColour(juce::TextButton::buttonOnColourId, theme::red());
+    muteButton.setColour(juce::TextButton::textColourOffId, theme::text());
+    muteButton.setColour(juce::TextButton::textColourOnId, theme::onAccent(theme::red()));
+
+    soloButton.setColour(juce::TextButton::buttonColourId, theme::control());
+    soloButton.setColour(juce::TextButton::buttonOnColourId, theme::amber());
+    soloButton.setColour(juce::TextButton::textColourOffId, theme::text());
+    soloButton.setColour(juce::TextButton::textColourOnId, theme::onAccent(theme::amber()));
+
+    const auto& outputs = audioEngine.getOutputs();
+    for (int i = 0; i < routingButtons.size() && i < static_cast<int>(routingOutputIds.size()); ++i) {
+        auto* btn = routingButtons[i];
+        const std::uint32_t outputId = routingOutputIds[static_cast<size_t>(i)];
+        float hue = 0.0f;
+        for (const auto& output : outputs) {
+            if (output->id == outputId) {
+                hue = output->colourHue;
+                break;
+            }
+        }
+        const auto chipOn = theme::stripColour(hue);
+        btn->setColour(juce::TextButton::buttonColourId, theme::control());
+        btn->setColour(juce::TextButton::buttonOnColourId, chipOn);
+        btn->setColour(juce::TextButton::textColourOffId, theme::text());
+        btn->setColour(juce::TextButton::textColourOnId, theme::onAccent(chipOn));
+    }
+
+    repaint();
+}
+
+void ChannelStrip::lookAndFeelChanged() {
+    refreshThemeColours();
 }
 
 ChannelStrip::~ChannelStrip() {
@@ -1245,9 +1286,10 @@ void ChannelStrip::rebuildRoutingButtons() {
         btn->setClickingTogglesState(true);
         btn->setColour(juce::TextButton::buttonColourId, theme::control());
         // Active chip lights in the output's own identity colour.
-        btn->setColour(juce::TextButton::buttonOnColourId, theme::stripColour(output->colourHue));
+        const auto chipOn = theme::stripColour(output->colourHue);
+        btn->setColour(juce::TextButton::buttonOnColourId, chipOn);
         btn->setColour(juce::TextButton::textColourOffId, theme::text());
-        btn->setColour(juce::TextButton::textColourOnId, juce::Colour(0xff0a0c0e));
+        btn->setColour(juce::TextButton::textColourOnId, theme::onAccent(chipOn));
 
         const std::uint32_t outputId = output->id;
         routingOutputIds.push_back(outputId);

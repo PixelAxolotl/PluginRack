@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <string_view>
 #include <vector>
 
@@ -102,6 +103,73 @@ inline std::string_view deviceModeId(DeviceBackend backend) {
         case DeviceBackend::Unknown: break;
     }
     return {};
+}
+
+// Maps a persisted DeviceCache mode string (or full DeviceTypeNames::* string)
+// back to the corresponding DeviceTypeNames entry, or empty if unknown.
+inline std::string_view deviceTypeNameForCacheMode(std::string_view mode) {
+    if (mode == "asio" || mode == DeviceTypeNames::asio) {
+        return DeviceTypeNames::asio;
+    }
+    if (mode == "exclusive" || mode == DeviceTypeNames::exclusive) {
+        return DeviceTypeNames::exclusive;
+    }
+    if (mode == "sharedLowLatency" || mode == "shared_low_latency"
+        || mode == "low_latency" || mode == DeviceTypeNames::sharedLowLatency) {
+        return DeviceTypeNames::sharedLowLatency;
+    }
+    if (mode == "shared" || mode == DeviceTypeNames::shared) {
+        return DeviceTypeNames::shared;
+    }
+    return {};
+}
+
+// Selects the highest-precedence backend from policyOrder that is present in
+// reportedBackends, or empty if none match. Preserves policy precedence while
+// allowing callers to skip backends that do not carry the endpoint.
+inline std::string_view selectPreferredBackend(
+    const std::vector<std::string_view>& policyOrder,
+    const std::vector<std::string_view>& reportedBackends) {
+    for (const auto policyType : policyOrder) {
+        if (std::find(reportedBackends.begin(), reportedBackends.end(), policyType)
+            != reportedBackends.end()) {
+            return policyType;
+        }
+    }
+    return {};
+}
+
+// Reorders deviceTypeOrder(...) so a policy-allowed hint is probed first,
+// preserving the relative order of all other entries. Hints that are not in
+// the policy order (e.g. Exclusive for non-clock roles, or ASIO when
+// unavailable) are ignored.
+inline std::vector<std::string_view> deviceTypeOrderWithHint(StreamRole role,
+                                                             bool preferExclusive,
+                                                             bool asioAvailable,
+                                                             std::string_view hintTypeName) {
+    auto order = deviceTypeOrder(role, preferExclusive, asioAvailable);
+    if (!hintTypeName.empty()) {
+        const auto it = std::find(order.begin(), order.end(), hintTypeName);
+        if (it != order.end() && it != order.begin()) {
+            std::rotate(order.begin(), it, it + 1);
+        }
+    }
+    return order;
+}
+
+// Returns true when an input probe must wait for the output/clock pass to
+// finish before opening: either it shares the clock endpoint, or it may
+// contend with a single-client ASIO output.
+inline bool inputDependsOnClockPass(std::string_view inputName,
+                                    std::string_view clockName,
+                                    bool inputIsAsio,
+                                    bool inputIsSystemDefault,
+                                    bool anyAsioOutput,
+                                    bool defaultMayBeAsio) noexcept {
+    if (!clockName.empty() && inputName == clockName) return true;
+    if ((inputIsAsio || inputIsSystemDefault) && (anyAsioOutput || defaultMayBeAsio))
+        return true;
+    return false;
 }
 
 } // namespace pluginrack

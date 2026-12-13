@@ -27,8 +27,14 @@ public:
     ChannelStrip(MeterTicker& ticker, AudioEngine::Channel& channel, AudioEngine& engine);
     ~ChannelStrip() override;
 
+    // Cached at construction: the board removes the strip by id while
+    // AudioEngine::removeChannel() is freeing the Channel, so reading
+    // channel.id here would be a use-after-free.
+    std::uint32_t getChannelId() const noexcept { return channelId_; }
+
     void resized() override;
     void paint(juce::Graphics& g) override;
+    void lookAndFeelChanged() override;
     void refreshInserts();
     void refreshRouting();
     void rebuildRoutingButtons();
@@ -104,9 +110,11 @@ private:
     // the accent bar already paints from the live hue, so without this the
     // fader keeps its construction-time colour.
     void refreshColour();
+    void refreshThemeColours();
 
     AudioEngine::Channel& channel;
     AudioEngine& audioEngine;
+    const std::uint32_t channelId_;
     float appliedHue = -1.0f;
     DeviceControl deviceControl;
     MiniButton removeChannelButton{juce::String::fromUTF8("\xc3\x97")};

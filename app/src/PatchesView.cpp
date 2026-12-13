@@ -123,6 +123,11 @@ void PatchesView::paint(juce::Graphics& g) {
     g.fillAll(theme::bg());
 }
 
+void PatchesView::lookAndFeelChanged() {
+    rebuild();
+    repaint();
+}
+
 void PatchesView::paintCanvas(juce::Graphics& g) {
     g.fillAll(theme::bg());
 
@@ -242,7 +247,7 @@ void PatchesView::paintCanvas(juce::Graphics& g) {
         g.fillRoundedRectangle(node.box.toFloat(), 8.0f);
         g.setColour(accent);
         g.drawRoundedRectangle(node.box.toFloat().reduced(0.5f), 8.0f, selected ? 2.5f : 2.0f);
-        g.setColour(selected ? theme::bg() : accent);
+        g.setColour(selected ? theme::onAccent(accent) : accent);
         g.setFont(theme::ui::bodyBoldFont());
         g.drawText(node.name.toUpperCase(), node.box.reduced(10, 0).withTrimmedRight(20),
                    juce::Justification::centred, true);
@@ -291,7 +296,7 @@ void PatchesView::paintCanvas(juce::Graphics& g) {
             g.fillRoundedRectangle(node.box.toFloat(), 8.0f);
             g.setColour(accent);
             g.drawRoundedRectangle(node.box.toFloat().reduced(0.5f), 8.0f, selected ? 2.5f : 2.0f);
-            g.setColour(selected ? theme::bg() : accent);
+            g.setColour(selected ? theme::onAccent(accent) : accent);
             g.setFont(theme::ui::bodyBoldFont());
             g.drawText(node.name.toUpperCase(),
                        node.box.reduced(10, 0).withTrimmedRight(20),

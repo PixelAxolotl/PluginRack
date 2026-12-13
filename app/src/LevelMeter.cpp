@@ -147,7 +147,7 @@ void LevelMeter::refreshValueGlyphs(ValueGlyphs& cache, const juce::String& text
 }
 
 void LevelMeter::paint(juce::Graphics& g) {
-    g.fillAll(theme::bg().darker(0.2f));
+    g.fillAll(theme::recessed(theme::bg(), 0.2f));
 
     const auto well = getLocalBounds().reduced(1);
     if (well.isEmpty()) return;
