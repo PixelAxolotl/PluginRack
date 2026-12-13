@@ -22,11 +22,16 @@ void MeterTicker::remove(LevelMeter& meter) {
     }
 }
 
-void MeterTicker::timerCallback() {
+void MeterTicker::tickShowing() {
     // Indexed, not range-for: a tick never destroys a meter, but re-reading the
     // size each pass costs nothing and keeps a removal from invalidating the
-    // iterator. No copy, so the 30 Hz pass stays allocation-free.
+    // iterator. No copy, so the 30 Hz pass stays allocation-free. Skip meters
+    // that are not currently showing so hidden tabs do zero 30 Hz work.
     for (std::size_t i = 0; i < meters.size(); ++i) {
-        meters[i]->tick();
+        if (meters[i]->isShowing()) meters[i]->tick();
     }
+}
+
+void MeterTicker::timerCallback() {
+    tickShowing();
 }

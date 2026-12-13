@@ -134,3 +134,21 @@ TEST_CASE("level meter registers with the ticker it is given") {
     c->tick();
     REQUIRE(c->getWidth() == LevelMeter::kPreferredWidth);
 }
+
+TEST_CASE("level meter is opaque and ticker skips non-showing meters") {
+    juce::ScopedJuceInitialiser_GUI gui;
+    MeterRig rig;
+    auto meter = rig.makeMeter();
+    REQUIRE(meter->isOpaque());
+    REQUIRE_FALSE(meter->isShowing());
+
+    const auto silentPicture = paint(*meter);
+    rig.setSignal(1.0f, 0.5f);
+    // Ticking the shared clock while the meter is hidden must not advance it.
+    rig.ticker.tickShowing();
+    REQUIRE(differingPixels(paint(*meter), silentPicture) == 0);
+
+    // Direct tick() still updates the meter regardless of showing state.
+    meter->tick();
+    REQUIRE(differingPixels(paint(*meter), silentPicture) > 100);
+}

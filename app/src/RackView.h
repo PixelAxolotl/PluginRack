@@ -311,6 +311,7 @@ private:
     std::vector<float> tapLeft;
     std::vector<float> tapRight;
     int miniTimerHz = 0;
+    bool rebuildDeferred_ = false;
     // Armed strip, held by id: a scene restore destroys the strip a raw pointer
     // would point at.
     std::uint32_t tapArmedId = 0;

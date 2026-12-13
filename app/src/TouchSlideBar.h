@@ -19,6 +19,7 @@ public:
     ~TouchSlideBar() override;
 
     void paint(juce::Graphics& g) override;
+    void visibilityChanged() override;
     void mouseDown(const juce::MouseEvent& e) override;
     void mouseDrag(const juce::MouseEvent& e) override;
     void mouseUp(const juce::MouseEvent& e) override;
@@ -33,6 +34,10 @@ private:
     double dragStartProportion = 0.0;
     int dragStartY = 0;
     bool dragging = false;
+    const void* lastDialPtr = nullptr;
+    double lastProportion = -1.0;
+    juce::String lastDialName;
+    juce::String lastDialText;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(TouchSlideBar)
 };

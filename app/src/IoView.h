@@ -34,6 +34,11 @@ public:
 
     // A strip added, removed or renamed here changes every other view.
     std::function<void()> onStructureChanged;
+    // Incremental strip add/remove/reorder already applied to the active I/O
+    // board; host marks mirrored views dirty without rebuilding this view.
+    std::function<void()> onStripStructureChanged;
+    // Strip-local insert/chain edit already applied to the active I/O strip.
+    std::function<void()> onInsertsChanged;
     // Forwarded from both boards so double-click in I/O jumps to the Rack
     // like it does in the Mixer.
     std::function<void(int channelId, bool isOutput)> onSelectionChanged;

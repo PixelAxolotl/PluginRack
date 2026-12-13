@@ -11,6 +11,7 @@ IoView::IoView(AudioEngine& engine)
     , inputsBoard(engine)
     , outputsBoard(engine)
     , busesBoard(engine) {
+    setOpaque(true);
     const auto styleTab = [this](juce::TextButton& tab, const juce::String& tooltip) {
         tab.setClickingTogglesState(true);
         theme::ui::styleButton(tab);
@@ -31,6 +32,30 @@ IoView::IoView(AudioEngine& engine)
         board->onStructureChanged = [this] {
             if (onStructureChanged) onStructureChanged();
         };
+        board->onStripStructureChanged = [this, board] {
+            if (board != &inputsBoard) {
+                inputsDirty_ = true;
+                inputsBoard.clearStrips();
+            }
+            if (board != &outputsBoard) {
+                outputsDirty_ = true;
+                outputsBoard.clearStrips();
+            }
+            if (board != &busesBoard) {
+                busesDirty_ = true;
+                busesBoard.clearStrips();
+            }
+            if (onStripStructureChanged)
+                onStripStructureChanged();
+            else if (onStructureChanged)
+                onStructureChanged();
+        };
+        board->onInsertsChanged = [this] {
+            if (onInsertsChanged)
+                onInsertsChanged();
+            else if (onStructureChanged)
+                onStructureChanged();
+        };
         board->onDoubleClicked = [this](int id, bool isOut) {
             if (onDoubleClicked) onDoubleClicked(id, isOut);
         };
@@ -46,7 +71,15 @@ IoView::IoView(AudioEngine& engine)
     addAndMakeVisible(outputsBoard);
     addAndMakeVisible(busesBoard);
 
-    selectTab(Tab::Inputs);
+    // Defer building strips until the I/O tab is actually shown; ViewRouter
+    // marks IO dirty and calls rebuild() on first visit.
+    currentTab = Tab::Inputs;
+    inputsTab.setToggleState(true, juce::dontSendNotification);
+    outputsTab.setToggleState(false, juce::dontSendNotification);
+    busesTab.setToggleState(false, juce::dontSendNotification);
+    inputsBoard.setVisible(true);
+    outputsBoard.setVisible(false);
+    busesBoard.setVisible(false);
 }
 
 void IoView::lookAndFeelChanged() {

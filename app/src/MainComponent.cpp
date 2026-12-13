@@ -158,6 +158,7 @@ void mirrorTopology(pluginrack::Scene& base, const pluginrack::Scene& live) {
 } // namespace
 
 ToolbarComponent::ToolbarComponent() {
+    setOpaque(true);
     logoImage = appLogoImage();
     for (auto* b : { &racksButton, &mixerButton, &patchesButton, &ioButton,
                      &savesButton, &settingsButton }) {
@@ -252,13 +253,25 @@ void ToolbarComponent::updateNavToggles() {
 }
 
 void ToolbarComponent::setClockText(const juce::String& text, bool isWarning) {
+    if (clockText == text && clockIsWarning == isWarning) return;
     clockText = text;
     clockIsWarning = isWarning;
     clockColour = isWarning ? theme::amber() : theme::dim();
-    repaint();
+    if (!clockBounds.isEmpty())
+        repaint(clockBounds);
+    else
+        repaint();
 }
 
 void ToolbarComponent::setLatencyText(const juce::String& text, juce::Colour colour, const juce::String& tooltip) {
+    if (latencyStateInitialised && lastLatencyText == text && lastLatencyColour == colour &&
+        lastLatencyTooltip == tooltip) {
+        return;
+    }
+    latencyStateInitialised = true;
+    lastLatencyText = text;
+    lastLatencyColour = colour;
+    lastLatencyTooltip = tooltip;
     latencyLabel.setText(text, juce::dontSendNotification);
     latencyLabel.setColour(juce::Label::textColourId, colour);
     latencyLabel.setTooltip(tooltip);
@@ -271,6 +284,9 @@ void ToolbarComponent::setHasError(bool hasError) {
 }
 
 void ToolbarComponent::setSaveState(const juce::String& saveName, bool dirty) {
+    if (saveStateInitialised && lastSaveName == saveName && saveDirty == dirty) return;
+    saveStateInitialised = true;
+    lastSaveName = saveName;
     saveDirty = dirty;
     saveButton.setButtonText(dirty ? "Save*" : "Save");
     saveButton.setColour(juce::TextButton::textColourOffId,
@@ -296,6 +312,7 @@ void ToolbarComponent::lookAndFeelChanged() {
     sceneSelector.setColour(juce::ComboBox::arrowColourId, theme::dim());
     sceneSelector.setColour(juce::ComboBox::outlineColourId, theme::border());
     latencyLabel.setColour(juce::Label::textColourId, theme::dim());
+    latencyStateInitialised = false;
     clockColour = clockIsWarning ? theme::amber() : theme::dim();
     repaint();
 }
@@ -454,6 +471,18 @@ ViewRouter::ViewRouter(AudioEngine& engine, MixerComponent& mixerViewIn)
         // Strips added, removed or renamed on the I/O page change every view.
         if (onStructureChanged) onStructureChanged();
     };
+    ioView.onStripStructureChanged = [this] {
+        // The active I/O board already inserted, removed or reordered its strip
+        // in place; mark every other view dirty so it rebuilds on next visit.
+        releaseOrphanedEditor();
+        markOtherViewsDirty(AppView::IO);
+    };
+    ioView.onInsertsChanged = [this] {
+        // The I/O strip already refreshed its own chain; mark mirrored views
+        // dirty without rebuilding the active I/O board.
+        releaseOrphanedEditor();
+        markOtherViewsDirty(AppView::IO);
+    };
     ioView.onSelectionChanged = [this](int id, bool isOutput) {
         rackView.setSelectedChannel(id, isOutput);
     };
@@ -485,8 +514,21 @@ ViewRouter::ViewRouter(AudioEngine& engine, MixerComponent& mixerViewIn)
     addAndMakeVisible(ioView);
     addAndMakeVisible(savesView);
     addAndMakeVisible(settingsView);
-    refreshViews();
     setView(AppView::Rack);
+}
+
+void ViewRouter::markOtherViewsDirty(AppView activeView) noexcept {
+    if (activeView != AppView::Rack) markViewDirty(AppView::Rack);
+    if (activeView != AppView::Mixer) {
+        markViewDirty(AppView::Mixer);
+        mixerView.clearStrips();
+    }
+    if (activeView != AppView::Patches) markViewDirty(AppView::Patches);
+    if (activeView != AppView::IO) {
+        markViewDirty(AppView::IO);
+        ioView.markDirtyAndClearHidden();
+    }
+    if (activeView != AppView::Settings) markViewDirty(AppView::Settings);
 }
 
 void ViewRouter::setView(AppView view) {
@@ -536,8 +578,11 @@ void ViewRouter::refreshViews() {
     releaseOrphanedEditor();
     // Strips re-derive their identity colour and device state without being
     // rebuilt, so a rename made anywhere (rack, mixer, scene load) reaches the
-    // fader instead of leaving it in its construction-time colour.
-    mixerView.refreshStrips();
+    // fader instead of leaving it in its construction-time colour. Skip when
+    // Mixer is already dirty and waiting for a full rebuild on its next visit.
+    if (!isViewDirty(AppView::Mixer)) {
+        mixerView.refreshStrips();
+    }
 
     markViewDirty(AppView::Rack);
     markViewDirty(AppView::Patches);
@@ -580,8 +625,8 @@ void ViewRouter::refreshSavesView() {
 }
 
 void ViewRouter::refreshDeviceStrips() {
-    mixerView.refreshStrips();
-    ioView.refreshDeviceStrips();
+    if (!isViewDirty(AppView::Mixer)) mixerView.refreshStrips();
+    if (currentView == AppView::IO && !isViewDirty(AppView::IO)) ioView.refreshDeviceStrips();
 }
 
 void ViewRouter::resized() {
@@ -595,6 +640,7 @@ void ViewRouter::resized() {
 
 MainComponent::MainComponent()
     : mixer(audioEngine), router(audioEngine, mixer) {
+    setOpaque(true);
     const auto args = juce::JUCEApplication::getCommandLineParameterArray();
     // Render-fault containment is the default: an insert whose audio callback
     // faults or wedges in its child plays dry instead of ending the session.
@@ -2866,8 +2912,13 @@ void MainComponent::refreshViews(bool rebuildMixer) {
     // (an insert being added) must not destroy and rebuild a live plugin UI.
     router.releaseOrphanedEditor();
     if (rebuildMixer) {
-        mixer.rebuild();
-        router.clearMixerDirty();
+        if (router.getView() == AppView::Mixer) {
+            mixer.rebuild();
+            router.clearMixerDirty();
+        } else {
+            mixer.clearStrips();
+            router.markMixerDirty();
+        }
     }
     router.refreshViews();
 }

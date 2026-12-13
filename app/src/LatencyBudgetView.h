@@ -14,6 +14,7 @@
 class LatencyBudgetView final : public juce::Component {
 public:
     void setReport(const AudioEngine::LatencyReport& report) {
+        if (sameDisplayedReport(report_, report)) return;
         report_ = report;
         repaint();
     }
@@ -146,6 +147,35 @@ public:
     }
 
 private:
+    static bool nearMs(double a, double b) noexcept { return std::abs(a - b) < 0.005; }
+
+    static bool sameDisplayedReport(const AudioEngine::LatencyReport& a,
+                                    const AudioEngine::LatencyReport& b) {
+        if (a.valid != b.valid) return false;
+        if (!a.valid) return true;
+        return a.outputBufferSize == b.outputBufferSize &&
+               a.requestedOutputBufferSize == b.requestedOutputBufferSize &&
+               a.inputReadDelayFrames == b.inputReadDelayFrames &&
+               a.clockFillFrames == b.clockFillFrames &&
+               a.clockTargetFillFrames == b.clockTargetFillFrames &&
+               a.measuredValid == b.measuredValid &&
+               a.measureFailed == b.measureFailed &&
+               a.separateClocks == b.separateClocks &&
+               a.clockDeviceType == b.clockDeviceType &&
+               a.maxInsertName == b.maxInsertName &&
+               nearMs(a.sampleRate, b.sampleRate) &&
+               nearMs(a.inputDeviceLatencyMs, b.inputDeviceLatencyMs) &&
+               nearMs(a.inputFifoDelayMs, b.inputFifoDelayMs) &&
+               nearMs(a.maxInsertMs, b.maxInsertMs) &&
+               nearMs(a.pluginMs, b.pluginMs) &&
+               nearMs(a.fifoMs, b.fifoMs) &&
+               nearMs(a.outputDeviceLatencyMs, b.outputDeviceLatencyMs) &&
+               nearMs(a.outputBufferMs, b.outputBufferMs) &&
+               nearMs(a.totalMs, b.totalMs) &&
+               nearMs(a.measuredMs, b.measuredMs) &&
+               nearMs(a.unexpectedMs, b.unexpectedMs);
+    }
+
     static constexpr int kRowH = 15;
     // Text inset only; the stripe runs the full width so it reads as a band.
     static constexpr int kPadX = 2;

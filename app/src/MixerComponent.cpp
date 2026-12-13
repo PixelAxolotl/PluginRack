@@ -1367,14 +1367,20 @@ void MixerComponent::finishChannelDrag(std::uint32_t channelId, int sourceIndex)
     if (insertion < 0 || sourceIndex < 0) return;
     const int target = moveTargetIndex(insertion, sourceIndex, strips.size());
     if (target < 0 || target == sourceIndex) return;
-    // Deferred past this mouse-up: the reorder rebuilds the strips, including
-    // the one whose handler is still on the stack.
+    // Deferred past this mouse-up so the drag handler finishes cleanly.
     juce::Component::SafePointer<MixerComponent> safe(this);
     juce::MessageManager::callAsync([safe, channelId, target] {
         if (safe == nullptr) return;
         safe->audioEngine.moveChannel(channelId, target);
-        safe->rebuild();
-        if (safe->onStructureChanged) safe->onStructureChanged();
+        const int current = safe->channelIndexForId(channelId);
+        if (current >= 0 && current < safe->strips.size() && target < safe->strips.size()) {
+            safe->strips.move(current, target);
+            safe->resized();
+            safe->stripContent.repaint();
+        } else {
+            safe->rebuild();
+        }
+        safe->notifyStripStructureChanged();
     });
 }
 
@@ -1406,8 +1412,16 @@ void MixerComponent::finishOutputDrag(std::uint32_t outputId, int sourceIndex) {
         // thread while it reads the output list; skip the move while busy.
         if (safe->audioEngine.isOpeningDevices()) return;
         safe->audioEngine.moveOutput(outputId, target);
-        safe->rebuild();
-        if (safe->onStructureChanged) safe->onStructureChanged();
+        const int current = safe->outputIndexForId(outputId);
+        if (current >= 0 && current < safe->outputStrips.size() && target < safe->outputStrips.size()) {
+            safe->outputStrips.move(current, target);
+            safe->refreshStrips();
+            safe->resized();
+            safe->masterContent.repaint();
+        } else {
+            safe->rebuild();
+        }
+        safe->notifyStripStructureChanged();
     });
 }
 

@@ -391,13 +391,12 @@ SavesView::SavesView(std::function<juce::String(const pluginrack::Scene&, std::f
     , onRenameScene(std::move(onRenameSceneIn))
     , onDuplicateScene(std::move(onDuplicateSceneIn))
     , onMoveScene(std::move(onMoveSceneIn)) {
+    setOpaque(true);
     addAndMakeVisible(header);
 
     viewport.setViewedComponent(&content, false);
     viewport.setScrollBarsShown(true, false);
     addAndMakeVisible(viewport);
-
-    rebuild();
 }
 
 SavesView::~SavesView() = default;
@@ -408,7 +407,7 @@ void SavesView::lookAndFeelChanged() {
 
 void SavesView::rebuild() {
     const auto names = SceneBridge::getSaveNames();
-    const auto defaultName = SceneBridge::getDefaultSaveName();
+    defaultSaveName_ = SceneBridge::getDefaultSaveName();
     const auto lastFile = SceneBridge::getLastSceneFile();
 
     entries.clear();
@@ -429,21 +428,50 @@ void SavesView::rebuild() {
 
     // Scene names are read from the document without validating its plugin
     // graph: a save that cannot load must still be visible so it can be
-    // deleted, and listing must stay cheap. Normalize first so a legacy save
-    // lists the Default scene it will actually load.
+    // deleted, and listing must stay cheap. Cache parsed metadata by file
+    // size and modification time so revisiting Saves does not re-read and
+    // re-parse unchanged JSON documents (which embed plugin state blobs).
+    std::map<juce::String, CachedSaveMeta> nextCache;
     for (auto& entry : entries) {
-        const auto text = entry.file.loadFileAsString();
-        if (text.isEmpty()) continue;
-        auto parsed = pluginrack::fromJsonDocument(text.toStdString());
-        if (!parsed.document.has_value()) continue;
-        pluginrack::normalizeDocumentScenes(*parsed.document, entry.readOnly);
-        entry.sceneNames.reserve(parsed.document->scenes.size());
-        for (const auto& scene : parsed.document->scenes)
-            entry.sceneNames.push_back(juce::String::fromUTF8(scene.name.c_str()));
-        entry.activeScene = parsed.document->activeScene;
-        entry.defaultScene = parsed.document->defaultScene;
-    }
+        const auto key = entry.file.getFullPathName();
+        const auto fileSize = entry.file.getSize();
+        const auto modTimeMs = entry.file.getLastModificationTime().toMilliseconds();
+        const auto it = parsedCache_.find(key);
+        if (it != parsedCache_.end() && it->second.fileSize == fileSize &&
+            it->second.modTimeMs == modTimeMs) {
+            entry.sceneNames = it->second.sceneNames;
+            entry.activeScene = it->second.activeScene;
+            entry.defaultScene = it->second.defaultScene;
+            nextCache.emplace(key, it->second);
+            continue;
+        }
 
+        CachedSaveMeta meta;
+        meta.fileSize = fileSize;
+        meta.modTimeMs = modTimeMs;
+        const auto text = entry.file.loadFileAsString();
+        if (text.isNotEmpty()) {
+            auto parsed = pluginrack::fromJsonDocument(text.toStdString());
+            if (parsed.document.has_value()) {
+                pluginrack::normalizeDocumentScenes(*parsed.document, entry.readOnly);
+                meta.sceneNames.reserve(parsed.document->scenes.size());
+                for (const auto& scene : parsed.document->scenes)
+                    meta.sceneNames.push_back(juce::String::fromUTF8(scene.name.c_str()));
+                meta.activeScene = parsed.document->activeScene;
+                meta.defaultScene = parsed.document->defaultScene;
+            }
+        }
+        entry.sceneNames = meta.sceneNames;
+        entry.activeScene = meta.activeScene;
+        entry.defaultScene = meta.defaultScene;
+        nextCache.emplace(key, std::move(meta));
+    }
+    parsedCache_ = std::move(nextCache);
+
+    rebuildRowComponents();
+}
+
+void SavesView::rebuildRowComponents() {
     if (expandedSave.isNotEmpty()) {
         bool stillThere = false;
         for (const auto& entry : entries)
@@ -471,7 +499,7 @@ void SavesView::rebuild() {
         const auto& entry = entries[(size_t)i];
         const bool expanded = expandedSave == entry.name && !entry.sceneNames.empty();
         auto row = std::make_unique<SaveRowComponent>(entry.name, entry.file,
-                                                      !entry.readOnly && entry.name == defaultName,
+                                                      !entry.readOnly && entry.name == defaultSaveName_,
                                                       i == selectedRow, entry.readOnly,
                                                       (int)entry.sceneNames.size(), expanded);
         row->onSelect = [this, i] {
@@ -488,17 +516,20 @@ void SavesView::rebuild() {
             juce::MessageManager::callAsync([safe, name] {
                 if (safe == nullptr) return;
                 safe->expandedSave = safe->expandedSave == name ? juce::String() : name;
-                safe->rebuild();
+                safe->rebuildRowComponents();
             });
         };
         row->onSetDefault = [this, name = entry.name] {
             // A real toggle: switching the active default off clears it, so the
             // next launch restores the last exit autosave instead of this save.
-            if (SceneBridge::getDefaultSaveName().equalsIgnoreCase(name))
-                SceneBridge::setDefaultSaveName({});
-            else
-                SceneBridge::setDefaultSaveName(name);
-            rebuild();
+            const juce::String nextDefault =
+                SceneBridge::getDefaultSaveName().equalsIgnoreCase(name) ? juce::String() : name;
+            SceneBridge::setDefaultSaveName(nextDefault);
+            defaultSaveName_ = nextDefault;
+            for (int j = 0; j < (int)rows.size() && j < (int)entries.size(); ++j) {
+                const auto& e = entries[(size_t)j];
+                rows[(size_t)j]->setDefaultActive(!e.readOnly && e.name == defaultSaveName_);
+            }
         };
         row->onRename = [this, name = entry.name] { promptRename(name); };
         row->onDelete = [this, name = entry.name] { confirmDelete(name); };
@@ -860,8 +891,7 @@ void SavesView::confirmDelete(const juce::String& name) {
 
 void SavesView::paint(juce::Graphics& g) {
     g.fillAll(theme::bg());
-    if (!rows.empty()) return;
-    if (!SceneBridge::getSaveNames().isEmpty()) return;  // rows exist but not laid out yet
+    if (!rows.empty() || !entries.empty()) return;
     g.setColour(theme::dim());
     g.setFont(theme::ui::itemFont());
     g.drawFittedText("No saves yet. Use Save in the toolbar or Save Scene As in the menu.",

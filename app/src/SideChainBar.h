@@ -28,6 +28,7 @@ public:
     void paint(juce::Graphics& g) override;
     void resized() override;
     void lookAndFeelChanged() override;
+    void visibilityChanged() override;
     void timerCallback() override;
 
     static constexpr int kHeight = 40;
@@ -39,6 +40,8 @@ private:
     void apply();
     void addBus();
     void editBusSources();
+    void updateTimerState();
+    void setKeyLevelText(const juce::String& text);
 
     AudioEngine& audioEngine;
     AudioEngine::InsertSlot* target = nullptr;
@@ -46,6 +49,7 @@ private:
     std::uint32_t ownerId = 0;
     // Guards the onChange callbacks while the bar writes values back.
     bool updating = false;
+    juce::String lastKeyText_{"Key -inf"};
 
     juce::Label caption;
     juce::ComboBox sourceCombo;

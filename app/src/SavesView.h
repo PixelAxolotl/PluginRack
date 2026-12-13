@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <functional>
+#include <map>
 #include <memory>
 #include <vector>
 
@@ -171,6 +172,15 @@ private:
         std::unique_ptr<SceneRowComponent> row;
     };
 
+    struct CachedSaveMeta {
+        juce::int64 fileSize = -1;
+        juce::int64 modTimeMs = 0;
+        std::vector<juce::String> sceneNames;
+        int activeScene = -1;
+        int defaultScene = 0;
+    };
+
+    void rebuildRowComponents();
     void layoutRows();
     void updateSelection();
     void setLoading(bool isLoading);
@@ -202,6 +212,8 @@ private:
     std::vector<std::unique_ptr<SaveRowComponent>> rows;
     std::vector<SceneRowRef> sceneRows;
     std::vector<Entry> entries;
+    std::map<juce::String, CachedSaveMeta> parsedCache_;
+    juce::String defaultSaveName_;
     int selectedRow = -1;
     juce::String selectedName;
     juce::String expandedSave;

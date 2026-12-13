@@ -10,12 +10,33 @@ class DeviceControl final : public juce::Component, public juce::SettableTooltip
 public:
     DeviceControl();
 
-    void setTitle(const juce::String& t) { title = t; updateTooltip(); updateTooltipForBus(); repaint(); }
-    void setDeviceName(const juce::String& n) { deviceName = n; updateTooltip(); repaint(); }
+    void setTitle(const juce::String& t) {
+        if (title == t) return;
+        title = t;
+        updateTooltip();
+        updateTooltipForBus();
+        repaint();
+    }
+    void setDeviceName(const juce::String& n) {
+        if (deviceName == n) return;
+        deviceName = n;
+        updateTooltip();
+        repaint();
+    }
     // Raw JUCE device type ("Windows Audio", "ASIO", ...) this stream actually
     // opened in, drawn as a small tag so the backend is visible per strip.
-    void setBackendType(const juce::String& type) { backendType = type; updateTooltip(); repaint(); }
-    void setError(const juce::String& e) { error = e; updateTooltip(); repaint(); }
+    void setBackendType(const juce::String& type) {
+        if (backendType == type) return;
+        backendType = type;
+        updateTooltip();
+        repaint();
+    }
+    void setError(const juce::String& e) {
+        if (error == e) return;
+        error = e;
+        updateTooltip();
+        repaint();
+    }
     // Blue status dot on the output strip that currently drives the engine
     // clock, so the clock device is identifiable at a glance.
     void setClock(bool c) { if (isClock == c) return; isClock = c; updateTooltip(); repaint(); }
@@ -25,7 +46,12 @@ public:
     // that actually exists (right-click; double-click is a no-op below) and
     // skips the device line. Re-applied after every updateTooltip() because
     // setTitle() rebuilds the shared text.
-    void setBusMode(bool b) { busMode = b; updateTooltipForBus(); repaint(); }
+    void setBusMode(bool b) {
+        if (busMode == b) return;
+        busMode = b;
+        updateTooltipForBus();
+        repaint();
+    }
 
     void paint(juce::Graphics& g) override;
     void mouseDown(const juce::MouseEvent&) override;

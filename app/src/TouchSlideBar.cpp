@@ -20,13 +20,25 @@ TouchSlideBar::TouchSlideBar() {
     setMouseCursor(juce::MouseCursor::DraggingHandCursor);
     // Follow every newly touched dial: the strip is a helper for whatever the
     // user reached for last, not for the one it happened to drive first.
-    slider_touch::setObserver([this] { repaint(); });
-    startTimerHz(12); // the dial may also be moved from its own editor
+    slider_touch::setObserver([this] {
+        lastDialPtr = nullptr;
+        lastProportion = -1.0;
+        repaint();
+    });
 }
 
 TouchSlideBar::~TouchSlideBar() {
     stopTimer();
     slider_touch::setObserver({});
+}
+
+void TouchSlideBar::visibilityChanged() {
+    if (isShowing()) {
+        if (!isTimerRunning()) startTimerHz(12);
+        timerCallback();
+    } else {
+        stopTimer();
+    }
 }
 
 juce::Rectangle<int> TouchSlideBar::trackBounds() const {
@@ -186,7 +198,30 @@ void TouchSlideBar::applyProportion(double proportion, bool snap) {
 }
 
 void TouchSlideBar::timerCallback() {
-    // Repaint while a dial is held so the thumb and readout follow edits made
-    // on the dial itself (or by the plugin).
-    if (slider_touch::current() != nullptr) repaint();
+    if (!isShowing()) {
+        stopTimer();
+        return;
+    }
+    auto* dial = slider_touch::current();
+    if (dial == nullptr) {
+        if (lastDialPtr != nullptr) {
+            lastDialPtr = nullptr;
+            lastProportion = -1.0;
+            lastDialName.clear();
+            lastDialText.clear();
+            repaint();
+        }
+        return;
+    }
+    const double proportion = juce::jlimit(0.0, 1.0, dial->getProportion());
+    const auto text = dial->getText();
+    if (lastDialPtr == dial && std::abs(proportion - lastProportion) <= 1.0e-4 &&
+        lastDialName == dial->name && lastDialText == text) {
+        return;
+    }
+    lastDialPtr = dial;
+    lastProportion = proportion;
+    lastDialName = dial->name;
+    lastDialText = text;
+    repaint();
 }

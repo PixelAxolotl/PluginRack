@@ -77,7 +77,13 @@ private:
     juce::String clockText;
     juce::Colour clockColour = theme::dim();
     bool clockIsWarning = false;
+    juce::String lastLatencyText;
+    juce::Colour lastLatencyColour;
+    juce::String lastLatencyTooltip;
+    bool latencyStateInitialised = false;
+    juce::String lastSaveName;
     bool saveDirty = false;
+    bool saveStateInitialised = false;
     juce::Rectangle<int> clockBounds;
     AppView currentView = AppView::Rack;
 
@@ -154,6 +160,7 @@ private:
     void markViewDirty(AppView view) noexcept { dirtyViews_ |= viewBit(view); }
     bool isViewDirty(AppView view) const noexcept { return (dirtyViews_ & viewBit(view)) != 0u; }
     void clearViewDirty(AppView view) noexcept { dirtyViews_ &= ~viewBit(view); }
+    void markOtherViewsDirty(AppView activeView) noexcept;
 
     AudioEngine& audioEngine;
     MixerComponent& mixerView;

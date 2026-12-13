@@ -20,6 +20,7 @@ public:
 
     void add(LevelMeter& meter);
     void remove(LevelMeter& meter);
+    void tickShowing();
 
 private:
     void timerCallback() override;

@@ -29,8 +29,16 @@ public:
     // Strip convention (EqButton): the left button toggles, the right button
     // opens the effect's editor.
     std::function<void()> onRightClick;
-    void setEnabledState(bool state) { active = state; repaint(); }
-    void setFontSize(float size) { fontSize = size; repaint(); }
+    void setEnabledState(bool state) {
+        if (active == state) return;
+        active = state;
+        repaint();
+    }
+    void setFontSize(float size) {
+        if (fontSize == size) return;
+        fontSize = size;
+        repaint();
+    }
 
     void paint(juce::Graphics& g) override {
         auto r = getLocalBounds().toFloat().reduced(0.5f);

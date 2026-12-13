@@ -112,11 +112,12 @@ constexpr int kNoMatch = -1;
 } // namespace
 
 PatchesView::PatchesView(AudioEngine& engine) : audioEngine(engine) {
+    setOpaque(true);
+    canvasContent.setOpaque(true);
     addAndMakeVisible(header);
     canvasViewport.setViewedComponent(&canvasContent, false);
     canvasViewport.setScrollBarsShown(true, false);
     addAndMakeVisible(canvasViewport);
-    rebuild();
 }
 
 void PatchesView::paint(juce::Graphics& g) {
@@ -124,7 +125,7 @@ void PatchesView::paint(juce::Graphics& g) {
 }
 
 void PatchesView::lookAndFeelChanged() {
-    rebuild();
+    if (isVisible()) rebuild();
     repaint();
 }
 

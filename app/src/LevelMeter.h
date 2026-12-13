@@ -31,6 +31,7 @@ public:
     void tick();
 
     void paint(juce::Graphics& g) override;
+    void visibilityChanged() override;
     void setStereo(bool stereo);
 
     static constexpr float kMinDb = -60.0f;

@@ -21,6 +21,7 @@ constexpr int kPrewarmCeiling = 8;
 } // namespace
 
 RackView::RackView(AudioEngine& engine) : audioEngine(engine), sideChainBar(engine) {
+    setOpaque(true);
     nameLabel.setJustificationType(juce::Justification::centredLeft);
     nameLabel.setFont(juce::Font(juce::FontOptions(14.0f, juce::Font::bold)));
     nameLabel.setColour(juce::Label::textColourId, theme::text());
@@ -251,8 +252,6 @@ RackView::RackView(AudioEngine& engine) : audioEngine(engine), sideChainBar(engi
 
     tapLeft.assign(static_cast<std::size_t>(MiniSpectrum::kFftSize), 0.0f);
     tapRight.assign(static_cast<std::size_t>(MiniSpectrum::kFftSize), 0.0f);
-
-    rebuild();
 }
 
 void RackView::lookAndFeelChanged() {
@@ -361,7 +360,12 @@ void RackView::setSelectedChannel(int channelId, bool isOutput) {
     selectedIsOutput = isOutput;
     focusedInsertId = 0;
     inputEditing = false;
-    rebuild();
+    if (isVisible()) {
+        rebuildDeferred_ = false;
+        rebuild();
+    } else {
+        rebuildDeferred_ = true;
+    }
 }
 
 void RackView::openInsertEditor(std::uint32_t insertId) {
@@ -974,8 +978,15 @@ void RackView::visibilityChanged() {
     // A remote editor is a foreign HWND parented to the main window, not a
     // JUCE child of editorHolder, so hiding this view does not hide it. Do
     // that explicitly, and bring it back when the rack tab returns.
-    if (isVisible()) showDockedEditor();
-    else hideDockedEditor();
+    if (isVisible()) {
+        if (rebuildDeferred_) {
+            rebuildDeferred_ = false;
+            rebuild();
+        }
+        showDockedEditor();
+    } else {
+        hideDockedEditor();
+    }
     if (isShowing()) startMiniTimer();
     else {
         stopTimer();
@@ -3815,6 +3826,7 @@ void RackView::refreshOutputButtons() {
 }
 
 void RackView::rebuild() {
+    rebuildDeferred_ = false;
     ensureSelection();
     const bool hasChain = selectedId >= 0;
     emptyLabel.setVisible(!hasChain);

@@ -131,7 +131,28 @@ SideChainBar::SideChainBar(AudioEngine& engine) : audioEngine(engine) {
     keyLevel.setColour(juce::Label::textColourId, theme::dim());
     keyLevel.setFont(juce::Font(juce::FontOptions(11.0f)));
     addAndMakeVisible(keyLevel);
-    startTimerHz(20);
+}
+
+void SideChainBar::visibilityChanged() {
+    updateTimerState();
+}
+
+void SideChainBar::updateTimerState() {
+    const bool needTimer =
+        isShowing() && target != nullptr && selectedSource() != pluginrack::SideChainSource::None;
+    if (needTimer) {
+        if (!isTimerRunning()) startTimerHz(20);
+        timerCallback();
+    } else {
+        stopTimer();
+        setKeyLevelText("Key -inf");
+    }
+}
+
+void SideChainBar::setKeyLevelText(const juce::String& text) {
+    if (lastKeyText_ == text) return;
+    lastKeyText_ = text;
+    keyLevel.setText(text, juce::dontSendNotification);
 }
 
 void SideChainBar::lookAndFeelChanged() {
@@ -156,18 +177,19 @@ void SideChainBar::lookAndFeelChanged() {
 }
 
 void SideChainBar::timerCallback() {
-    if (target == nullptr || selectedSource() == pluginrack::SideChainSource::None) {
-        keyLevel.setText("Key -inf", juce::dontSendNotification);
+    if (!isShowing() || target == nullptr || selectedSource() == pluginrack::SideChainSource::None) {
+        stopTimer();
+        setKeyLevelText("Key -inf");
         return;
     }
     const float peak = audioEngine.getSideChainKeyPeak(ownerId, target->id,
                                                        ownerKind != OwnerKind::Channel);
     if (peak <= 0.0f) {
-        keyLevel.setText("Key -inf", juce::dontSendNotification);
+        setKeyLevelText("Key -inf");
         return;
     }
     const float db = juce::Decibels::gainToDecibels(peak, -100.0f);
-    keyLevel.setText("Key " + juce::String(db, 1) + " dB", juce::dontSendNotification);
+    setKeyLevelText("Key " + juce::String(db, 1) + " dB");
 }
 
 void SideChainBar::setTarget(AudioEngine::InsertSlot* insert, OwnerKind kind,
@@ -177,16 +199,18 @@ void SideChainBar::setTarget(AudioEngine::InsertSlot* insert, OwnerKind kind,
     ownerKind = kind;
     ownerId = ownerIdIn;
     refreshValues();
+    updateTimerState();
 }
 
 void SideChainBar::clearTarget() {
     target = nullptr;
     ownerId = 0;
-    keyLevel.setText("Key -inf", juce::dontSendNotification);
+    updateTimerState();
 }
 
 void SideChainBar::refresh() {
     refreshValues();
+    updateTimerState();
 }
 
 pluginrack::SideChainSource SideChainBar::selectedSource() const {
@@ -277,6 +301,7 @@ void SideChainBar::apply() {
         // Outputs and buses share the strip-side insert API.
         audioEngine.setOutputPluginSideChain(ownerId, target->id, source, sourceId, tap, gainDb);
     }
+    updateTimerState();
 }
 
 void SideChainBar::addBus() {

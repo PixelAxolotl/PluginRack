@@ -69,6 +69,34 @@ const TextArrangement& lufsNameLabel() {
     return label;
 }
 
+TextArrangement makeFontLabel(const juce::Font& font, const juce::String& text) {
+    TextArrangement made;
+    made.glyphs.addLineOfText(font, text, 0.0f, 0.0f);
+    made.bounds = made.glyphs.getBoundingBox(0, -1, true);
+    return made;
+}
+
+const std::array<TextArrangement, std::size(theme::metrics::kDbMarks)>& dbMarkLabels() {
+    static const auto labels = [] {
+        std::array<TextArrangement, std::size(theme::metrics::kDbMarks)> arr;
+        const auto font = theme::ui::numberFont(8.0f);
+        for (std::size_t i = 0; i < arr.size(); ++i)
+            arr[i] = makeFontLabel(font, juce::String(theme::metrics::kDbMarks[i]));
+        return arr;
+    }();
+    return labels;
+}
+
+const TextArrangement& leftChannelLabel() {
+    static const TextArrangement label = makeFontLabel(juce::Font(juce::FontOptions(8.0f)), "L");
+    return label;
+}
+
+const TextArrangement& rightChannelLabel() {
+    static const TextArrangement label = makeFontLabel(juce::Font(juce::FontOptions(8.0f)), "R");
+    return label;
+}
+
 int yForLevel(juce::Rectangle<int> bar, float proportion) {
     return juce::jlimit(bar.getY(), bar.getBottom(),
                         juce::roundToInt(static_cast<float>(bar.getBottom())
@@ -100,6 +128,7 @@ LevelMeter::LevelMeter(MeterTicker& meterTicker, juce::Slider& faderToFollow,
       leftRmsSource(leftRms),
       rightRmsSource(rightRms),
       loudnessSource(loudness) {
+    setOpaque(true);
     // The strip may be built while audio is already running; start from the
     // live values instead of an empty bar.
     displayedPeakL = heldPeakL = leftPeakSource.get();
@@ -126,6 +155,10 @@ void LevelMeter::setPeakHoldMs(int ms) {
 
 juce::String LevelMeter::peakHoldLabel(int ms) {
     return intervalText(ms);
+}
+
+void LevelMeter::visibilityChanged() {
+    if (isShowing()) tick();
 }
 
 void LevelMeter::setStereo(bool shouldBeStereo) {
@@ -264,17 +297,21 @@ void LevelMeter::paint(juce::Graphics& g) {
 
     // dB scale, thinned so the marks never collide on a short meter. The
     // topmost mark is pushed below the bar's top edge so it cannot run into the
-    // readouts above.
-    g.setFont(theme::ui::numberFont(8.0f));
+    // readouts above. Glyphs are cached once for the process.
+    const auto& markGlyphs = dbMarkLabels();
+    g.setColour(theme::dim());
     int lastLabelBottom = -10000;
-    for (const int db : theme::metrics::kDbMarks) {
+    for (std::size_t i = 0; i < markGlyphs.size(); ++i) {
+        const int db = theme::metrics::kDbMarks[i];
         const float proportion = (static_cast<float>(db) - kMinDb) / kDbSpan;
         const int y = yForLevel(leftBar, proportion);
         const int labelTop = juce::jlimit(barTop, juce::jmax(barTop, barBottom - 10), y - 5);
         if (labelTop < lastLabelBottom + 2) continue;
-        g.setColour(theme::dim());
-        g.drawText(juce::String(db), scaleArea.getX(), labelTop, scaleArea.getWidth(), 10,
-                   juce::Justification::centredLeft, false);
+        const auto& mark = markGlyphs[i];
+        mark.glyphs.draw(
+            g, juce::AffineTransform::translation(
+                   (float)scaleArea.getX() - mark.bounds.getX(),
+                   (float)labelTop + (10.0f - mark.bounds.getHeight()) * 0.5f - mark.bounds.getY()));
         lastLabelBottom = labelTop + 10;
     }
 
@@ -283,13 +320,17 @@ void LevelMeter::paint(juce::Graphics& g) {
     // their own, and any band or frame there reads as one.
     const int labelHeight = juce::jmin(10, barHeight);
     if (stereo && labelHeight >= 8) {
-        g.setFont(juce::Font(juce::FontOptions(8.0f)));
+        g.setColour(theme::text());
         for (int side = 0; side < 2; ++side) {
             const auto bar = side == 0 ? leftBar : rightBar;
-            g.setColour(theme::text());
-            g.drawText(side == 1 ? "R" : "L",
-                       bar.withY(bar.getBottom() - labelHeight).withHeight(labelHeight),
-                       juce::Justification::centred, false);
+            const auto& lbl = side == 1 ? rightChannelLabel() : leftChannelLabel();
+            const auto row = bar.withY(bar.getBottom() - labelHeight).withHeight(labelHeight);
+            lbl.glyphs.draw(
+                g, juce::AffineTransform::translation(
+                       (float)row.getX() + ((float)row.getWidth() - lbl.bounds.getWidth()) * 0.5f
+                           - lbl.bounds.getX(),
+                       (float)row.getY() + ((float)row.getHeight() - lbl.bounds.getHeight()) * 0.5f
+                           - lbl.bounds.getY()));
         }
     }
 
