@@ -161,10 +161,6 @@ void AudioEngine::refreshLatencyAlignmentLocked() {
             std::distance(channels.begin(), channel));
         send->cachedBusIndex = static_cast<std::size_t>(
             std::distance(buses.begin(), bus));
-        // A restore can reuse a live strip whose routing changed: the new
-        // edge may read a tap the strip never allocated a point for, so
-        // ensure it here instead of relying on the set-time path alone.
-        if (*channel != nullptr) ensureTapPoint(**channel, send->tap);
     }
 
     // Bus-bus sends land pre-chain on the destination bus. Resolve their
@@ -281,7 +277,6 @@ void AudioEngine::refreshLatencyAlignmentLocked() {
             Channel* channel = findChannel(route->channelId);
             if (channel == nullptr) continue;
             route->cachedChannelIndex = 0;
-            ensureTapPoint(*channel, route->tap);
             for (std::size_t i = 0; i < channels.size(); ++i) {
                 if (channels[i] != nullptr && channels[i]->id == route->channelId) {
                     route->cachedChannelIndex = i;

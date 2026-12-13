@@ -3262,6 +3262,37 @@ void AudioEngine::ensureTapPoint(Channel& channel, const pluginrack::Tap& tap) {
     channel.tapPoints.push_back(std::move(point));
 }
 
+void AudioEngine::ensureRestoredEdgeTapsLocked() {
+    const auto needsPoint = [](const pluginrack::Tap& tap) {
+        if (tap.kind == pluginrack::Tap::Kind::Output) return false;
+        // Legacy id-only Item taps re-resolve; allocating the survivor's
+        // point would retarget a tap whose ensured row is gone (see header).
+        return tap.kind != pluginrack::Tap::Kind::Item || tap.hasItemType;
+    };
+    const auto ensureChannelTap = [&](std::uint32_t id, const pluginrack::Tap& tap) {
+        if (!needsPoint(tap)) return;
+        for (auto& channel : channels) {
+            if (channel != nullptr && channel->id == id) {
+                ensureTapPoint(*channel, tap);
+                return;
+            }
+        }
+    };
+    const auto ensureBusTap = [&](std::uint32_t id, const pluginrack::Tap& tap) {
+        if (!needsPoint(tap)) return;
+        for (auto& bus : buses) {
+            if (bus != nullptr && bus->id == id) {
+                ensureTapPoint(*bus, tap);
+                return;
+            }
+        }
+    };
+    for (const auto& route : routes) ensureChannelTap(route->channelId, route->tap);
+    for (const auto& send : busSends) ensureChannelTap(send->channelId, send->tap);
+    for (const auto& route : busRoutes) ensureBusTap(route->busId, route->tap);
+    for (const auto& send : busBusSends) ensureBusTap(send->fromBusId, send->tap);
+}
+
 AudioEngine::TapPoint* AudioEngine::findTapPoint(Channel& channel, const pluginrack::Tap& tap) {
     // A legacy id-only tap resolves to the first row with the id, the same row
     // ensureTapPoint stored; typed taps match their own row.

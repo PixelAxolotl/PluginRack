@@ -1379,6 +1379,16 @@ private:
     // points at. Buses keep the same for tapped bus outs. Rings are allocated
     // on the message thread under stateLock; render only pushes and reads them.
     void ensureTapPoint(Channel& channel, const pluginrack::Tap& tap);
+    // Allocate tap points for the swapped-in edges on the merged strips.
+    // A commit can reuse a live strip whose routing changed, and the new
+    // edge may read a tap the strip never allocated a point for
+    // (prepareRestoreStrips only covered the rebuilt job strips). Requires
+    // stateLock; runs after the edge swap, before render can use the graph.
+    // Legacy id-only Item taps are skipped on purpose: they re-resolve to
+    // the first surviving row with the id, and allocating that row's point
+    // would silently retarget a tap whose ensured row is gone — those keep
+    // the miss-to-post-fader fallback.
+    void ensureRestoredEdgeTapsLocked();
     TapPoint* findTapPoint(Channel& channel, const pluginrack::Tap& tap);
     const TapPoint* findTapPoint(const Channel& channel, const pluginrack::Tap& tap) const;
     void ensureTapPoint(Output& bus, const pluginrack::Tap& tap);

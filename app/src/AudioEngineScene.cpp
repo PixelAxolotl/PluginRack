@@ -1088,6 +1088,10 @@ juce::String AudioEngine::commitSceneRestoreWholeRig() {
         busSends = std::move(job.busSends);
         busRoutes = std::move(job.busRoutes);
         busBusSends = std::move(job.busBusSends);
+        // Merged live strips can carry routing the points were never built
+        // for; allocate those taps before the plan rebuild below lets render
+        // walk them.
+        ensureRestoredEdgeTapsLocked();
         // Tap rings and tap points were prepared with the job strips above;
         // their latency figures are recomputed by the plan rebuild below.
         // The staged strips were built without a plan: resolve every chain and
@@ -1271,6 +1275,10 @@ juce::String AudioEngine::commitSceneRestorePerStrip() {
         busSends = std::move(job.busSends);
         busRoutes = std::move(job.busRoutes);
         busBusSends = std::move(job.busBusSends);
+        // Reused live strips can carry routing the points were never built
+        // for; allocate those taps before the plan rebuild below lets render
+        // walk them.
+        ensureRestoredEdgeTapsLocked();
         // Every plan caches route and tap indexes into the vectors just
         // replaced, so all of them are re-resolved. Only the strip *element*
         // swap is per strip; plan resolution never is.
