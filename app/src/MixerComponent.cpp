@@ -1251,18 +1251,20 @@ void MixerComponent::setSections(Sections sections) {
     rebuild();
 }
 
-void MixerComponent::rebuild() {
+void MixerComponent::clearStrips() {
     channelInsertIndex = -1;
     outputInsertIndex = -1;
     stripContent.dropMarkerX = -1.0f;
     masterContent.dropMarkerX = -1.0f;
     strips.clear();
-    if (sections_ == Sections::Both || sections_ == Sections::InputsOnly) rebuildChannelStrips();
-
     outputStrips.clear();
-    if (sections_ == Sections::Both || sections_ == Sections::OutputsOnly) rebuildOutputStrips();
-
     busStrips.clear();
+}
+
+void MixerComponent::rebuild() {
+    clearStrips();
+    if (sections_ == Sections::Both || sections_ == Sections::InputsOnly) rebuildChannelStrips();
+    if (sections_ == Sections::Both || sections_ == Sections::OutputsOnly) rebuildOutputStrips();
     if (sections_ == Sections::Both || sections_ == Sections::BusesOnly) rebuildBusStrips();
 
     resized();

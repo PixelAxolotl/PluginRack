@@ -31,6 +31,10 @@ public:
 
     void resized() override;
     void rebuild();
+    // Drops all strip components without rebuilding them. Used when a hidden
+    // board is marked dirty so no hidden strip can retain a dangling reference
+    // to a deleted engine Channel or Output.
+    void clearStrips();
     // Re-reads the engine's device assignments (and their errors) into the
     // existing strips without rebuilding them. Used when a background device
     // open finishes, so a device that no longer exists turns red immediately.

@@ -461,12 +461,30 @@ ViewRouter::ViewRouter(AudioEngine& engine, MixerComponent& mixerViewIn)
 
 void ViewRouter::setView(AppView view) {
     currentView = view;
-    if (view == AppView::Rack) rackView.rebuild();
-    if (view == AppView::Mixer) mixerView.rebuild();
-    if (view == AppView::Patches) patchesView.rebuild();
-    if (view == AppView::IO) ioView.rebuild();
-    if (view == AppView::Saves) savesView.rebuild();
-    if (view == AppView::Settings) settingsView.refresh();
+    if (view == AppView::Rack && isViewDirty(AppView::Rack)) {
+        rackView.rebuild();
+        clearViewDirty(AppView::Rack);
+    }
+    if (view == AppView::Mixer && isViewDirty(AppView::Mixer)) {
+        mixerView.rebuild();
+        clearViewDirty(AppView::Mixer);
+    }
+    if (view == AppView::Patches && isViewDirty(AppView::Patches)) {
+        patchesView.rebuild();
+        clearViewDirty(AppView::Patches);
+    }
+    if (view == AppView::IO && isViewDirty(AppView::IO)) {
+        ioView.rebuild();
+        clearViewDirty(AppView::IO);
+    }
+    if (view == AppView::Saves && isViewDirty(AppView::Saves)) {
+        savesView.rebuild();
+        clearViewDirty(AppView::Saves);
+    }
+    if (view == AppView::Settings) {
+        settingsView.refresh();
+        clearViewDirty(AppView::Settings);
+    }
     mixerView.setVisible(view == AppView::Mixer);
     rackView.setVisible(view == AppView::Rack);
     patchesView.setVisible(view == AppView::Patches);
@@ -486,15 +504,49 @@ void ViewRouter::refreshViews() {
     // engine, rackView.rebuild() reuses the live editor instead of destroying
     // and re-creating a plugin UI (some plugins hang on that teardown).
     releaseOrphanedEditor();
-    rackView.rebuild();
     // Strips re-derive their identity colour and device state without being
     // rebuilt, so a rename made anywhere (rack, mixer, scene load) reaches the
     // fader instead of leaving it in its construction-time colour.
     mixerView.refreshStrips();
-    patchesView.rebuild();
-    ioView.rebuild();
-    savesView.rebuild();
-    settingsView.refresh();
+
+    markViewDirty(AppView::Rack);
+    markViewDirty(AppView::Patches);
+    markViewDirty(AppView::IO);
+    markViewDirty(AppView::Settings);
+
+    if (currentView != AppView::IO) {
+        ioView.markDirtyAndClearHidden();
+    }
+
+    switch (currentView) {
+        case AppView::Rack:
+            rackView.rebuild();
+            clearViewDirty(AppView::Rack);
+            break;
+        case AppView::Patches:
+            patchesView.rebuild();
+            clearViewDirty(AppView::Patches);
+            break;
+        case AppView::IO:
+            ioView.rebuild();
+            clearViewDirty(AppView::IO);
+            break;
+        case AppView::Settings:
+            settingsView.refresh();
+            clearViewDirty(AppView::Settings);
+            break;
+        case AppView::Mixer:
+        case AppView::Saves:
+            break;
+    }
+}
+
+void ViewRouter::refreshSavesView() {
+    markViewDirty(AppView::Saves);
+    if (currentView == AppView::Saves) {
+        savesView.rebuild();
+        clearViewDirty(AppView::Saves);
+    }
 }
 
 void ViewRouter::refreshDeviceStrips() {
@@ -658,8 +710,12 @@ MainComponent::MainComponent()
     mixer.onInsertsChanged = [this] { router.refreshViews(); };
     // The rack applies chain/insert edits to its own rows, so a card add,
     // remove or drag must not rebuild the mixer board and close the other
-    // strips' floating windows. Route those through the narrow notification.
-    router.getRackView().onInsertsChanged = [this] { router.refreshViews(); };
+    // strips' floating windows. Route those through the narrow notification
+    // and mark Mixer dirty so its insert rows rebuild on the next switch.
+    router.getRackView().onInsertsChanged = [this] {
+        router.markMixerDirty();
+        router.refreshViews();
+    };
 
     // All device/plugin work is deferred to the first paint (see paint()):
     // starting it from the constructor ran it before the window had drawn,
@@ -1252,6 +1308,7 @@ void MainComponent::saveSceneAs() {
                         safe->sceneChangedSinceSave_ = false;
                         safe->namedSaveDirty_ = false;
                         safe->refreshSceneSelector();
+                        safe->router.refreshSavesView();
                         safe->refreshViews();
                     });
             };
@@ -1484,6 +1541,7 @@ void MainComponent::captureSnapshotWithLive(pluginrack::Scene liveScene) {
             safe->autosaveDueSinceMs_ = 0.0;
             safe->namedSaveDirty_ = false;
             safe->refreshSceneSelector();
+            safe->router.refreshSavesView();
             safe->refreshViews();
         };
 
@@ -1542,6 +1600,7 @@ juce::String MainComponent::writeActiveDocumentFromBase(pluginrack::Scene base,
     } else if (updated.has_value() && activeScene_ < static_cast<int>(scenes_.size())) {
         scenes_[static_cast<std::size_t>(activeScene_)] = std::move(*updated);
     }
+    router.refreshSavesView();
     return {};
 }
 
@@ -2063,6 +2122,7 @@ juce::String MainComponent::deleteSceneFromSave(const juce::String& saveName, in
     else if (activeScene_ > sceneIndex) --activeScene_;
     defaultScene_ = document->defaultScene;
     refreshSceneSelector();
+    router.refreshSavesView();
     router.refreshViews();
     return {};
 }
@@ -2089,6 +2149,7 @@ juce::String MainComponent::setDefaultSceneFromSave(const juce::String& saveName
 
     defaultScene_ = sceneIndex;
     refreshSceneSelector();
+    router.refreshSavesView();
     router.refreshViews();
     return {};
 }
@@ -2125,6 +2186,7 @@ juce::String MainComponent::renameSceneInSave(const juce::String& saveName, int 
     if (error.isNotEmpty()) return error;
     scenes_ = std::move(document->scenes);
     refreshSceneSelector();
+    router.refreshSavesView();
     router.refreshViews();
     return {};
 }
@@ -2171,6 +2233,7 @@ juce::String MainComponent::duplicateSceneInSave(const juce::String& saveName, i
     scenes_ = std::move(document->scenes);
     if (activeScene_ > sceneIndex) ++activeScene_;
     refreshSceneSelector();
+    router.refreshSavesView();
     router.refreshViews();
     return {};
 }
@@ -2213,6 +2276,7 @@ juce::String MainComponent::moveSceneInSave(const juce::String& saveName, int sc
     activeScene_ = mapIndex(activeScene_);
     defaultScene_ = mapIndex(defaultScene_);
     refreshSceneSelector();
+    router.refreshSavesView();
     router.refreshViews();
     return {};
 }
@@ -2659,14 +2723,18 @@ void MainComponent::autosaveIfChanged() {
     lastSavedSize_ = size;
     sceneChangedSinceSave_ = false;
     autosaveDueSinceMs_ = 0.0;
+    router.refreshSavesView();
     juce::Logger::writeToLog("autosave: wrote last scene");
 }
 
-void MainComponent::refreshViews() {
+void MainComponent::refreshViews(bool rebuildMixer) {
     // Only drop the docked editor when its insert is gone: a structure change
     // (an insert being added) must not destroy and rebuild a live plugin UI.
     router.releaseOrphanedEditor();
-    mixer.rebuild();
+    if (rebuildMixer) {
+        mixer.rebuild();
+        router.clearMixerDirty();
+    }
     router.refreshViews();
 }
 

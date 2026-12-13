@@ -57,21 +57,56 @@ void IoView::selectTab(Tab tab) {
     inputsBoard.setVisible(tab == Tab::Inputs);
     outputsBoard.setVisible(tab == Tab::Outputs);
     busesBoard.setVisible(tab == Tab::Buses);
+    if (tab == Tab::Inputs && inputsDirty_) {
+        inputsBoard.rebuild();
+        inputsDirty_ = false;
+    } else if (tab == Tab::Outputs && outputsDirty_) {
+        outputsBoard.rebuild();
+        outputsDirty_ = false;
+    } else if (tab == Tab::Buses && busesDirty_) {
+        busesBoard.rebuild();
+        busesDirty_ = false;
+    }
     resized();
 }
 
+void IoView::markDirtyAndClearHidden() {
+    inputsDirty_ = true;
+    outputsDirty_ = true;
+    busesDirty_ = true;
+    inputsBoard.clearStrips();
+    outputsBoard.clearStrips();
+    busesBoard.clearStrips();
+}
+
 void IoView::rebuild() {
-    inputsBoard.rebuild();
-    outputsBoard.rebuild();
-    busesBoard.rebuild();
+    inputsDirty_ = true;
+    outputsDirty_ = true;
+    busesDirty_ = true;
+    if (currentTab == Tab::Inputs) {
+        outputsBoard.clearStrips();
+        busesBoard.clearStrips();
+        inputsBoard.rebuild();
+        inputsDirty_ = false;
+    } else if (currentTab == Tab::Outputs) {
+        inputsBoard.clearStrips();
+        busesBoard.clearStrips();
+        outputsBoard.rebuild();
+        outputsDirty_ = false;
+    } else {
+        inputsBoard.clearStrips();
+        outputsBoard.clearStrips();
+        busesBoard.rebuild();
+        busesDirty_ = false;
+    }
     resized();
     repaint();
 }
 
 void IoView::refreshDeviceStrips() {
-    inputsBoard.refreshStrips();
-    outputsBoard.refreshStrips();
-    busesBoard.refreshStrips();
+    if (!inputsDirty_) inputsBoard.refreshStrips();
+    if (!outputsDirty_) outputsBoard.refreshStrips();
+    if (!busesDirty_) busesBoard.refreshStrips();
 }
 
 void IoView::resized() {
