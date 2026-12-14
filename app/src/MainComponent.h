@@ -511,6 +511,11 @@ private:
     bool haveObservedBaseline_ = false;
     // Startup: the audio restore is queued from the first paint, never from
     // the constructor, so the window is on screen before any device work.
+    // Starts the deferred audio start-up and plugin scan once. Called from the
+    // first paint, or from the timer if the window never paints (started
+    // minimised, behind another window or in the tray).
+    void queueDeferredStartup();
+    const juce::uint32 constructedAtMs_ = juce::Time::getMillisecondCounter();
     bool audioInitQueued_ = false;
     // Same rule for the plugin scan: it spawns a child process per bundle.
     bool pluginScanQueued_ = false;

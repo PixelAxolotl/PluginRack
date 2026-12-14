@@ -1089,6 +1089,11 @@ void MainComponent::updateRecordReadout() {
 }
 
 void MainComponent::timerCallback() {
+    // A window that never paints (minimised, hidden or in the tray) would never
+    // start audio from paint(): fall back to the timer after a short grace.
+    if (!audioInitQueued_ && !isController_
+        && juce::Time::getMillisecondCounter() - constructedAtMs_ > 1500)
+        queueDeferredStartup();
     if (recallProbePending_) startRecallProbeIfRequested();
     updateRecordReadout();
     // The controller shares the main window's engine: it reads levels and
@@ -1377,6 +1382,10 @@ void MainComponent::paint(juce::Graphics& g) {
     g.fillAll(theme::bg());
     // Queue the audio startup only once the first frame has been drawn: a
     // restore running from the constructor paints nothing until it finishes.
+    queueDeferredStartup();
+}
+
+void MainComponent::queueDeferredStartup() {
     // The controller shares the main window's engine and never starts audio.
     if (!audioInitQueued_ && !isController_) {
         audioInitQueued_ = true;
