@@ -164,6 +164,8 @@ nlohmann::json sceneMixJson(const Scene& scene, nlohmann::json& table) {
         for (auto& channel : json["channels"]) {
             channel.erase("sourceKind");
             channel.erase("sourceDeviceId");
+            channel.erase("playbackFile");
+            channel.erase("playbackLoop");
             channel.erase("inputChannels");
         }
     }
@@ -183,7 +185,7 @@ std::string findSceneDeviceKey(const nlohmann::json& sceneJson) {
     if (sceneJson.contains("channels") && sceneJson["channels"].is_array()) {
         for (const auto& channel : sceneJson["channels"]) {
             if (!channel.is_object()) continue;
-            for (const char* key : {"sourceKind", "sourceDeviceId", "inputChannels"})
+            for (const char* key : {"sourceKind", "sourceDeviceId", "playbackFile", "playbackLoop", "inputChannels"})
                 if (channel.contains(key)) return key;
         }
     }
@@ -210,6 +212,8 @@ void clearIdentity(Scene& scene) {
         channel.colourHue = 0.0f;
         channel.sourceKind = SourceKind::Hardware;
         channel.sourceDeviceId.clear();
+        channel.playbackFile.clear();
+        channel.playbackLoop = false;
         channel.inputChannels.clear();
     }
     for (Output& output : scene.outputs) {

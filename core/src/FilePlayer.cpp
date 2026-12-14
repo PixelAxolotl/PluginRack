@@ -107,6 +107,25 @@ int WavFileStream::read(float* left, float* right, int frames) {
 }
 
 // ---------------------------------------------------------------------------
+// OfflineFilePlayback
+
+void OfflineFilePlayback::render(float* left, float* right, int frames) {
+    int done = 0;
+    while (done < frames) {
+        if (stream_.position() >= stream_.lengthFrames() && loop_ && stream_.lengthFrames() > 0) {
+            stream_.seek(0); // same wrap rule as the FilePlayer reader
+        }
+        const int n = stream_.read(left + done, right + done, frames - done);
+        if (n <= 0) break;
+        done += n;
+    }
+    for (int i = done; i < frames; ++i) {
+        left[i] = 0.0f;
+        right[i] = 0.0f;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // FilePlayer
 
 bool FilePlayer::open(const std::string& path, int engineRate, int maxBlockFrames,

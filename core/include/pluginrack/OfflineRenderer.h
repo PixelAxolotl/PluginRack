@@ -1,5 +1,6 @@
 #pragma once
 
+#include <string>
 #include <vector>
 
 #include "pluginrack/Scene.h"
@@ -19,10 +20,17 @@ namespace pluginrack {
 // scene with any non-bypassed insert throws instead of rendering dry; when
 // the factory fails to create an insert, the render throws instead of
 // quietly dropping it.
+//
+// A channel whose source is SourceKind::Recording is fed from its WAV file
+// instead of the tone: read synchronously, resampled to the scene rate and
+// looped exactly as live FilePlayer playback does, so a bounce matches what
+// was heard. A file that is missing or unreadable renders as silence and adds
+// a line to `warnings` when given; it never throws.
 std::vector<std::vector<float>> renderSine(const Scene& scene,
                                            const SceneAvailability& availability,
                                            float toneHz, float amplitude,
                                            int numFrames,
-                                           IPluginFactory* factory = nullptr);
+                                           IPluginFactory* factory = nullptr,
+                                           std::vector<std::string>* warnings = nullptr);
 
 } // namespace pluginrack

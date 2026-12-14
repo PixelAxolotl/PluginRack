@@ -50,6 +50,24 @@ private:
     std::vector<float> winR_;
 };
 
+// Synchronous stand-in for FilePlayer: the offline renderer pulls the same
+// decoded samples (same WavFileStream, same loop rule) inline, from frame 0,
+// so a bounce matches live playback of an uninterrupted file exactly.
+class OfflineFilePlayback {
+public:
+    bool open(const std::string& path, double outRate, bool loop, std::string* error = nullptr) {
+        loop_ = loop;
+        return stream_.open(path, outRate, error);
+    }
+    bool isOpen() const noexcept { return stream_.isOpen(); }
+    // Fills `frames` frames; whatever the file cannot supply is silence.
+    void render(float* left, float* right, int frames);
+
+private:
+    WavFileStream stream_;
+    bool loop_ = false;
+};
+
 class PlaybackGroup;
 
 // Plays one WAV file into a channel. A reader thread decodes (and resamples to
