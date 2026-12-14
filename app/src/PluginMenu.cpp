@@ -353,6 +353,9 @@ void buildAddPluginMenu(juce::PopupMenu& menu,
     builtInMenu.addItem("Spectral Denoiser", true, false, [onBuiltIn] {
         onBuiltIn({pluginrack::ChainItemType::SpectralDenoiser, 1});
     });
+    builtInMenu.addItem("Test Tone Generator", true, false, [onBuiltIn] {
+        onBuiltIn({pluginrack::ChainItemType::Generator, 1});
+    });
     menu.addSubMenu("Built-In effects", builtInMenu);
 
     addScanProgressRow(menu);
