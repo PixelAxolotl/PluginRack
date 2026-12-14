@@ -65,6 +65,8 @@ private:
     Allpass diffusers_[kDiffusers];
     Allpass loopAllpass_[kLines];
     float modDepth_ = 0.0f;
+    float dampScale_[kLines] = {};
+    float earlyLp_[2] = {};
     std::vector<float> preDelay_;
     int preCapacity_ = 0;
     int preWrite_ = 0;

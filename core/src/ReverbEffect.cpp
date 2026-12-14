@@ -26,13 +26,17 @@ constexpr float kEarlyMaxMs = 48.0f;
 // Injection into the lines and tap gain out are chosen so a full-scale noise
 // input gives a wet level close to the dry level at mix = 1.
 constexpr float kInject = 0.35f;
-constexpr float kTapScale = 1.6f;
+constexpr float kTapScale = 1.45f;
 constexpr float kInjectSign[ReverbProcessor::kLines] = {1, -1, 1, 1, -1, 1, -1, -1};
 constexpr float kTapSignL[ReverbProcessor::kLines] = {1, 0, -1, 0, 1, 0, -1, 0};
 constexpr float kTapSignR[ReverbProcessor::kLines] = {0, 1, 0, -1, 0, 1, 0, -1};
 constexpr float kMinRt60 = 0.25f;
 constexpr float kMaxRt60 = 6.0f;
-constexpr float kDampMax = 0.75f;
+// Damping coefficient at damping = 1 for a 32 ms line; shorter lines get
+// proportionally less, so the high-frequency decay per second does not depend
+// on how long a line is (a fixed value per pass made short lines hiss away).
+constexpr float kDampAt32ms = 0.28f;
+constexpr float kEarlyDamp = 0.45f;
 constexpr float kTwoPi = 6.28318530717958647692f;
 constexpr int kMinLength = 8;
 
@@ -65,6 +69,8 @@ void ReverbProcessor::prepare(double sampleRate) {
         // Slow, unequal LFO rates (0.11..0.47 Hz) and spread starting phases.
         const double hz = 0.11 + 0.052 * static_cast<double>(i);
         line.phaseStep = static_cast<float>(kTwoPi * hz / sampleRate_);
+        dampScale_[i] = std::min(0.9f, kDampAt32ms * static_cast<float>(line.baseLength)
+                                           / static_cast<float>(0.032 * sampleRate_));
     }
     for (int i = 0; i < kLines; ++i) {
         loopAllpass_[i].buffer.assign(static_cast<std::size_t>(scaled(kLoopAllpassTuning[i], sampleRate_)), 0.0f);
@@ -118,6 +124,7 @@ void ReverbProcessor::reset() noexcept {
     }
     std::fill(preDelay_.begin(), preDelay_.end(), 0.0f);
     preWrite_ = 0;
+    earlyLp_[0] = earlyLp_[1] = 0.0f;
     rt60_.reset();
     damping_.reset();
     width_.reset();
@@ -131,7 +138,7 @@ void ReverbProcessor::process(float* left, float* right, int frames) noexcept {
     const float size = std::clamp(fx::sanitize(effect_.size), 0.0f, 1.0f);
     // Exponential size -> decay time: 0.25 s .. 6 s.
     rt60_.setTarget(kMinRt60 * std::pow(kMaxRt60 / kMinRt60, size));
-    damping_.setTarget(std::clamp(fx::sanitize(effect_.damping), 0.0f, 1.0f) * kDampMax);
+    damping_.setTarget(std::clamp(fx::sanitize(effect_.damping), 0.0f, 1.0f));
     width_.setTarget(std::clamp(fx::sanitize(effect_.width), 0.0f, 1.0f));
     mix_.setTarget(std::clamp(fx::sanitize(effect_.mix), 0.0f, 1.0f));
     const float preMs = std::clamp(fx::sanitize(effect_.preDelayMs), 0.0f, kReverbMaxPreDelayMs);
@@ -143,7 +150,7 @@ void ReverbProcessor::process(float* left, float* right, int frames) noexcept {
         const float inL = fx::sanitize(left[n]);
         const float inR = fx::sanitize(right[n]);
         const float rt60 = rt60_.next();
-        const float damp = damping_.next();
+        const float dampAmount = damping_.next();
         const float width = width_.next();
         const float mix = mix_.next();
         const float preSamples = std::min(preDelaySamples_.next(), maxRead);
@@ -228,6 +235,7 @@ void ReverbProcessor::process(float* left, float* right, int frames) noexcept {
             }
             // Per-line gain for the requested RT60 at this line's own length.
             const float gain = std::pow(10.0f, -3.0f * static_cast<float>(line.baseLength) * invRate / rt60);
+            const float damp = dampAmount * dampScale_[i];
             line.lowpass = fx::flushDenormal(y * (1.0f - damp) + line.lowpass * damp);
             const float t = line.lowpass * gain;
             taps[i] = t;
@@ -244,8 +252,12 @@ void ReverbProcessor::process(float* left, float* right, int frames) noexcept {
                 fx::flushDenormal(taps[i] - mixTerm + x * kInject * kInjectSign[i]);
             if (++line.write >= static_cast<int>(line.buffer.size())) line.write = 0;
         }
-        outL = outL * kTapScale + earlyL * kEarlyGain;
-        outR = outR * kTapScale + earlyR * kEarlyGain;
+        // Soften the early taps: bare impulses are bright clicks that read as
+        // a hiss burst at zero pre-delay.
+        earlyLp_[0] = fx::flushDenormal(earlyL * (1.0f - kEarlyDamp) + earlyLp_[0] * kEarlyDamp);
+        earlyLp_[1] = fx::flushDenormal(earlyR * (1.0f - kEarlyDamp) + earlyLp_[1] * kEarlyDamp);
+        outL = outL * kTapScale + earlyLp_[0] * kEarlyGain;
+        outR = outR * kTapScale + earlyLp_[1] * kEarlyGain;
 
         const float wet1 = width * 0.5f + 0.5f;
         const float wet2 = (1.0f - width) * 0.5f;

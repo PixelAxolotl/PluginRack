@@ -368,3 +368,18 @@ TEST_CASE("reverb at zero pre-delay builds echo density quickly (no gap then bur
     REQUIRE(density(1920, 2880) > 0.75);  // 40..60 ms
     REQUIRE(density(2880, 4800) > 0.85);  // 60..100 ms
 }
+
+TEST_CASE("reverb high frequencies do not vanish much faster than the body (no hiss burst)") {
+    // A second difference emphasises highs. If the high band falls away far
+    // faster than the whole signal the tail turns into a short "pfft" of
+    // noise (the turbo wastegate sound) instead of a natural wash.
+    auto effect = wetReverb();
+    effect.preDelayMs = 0.0f;
+    const auto ir = impulseResponse(effect, 48000);
+    std::vector<float> hf(ir.size(), 0.0f);
+    for (std::size_t i = 2; i < ir.size(); ++i) hf[i] = ir[i] - 2.0f * ir[i - 1] + ir[i - 2];
+    const double hfDecay = energy(hf, 9600, 14400) / energy(hf, 0, 4800);
+    const double allDecay = energy(ir, 9600, 14400) / energy(ir, 0, 4800);
+    const double relativeDb = 10.0 * std::log10(hfDecay / allDecay);
+    REQUIRE(relativeDb > -14.0);
+}
