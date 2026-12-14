@@ -303,3 +303,46 @@ TEST_CASE("reverb process does not allocate") {
     p.process(l.data(), r.data(), 4096);
     REQUIRE(AllocCounter::allocations() == 0);
 }
+
+TEST_CASE("reverb tail is dense and smooth, not grainy") {
+    // A sparse comb reverb gives a tail with high envelope-normalised kurtosis
+    // (clicks and grains, "sand shaker"); a dense tail is near Gaussian (3).
+    const auto ir = impulseResponse(wetReverb(), 48000 * 2);
+    const int from = 7200;
+    const int to = 31200;
+    const int win = 2400;
+    double m2 = 0.0;
+    double m4 = 0.0;
+    int count = 0;
+    for (int start = from; start + win <= to; start += win) {
+        const double e = energy(ir, start, start + win) / win;
+        REQUIRE(e > 0.0);
+        for (int i = start; i < start + win; ++i) {
+            const double n = static_cast<double>(ir[static_cast<std::size_t>(i)]) / std::sqrt(e);
+            m2 += n * n;
+            m4 += n * n * n * n;
+            ++count;
+        }
+    }
+    const double kurtosis = (m4 / count) / ((m2 / count) * (m2 / count));
+    REQUIRE(kurtosis < 3.8);
+}
+
+TEST_CASE("reverb wet level on noise stays near the dry level") {
+    auto effect = wetReverb();
+    pluginrack::ReverbProcessor p;
+    p.prepare(48000.0);
+    p.setEffect(effect);
+    std::vector<float> l(48000 * 3), r;
+    unsigned s = 12345u;
+    for (auto& v : l) {
+        s = s * 1664525u + 1013904223u;
+        v = (static_cast<float>(s >> 8) / 8388608.0f - 1.0f) * 0.25f;
+    }
+    r = l;
+    const auto dry = l;
+    runBlocks(p, l, r, 512);
+    const double ratio = std::sqrt(energy(l, 48000, 144000) / energy(dry, 48000, 144000));
+    REQUIRE(ratio > 0.5);
+    REQUIRE(ratio < 1.5);
+}

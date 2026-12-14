@@ -9,10 +9,11 @@ namespace pluginrack {
 
 inline constexpr float kReverbMaxPreDelayMs = 200.0f;
 
-// Small algorithmic stereo reverb (Freeverb topology: eight damped parallel
-// comb filters into four series allpasses per channel, right channel spread
-// by a fixed offset). Scene fields are additive: a missing key loads as the
-// default below.
+// Algorithmic stereo reverb: a mono pre-delay feeds four series diffusion
+// allpasses and an 8-line feedback delay network (Householder mixing, per-line
+// damping, slowly modulated line lengths so the tail cannot ring metallically
+// like a fixed-comb reverb does). Scene fields are additive: a missing key
+// loads as the default below.
 struct ReverbEffect {
     std::uint32_t id = 0;
     bool bypassed = false;
@@ -32,8 +33,8 @@ int reverbLatencySamples(const ReverbEffect& effect, double sampleRate) noexcept
 
 class ReverbProcessor {
 public:
-    static constexpr int kCombs = 8;
-    static constexpr int kAllpasses = 4;
+    static constexpr int kLines = 8;
+    static constexpr int kDiffusers = 4;
 
     // Allocates every delay line for this rate. Not real-time safe;
     // process() never allocates.
@@ -44,10 +45,13 @@ public:
     void reset() noexcept;
 
 private:
-    struct Comb {
+    struct Line {
         std::vector<float> buffer;
-        int index = 0;
-        float store = 0.0f;
+        int write = 0;
+        int baseLength = 0;
+        float lowpass = 0.0f;
+        float phase = 0.0f;
+        float phaseStep = 0.0f;
     };
     struct Allpass {
         std::vector<float> buffer;
@@ -56,14 +60,13 @@ private:
 
     double sampleRate_ = 48000.0;
     ReverbEffect effect_;
-    Comb combL_[kCombs];
-    Comb combR_[kCombs];
-    Allpass allpassL_[kAllpasses];
-    Allpass allpassR_[kAllpasses];
+    Line lines_[kLines];
+    Allpass diffusers_[kDiffusers];
+    float modDepth_ = 0.0f;
     std::vector<float> preDelay_;
     int preCapacity_ = 0;
     int preWrite_ = 0;
-    fx::Smoother feedback_;
+    fx::Smoother rt60_;
     fx::Smoother damping_;
     fx::Smoother width_;
     fx::Smoother mix_;
