@@ -45,6 +45,7 @@ public:
         outputSinceBaseline_ = 0;
         ratePrimed_ = false;
         reprime_ = false;
+        correcting_ = false;
         current_ = Window{};
     }
 
@@ -146,11 +147,36 @@ public:
             baselineWritten_ = writtenClamped;
             outputSinceBaseline_ = 0;
         } else {
+            // Drift correction with a deadband. A ratio a few ppm off 1.0
+            // would otherwise keep the reader on the fractional (linear
+            // interpolating) path forever, low-passing the top end as the
+            // fraction sweeps and costing a floor and a modulo per sample.
+            // Below the engage threshold the read stays on whole samples;
+            // once engaged it holds until the correction is nearly gone.
+            double useRatio = ratio;
+            const double magnitude = std::abs(ratio - 1.0);
+            if (correcting_) {
+                if (magnitude < kReleaseCorrection) correcting_ = false;
+            } else if (magnitude >= kEngageCorrection) {
+                correcting_ = true;
+            }
+            if (!correcting_) {
+                // Walk the cursor onto the sample grid within this block
+                // (at most maxCorrection), then read it exactly.
+                const double offset = std::round(cursor_) - cursor_;
+                if (std::abs(offset) < kGridEpsilon) {
+                    cursor_ = std::round(cursor_);
+                    useRatio = 1.0;
+                } else {
+                    useRatio = 1.0 + std::clamp(offset / static_cast<double>(framesClamped),
+                                                -maxCorrection_, maxCorrection_);
+                }
+            }
             window.start = static_cast<std::int64_t>(std::floor(cursor_));
             window.fraction = cursor_ - std::floor(cursor_);
             window.available = framesClamped;
-            window.ratio = ratio;
-            cursor_ += static_cast<double>(framesClamped) * ratio;
+            window.ratio = useRatio;
+            cursor_ += static_cast<double>(framesClamped) * useRatio;
         }
 
         outputSinceBaseline_ += static_cast<std::uint64_t>(framesClamped);
@@ -184,6 +210,13 @@ public:
     void requestReprime() noexcept { reprime_ = true; }
 
 private:
+    // Rate correction below ~200 ppm is held at exactly 1.0 until the error
+    // grows; once correcting, it keeps going until under ~50 ppm.
+    static constexpr double kEngageCorrection = 2.0e-4;
+    static constexpr double kReleaseCorrection = 5.0e-5;
+    // Tolerance for "on the sample grid"; a double near 1e10 samples has ~1e-6 ulp.
+    static constexpr double kGridEpsilon = 1.0e-4;
+
     int capacity_ = 0;
     int targetDelay_ = 0;
     double maxCorrection_ = 0.005;
@@ -194,6 +227,7 @@ private:
     bool primed_ = false;
     bool ratePrimed_ = false;
     bool reprime_ = false;
+    bool correcting_ = false;
     Window current_{};
 };
 

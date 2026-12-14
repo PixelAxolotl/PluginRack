@@ -204,3 +204,51 @@ TEST_CASE("input stall reports an underrun and recovers") {
     REQUIRE_FALSE(recovered.overrun);
     REQUIRE(recovered.start >= starved.start);
 }
+
+TEST_CASE("a few ppm of drift stays on the exact whole-sample read path") {
+    pluginrack::CaptureReadCursor cursor;
+    cursor.prepare(kCapacity, kTarget);
+
+    // The writer delivers 256 frames per block plus one extra frame every 20
+    // blocks (about 195 ppm fast would engage; 1 in 80 is ~49 ppm and must not),
+    // with a few frames of callback jitter (248/264 around 256).
+    std::uint64_t written = static_cast<std::uint64_t>(kTarget);
+    int exact = 0;
+    int counted = 0;
+    // The long-baseline rate estimate carries the callback phase offset as
+    // 1/N, so it needs a few thousand blocks (seconds) to fall under the
+    // deadband; only the settled tail is held to the exact path.
+    for (std::uint64_t epoch = 1; epoch < 20000; ++epoch) {
+        const auto window = cursor.nextBlock(written, kFrames, epoch);
+        REQUIRE_FALSE(window.underrun);
+        REQUIRE_FALSE(window.overrun);
+        if (epoch > 15000) {
+            ++counted;
+            if (window.ratio == 1.0 && window.fraction == 0.0) ++exact;
+        }
+        written += ((epoch % 2) == 0) ? 248u : 264u;
+        if (epoch % 80 == 0) written += 1;
+    }
+    // Drift is corrected in short bursts when the delay error builds up; the
+    // rest of the time the read is whole-sample. Before the deadband this
+    // was 0%.
+    REQUIRE(exact * 100 >= counted * 50);
+}
+
+TEST_CASE("drift beyond the deadband still corrects and holds the delay") {
+    pluginrack::CaptureReadCursor cursor;
+    cursor.prepare(kCapacity, kTarget);
+    std::uint64_t written = static_cast<std::uint64_t>(kTarget);
+    int interpolated = 0;
+    for (std::uint64_t epoch = 1; epoch < 4000; ++epoch) {
+        const auto window = cursor.nextBlock(written, kFrames, epoch);
+        REQUIRE_FALSE(window.overrun);
+        if (epoch > 50 && (window.ratio != 1.0 || window.fraction != 0.0)) ++interpolated;
+        written += 255; // ~390 ppm slow
+    }
+    REQUIRE(interpolated > 0);
+    const auto last = cursor.nextBlock(written, kFrames, 4000);
+    const auto delay = static_cast<double>(written) - last.start - last.fraction;
+    REQUIRE(delay > kTarget - 8.0);
+    REQUIRE(delay < kTarget + 8.0);
+}
