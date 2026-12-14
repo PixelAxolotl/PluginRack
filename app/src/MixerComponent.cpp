@@ -769,24 +769,6 @@ void MixerComponent::OutputStrip::refreshControlValues() {
     muteButton.setToggleState(output.muted.get(), juce::dontSendNotification);
 }
 
-void MixerComponent::OutputStrip::setDevicesLocked(bool locked) {
-    deviceControl.setEnabled(!locked);
-    deviceControl.setAlpha(locked ? 0.5f : 1.0f);
-}
-
-void MixerComponent::setDevicesLocked(bool locked) {
-    devicesLocked_ = locked;
-    for (auto* s : strips) {
-        if (s != nullptr) s->setDevicesLocked(locked);
-    }
-    for (auto* s : outputStrips) {
-        if (s != nullptr) s->setDevicesLocked(locked);
-    }
-    for (auto* s : busStrips) {
-        if (s != nullptr) s->setDevicesLocked(locked);
-    }
-}
-
 void MixerComponent::OutputStrip::refreshInserts() {
     // The compressor and the gate share the Dynamics card, so rows are not a
     // one-to-one map of the chain any more.
@@ -1551,7 +1533,6 @@ int MixerComponent::busIndexForId(std::uint32_t id) const {
 
 ChannelStrip* MixerComponent::createChannelStrip(AudioEngine::Channel& ch) {
     auto* s = strips.add(new ChannelStrip(meterTicker, ch, audioEngine));
-    s->setDevicesLocked(devicesLocked_);
     const std::uint32_t id = ch.id;
     s->onRemoveRequested = [this, id] {
         // The rack may have docked an editor owned by this strip: release it
@@ -1609,7 +1590,6 @@ ChannelStrip* MixerComponent::createChannelStrip(AudioEngine::Channel& ch) {
 
 MixerComponent::OutputStrip* MixerComponent::createOutputStrip(AudioEngine::Output& out) {
     auto* s = outputStrips.add(new OutputStrip(meterTicker, out, audioEngine));
-    s->setDevicesLocked(devicesLocked_);
     const std::uint32_t id = out.id;
     s->onRemoveRequested = [this, id] {
         // The rack may have docked an editor owned by this strip: release it
@@ -1665,7 +1645,6 @@ MixerComponent::OutputStrip* MixerComponent::createOutputStrip(AudioEngine::Outp
 
 MixerComponent::OutputStrip* MixerComponent::createBusStrip(AudioEngine::Bus& bus) {
     auto* s = busStrips.add(new OutputStrip(meterTicker, bus, audioEngine, true));
-    s->setDevicesLocked(devicesLocked_);
     const std::uint32_t id = bus.id;
     s->onRemoveRequested = [this, id] {
         if (auto release = pluginRemovingHook()) release();

@@ -1039,6 +1039,9 @@ void PatchesView::canvasMouseUp(const juce::MouseEvent& e) {
     dragIndex = -1;
     dragSocket = -1;
     rebuild();
+    // Only a landed drop commits: a missed drop rebuilds to clear the drag
+    // ghost but changes nothing for the peer to follow.
+    if (target.valid && onPatchesChanged) onPatchesChanged();
 }
 
 void PatchesView::deleteCable(const Cable& cable) {
@@ -1067,6 +1070,7 @@ void PatchesView::deleteCable(const Cable& cable) {
                                outputs[static_cast<std::size_t>(cable.to)].id);
     }
     rebuild();
+    if (onPatchesChanged) onPatchesChanged();
 }
 
 int PatchesView::selectedIndex() const {

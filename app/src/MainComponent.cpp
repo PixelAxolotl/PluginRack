@@ -537,6 +537,7 @@ ViewRouter::ViewRouter(AudioEngine& engine, MixerComponent& mixerViewIn)
     };
     ioView.onSelectionChanged = [this](int id, bool isOutput) {
         rackView.setSelectedChannel(id, isOutput);
+        if (onSelectionMirrored) onSelectionMirrored(id, isOutput);
     };
     // A VST double-click on either strip board jumps to the rack and docks
     // that insert's editor: the selection resets insert focus, so the insert
@@ -553,6 +554,7 @@ ViewRouter::ViewRouter(AudioEngine& engine, MixerComponent& mixerViewIn)
     };
     mixerView.onSelectionChanged = [this](int id, bool isOutput) {
         rackView.setSelectedChannel(id, isOutput);
+        if (onSelectionMirrored) onSelectionMirrored(id, isOutput);
     };
     mixerView.onDoubleClicked = [this](int id, bool isOutput) {
         // Channels and outputs both open on their rack page.
@@ -880,13 +882,17 @@ MainComponent::MainComponent(AudioEngine* shared, bool controller)
         toolbar.setControllerMode(true);
         toolbar.onSave = [this] { showError("Scenes save on the main window."); };
         toolbar.onSnapshot = [this] { showError("Scenes save on the main window."); };
-        // Devices open on the main window only: the controller's strips show
-        // device state but their pickers stay shut.
-        mixer.setDevicesLocked(true);
-        router.getIoView().setDevicesLocked(true);
         // Save-level mutations (rename/delete/default save) write files
         // directly from the Saves view, bypassing the guarded host paths.
         router.getSavesView().setSaveMutationsAllowed(false);
+    } else {
+        // The tablet follows the main session: a channel picked in the main
+        // Mixer or I/O view opens on the controller's rack, so the insert
+        // editor is one tap away. The controller's own picks stay local.
+        router.onSelectionMirrored = [this](int id, bool isOutput) {
+            if (peer_ != nullptr)
+                peer_->router.getRackView().setSelectedChannel(id, isOutput);
+        };
     }
     toolbar.onCancelRestore = [this] {
         if (audioEngine.cancelSceneRestore("Scene recall cancelled.")) {
@@ -926,6 +932,12 @@ MainComponent::MainComponent(AudioEngine* shared, bool controller)
     // strips): fan them out without dirtying Mixer, so floating editors
     // survive a routing change on either window.
     router.getRackView().onSendsChanged = [this] {
+        refreshViews(/*rebuildMixer=*/false);
+    };
+    // A patch cable dropped or deleted here redraws only this window's map:
+    // fan it out so the peer's map (and any send chips reading patch state)
+    // follows on both windows.
+    router.getPatchesView().onPatchesChanged = [this] {
         refreshViews(/*rebuildMixer=*/false);
     };
 

@@ -47,9 +47,9 @@ public:
     // Controller (second-window) mode: Save/Snapshot/Controller buttons are
     // disabled because scene writes stay on the main window.
     void setControllerMode(bool isController);
-    // View exclusivity for the controller: the main window's current view is
-    // off-limits, so one view never renders twice. Called on the controller
-    // toolbar whenever the main window changes view.
+    // View exclusivity for the controller: Racks renders in one window at
+    // a time, so its tab locks while the main window shows it. Called on
+    // the controller toolbar whenever the main window changes view.
     void setLockedView(AppView view);
     // Shows Cancel while a staged recall is loading and locks the recall
     // controls so a second selection cannot queue behind it.
@@ -133,8 +133,8 @@ public:
     void syncStripBoards();
     SettingsView& getSettingsView() { return settingsView; }
     RackView& getRackView() { return rackView; }
+    PatchesView& getPatchesView() { return patchesView; }
     SavesView& getSavesView() { return savesView; }
-    IoView& getIoView() { return ioView; }
     void resized() override;
 
     // Fired when this router changes view, with the previous view: the host
@@ -154,6 +154,11 @@ public:
     // window's boards must rebuild-or-clear instead of re-reading rows.
     // Wired by the host to the peer's syncStripBoards.
     std::function<void()> onMirrorPeerStructure;
+    // Fired when the user picks a channel/output in this router's Mixer or
+    // I/O view. The host can mirror the pick into the peer window's rack so
+    // a tablet follows the main session's selection. Only the main window
+    // wires it: the controller's own picks stay local.
+    std::function<void(int, bool)> onSelectionMirrored;
     // A save was renamed (old, new) or deleted (old, {}). The host keeps the
     // toolbar's active save name pointing at a file that still exists.
     std::function<void(const juce::String&, const juce::String&)> onSaveIdentityChanged;

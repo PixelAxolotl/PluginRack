@@ -22,6 +22,11 @@ public:
     void lookAndFeelChanged() override;
     void rebuild();
 
+    // Fired after a cable drop or deletion commits to the engine, so the
+    // host can refresh mirrored views (the peer window's patch map goes
+    // stale otherwise: this view rebuilds only itself).
+    std::function<void()> onPatchesChanged;
+
     // Cable clearance: how far the S-curve's handles dip to clear the cards
     // between its ports. Whole boxes count as no-go; only the 24px around
     // each port is excused, so the curve can leave its own card.

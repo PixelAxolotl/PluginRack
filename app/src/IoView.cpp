@@ -148,12 +148,6 @@ void IoView::refreshDeviceStrips() {
     if (!busesDirty_) busesBoard.refreshStrips();
 }
 
-void IoView::setDevicesLocked(bool locked) {
-    inputsBoard.setDevicesLocked(locked);
-    outputsBoard.setDevicesLocked(locked);
-    busesBoard.setDevicesLocked(locked);
-}
-
 void IoView::resized() {
     auto area = getLocalBounds().reduced(theme::ui::kPagePad);
 
