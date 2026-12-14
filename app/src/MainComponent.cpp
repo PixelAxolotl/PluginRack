@@ -215,6 +215,8 @@ ToolbarComponent::ToolbarComponent() {
 
     saveButton.onClick = [this] { if (onSave) onSave(); };
     menuButton.onClick = [this] { if (onMenu) onMenu(); };
+    controllerButton.setTooltip("Open the tablet-style controller window");
+    controllerButton.onClick = [this] { if (onControllerWindow) onControllerWindow(); };
 
     addAndMakeVisible(racksButton);
     addAndMakeVisible(mixerButton);
@@ -229,6 +231,7 @@ ToolbarComponent::ToolbarComponent() {
     addAndMakeVisible(errorButton);
     addAndMakeVisible(saveButton);
     addAndMakeVisible(menuButton);
+    addAndMakeVisible(controllerButton);
 
     updateNavToggles();
 }
@@ -291,6 +294,7 @@ void ToolbarComponent::setSaveState(const juce::String& saveName, bool dirty) {
     saveButton.setButtonText(dirty ? "Save*" : "Save");
     saveButton.setColour(juce::TextButton::textColourOffId,
                          dirty ? theme::amber() : theme::text());
+    if (controllerMode_) return;
     const juce::String target = saveName.isNotEmpty() ? "Overwrite save \"" + saveName + "\""
                                                       : "Save this rig under a new name";
     saveButton.setTooltip(target + " - stores the scene. Audio settings use Apply in Settings."
@@ -301,7 +305,8 @@ void ToolbarComponent::lookAndFeelChanged() {
     logoImage = appLogoImage();
     for (auto* b : { &racksButton, &mixerButton, &patchesButton, &ioButton,
                      &savesButton, &settingsButton, &cancelRestoreButton,
-                     &saveButton, &snapshotButton, &menuButton, &errorButton }) {
+                     &saveButton, &snapshotButton, &menuButton, &controllerButton,
+                     &errorButton }) {
         theme::ui::styleButton(*b);
     }
     errorButton.setColour(juce::TextButton::textColourOffId, theme::red());
@@ -318,10 +323,25 @@ void ToolbarComponent::lookAndFeelChanged() {
 }
 
 void ToolbarComponent::setSnapshotEnabled(bool enabled) {
-    snapshotButton.setEnabled(enabled);
+    snapshotButton.setEnabled(enabled && !controllerMode_);
+    if (controllerMode_) return;
     snapshotButton.setTooltip(enabled
         ? "Capture the current mix as a scene in this save"
         : "Save this session under a name before capturing snapshots");
+}
+
+void ToolbarComponent::setControllerMode(bool isController) {
+    // Scene writes stay on the main window, and a controller never opens a
+    // controller of its own: one controller window at most.
+    controllerMode_ = isController;
+    saveButton.setEnabled(!isController);
+    snapshotButton.setEnabled(!isController);
+    controllerButton.setVisible(!isController);
+    if (isController) {
+        saveButton.setTooltip("Scenes save on the main window");
+        snapshotButton.setTooltip("Scenes save on the main window");
+        resized();
+    }
 }
 
 void ToolbarComponent::setRestoreActive(bool active) {
@@ -386,6 +406,10 @@ void ToolbarComponent::resized() {
 
     menuButton.setBounds(area.removeFromRight(60));
     area.removeFromRight(8);
+    if (controllerButton.isVisible()) {
+        controllerButton.setBounds(area.removeFromRight(84));
+        area.removeFromRight(8);
+    }
     saveButton.setBounds(area.removeFromRight(50));
     area.removeFromRight(8);
     snapshotButton.setBounds(area.removeFromRight(78));
@@ -638,8 +662,14 @@ void ViewRouter::resized() {
     settingsView.setBounds(getLocalBounds());
 }
 
-MainComponent::MainComponent()
-    : mixer(audioEngine), router(audioEngine, mixer) {
+MainComponent::MainComponent() : MainComponent(nullptr, false) {}
+
+MainComponent::MainComponent(AudioEngine* shared, bool controller)
+    : ownedEngine(shared != nullptr ? nullptr : std::make_unique<AudioEngine>())
+    , audioEngine(shared != nullptr ? *shared : *ownedEngine)
+    , mixer(audioEngine)
+    , router(audioEngine, mixer)
+    , isController_(controller) {
     setOpaque(true);
     const auto args = juce::JUCEApplication::getCommandLineParameterArray();
     // Render-fault containment is the default: an insert whose audio callback
@@ -770,6 +800,16 @@ MainComponent::MainComponent()
     };
     toolbar.onMenu = [this] { showMenu(); };
     toolbar.onSnapshot = [this] { captureSnapshot(); };
+    toolbar.onControllerWindow = [this] {
+        if (onOpenSecondWindow) onOpenSecondWindow();
+    };
+    if (isController_) {
+        // Scene writes stay on the main window: the toolbar buttons refuse
+        // and every write path below returns the same message unread.
+        toolbar.setControllerMode(true);
+        toolbar.onSave = [this] { showError("Scenes save on the main window."); };
+        toolbar.onSnapshot = [this] { showError("Scenes save on the main window."); };
+    }
     toolbar.onCancelRestore = [this] {
         if (audioEngine.cancelSceneRestore("Scene recall cancelled.")) {
             juce::Logger::writeToLog("scene: recall cancelled by user");
@@ -810,7 +850,10 @@ MainComponent::MainComponent()
 
 void MainComponent::timerCallback() {
     if (recallProbePending_) startRecallProbeIfRequested();
-    audioEngine.pollLatencyMeasurement();
+    // The controller shares the main window's engine: it reads levels and
+    // status but never drives measurement, clock failover, device probing,
+    // autosave or scene bookkeeping. Those have a single owner.
+    if (!isController_) audioEngine.pollLatencyMeasurement();
     if (audioEngine.isSceneRestoreActive()) {
         // A staged restore instantiates one plugin per message-loop turn; the
         // clock line reports it so a slow plugin reads as progress, not a hang.
@@ -831,7 +874,7 @@ void MainComponent::timerCallback() {
         if (status.isNotEmpty()) text += "  " + status;
         toolbar.setClockText(text, true);
     } else {
-        if (audioEngine.consumeDeviceOpenFinished()) {
+        if (!isController_ && audioEngine.consumeDeviceOpenFinished()) {
             const auto deviceErrors = audioEngine.takeDeviceOpenErrors();
             // The strips were built before the background open finished, so
             // their device readouts still show the pre-open state. Refresh them
@@ -845,10 +888,10 @@ void MainComponent::timerCallback() {
         // disabled, or closed by the OS). Check its heartbeat every tick so
         // the other outputs hand over to a promoted output or the internal
         // clock instead of going silent for up to ten seconds.
-        if (audioEngine.checkClockHealth()) router.refreshDeviceStrips();
+        if (!isController_ && audioEngine.checkClockHealth()) router.refreshDeviceStrips();
         // The preferred first output takes the clock back after its endpoint
         // returns (promoted output) or is reopened (internal-clock fallback).
-        if (audioEngine.maybeReclaimClock()) router.refreshDeviceStrips();
+        if (!isController_ && audioEngine.maybeReclaimClock()) router.refreshDeviceStrips();
         // With no clock output the strips already say so on their own device
         // rows; repeating it as a warning in the header only adds noise over
         // the output strips. The Menu keeps the full clock line.
@@ -860,7 +903,7 @@ void MainComponent::timerCallback() {
     // A device can vanish while its stream is open (unplugged, disabled in
     // Windows) and the strips would keep showing it as healthy. Check a few
     // times a minute and flip the affected strips to red.
-    if (!audioEngine.isOpeningDevices() && ++availabilityTicks_ >= 40) {
+    if (!isController_ && !audioEngine.isOpeningDevices() && ++availabilityTicks_ >= 40) {
         availabilityTicks_ = 0;
         if (audioEngine.refreshDeviceAvailability()) router.refreshDeviceStrips();
     }
@@ -907,8 +950,9 @@ void MainComponent::timerCallback() {
     toolbar.setHasError(hasError);
     // The autosave always owns one Default scene, even in a fresh session with
     // no file yet. Build it once the rig exists so the selector and Save have
-    // an identity from the first edit.
-    if (activeSaveName_.isEmpty() && scenes_.empty() && !audioEngine.isOpeningDevices() &&
+    // an identity from the first edit. Controller windows mirror the main
+    // window's list instead (see syncScenesFrom).
+    if (!isController_ && activeSaveName_.isEmpty() && scenes_.empty() && !audioEngine.isOpeningDevices() &&
         !audioEngine.getChannels().empty() && !audioEngine.getOutputs().empty()) {
         scenes_.push_back(pluginrack::captureSceneMix(audioEngine.makeScene(), "Default"));
         activeScene_ = 0;
@@ -921,7 +965,8 @@ void MainComponent::timerCallback() {
     // kAutosaveIntervalMs after the last one. The slow full-scene check is a
     // safety net for plugins that change state without a parameter callback.
     // Time-based rather than tick-based so the early returns above cannot make
-    // the interval drift.
+    // the interval drift. Single writer: the main window owns this.
+    if (!second_window::canAutosaveFrom(!isController_)) return;
     pollSceneChanges();
     const auto nowMs = juce::Time::getMillisecondCounterHiRes();
     if (nowMs >= nextFullSceneCheckMs_) {
@@ -1034,7 +1079,8 @@ void MainComponent::paint(juce::Graphics& g) {
     g.fillAll(theme::bg());
     // Queue the audio startup only once the first frame has been drawn: a
     // restore running from the constructor paints nothing until it finishes.
-    if (!audioInitQueued_) {
+    // The controller shares the main window's engine and never starts audio.
+    if (!audioInitQueued_ && !isController_) {
         audioInitQueued_ = true;
         juce::Component::SafePointer<MainComponent> safe(this);
         juce::MessageManager::callAsync([safe] {
@@ -1043,8 +1089,9 @@ void MainComponent::paint(juce::Graphics& g) {
     }
     // The plugin catalogue warms the Add-plugin menu: cached results are shown
     // at once and only changed bundles are scanned, so this stays in the
-    // background even on a machine with a large collection.
-    if (!pluginScanQueued_) {
+    // background even on a machine with a large collection. Main window only:
+    // the controller shares the same catalogue.
+    if (!pluginScanQueued_ && !isController_) {
         pluginScanQueued_ = true;
         juce::MessageManager::callAsync(
             [] { PluginLibrary::getInstance().beginBackgroundScan(); });
@@ -1073,6 +1120,13 @@ void MainComponent::showMenu() {
     });
     menu.addSubMenu("Scene", sceneMenu);
     menu.addSeparator();
+    if (!isController_) {
+        menu.addSectionHeader("Window");
+        menu.addItem("Open Controller Window", true, false, [this] {
+            if (onOpenSecondWindow) onOpenSecondWindow();
+        });
+        menu.addSeparator();
+    }
     menu.addItem("Reset to Defaults", [this] {
         // A staged restore owns the live strips until its commit; mutating
         // them now would be thrown away, and saveScene would refuse anyway.
@@ -1262,6 +1316,10 @@ bool MainComponent::refuseSaveWhileRestoring() {
 }
 
 void MainComponent::saveScene() {
+    if (isController_) {
+        showError("Scenes save on the main window.");
+        return;
+    }
     if (refuseSaveWhileRestoring()) return;
     juce::Component::SafePointer<MainComponent> safe(this);
     captureLiveSceneAsync(audioEngine.makeScene(false), [safe](pluginrack::Scene base) mutable {
@@ -1329,6 +1387,10 @@ void MainComponent::saveScene() {
 }
 
 void MainComponent::saveSceneAs() {
+    if (isController_) {
+        showError("Scenes save on the main window.");
+        return;
+    }
     if (refuseSaveWhileRestoring()) return;
     auto* w = new juce::AlertWindow("Save Scene", "Enter a name for this save.", juce::MessageBoxIconType::QuestionIcon);
     w->addTextEditor("name", "", "Save name");
@@ -1426,6 +1488,10 @@ void MainComponent::saveSceneAs() {
 }
 
 void MainComponent::captureSnapshot() {
+    if (isController_) {
+        showError("Scenes save on the main window.");
+        return;
+    }
     if (refuseSaveWhileRestoring()) return;
     if (activeSaveName_.isEmpty()) {
         showError("Save this session under a name before capturing snapshots.");
@@ -1442,6 +1508,10 @@ void MainComponent::captureSnapshot() {
 }
 
 void MainComponent::captureSnapshotWithLive(pluginrack::Scene liveScene) {
+    if (isController_) {
+        showError("Scenes save on the main window.");
+        return;
+    }
     auto live = std::make_shared<pluginrack::Scene>(std::move(liveScene));
     auto* w = new juce::AlertWindow(
         "Snapshot", "Name this mix. A scene with the same name is replaced.",
@@ -1739,6 +1809,8 @@ void MainComponent::captureSnapshotWithLive(pluginrack::Scene liveScene) {
 }
 
 juce::String MainComponent::writeActiveDocument(bool updateActiveScene) {
+    if (!second_window::canWriteFrom(!isController_))
+        return juce::String("Scenes save on the main window.");
     return writeActiveDocumentFromBase(audioEngine.makeScene(), updateActiveScene);
 }
 
@@ -1757,6 +1829,8 @@ void MainComponent::captureLiveSceneAsync(pluginrack::Scene partial,
 
 juce::String MainComponent::writeActiveDocumentFromBase(pluginrack::Scene base,
                                                         bool updateActiveScene) {
+    if (!second_window::canWriteFrom(!isController_))
+        return juce::String("Scenes save on the main window.");
     pluginrack::SceneDocument document = makeDocumentForWrite(std::move(base));
 
     std::optional<pluginrack::Scene> updated;
@@ -1821,10 +1895,11 @@ void MainComponent::refreshSceneSelector() {
     juce::StringArray names;
     for (const auto& scene : scenes_) names.add(scene.name);
     toolbar.setScenes(names, activeScene_);
-    toolbar.setSnapshotEnabled(activeSaveName_.isNotEmpty());
+    toolbar.setSnapshotEnabled(activeSaveName_.isNotEmpty() && !isController_);
     // Only the loaded save's selected snapshot carries the ACTIVE marker; a
     // save's last-written active index is not necessarily live now.
     router.setLiveScene(activeSaveName_, activeScene_);
+    if (onSceneListChanged) onSceneListChanged();
 }
 
 void MainComponent::adoptDocumentForName(const juce::String& name) {
@@ -2265,6 +2340,8 @@ juce::String MainComponent::recallSavedScene(const juce::String& saveName, int s
 }
 
 juce::String MainComponent::deleteSceneFromSave(const juce::String& saveName, int sceneIndex) {
+    if (!second_window::canWriteFrom(!isController_))
+        return juce::String("Scenes save on the main window.");
     if (audioEngine.isSceneRestoreActive())
         return "The scene is still loading. Please try again in a moment.";
     if (saveName.isEmpty() || !activeSaveName_.equalsIgnoreCase(saveName))
@@ -2309,6 +2386,8 @@ juce::String MainComponent::deleteSceneFromSave(const juce::String& saveName, in
 
 juce::String MainComponent::setDefaultSceneFromSave(const juce::String& saveName,
                                                     int sceneIndex) {
+    if (!second_window::canWriteFrom(!isController_))
+        return juce::String("Scenes save on the main window.");
     if (audioEngine.isSceneRestoreActive())
         return "The scene is still loading. Please try again in a moment.";
     if (saveName.isEmpty() || !activeSaveName_.equalsIgnoreCase(saveName))
@@ -2336,6 +2415,8 @@ juce::String MainComponent::setDefaultSceneFromSave(const juce::String& saveName
 
 juce::String MainComponent::renameSceneInSave(const juce::String& saveName, int sceneIndex,
                                               const juce::String& newName) {
+    if (!second_window::canWriteFrom(!isController_))
+        return juce::String("Scenes save on the main window.");
     if (audioEngine.isSceneRestoreActive())
         return "The scene is still loading. Please try again in a moment.";
     if (saveName.isEmpty() || !activeSaveName_.equalsIgnoreCase(saveName))
@@ -2372,6 +2453,8 @@ juce::String MainComponent::renameSceneInSave(const juce::String& saveName, int 
 }
 
 juce::String MainComponent::duplicateSceneInSave(const juce::String& saveName, int sceneIndex) {
+    if (!second_window::canWriteFrom(!isController_))
+        return juce::String("Scenes save on the main window.");
     if (audioEngine.isSceneRestoreActive())
         return "The scene is still loading. Please try again in a moment.";
     if (saveName.isEmpty() || !activeSaveName_.equalsIgnoreCase(saveName))
@@ -2420,6 +2503,8 @@ juce::String MainComponent::duplicateSceneInSave(const juce::String& saveName, i
 
 juce::String MainComponent::moveSceneInSave(const juce::String& saveName, int sceneIndex,
                                             int delta) {
+    if (!second_window::canWriteFrom(!isController_))
+        return juce::String("Scenes save on the main window.");
     if (audioEngine.isSceneRestoreActive())
         return "The scene is still loading. Please try again in a moment.";
     if (saveName.isEmpty() || !activeSaveName_.equalsIgnoreCase(saveName))
@@ -2594,6 +2679,8 @@ juce::String MainComponent::applyScene(const pluginrack::Scene& scene, bool open
 }
 
 void MainComponent::initialiseAudio() {
+    // The controller shares the main window's engine and never starts audio.
+    if (isController_) return;
     // Crash recovery: the last scene is newer than the clean-exit marker, so
     // the previous run died without reaching shutdown(). Restore it without
     // asking: the owner asked for restore-always, and a refused restore would
@@ -2748,6 +2835,8 @@ void MainComponent::startNormalSession() {
 }
 
 void MainComponent::saveSceneOnExit() {
+    // The controller never writes: exit autosave has a single writer.
+    if (!second_window::canAutosaveFrom(!isController_)) return;
     if (audioEngine.isSceneRestoreActive()) {
         // The live strips are mid-replacement; saving now would write the old
         // rig. The previous exit autosave stays as the last good session.
@@ -2921,6 +3010,27 @@ void MainComponent::refreshViews(bool rebuildMixer) {
         }
     }
     router.refreshViews();
+    // Second window fan-out: the peer mirrors engine state in its own views.
+    // refreshViewsFromPeer rebuilds nothing that would close floating
+    // editors, and the refreshingPeer_ flag stops the call bouncing back.
+    if (peer_ != nullptr && !refreshingPeer_) peer_->refreshViewsFromPeer();
+}
+
+void MainComponent::refreshViewsFromPeer() {
+    refreshingPeer_ = true;
+    refreshViews(/*rebuildMixer=*/false);
+    refreshingPeer_ = false;
+}
+
+void MainComponent::syncScenesFrom(const MainComponent& main) {
+    // Controller mirror of the main window's scene list: recall works from
+    // either window, writes stay main-only (guarded at every write path).
+    activeSaveName_ = main.activeSaveName_;
+    scenes_ = main.scenes_;
+    activeScene_ = main.activeScene_;
+    defaultScene_ = main.defaultScene_;
+    namedSaveDirty_ = false;
+    refreshSceneSelector();
 }
 
 void MainComponent::showError(const juce::String& message) {

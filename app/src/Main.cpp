@@ -319,6 +319,36 @@ private:
     std::unique_ptr<TrayIcon> trayIcon_;
 };
 
+// Optional tablet-style controller window. Shares the main window's engine:
+// it never opens devices and never writes saves (see MainComponent's
+// controller mode). Closing it only hides it; closing the main window quits.
+class SecondWindow final : public juce::DocumentWindow {
+public:
+    SecondWindow(AudioEngine& engine, std::function<void()> onHidden)
+        : juce::DocumentWindow("PluginRack — Controller (not-main, no audio)",
+                               theme::bg(), DocumentWindow::closeButton)
+        , onHidden_(std::move(onHidden)) {
+        setUsingNativeTitleBar(true);
+        setContentOwned(new MainComponent(&engine, true), true);
+        setResizeLimits(1180, 700, 10000, 10000);
+        centreWithSize(1600, 900);
+        nativeChrome::applyWindowTitleBarTheme(*this, !theme::isLight());
+        setVisible(true);
+    }
+
+    MainComponent* controller() {
+        return dynamic_cast<MainComponent*>(getContentComponent());
+    }
+
+    void closeButtonPressed() override {
+        setVisible(false);
+        if (onHidden_) onHidden_();
+    }
+
+private:
+    std::function<void()> onHidden_;
+};
+
 class PluginRackApplication final : public juce::JUCEApplication {
 public:
     const juce::String getApplicationName() override { return "PluginRack"; }
@@ -676,6 +706,9 @@ public:
                     if (activeThemeId == theme::kSystemId)
                         applyThemeLive(theme::kSystemId, false);
                 });
+
+            if (auto* main = dynamic_cast<MainComponent*>(mainWindow->getContentComponent()))
+                main->onOpenSecondWindow = [this] { openSecondWindow(); };
         }
 
         // Diagnostic: drives the real Add-VST path (the same call the rack's
@@ -2009,8 +2042,65 @@ public:
         }
     }
 
+    void openSecondWindow() {
+        auto* main = mainWindow != nullptr
+            ? dynamic_cast<MainComponent*>(mainWindow->getContentComponent())
+            : nullptr;
+        if (main == nullptr) return;
+        // Single controller: opening twice focuses the existing window.
+        if (!second_window::canOpenSecond(secondWindow != nullptr)) {
+            secondWindow->setVisible(true);
+            secondWindow->toFront(true);
+            return;
+        }
+        secondWindow =
+            std::make_unique<SecondWindow>(main->engine(), [this] { saveControllerBounds(); });
+        auto* controller = secondWindow->controller();
+        // Peer fan-out both directions; selection and current view stay local
+        // because every view object belongs to exactly one window.
+        main->setPeer(controller);
+        controller->setPeer(main);
+        main->onSceneListChanged = [this] { syncControllerScenes(); };
+        controller->syncScenesFrom(*main);
+        restoreControllerBounds();
+        secondWindow->toFront(true);
+    }
+
+    void syncControllerScenes() {
+        auto* main = mainWindow != nullptr
+            ? dynamic_cast<MainComponent*>(mainWindow->getContentComponent())
+            : nullptr;
+        if (main == nullptr || secondWindow == nullptr) return;
+        if (auto* controller = secondWindow->controller())
+            controller->syncScenesFrom(*main);
+    }
+
+    void saveControllerBounds() {
+        auto* settings = properties.getUserSettings();
+        if (settings == nullptr || secondWindow == nullptr) return;
+        const auto bounds = secondWindow->getBounds();
+        settings->setValue("controllerX", bounds.getX());
+        settings->setValue("controllerY", bounds.getY());
+        settings->setValue("controllerW", bounds.getWidth());
+        settings->setValue("controllerH", bounds.getHeight());
+        settings->saveIfNeeded();
+    }
+
+    void restoreControllerBounds() {
+        auto* settings = properties.getUserSettings();
+        if (settings == nullptr || secondWindow == nullptr) return;
+        if (!settings->containsKey("controllerW")) return;
+        const juce::Rectangle<int> bounds(settings->getIntValue("controllerX", 100),
+                                          settings->getIntValue("controllerY", 100),
+                                          settings->getIntValue("controllerW", 1600),
+                                          settings->getIntValue("controllerH", 900));
+        if (bounds.getWidth() >= 400 && bounds.getHeight() >= 300)
+            secondWindow->setBounds(bounds);
+    }
+
     void shutdown() override {
         juce::Logger::writeToLog("shutdown");
+        saveControllerBounds();
         if (mainWindow != nullptr) {
             if (auto* mainComponent = dynamic_cast<MainComponent*>(mainWindow->getContentComponent()))
                 mainComponent->saveSceneOnExit();
@@ -2081,6 +2171,7 @@ private:
     std::unique_ptr<nativeChrome::SystemThemeWatcher> systemThemeWatcher;
     juce::String activeThemeId { theme::kDarkId };
     std::unique_ptr<MainWindow> mainWindow;
+    std::unique_ptr<SecondWindow> secondWindow;
 };
 
 START_JUCE_APPLICATION(PluginRackApplication)

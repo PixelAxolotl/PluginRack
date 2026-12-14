@@ -5,10 +5,12 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 
 #include "AudioEngine.h"
 #include <pluginrack/SceneDocument.h>
+#include "SecondWindowPolicy.h"
 #include "IoView.h"
 #include "MixerComponent.h"
 #include "PatchesView.h"
@@ -42,6 +44,9 @@ public:
     // Snapshots belong to a named save. Until one is loaded the button is
     // disabled and says why on hover.
     void setSnapshotEnabled(bool enabled);
+    // Controller (second-window) mode: Save/Snapshot/Controller buttons are
+    // disabled because scene writes stay on the main window.
+    void setControllerMode(bool isController);
     // Shows Cancel while a staged recall is loading and locks the recall
     // controls so a second selection cannot queue behind it.
     void setRestoreActive(bool active);
@@ -49,6 +54,7 @@ public:
     std::function<void(AppView)> onViewSelected;
     std::function<void()> onSave;
     std::function<void()> onMenu;
+    std::function<void()> onControllerWindow;
     std::function<void()> onSnapshot;
     std::function<void(int)> onSceneSelected;
     std::function<void()> onCancelRestore;
@@ -73,6 +79,7 @@ private:
     juce::TextButton saveButton{"Save"};
     juce::TextButton savesButton{"Saves"};
     juce::TextButton menuButton{"Menu"};
+    juce::TextButton controllerButton{"Controller"};
     juce::Image logoImage;
     juce::String clockText;
     juce::Colour clockColour = theme::dim();
@@ -84,6 +91,7 @@ private:
     juce::String lastSaveName;
     bool saveDirty = false;
     bool saveStateInitialised = false;
+    bool controllerMode_ = false;
     juce::Rectangle<int> clockBounds;
     AppView currentView = AppView::Rack;
 
@@ -178,6 +186,11 @@ private:
 class MainComponent final : public juce::Component, private juce::Timer {
 public:
     MainComponent();
+    // Controller (second-window) form: shares the main window's engine and
+    // mirrors its views. Never opens devices, never writes saves. Takes a
+    // pointer so the default constructor can delegate with nullptr (owned
+    // engine) while the controller passes the shared one.
+    MainComponent(AudioEngine* sharedEngine, bool controller);
     ~MainComponent() override = default;
 
     void resized() override;
@@ -196,6 +209,16 @@ public:
     void initialiseAudio();
     SettingsView& settings() { return router.getSettingsView(); }
     RackView& rack() { return router.getRackView(); }
+    AudioEngine& engine() { return audioEngine; }
+    bool isController() const { return isController_; }
+    void setPeer(MainComponent* peer) { peer_ = peer; }
+    // Fan-out entry for the peer window: refreshes this window's mirrored
+    // views without rebuilding boards that would close floating editors.
+    void refreshViewsFromPeer();
+    // Mirrors the main window's scene list into the controller toolbar.
+    void syncScenesFrom(const MainComponent& main);
+    std::function<void()> onOpenSecondWindow;
+    std::function<void()> onSceneListChanged;
 
 private:
     void saveScene();
@@ -293,7 +316,8 @@ private:
     void timerCallback() override;
 
     std::unique_ptr<juce::FileChooser> fileChooser;
-    AudioEngine audioEngine;
+    std::unique_ptr<AudioEngine> ownedEngine;
+    AudioEngine& audioEngine;
     MixerComponent mixer;
     ToolbarComponent toolbar;
     ViewRouter router;
@@ -368,6 +392,12 @@ private:
     bool audioInitQueued_ = false;
     // Same rule for the plugin scan: it spawns a child process per bundle.
     bool pluginScanQueued_ = false;
+    // Second-window (tablet controller) mode: shares the main window's
+    // engine, never opens devices, never writes saves. Selection and current
+    // view stay local because every view object is per-window.
+    bool isController_ = false;
+    MainComponent* peer_ = nullptr;
+    bool refreshingPeer_ = false;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(MainComponent)
 };
