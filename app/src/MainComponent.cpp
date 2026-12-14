@@ -500,10 +500,10 @@ ViewRouter::ViewRouter(AudioEngine& engine, MixerComponent& mixerViewIn)
         // in place; mark every other view dirty so it rebuilds on next visit.
         releaseOrphanedEditor();
         markOtherViewsDirty(AppView::IO);
-        mirrorToPeer();
-        // Same structural hazard as the mixer path: the peer's boards did
-        // not apply this add/remove.
+        // Peer boards before the narrow fan-out: same use-after-free hazard
+        // as the mixer path if a channel was removed.
         mirrorPeerStructure();
+        mirrorToPeer();
     };
     ioView.onInsertsChanged = [this] {
         // The I/O strip already refreshed its own chain; mark mirrored views
@@ -851,10 +851,11 @@ MainComponent::MainComponent(AudioEngine* shared, bool controller)
     // removed the strip itself, so refresh mirrored views without rebuilding
     // the mixer board a second time.
     mixer.onStripStructureChanged = [this] {
-        refreshViews(/*rebuildMixer=*/false);
-        // The peer board did not apply this strip add/remove: leaving it
-        // bound to a removed channel is a use-after-free on its next touch.
+        // Peer boards first: refreshViews fans out to the peer, and the
+        // peer must not re-read rows while still bound to a removed
+        // channel. The originator's board already applied the change.
         if (peer_ != nullptr) peer_->router.syncStripBoards();
+        refreshViews(/*rebuildMixer=*/false);
     };
     // A strip-local chain edit or rename: the strip has already refreshed
     // itself, so refresh the views that mirror engine state without rebuilding
@@ -869,6 +870,12 @@ MainComponent::MainComponent(AudioEngine* shared, bool controller)
     // Goes through refreshViews so the peer window follows the same change.
     router.getRackView().onInsertsChanged = [this] {
         router.markMixerDirty();
+        refreshViews(/*rebuildMixer=*/false);
+    };
+    // Send toggles need no mixer work at all (no send state lives on the
+    // strips): fan them out without dirtying Mixer, so floating editors
+    // survive a routing change on either window.
+    router.getRackView().onSendsChanged = [this] {
         refreshViews(/*rebuildMixer=*/false);
     };
 

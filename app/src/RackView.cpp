@@ -655,6 +655,13 @@ void RackView::notifyInsertsChanged() {
     if (onStructureChanged) onStructureChanged();
 }
 
+void RackView::notifySendsChanged() {
+    // No structural fallback: sends never add or remove strips, and falling
+    // back to an insert or structure notification would dirty or rebuild
+    // the mixer board for a routing-only change.
+    if (onSendsChanged) onSendsChanged();
+}
+
 void RackView::refreshSlots() {
     slots.clear();
     eqCard = nullptr;
@@ -3787,8 +3794,9 @@ void RackView::refreshOutputButtons() {
             const bool on = btn->getToggleState();
             audioEngine.setSendGain((std::uint32_t)selectedId, outId, on ? 0.0f : -60.0f);
             // The chip shows its own toggle; the rack rows everywhere else
-            // (and the peer window) follow through the narrow notification.
-            notifyInsertsChanged();
+            // (and the peer window) follow through the send notification,
+            // which skips the mixer dirty-marking inserts need.
+            notifySendsChanged();
         };
         outputHolder.addAndMakeVisible(*btn);
     }
@@ -3817,7 +3825,7 @@ void RackView::refreshOutputButtons() {
             const float gain = btn->getToggleState() ? 0.0f : AudioEngine::kSendOffDb;
             audioEngine.setBusSend((std::uint32_t)selectedId, busId, gain, gain);
             // Same cross-window follow as the output send chips above.
-            notifyInsertsChanged();
+            notifySendsChanged();
         };
         outputHolder.addAndMakeVisible(*btn);
     }

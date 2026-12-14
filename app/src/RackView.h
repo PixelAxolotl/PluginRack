@@ -84,6 +84,11 @@ public:
     // mixer board, which would close every strip's floating effect window.
     // Unwired hosts keep the old full-structure notification.
     std::function<void()> onInsertsChanged;
+    // Send on/off toggles the rack has already applied to its own chips. The
+    // mixer board shows no send state, so unlike insert edits these must not
+    // mark it dirty (a rebuild would close floating effect windows for a
+    // routing change that leaves every strip untouched).
+    std::function<void()> onSendsChanged;
 
     // IInsertHost
     juce::String insertPlugin(const juce::File& file, int pluginUniqueId = 0) override;
@@ -124,6 +129,7 @@ private:
     // Chain/insert edits go through here: the narrow host notification when it
     // is wired, the full-structure one otherwise.
     void notifyInsertsChanged();
+    void notifySendsChanged();
     void layoutSlots();
     int chainBoundaryY(int targetIndex) const;
     void refreshEditor();
