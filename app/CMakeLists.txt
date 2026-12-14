@@ -40,6 +40,8 @@ target_sources(pluginrack_app PRIVATE
     src/DeviceOpenGate.h
     src/EffectEdits.h
     src/InsertHost.h
+    src/EffectGraphs.cpp
+    src/EffectGraphs.h
     src/InsertMiniView.cpp
     src/InsertMiniView.h
     src/IoView.cpp

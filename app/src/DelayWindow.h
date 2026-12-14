@@ -2,6 +2,7 @@
 
 #include <JuceHeader.h>
 #include <pluginrack/DelayEffect.h>
+#include "EffectGraphs.h"
 #include "Theme.h"
 #include "ValueEditSlider.h"
 
@@ -15,7 +16,8 @@ public:
     using ApplyCallback = std::function<void(const pluginrack::DelayEffect&, bool bypassChanged)>;
 
     static constexpr int kWidth = theme::ui::kEffectWindowW;
-    static constexpr int kHeight = 360;
+    static constexpr int kGraphHeight = 170;
+    static constexpr int kHeight = 360 + kGraphHeight + 8;
 
     DelayWindow(const juce::String& title, const pluginrack::DelayEffect& initialEffect, ApplyCallback apply);
     ~DelayWindow() override = default;
@@ -37,6 +39,7 @@ private:
     ApplyCallback apply;
 
     juce::Component content;
+    effectgraphs::EffectGraphComponent graph;
     juce::Label modeLabel{"", "DELAY"};
     juce::TextButton enableButton{"Enable"};
     ValueEditSlider time;

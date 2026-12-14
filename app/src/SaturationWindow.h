@@ -2,6 +2,7 @@
 
 #include <JuceHeader.h>
 #include <pluginrack/SaturationEffect.h>
+#include "EffectGraphs.h"
 #include "Theme.h"
 #include "ValueEditSlider.h"
 
@@ -15,7 +16,8 @@ public:
     using ApplyCallback = std::function<void(const pluginrack::SaturationEffect&, bool bypassChanged)>;
 
     static constexpr int kWidth = theme::ui::kEffectWindowW;
-    static constexpr int kHeight = 380;
+    static constexpr int kGraphHeight = 170;
+    static constexpr int kHeight = 380 + kGraphHeight + 8;
 
     SaturationWindow(const juce::String& title, const pluginrack::SaturationEffect& initialEffect, ApplyCallback apply);
     ~SaturationWindow() override = default;
@@ -37,6 +39,7 @@ private:
     ApplyCallback apply;
 
     juce::Component content;
+    effectgraphs::EffectGraphComponent graph;
     juce::Label modeLabel{"", "SATURATION"};
     juce::TextButton enableButton{"Enable"};
     ValueEditSlider drive;

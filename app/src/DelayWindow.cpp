@@ -22,6 +22,7 @@ void DelayWindow::setupKnob(ValueEditSlider& slider, juce::Label& label,
     slider.setValue(value, juce::dontSendNotification);
     slider.onValueChange = [this, &slider, field, scale] {
         effect.*field = static_cast<float>(slider.getValue() / scale);
+        graph.showDelay(effect);
         if (apply) apply(effect, false);
     };
 
@@ -40,6 +41,8 @@ DelayWindow::DelayWindow(const juce::String& title, const pluginrack::DelayEffec
     setUsingNativeTitleBar(true);
     theme::ui::placeEffectWindow(*this, kWidth, kHeight);
 
+    content.addAndMakeVisible(graph);
+    graph.showDelay(effect);
     theme::ui::styleTitleLabel(modeLabel);
     content.addAndMakeVisible(modeLabel);
     content.addAndMakeVisible(enableButton);
@@ -48,6 +51,7 @@ DelayWindow::DelayWindow(const juce::String& title, const pluginrack::DelayEffec
     theme::ui::styleButton(enableButton);
     enableButton.onClick = [this] {
         effect.bypassed = !enableButton.getToggleState();
+        graph.showDelay(effect);
         if (apply) apply(effect, true);
     };
 
@@ -57,6 +61,7 @@ DelayWindow::DelayWindow(const juce::String& title, const pluginrack::DelayEffec
     theme::ui::styleButton(pingPongButton);
     pingPongButton.onClick = [this] {
         effect.pingPong = pingPongButton.getToggleState();
+        graph.showDelay(effect);
         if (apply) apply(effect, false);
     };
     setupKnob(time, timeLabel, "Time", 1.0, 2000.0, 1.0, effect.timeMs * 1.0, 350.0,
@@ -79,6 +84,7 @@ void DelayWindow::closeButtonPressed() {
 
 void DelayWindow::setBypassed(bool b) {
     effect.bypassed = b;
+    graph.showDelay(effect);
     enableButton.setToggleState(!b, juce::dontSendNotification);
 }
 
@@ -105,6 +111,7 @@ void DelayWindow::lookAndFeelChanged() {
         slider->setColour(juce::Slider::textBoxOutlineColourId, theme::line());
     }
     content.repaint();
+    graph.repaint();
     repaint();
 }
 
@@ -127,6 +134,8 @@ void DelayWindow::resized() {
     topRow.removeFromLeft(8);
 
     area.removeFromTop(10);
+    graph.setBounds(area.removeFromTop(kGraphHeight));
+    area.removeFromTop(8);
     const int knobCount = 5;
     const int cellWidth = area.getWidth() / knobCount;
     {
