@@ -19,6 +19,9 @@
 #include "Theme.h"
 #include "SpectralDenoiserWindow.h"
 #include "GeneratorWindow.h"
+#include "SaturationWindow.h"
+#include "ReverbWindow.h"
+#include "DelayWindow.h"
 #include "ValueEditSlider.h"
 
 class MixerComponent final : public juce::Component {
@@ -126,6 +129,9 @@ private:
         void openFeedbackSuppressorWindow();
         void openSpectralDenoiserWindow();
         void openGeneratorWindow();
+        void openSaturationWindow();
+        void openReverbWindow();
+        void openDelayWindow();
         void refreshDynamicsButtons();
     
         // IInsertHost
@@ -206,6 +212,9 @@ private:
         DeEsserWindow* deEsserWindow = nullptr;
         LimiterWindow* limiterWindow = nullptr;
         FeedbackSuppressorWindow* feedbackSuppressorWindow = nullptr;
+        DelayWindow* delayWindow = nullptr;
+        ReverbWindow* reverbWindow = nullptr;
+        SaturationWindow* saturationWindow = nullptr;
         SpectralDenoiserWindow* spectralDenoiserWindow = nullptr;
         GeneratorWindow* generatorWindow = nullptr;    };
 

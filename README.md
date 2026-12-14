@@ -16,7 +16,7 @@ PluginRack gives streamers, podcasters, musicians, and creators a Voicemeeter-st
 
 - **Mix as many inputs, buses, and outputs as you need** — Add hardware microphones, instruments, desktop audio (**System loopback**), or virtual cables, and route any input to any combination of outputs or aux buses with independent send levels.
 - **Load your own VST3 plugins** — Click any empty insert slot to pick from your installed VST3 plugins (grouped by vendor), add custom VST3 folders, or browse directly to a `.vst3` file. Drag cards to reorder your chain at any time.
-- **Shape sound with built-in effects** — Every channel, bus, and output can also use built-in **EQ** (6-band with delay), **Comp/Gate** (Compressor & Gate), **Multiband Comp**, **De-esser**, **Limiter**, **Feedback Suppressor**, and **Spectral Denoiser**.
+- **Shape sound with built-in effects** — Every channel, bus, and output can also use built-in **EQ** (6-band with delay), **Comp/Gate** (Compressor & Gate), **Multiband Comp**, **De-esser**, **Limiter**, **Feedback Suppressor**, **Spectral Denoiser**, **Delay**, **Reverb**, and **Saturation**.
 - **Side-chain anything** — Duck music under your mic or key a compressor from any channel, output, or dedicated aux bus, tapped pre-insert or post-fader, with a live key-level readout.
 - **Visual Patch Bay & Tap Points** — View and wire your signal flow in the **Patches** tab by dragging cables between inputs (including mid-chain tap points), buses, and outputs.
 - **Save setups & switch snapshots live** — Store your full rig (devices, plugins, routing, and settings) as a named save, capture up to 32 mix **Snapshots** per save, and switch mixes on the fly without interrupting audio.

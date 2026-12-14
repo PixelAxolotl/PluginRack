@@ -177,6 +177,15 @@ void buildRenderPlan(StripType& strip) {
         case pluginrack::ChainItemType::Generator:
             step.index = findIndex(strip.generatorEffects, item.id);
             break;
+        case pluginrack::ChainItemType::Saturation:
+            step.index = findIndex(strip.saturationEffects, item.id);
+            break;
+        case pluginrack::ChainItemType::Reverb:
+            step.index = findIndex(strip.reverbEffects, item.id);
+            break;
+        case pluginrack::ChainItemType::Delay:
+            step.index = findIndex(strip.delayEffects, item.id);
+            break;
         case pluginrack::ChainItemType::Insert:
             for (const auto& insert : strip.inserts) {
                 if (insert->id == item.id) {
@@ -264,6 +273,9 @@ void prepareStripProcessors(StripType& strip, double sampleRate) {
     prepareProcessorFamily(strip.feedbackSuppressorProcessors, strip.feedbackSuppressorEffects, sampleRate);
     prepareProcessorFamily(strip.spectralDenoiserProcessors, strip.spectralDenoiserEffects, sampleRate);
     prepareProcessorFamily(strip.generatorProcessors, strip.generatorEffects, sampleRate);
+    prepareProcessorFamily(strip.saturationProcessors, strip.saturationEffects, sampleRate);
+    prepareProcessorFamily(strip.reverbProcessors, strip.reverbEffects, sampleRate);
+    prepareProcessorFamily(strip.delayProcessors, strip.delayEffects, sampleRate);
 }
 // A chain row is the only thing that runs a built-in, but the row and the
 // effect it names live in separate lists. A scene that saved the row without
@@ -336,6 +348,36 @@ bool ensureEffectForChainItem(StripType& strip, const pluginrack::ChainItem& ite
             [&item](const auto& effect) { return effect.id == item.id; });
         if (present) return false;
         strip.generatorEffects.push_back(pluginrack::makeDefaultGeneratorEffect(item.id));
+        return true;
+    }
+    case pluginrack::ChainItemType::Saturation: {
+        const bool present = std::any_of(
+            strip.saturationEffects.begin(),
+            strip.saturationEffects.end(),
+            [&item](const auto& effect) { return effect.id == item.id; });
+        if (present) return false;
+        strip.saturationEffects.push_back(
+            pluginrack::makeDefaultSaturationEffect(item.id));
+        return true;
+    }
+    case pluginrack::ChainItemType::Reverb: {
+        const bool present = std::any_of(
+            strip.reverbEffects.begin(),
+            strip.reverbEffects.end(),
+            [&item](const auto& effect) { return effect.id == item.id; });
+        if (present) return false;
+        strip.reverbEffects.push_back(
+            pluginrack::makeDefaultReverbEffect(item.id));
+        return true;
+    }
+    case pluginrack::ChainItemType::Delay: {
+        const bool present = std::any_of(
+            strip.delayEffects.begin(),
+            strip.delayEffects.end(),
+            [&item](const auto& effect) { return effect.id == item.id; });
+        if (present) return false;
+        strip.delayEffects.push_back(
+            pluginrack::makeDefaultDelayEffect(item.id));
         return true;
     }
     case pluginrack::ChainItemType::Eq:
@@ -1134,6 +1176,15 @@ void AudioEngine::render(int frames) {
         } else if (step.type == pluginrack::ChainItemType::Generator) {
             if (step.index < channel->generatorProcessors.size())
                 channel->generatorProcessors[step.index].process(block.getWritePointer(0), block.getWritePointer(1), count);
+        } else if (step.type == pluginrack::ChainItemType::Saturation) {
+            if (step.index < channel->saturationProcessors.size())
+                channel->saturationProcessors[step.index].process(block.getWritePointer(0), block.getWritePointer(1), count);
+        } else if (step.type == pluginrack::ChainItemType::Reverb) {
+            if (step.index < channel->reverbProcessors.size())
+                channel->reverbProcessors[step.index].process(block.getWritePointer(0), block.getWritePointer(1), count);
+        } else if (step.type == pluginrack::ChainItemType::Delay) {
+            if (step.index < channel->delayProcessors.size())
+                channel->delayProcessors[step.index].process(block.getWritePointer(0), block.getWritePointer(1), count);
         } else if (step.type == pluginrack::ChainItemType::Insert) {
             auto* insert = step.insert;
             if (insert != nullptr) {
@@ -1557,6 +1608,15 @@ void AudioEngine::render(int frames) {
         } else if (step.type == pluginrack::ChainItemType::Generator) {
             if (step.index < strip->generatorProcessors.size())
                 strip->generatorProcessors[step.index].process(block.getWritePointer(0), block.getWritePointer(1), count);
+        } else if (step.type == pluginrack::ChainItemType::Saturation) {
+            if (step.index < strip->saturationProcessors.size())
+                strip->saturationProcessors[step.index].process(block.getWritePointer(0), block.getWritePointer(1), count);
+        } else if (step.type == pluginrack::ChainItemType::Reverb) {
+            if (step.index < strip->reverbProcessors.size())
+                strip->reverbProcessors[step.index].process(block.getWritePointer(0), block.getWritePointer(1), count);
+        } else if (step.type == pluginrack::ChainItemType::Delay) {
+            if (step.index < strip->delayProcessors.size())
+                strip->delayProcessors[step.index].process(block.getWritePointer(0), block.getWritePointer(1), count);
         } else if (step.type == pluginrack::ChainItemType::Insert) {
             auto* insert = step.insert;
             if (insert != nullptr) {
@@ -3046,6 +3106,33 @@ void AudioEngine::removeChannelChainItem(std::uint32_t channelId, pluginrack::Ch
             if (channel->generatorEffects[i].id == item.id)
                 channel->generatorProcessors[i].setEffect(
                     channel->generatorEffects[i]);
+    } else if (item.type == pluginrack::ChainItemType::Saturation) {
+        for (auto& effect : channel->saturationEffects)
+            if (effect.id == item.id) effect.bypassed = true;
+        for (std::size_t i = 0; i < channel->saturationEffects.size()
+                                && i < channel->saturationProcessors.size();
+             ++i)
+            if (channel->saturationEffects[i].id == item.id)
+                channel->saturationProcessors[i].setEffect(
+                    channel->saturationEffects[i]);
+    } else if (item.type == pluginrack::ChainItemType::Reverb) {
+        for (auto& effect : channel->reverbEffects)
+            if (effect.id == item.id) effect.bypassed = true;
+        for (std::size_t i = 0; i < channel->reverbEffects.size()
+                                && i < channel->reverbProcessors.size();
+             ++i)
+            if (channel->reverbEffects[i].id == item.id)
+                channel->reverbProcessors[i].setEffect(
+                    channel->reverbEffects[i]);
+    } else if (item.type == pluginrack::ChainItemType::Delay) {
+        for (auto& effect : channel->delayEffects)
+            if (effect.id == item.id) effect.bypassed = true;
+        for (std::size_t i = 0; i < channel->delayEffects.size()
+                                && i < channel->delayProcessors.size();
+             ++i)
+            if (channel->delayEffects[i].id == item.id)
+                channel->delayProcessors[i].setEffect(
+                    channel->delayEffects[i]);
     }
     // The row left the chain: the plan and the latency it bills both change.
     // The join indexes cached in the sends point at the rebuilt joins.
@@ -3154,6 +3241,33 @@ void AudioEngine::removeOutputChainItem(std::uint32_t outputId, pluginrack::Chai
             if (output->generatorEffects[i].id == item.id)
                 output->generatorProcessors[i].setEffect(
                     output->generatorEffects[i]);
+    } else if (item.type == pluginrack::ChainItemType::Saturation) {
+        for (auto& effect : output->saturationEffects)
+            if (effect.id == item.id) effect.bypassed = true;
+        for (std::size_t i = 0; i < output->saturationEffects.size()
+                                && i < output->saturationProcessors.size();
+             ++i)
+            if (output->saturationEffects[i].id == item.id)
+                output->saturationProcessors[i].setEffect(
+                    output->saturationEffects[i]);
+    } else if (item.type == pluginrack::ChainItemType::Reverb) {
+        for (auto& effect : output->reverbEffects)
+            if (effect.id == item.id) effect.bypassed = true;
+        for (std::size_t i = 0; i < output->reverbEffects.size()
+                                && i < output->reverbProcessors.size();
+             ++i)
+            if (output->reverbEffects[i].id == item.id)
+                output->reverbProcessors[i].setEffect(
+                    output->reverbEffects[i]);
+    } else if (item.type == pluginrack::ChainItemType::Delay) {
+        for (auto& effect : output->delayEffects)
+            if (effect.id == item.id) effect.bypassed = true;
+        for (std::size_t i = 0; i < output->delayEffects.size()
+                                && i < output->delayProcessors.size();
+             ++i)
+            if (output->delayEffects[i].id == item.id)
+                output->delayProcessors[i].setEffect(
+                    output->delayEffects[i]);
     }
     // Destination taps that named the row land on the pre-chain sum now —
     // what render already fell back to — and source taps from this strip
@@ -4922,6 +5036,68 @@ void AudioEngine::setOutputGenerators(std::uint32_t outputId, const std::vector<
     bumpStructureRevision();
 }
 
+void AudioEngine::setChannelSaturations(std::uint32_t channelId, const std::vector<pluginrack::SaturationEffect>& effects) {
+    const juce::ScopedLock lock(stateLock);
+    auto* channel = findChannel(channelId);
+    if (channel == nullptr) return;
+    syncNewEffects(effects, channel->saturationEffects, channel->saturationProcessors, currentSampleRate);
+    rebuildRenderPlan(*channel, currentSampleRate);
+    bumpStructureRevision();
+}
+void AudioEngine::setOutputSaturations(std::uint32_t outputId, const std::vector<pluginrack::SaturationEffect>& effects) {
+    const juce::ScopedLock lock(stateLock);
+    auto* output = findOutput(outputId);
+    if (output == nullptr) return;
+    syncNewEffects(effects, output->saturationEffects, output->saturationProcessors, currentSampleRate);
+    rebuildRenderPlan(*output, currentSampleRate);
+    bumpStructureRevision();
+}
+
+void AudioEngine::setChannelReverbs(std::uint32_t channelId, const std::vector<pluginrack::ReverbEffect>& effects) {
+    const juce::ScopedLock lock(stateLock);
+    auto* channel = findChannel(channelId);
+    if (channel == nullptr) return;
+    syncNewEffects(effects, channel->reverbEffects, channel->reverbProcessors, currentSampleRate);
+    rebuildRenderPlan(*channel, currentSampleRate);
+    bumpStructureRevision();
+}
+void AudioEngine::setOutputReverbs(std::uint32_t outputId, const std::vector<pluginrack::ReverbEffect>& effects) {
+    const juce::ScopedLock lock(stateLock);
+    auto* output = findOutput(outputId);
+    if (output == nullptr) return;
+    syncNewEffects(effects, output->reverbEffects, output->reverbProcessors, currentSampleRate);
+    rebuildRenderPlan(*output, currentSampleRate);
+    bumpStructureRevision();
+}
+
+namespace {
+template <typename Effects, typename Processors>
+std::size_t denoiserIndex(const Effects& effects, const Processors& processors, std::uint32_t effectId) {
+    const std::size_t count = std::min(effects.size(), processors.size());
+    for (std::size_t i = 0; i < count; ++i) {
+        if (effects[i].id == effectId) return i;
+    }
+    return count;
+}
+} // namespace
+
+void AudioEngine::setChannelDelays(std::uint32_t channelId, const std::vector<pluginrack::DelayEffect>& effects) {
+    const juce::ScopedLock lock(stateLock);
+    auto* channel = findChannel(channelId);
+    if (channel == nullptr) return;
+    syncNewEffects(effects, channel->delayEffects, channel->delayProcessors, currentSampleRate);
+    rebuildRenderPlan(*channel, currentSampleRate);
+    bumpStructureRevision();
+}
+void AudioEngine::setOutputDelays(std::uint32_t outputId, const std::vector<pluginrack::DelayEffect>& effects) {
+    const juce::ScopedLock lock(stateLock);
+    auto* output = findOutput(outputId);
+    if (output == nullptr) return;
+    syncNewEffects(effects, output->delayEffects, output->delayProcessors, currentSampleRate);
+    rebuildRenderPlan(*output, currentSampleRate);
+    bumpStructureRevision();
+}
+
 namespace {
 template <typename Effects, typename Processors>
 std::size_t denoiserIndex(const Effects& effects, const Processors& processors, std::uint32_t effectId) {
@@ -5356,12 +5532,18 @@ juce::String AudioEngine::prepareSceneRestore(const pluginrack::Scene& scene, bo
         channel->feedbackSuppressorEffects = savedChannel.feedbackSuppressorEffects;
         channel->spectralDenoiserEffects = savedChannel.spectralDenoiserEffects;
         channel->generatorEffects = savedChannel.generatorEffects;
+        channel->saturationEffects = savedChannel.saturationEffects;
+        channel->reverbEffects = savedChannel.reverbEffects;
+        channel->delayEffects = savedChannel.delayEffects;
         for (const auto& e : channel->multibandEffects) { pluginrack::MultibandProcessor pr; pr.prepare(currentSampleRate); pr.setEffect(e); channel->multibandProcessors.push_back(std::move(pr)); }
         for (const auto& e : channel->deEsserEffects) { pluginrack::DeEsserProcessor pr; pr.prepare(currentSampleRate); pr.setEffect(e); channel->deEsserProcessors.push_back(std::move(pr)); }
         for (const auto& e : channel->limiterEffects) { pluginrack::LimiterProcessor pr; pr.prepare(currentSampleRate); pr.setEffect(e); channel->limiterProcessors.push_back(std::move(pr)); }
         for (const auto& e : channel->feedbackSuppressorEffects) { pluginrack::FeedbackSuppressorProcessor pr; pr.prepare(currentSampleRate); pr.setEffect(e); channel->feedbackSuppressorProcessors.push_back(std::move(pr)); }
         for (const auto& e : channel->spectralDenoiserEffects) { pluginrack::SpectralDenoiserProcessor pr; pr.prepare(currentSampleRate); pr.setEffect(e); channel->spectralDenoiserProcessors.push_back(std::move(pr)); }
         for (const auto& e : channel->generatorEffects) { pluginrack::GeneratorProcessor pr; pr.prepare(currentSampleRate); pr.setEffect(e); channel->generatorProcessors.push_back(std::move(pr)); }
+        for (const auto& e : channel->saturationEffects) { pluginrack::SaturationProcessor pr; pr.prepare(currentSampleRate); pr.setEffect(e); channel->saturationProcessors.push_back(std::move(pr)); }
+        for (const auto& e : channel->reverbEffects) { pluginrack::ReverbProcessor pr; pr.prepare(currentSampleRate); pr.setEffect(e); channel->reverbProcessors.push_back(std::move(pr)); }
+        for (const auto& e : channel->delayEffects) { pluginrack::DelayProcessor pr; pr.prepare(currentSampleRate); pr.setEffect(e); channel->delayProcessors.push_back(std::move(pr)); }
         // An empty saved chain is a real empty state (no effects loaded).
         // Scenes without per-strip ordering predate this field; their rows are
         // the only thing that can run an effect now, so an unchained effect
@@ -5482,12 +5664,18 @@ juce::String AudioEngine::prepareSceneRestore(const pluginrack::Scene& scene, bo
         output->feedbackSuppressorEffects = savedOutput.feedbackSuppressorEffects;
         output->spectralDenoiserEffects = savedOutput.spectralDenoiserEffects;
         output->generatorEffects = savedOutput.generatorEffects;
+        output->saturationEffects = savedOutput.saturationEffects;
+        output->reverbEffects = savedOutput.reverbEffects;
+        output->delayEffects = savedOutput.delayEffects;
         for (const auto& e : output->multibandEffects) { pluginrack::MultibandProcessor pr; pr.prepare(currentSampleRate); pr.setEffect(e); output->multibandProcessors.push_back(std::move(pr)); }
         for (const auto& e : output->deEsserEffects) { pluginrack::DeEsserProcessor pr; pr.prepare(currentSampleRate); pr.setEffect(e); output->deEsserProcessors.push_back(std::move(pr)); }
         for (const auto& e : output->limiterEffects) { pluginrack::LimiterProcessor pr; pr.prepare(currentSampleRate); pr.setEffect(e); output->limiterProcessors.push_back(std::move(pr)); }
         for (const auto& e : output->feedbackSuppressorEffects) { pluginrack::FeedbackSuppressorProcessor pr; pr.prepare(currentSampleRate); pr.setEffect(e); output->feedbackSuppressorProcessors.push_back(std::move(pr)); }
         for (const auto& e : output->spectralDenoiserEffects) { pluginrack::SpectralDenoiserProcessor pr; pr.prepare(currentSampleRate); pr.setEffect(e); output->spectralDenoiserProcessors.push_back(std::move(pr)); }
         for (const auto& e : output->generatorEffects) { pluginrack::GeneratorProcessor pr; pr.prepare(currentSampleRate); pr.setEffect(e); output->generatorProcessors.push_back(std::move(pr)); }
+        for (const auto& e : output->saturationEffects) { pluginrack::SaturationProcessor pr; pr.prepare(currentSampleRate); pr.setEffect(e); output->saturationProcessors.push_back(std::move(pr)); }
+        for (const auto& e : output->reverbEffects) { pluginrack::ReverbProcessor pr; pr.prepare(currentSampleRate); pr.setEffect(e); output->reverbProcessors.push_back(std::move(pr)); }
+        for (const auto& e : output->delayEffects) { pluginrack::DelayProcessor pr; pr.prepare(currentSampleRate); pr.setEffect(e); output->delayProcessors.push_back(std::move(pr)); }
         output->chain = savedOutput.chain;
         if (audioengine_detail::healDanglingChainRows(*output))
             audioengine_detail::prepareStripProcessors(*output, currentSampleRate);
@@ -5592,12 +5780,18 @@ juce::String AudioEngine::prepareSceneRestore(const pluginrack::Scene& scene, bo
         bus->feedbackSuppressorEffects = savedBus.feedbackSuppressorEffects;
         bus->spectralDenoiserEffects = savedBus.spectralDenoiserEffects;
         bus->generatorEffects = savedBus.generatorEffects;
+        bus->saturationEffects = savedBus.saturationEffects;
+        bus->reverbEffects = savedBus.reverbEffects;
+        bus->delayEffects = savedBus.delayEffects;
         for (const auto& e : bus->multibandEffects) { pluginrack::MultibandProcessor pr; pr.prepare(currentSampleRate); pr.setEffect(e); bus->multibandProcessors.push_back(std::move(pr)); }
         for (const auto& e : bus->deEsserEffects) { pluginrack::DeEsserProcessor pr; pr.prepare(currentSampleRate); pr.setEffect(e); bus->deEsserProcessors.push_back(std::move(pr)); }
         for (const auto& e : bus->limiterEffects) { pluginrack::LimiterProcessor pr; pr.prepare(currentSampleRate); pr.setEffect(e); bus->limiterProcessors.push_back(std::move(pr)); }
         for (const auto& e : bus->feedbackSuppressorEffects) { pluginrack::FeedbackSuppressorProcessor pr; pr.prepare(currentSampleRate); pr.setEffect(e); bus->feedbackSuppressorProcessors.push_back(std::move(pr)); }
         for (const auto& e : bus->spectralDenoiserEffects) { pluginrack::SpectralDenoiserProcessor pr; pr.prepare(currentSampleRate); pr.setEffect(e); bus->spectralDenoiserProcessors.push_back(std::move(pr)); }
         for (const auto& e : bus->generatorEffects) { pluginrack::GeneratorProcessor pr; pr.prepare(currentSampleRate); pr.setEffect(e); bus->generatorProcessors.push_back(std::move(pr)); }
+        for (const auto& e : bus->saturationEffects) { pluginrack::SaturationProcessor pr; pr.prepare(currentSampleRate); pr.setEffect(e); bus->saturationProcessors.push_back(std::move(pr)); }
+        for (const auto& e : bus->reverbEffects) { pluginrack::ReverbProcessor pr; pr.prepare(currentSampleRate); pr.setEffect(e); bus->reverbProcessors.push_back(std::move(pr)); }
+        for (const auto& e : bus->delayEffects) { pluginrack::DelayProcessor pr; pr.prepare(currentSampleRate); pr.setEffect(e); bus->delayProcessors.push_back(std::move(pr)); }
         bus->chain = savedBus.chain;
         if (audioengine_detail::healDanglingChainRows(*bus))
             audioengine_detail::prepareStripProcessors(*bus, currentSampleRate);

@@ -1492,6 +1492,9 @@ void MainComponent::showMenu() {
 audioEngine.setChannelFeedbackSuppressors(c->id, pluginrack::defaultFeedbackSuppressorEffects());
                                                     audioEngine.setChannelSpectralDenoisers(c->id, {});
                                                     audioEngine.setChannelGenerators(c->id, {});
+                                                    audioEngine.setChannelSaturations(c->id, {});
+                                                    audioEngine.setChannelReverbs(c->id, {});
+                                                    audioEngine.setChannelDelays(c->id, {});
                                                     audioEngine.setChannelChain(c->id, AudioEngine::defaultChain());
                                                     audioEngine.setChannelGain(c->id, 0.0f);
                                                     audioEngine.setChannelTrim(c->id, 0.0f);
@@ -1525,6 +1528,9 @@ audioEngine.setChannelFeedbackSuppressors(c->id, pluginrack::defaultFeedbackSupp
 audioEngine.setOutputFeedbackSuppressors(outputId, pluginrack::defaultFeedbackSuppressorEffects());
                                                     audioEngine.setOutputSpectralDenoisers(outputId, {});
                                                     audioEngine.setOutputGenerators(outputId, {});
+                                                    audioEngine.setOutputSaturations(outputId, {});
+                                                    audioEngine.setOutputReverbs(outputId, {});
+                                                    audioEngine.setOutputDelays(outputId, {});
                                                     audioEngine.setOutputChain(outputId, AudioEngine::defaultChain());
                                                     audioEngine.setOutputGain(outputId, 0.0f);
                                                     audioEngine.setOutputMuted(outputId, false);
@@ -1975,6 +1981,9 @@ void MainComponent::captureSnapshotWithLive(pluginrack::Scene liveScene) {
                 baseStrip.feedbackSuppressorEffects = liveStrip.feedbackSuppressorEffects;
                 baseStrip.spectralDenoiserEffects = liveStrip.spectralDenoiserEffects;
                 baseStrip.generatorEffects = liveStrip.generatorEffects;
+                baseStrip.saturationEffects = liveStrip.saturationEffects;
+                baseStrip.reverbEffects = liveStrip.reverbEffects;
+                baseStrip.delayEffects = liveStrip.delayEffects;
             };
             // A row the live rig deleted can strand a saved cable that names
             // it. Retarget those taps to the live delete-path fallbacks so

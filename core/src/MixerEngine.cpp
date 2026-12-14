@@ -356,6 +356,18 @@ bool MixerEngine::prepare(const Scene& scene, int maxBlockFrames, std::string* e
                     added = spectralDenoiserLatencySamples(
                         strip.spectralDenoiserEffects[*index]);
                 }
+            } else if (item.type == ChainItemType::Delay) {
+                if (const auto index = findByEffectId(strip.delayEffects, item.id)) {
+                    added = delayLatencySamples(strip.delayEffects[*index], sampleRate);
+                }
+            } else if (item.type == ChainItemType::Reverb) {
+                if (const auto index = findByEffectId(strip.reverbEffects, item.id)) {
+                    added = reverbLatencySamples(strip.reverbEffects[*index], sampleRate);
+                }
+            } else if (item.type == ChainItemType::Saturation) {
+                if (const auto index = findByEffectId(strip.saturationEffects, item.id)) {
+                    added = saturationLatencySamples(strip.saturationEffects[*index], sampleRate);
+                }
             } else if (item.type == ChainItemType::Eq) {
                 // Offline keeps only the bypass flag, so it stands in for the
                 // live engine's separate eqBypassed argument.
@@ -896,6 +908,27 @@ MixerEngine::StripDsp MixerEngine::buildStrip(const Strip& source, double sample
         processor.setEffect(effect);
         strip.spectralDenoisers.push_back(std::move(processor));
     }
+    strip.delays.reserve(source.delayEffects.size());
+    for (const DelayEffect& effect : source.delayEffects) {
+        DelayProcessor processor;
+        processor.prepare(sampleRate);
+        processor.setEffect(effect);
+        strip.delays.push_back(std::move(processor));
+    }
+    strip.reverbs.reserve(source.reverbEffects.size());
+    for (const ReverbEffect& effect : source.reverbEffects) {
+        ReverbProcessor processor;
+        processor.prepare(sampleRate);
+        processor.setEffect(effect);
+        strip.reverbs.push_back(std::move(processor));
+    }
+    strip.saturations.reserve(source.saturationEffects.size());
+    for (const SaturationEffect& effect : source.saturationEffects) {
+        SaturationProcessor processor;
+        processor.prepare(sampleRate);
+        processor.setEffect(effect);
+        strip.saturations.push_back(std::move(processor));
+    }
 
     strip.generators.reserve(source.generatorEffects.size());
     for (const GeneratorEffect& effect : source.generatorEffects) {
@@ -975,6 +1008,27 @@ MixerEngine::StripDsp MixerEngine::buildStrip(const Strip& source, double sample
                 addStep(static_cast<std::size_t>(-1));
             }
             break;
+        case ChainItemType::Delay:
+            if (const auto index = findByEffectId(source.delayEffects, item.id)) {
+                addStep(*index);
+            } else {
+                addStep(static_cast<std::size_t>(-1));
+            }
+            break;
+        case ChainItemType::Reverb:
+            if (const auto index = findByEffectId(source.reverbEffects, item.id)) {
+                addStep(*index);
+            } else {
+                addStep(static_cast<std::size_t>(-1));
+            }
+            break;
+        case ChainItemType::Saturation:
+            if (const auto index = findByEffectId(source.saturationEffects, item.id)) {
+                addStep(*index);
+            } else {
+                addStep(static_cast<std::size_t>(-1));
+            }
+            break;
         case ChainItemType::Eq:
             // Like live render, the EQ runs at this row when one exists. The
             // sentinel index marks a row that owns no processor; the step loop
@@ -1047,6 +1101,15 @@ void MixerEngine::processStripRange(StripDsp& strip, float* left, float* right, 
             break;
         case ChainItemType::Generator:
             if (step.index < strip.generators.size()) strip.generators[step.index].process(left, right, frames);
+            break;
+        case ChainItemType::Delay:
+            if (step.index < strip.delays.size()) strip.delays[step.index].process(left, right, frames);
+            break;
+        case ChainItemType::Reverb:
+            if (step.index < strip.reverbs.size()) strip.reverbs[step.index].process(left, right, frames);
+            break;
+        case ChainItemType::Saturation:
+            if (step.index < strip.saturations.size()) strip.saturations[step.index].process(left, right, frames);
             break;
         case ChainItemType::Eq:
             // Same order as live render: the EQ runs at the row, and its tap

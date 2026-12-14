@@ -16,6 +16,9 @@
 #include "FeedbackSuppressorWindow.h"
 #include "SpectralDenoiserWindow.h"
 #include "GeneratorWindow.h"
+#include "SaturationWindow.h"
+#include "ReverbWindow.h"
+#include "DelayWindow.h"
 #include "MultibandWindow.h"
 #include "InsertHost.h"
 #include "InsertMiniView.h"
@@ -207,7 +210,7 @@ private:
     void closeEffectWindows();
     void focusDeEsser();
     void focusLimiter();
-    void focusFeedbackSuppressor();    void focusSpectralDenoiser();    void focusGenerator();    void focusDynamics(pluginrack::DynamicsEffectType type);
+    void focusFeedbackSuppressor();    void focusSpectralDenoiser();    void focusGenerator();    void focusSaturation();    void focusReverb();    void focusDelay();    void focusDynamics(pluginrack::DynamicsEffectType type);
     void closeDynamicsWindow();
     void refreshDynamicsButtons();
     void renameSelectedChain();
@@ -305,7 +308,7 @@ private:
     MultibandWindow* multibandWindow = nullptr;
     DeEsserWindow* deEsserWindow = nullptr;
     LimiterWindow* limiterWindow = nullptr;
-    FeedbackSuppressorWindow* feedbackSuppressorWindow = nullptr;    SpectralDenoiserWindow* spectralDenoiserWindow = nullptr;    GeneratorWindow* generatorWindow = nullptr;    juce::Component* focusedEffectWindow = nullptr;
+    FeedbackSuppressorWindow* feedbackSuppressorWindow = nullptr;    SpectralDenoiserWindow* spectralDenoiserWindow = nullptr;    GeneratorWindow* generatorWindow = nullptr;    DelayWindow* delayWindow = nullptr;    ReverbWindow* reverbWindow = nullptr;    SaturationWindow* saturationWindow = nullptr;    juce::Component* focusedEffectWindow = nullptr;
     bool eqFocused = false;
     bool dynamicsFocused = false;
     juce::Viewport slotViewport;
@@ -319,6 +322,9 @@ private:
     InsertSlotComponent* limiterCard = nullptr;
     InsertSlotComponent* spectralDenoiserCard = nullptr;
     InsertSlotComponent* generatorCard = nullptr;
+    InsertSlotComponent* saturationCard = nullptr;
+    InsertSlotComponent* reverbCard = nullptr;
+    InsertSlotComponent* delayCard = nullptr;
     MiniSpectrum multibandSpectrum;
     MiniSpectrum deEsserSpectrum;
     float multibandMeterLevelDb = -60.0f;

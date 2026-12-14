@@ -114,6 +114,9 @@ All built-in effects can be added and reordered alongside VST3 plugins on channe
 | **Limiter** | True/inter-sample peak limiter with **Input Gain**, **Ceiling**, **Lookahead**, **Release**, presets, and live input/reduction/output history graph. |
 | **Feedback Suppressor** | Automatic narrow-notch feedback hunter with **Cuts** (strength), **Attenuation**, **GR Mult**, **Input Sens**, **Detector HPF**/**LPF**, **Attack**, **Hold**, **Release**, **Confirm**, live IN/OUT meters, and RTA trace with **Z/A/C** weighting. |
 | **Spectral Denoiser** | FFT-based noise reduction supporting **512**, **1024**, **2048**, or **4096**-sample FFT sizes. |
+| **Delay** | Stereo delay with **Time** (1-2000 ms), **Feedback** (capped at 95%), feedback **Low Cut** / **High Cut** filters, **Ping-Pong** mode, and **Mix**. Adds no latency. |
+| **Reverb** | Small algorithmic stereo reverb (Freeverb-style) with **Size**, **Damping**, **Pre-delay** (0-200 ms), **Width**, and **Mix**. Adds no latency. |
+| **Saturation** | Drive stage with **Soft Clip**, **Tube** and **Tape** curves, **Drive**, **Tone** tilt, **Mix**, **Output**, and **Oversampling** (Off / 2x / 4x) to limit aliasing. Oversampling adds 32 samples of latency at 2x and 48 at 4x (reported to latency compensation; the dry side of the mix is delayed to match). |
 
 ---
 
@@ -352,7 +355,8 @@ app/     JUCE GUI application (AudioEngine, DeviceStream, VST3 host/IPC, UI view
 core/    Platform-independent C++20 audio/routing core (no JUCE dependency)
   include/pluginrack/         Scene, SceneDocument, SceneCodec, SceneValidator, SceneLimits, MixerEngine,
                               EqEngine, DynamicsEffect, MultibandEffect, DeEsserEffect, LimiterEffect,
-                              FeedbackSuppressorEffect, SpectralDenoiserEffect, Meters, LoudnessMeter,
+                              FeedbackSuppressorEffect, SpectralDenoiserEffect, DelayEffect, ReverbEffect,
+                              SaturationEffect, Meters, LoudnessMeter,
                               OfflineRenderer, WavWriter, StreamingWav, Recorder, ClockFailover, LatencyProfile, etc.
                               LoudnessStats, TruePeak, ClipLatch, PhaseCorrelation, StripMetering, SpectrumTap,
                               OfflineRenderer, WavWriter, ClockFailover, LatencyProfile, etc.

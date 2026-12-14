@@ -356,6 +356,15 @@ void buildAddPluginMenu(juce::PopupMenu& menu,
     builtInMenu.addItem("Test Tone Generator", true, false, [onBuiltIn] {
         onBuiltIn({pluginrack::ChainItemType::Generator, 1});
     });
+    builtInMenu.addItem("Saturation", true, false, [onBuiltIn] {
+        onBuiltIn({pluginrack::ChainItemType::Saturation, 1});
+    });
+    builtInMenu.addItem("Reverb", true, false, [onBuiltIn] {
+        onBuiltIn({pluginrack::ChainItemType::Reverb, 1});
+    });
+    builtInMenu.addItem("Delay", true, false, [onBuiltIn] {
+        onBuiltIn({pluginrack::ChainItemType::Delay, 1});
+    });
     menu.addSubMenu("Built-In effects", builtInMenu);
 
     addScanProgressRow(menu);

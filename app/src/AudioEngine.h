@@ -33,6 +33,9 @@
 #include <pluginrack/AutoTrim.h>
 #include <pluginrack/GeneratorEffect.h>
 #include <pluginrack/LimiterEffect.h>
+#include <pluginrack/SaturationEffect.h>
+#include <pluginrack/ReverbEffect.h>
+#include <pluginrack/DelayEffect.h>
 #include <pluginrack/FeedbackSuppressorEffect.h>
 
 #include "PluginHost.h"
@@ -337,6 +340,12 @@ public:
         std::vector<pluginrack::SpectralDenoiserProcessor> spectralDenoiserProcessors;
         std::vector<pluginrack::GeneratorEffect> generatorEffects;
         std::vector<pluginrack::GeneratorProcessor> generatorProcessors;
+        std::vector<pluginrack::SaturationEffect> saturationEffects;
+        std::vector<pluginrack::SaturationProcessor> saturationProcessors;
+        std::vector<pluginrack::ReverbEffect> reverbEffects;
+        std::vector<pluginrack::ReverbProcessor> reverbProcessors;
+        std::vector<pluginrack::DelayEffect> delayEffects;
+        std::vector<pluginrack::DelayProcessor> delayProcessors;
         juce::Atomic<bool> eqBypassed{true};
         // One tap per built-in, each written at its own point in the chain:
         // eqTap after the EQ, dynamicsTap after Comp/Gate, multibandTap
@@ -486,6 +495,12 @@ public:
         std::vector<pluginrack::SpectralDenoiserProcessor> spectralDenoiserProcessors;
         std::vector<pluginrack::GeneratorEffect> generatorEffects;
         std::vector<pluginrack::GeneratorProcessor> generatorProcessors;
+        std::vector<pluginrack::SaturationEffect> saturationEffects;
+        std::vector<pluginrack::SaturationProcessor> saturationProcessors;
+        std::vector<pluginrack::ReverbEffect> reverbEffects;
+        std::vector<pluginrack::ReverbProcessor> reverbProcessors;
+        std::vector<pluginrack::DelayEffect> delayEffects;
+        std::vector<pluginrack::DelayProcessor> delayProcessors;
         juce::Atomic<bool> eqBypassed{true};
         // One tap per built-in, same rule as Channel.
         AnalyzerTap eqTap;
@@ -1147,6 +1162,18 @@ public:
                               const std::vector<pluginrack::GeneratorEffect>& effects);
     void setOutputGenerators(std::uint32_t outputId,
                              const std::vector<pluginrack::GeneratorEffect>& effects);
+    void setChannelSaturations(std::uint32_t channelId,
+                         const std::vector<pluginrack::SaturationEffect>& effects);
+    void setOutputSaturations(std::uint32_t outputId,
+                        const std::vector<pluginrack::SaturationEffect>& effects);
+    void setChannelReverbs(std::uint32_t channelId,
+                         const std::vector<pluginrack::ReverbEffect>& effects);
+    void setOutputReverbs(std::uint32_t outputId,
+                        const std::vector<pluginrack::ReverbEffect>& effects);
+    void setChannelDelays(std::uint32_t channelId,
+                         const std::vector<pluginrack::DelayEffect>& effects);
+    void setOutputDelays(std::uint32_t outputId,
+                        const std::vector<pluginrack::DelayEffect>& effects);
 
     // Noise-profile learning runs on the audio thread; these only flip a flag
     // or read the processor's atomic progress. The profile is handed back to
@@ -1591,6 +1618,15 @@ private:
             for (const auto& effect : strip.spectralDenoiserEffects) {
                 if (effect.id == item.id)
                     return pluginrack::spectralDenoiserLatencySamples(effect);
+            }
+            return 0;
+        }
+        if (item.type == pluginrack::ChainItemType::Saturation) {
+            for (const auto& effect : strip.saturationEffects) {
+                if (effect.id == item.id)
+                    return effect.bypassed
+                               ? 0
+                               : pluginrack::saturationLatencySamples(effect, sampleRate);
             }
             return 0;
         }

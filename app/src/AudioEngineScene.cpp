@@ -85,6 +85,9 @@ void copyStripFields(const LiveStrip& from, SavedStrip& to) {
     to.feedbackSuppressorEffects = from.feedbackSuppressorEffects;
     to.spectralDenoiserEffects = from.spectralDenoiserEffects;
     to.generatorEffects = from.generatorEffects;
+    to.saturationEffects = from.saturationEffects;
+    to.reverbEffects = from.reverbEffects;
+    to.delayEffects = from.delayEffects;
     to.chain = from.chain;
 }
 
@@ -364,6 +367,9 @@ juce::String AudioEngine::applySceneValues(const pluginrack::Scene& scene,
         setChannelFeedbackSuppressors(channel->id, wanted->feedbackSuppressorEffects);
         setChannelSpectralDenoisers(channel->id, wanted->spectralDenoiserEffects);
         setChannelGenerators(channel->id, wanted->generatorEffects);
+        setChannelSaturations(channel->id, wanted->saturationEffects);
+        setChannelReverbs(channel->id, wanted->reverbEffects);
+        setChannelDelays(channel->id, wanted->delayEffects);
 
         for (const auto& insert : channel->inserts) {
             const auto targetInsert = std::find_if(
@@ -436,6 +442,9 @@ juce::String AudioEngine::applySceneValues(const pluginrack::Scene& scene,
         setOutputFeedbackSuppressors(output->id, wanted->feedbackSuppressorEffects);
         setOutputSpectralDenoisers(output->id, wanted->spectralDenoiserEffects);
         setOutputGenerators(output->id, wanted->generatorEffects);
+        setOutputSaturations(output->id, wanted->saturationEffects);
+        setOutputReverbs(output->id, wanted->reverbEffects);
+        setOutputDelays(output->id, wanted->delayEffects);
 
         for (const auto& insert : output->inserts) {
             const auto targetInsert = std::find_if(
@@ -512,6 +521,9 @@ juce::String AudioEngine::applySceneValues(const pluginrack::Scene& scene,
         setOutputFeedbackSuppressors(bus->id, wanted->feedbackSuppressorEffects);
         setOutputSpectralDenoisers(bus->id, wanted->spectralDenoiserEffects);
         setOutputGenerators(bus->id, wanted->generatorEffects);
+        setOutputSaturations(bus->id, wanted->saturationEffects);
+        setOutputReverbs(bus->id, wanted->reverbEffects);
+        setOutputDelays(bus->id, wanted->delayEffects);
 
         for (const auto& insert : bus->inserts) {
             const auto targetInsert = std::find_if(

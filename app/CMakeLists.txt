@@ -128,6 +128,12 @@ target_sources(pluginrack_app PRIVATE
     src/GeneratorWindow.h
     src/SpectralDenoiserWindow.cpp
     src/SpectralDenoiserWindow.h
+    src/SaturationWindow.cpp
+    src/SaturationWindow.h
+    src/ReverbWindow.cpp
+    src/ReverbWindow.h
+    src/DelayWindow.cpp
+    src/DelayWindow.h
     src/Theme.cpp
     src/Theme.h
     src/ValueEditSlider.cpp

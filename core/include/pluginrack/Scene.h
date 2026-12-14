@@ -10,7 +10,10 @@
 #include "pluginrack/DynamicsEffect.h"
 #include "pluginrack/MultibandEffect.h"
 #include "pluginrack/DeEsserEffect.h"
+#include "pluginrack/DelayEffect.h"
 #include "pluginrack/LimiterEffect.h"
+#include "pluginrack/ReverbEffect.h"
+#include "pluginrack/SaturationEffect.h"
 #include "pluginrack/FeedbackSuppressorEffect.h"
 #include "pluginrack/GeneratorEffect.h"
 #include "pluginrack/SpectralDenoiserEffect.h"
@@ -79,7 +82,7 @@ struct AuxBus {
     bool operator==(const AuxBus&) const = default;
 };
 
-enum class ChainItemType { Eq, Dynamics, Insert, Multiband, DeEsser, Limiter, FeedbackSuppressor, SpectralDenoiser, Generator };
+enum class ChainItemType { Eq, Dynamics, Insert, Multiband, DeEsser, Limiter, FeedbackSuppressor, SpectralDenoiser, Generator, Delay, Reverb, Saturation };
 
 struct ChainItem {
     ChainItemType type = ChainItemType::Insert;
@@ -178,6 +181,9 @@ struct Strip {
     std::vector<SpectralDenoiserEffect> spectralDenoiserEffects;
     // Test-tone generators (additive; absent in older scenes).
     std::vector<GeneratorEffect> generatorEffects;
+    std::vector<DelayEffect> delayEffects;
+    std::vector<ReverbEffect> reverbEffects;
+    std::vector<SaturationEffect> saturationEffects;
     float multibandRtaOffsetDb = 0.0f;
     int multibandRtaWeighting = 0;
     float deEsserRtaOffsetDb = 0.0f;
