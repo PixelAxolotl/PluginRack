@@ -326,6 +326,7 @@ Scene applySceneMix(const Scene& session, const Scene& mix) {
         const Output& source = *found->second;
         copyStripMix(output, source);
         output.flipped = source.flipped;
+        output.monitor = source.monitor;
     }
 
     // A scene owns its bus set and the routing between the strips it contains.

@@ -692,6 +692,15 @@ std::vector<SceneError> validate(const Scene& scene) {
         }
         validateStrip("output", output, errors);
     }
+    {
+        int monitors = 0;
+        for (const Output& output : scene.outputs) monitors += output.monitor ? 1 : 0;
+        if (monitors > 1) {
+            errors.push_back({SceneErrorCode::ValueOutOfRange, 0,
+                              "scene has " + std::to_string(monitors) +
+                                  " monitor outputs, expected at most 1"});
+        }
+    }
 
     // Buses (schema 9). The strip body is validated like a channel/output; the
     // id set is needed by sends and by inserts keyed off a bus.

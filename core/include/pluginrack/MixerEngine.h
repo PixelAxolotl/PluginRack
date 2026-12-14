@@ -257,6 +257,12 @@ private:
     std::size_t outputCount_ = 0;
     int maxBlockFrames_ = 0;
     bool anySolo_ = false;
+    // Listen solo: active only when the scene asks for it and has a monitor
+    // output. The soloed sum is built in monitorScratch_ (prepare-sized).
+    bool listenActive_ = false;
+    bool listenAfterFader_ = false;
+    int monitorIndex_ = -1;
+    std::vector<float> monitorScratch_;
 };
 
 } // namespace pluginrack

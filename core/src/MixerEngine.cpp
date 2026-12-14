@@ -175,11 +175,21 @@ bool MixerEngine::prepare(const Scene& scene, int maxBlockFrames, std::string* e
     maxBlockFrames_ = maxFrames;
     outputCount_ = scene.outputs.size();
     anySolo_ = anySolo;
+    monitorIndex_ = -1;
+    for (std::size_t i = 0; i < scene.outputs.size(); ++i) {
+        if (scene.outputs[i].monitor) {
+            monitorIndex_ = static_cast<int>(i);
+            break;
+        }
+    }
+    listenActive_ = scene.soloMode == SoloMode::Listen && monitorIndex_ >= 0;
+    listenAfterFader_ = scene.listenAfterFader;
     sampleRate_ = scene.sampleRate;
 
     const std::size_t stereoFrames = static_cast<std::size_t>(maxFrames) * 2;
     scratch_.assign(channels_.size() * stereoFrames, 0.0f);
     accumulators_.assign(outputCount_ * stereoFrames, 0.0f);
+    monitorScratch_.assign(listenActive_ ? stereoFrames : 0, 0.0f);
     busBuffers_.assign(buses_.size() * stereoFrames, 0.0f);
 
     insertChains_.clear();
@@ -1135,6 +1145,9 @@ void MixerEngine::render(std::span<const AudioBlock> channelInputs,
             accRight[i] = 0.0f;
         }
     }
+    if (listenActive_) {
+        std::fill(monitorScratch_.begin(), monitorScratch_.end(), 0.0f);
+    }
     // Destination feed buffers hold mid/post-chain joins; the strip walk
     // adds them at their join points below.
     std::fill(busFeedBuffers_.begin(), busFeedBuffers_.end(), 0.0f);
@@ -1172,7 +1185,7 @@ void MixerEngine::render(std::span<const AudioBlock> channelInputs,
         const int frames = clampFrames(input.numFrames, maxFrames);
         float* scratchLeft = scratch_.data() + (c * 2) * static_cast<std::size_t>(maxFrames);
         float* scratchRight = scratchLeft + maxFrames;
-        const bool silenced = cache.muted || (anySolo_ && !cache.soloed) ||
+        const bool silenced = cache.muted || (anySolo_ && !listenActive_ && !cache.soloed) ||
                                 (c < stoppedChannels_.size() && stoppedChannels_[c] != 0);
         const bool stopped = c < stoppedChannels_.size() && stoppedChannels_[c] != 0;
         const bool isMono = input.numChannels == 1;
@@ -1294,6 +1307,18 @@ void MixerEngine::render(std::span<const AudioBlock> channelInputs,
             scrubbedSamples_ += static_cast<std::uint64_t>(
                 scrubNonFinite(scratchLeft, scratchRight, frames));
         }
+        // PFL: soloed channels join the monitor sum before the fader (and
+        // regardless of mute, like a console).
+        const bool listenFeed = listenActive_ && anySolo_ && cache.soloed &&
+                                !(c < stoppedChannels_.size() && stoppedChannels_[c] != 0);
+        if (listenFeed && !listenAfterFader_) {
+            float* monLeft = monitorScratch_.data();
+            float* monRight = monLeft + maxFrames;
+            for (int i = 0; i < frames; ++i) {
+                monLeft[i] += scratchLeft[i];
+                monRight[i] += scratchRight[i];
+            }
+        }
         if (silenced || cache.gain == 0.0f) {
             for (int i = 0; i < frames; ++i) {
                 scratchLeft[i] = 0.0f;
@@ -1305,6 +1330,14 @@ void MixerEngine::render(std::span<const AudioBlock> channelInputs,
             for (int i = 0; i < frames; ++i) {
                 scratchLeft[i] *= leftScale;
                 scratchRight[i] *= rightScale;
+            }
+        }
+        if (listenFeed && listenAfterFader_) {
+            float* monLeft = monitorScratch_.data();
+            float* monRight = monLeft + maxFrames;
+            for (int i = 0; i < frames; ++i) {
+                monLeft[i] += scratchLeft[i];
+                monRight[i] += scratchRight[i];
             }
         }
         if (c < channelTaps_.size()) {
@@ -1652,6 +1685,22 @@ void MixerEngine::render(std::span<const AudioBlock> channelInputs,
         for (int i = 0; i < frames; ++i) {
             accLeft[i] += busLeft[i] * route.sendGainL;
             accRight[i] += busRight[i] * route.sendGainR;
+        }
+    }
+
+    // Listen solo: while anything is soloed the monitor output carries the
+    // soloed sum instead of its normal mix; nothing else is muted.
+    if (listenActive_ && anySolo_ &&
+        static_cast<std::size_t>(monitorIndex_) < numOutputs) {
+        const std::size_t mo = static_cast<std::size_t>(monitorIndex_);
+        const int frames = clampFrames(outputBlocks[mo].numFrames, maxFrames);
+        float* accLeft = accumulators_.data() + (mo * 2) * static_cast<std::size_t>(maxFrames);
+        float* accRight = accLeft + maxFrames;
+        const float* monLeft = monitorScratch_.data();
+        const float* monRight = monLeft + maxFrames;
+        for (int i = 0; i < frames; ++i) {
+            accLeft[i] = monLeft[i];
+            accRight[i] = monRight[i];
         }
     }
 

@@ -224,6 +224,10 @@ struct Output : Strip {
     // channels 1/2, 2 plays 3/4, and so on. Absent in scenes written before
     // schema 12, where every output played 1/2.
     int firstChannel = 0;
+    // Monitor output: in Listen solo mode it carries the soloed channels
+    // instead of its normal mix. At most one output may be the monitor.
+    // Absent in older scenes (false).
+    bool monitor = false;
 
     bool operator==(const Output&) const = default;
 };
@@ -353,6 +357,11 @@ struct AudioSettings {
     bool operator==(const AudioSettings&) const = default;
 };
 
+// How soloing behaves. SoloInPlace (default) silences every non-soloed channel
+// on all outputs. Listen leaves the main mix alone and sends the soloed
+// channels to the monitor output only (PFL, or AFL when listenAfterFader).
+enum class SoloMode { SoloInPlace, Listen };
+
 struct Scene {
     int schemaVersion = kSchemaVersion;
     std::string name;
@@ -368,6 +377,9 @@ struct Scene {
     // Absent in scenes written before schema 4; loading one then leaves the
     // live tuning alone instead of resetting it to the defaults.
     std::optional<AudioSettings> audio;
+    // Additive optional fields; defaults match scenes written without them.
+    SoloMode soloMode = SoloMode::SoloInPlace;
+    bool listenAfterFader = false;
 
     bool operator==(const Scene&) const = default;
 };

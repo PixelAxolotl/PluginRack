@@ -654,6 +654,7 @@ void to_json(nlohmann::json& j, const Output& output) {
     j["deviceId"] = output.deviceId;
     j["flipped"] = output.flipped;
     j["firstChannel"] = output.firstChannel;
+    if (output.monitor) j["monitor"] = true;
 }
 
 void from_json(const nlohmann::json& j, Output& output) {
@@ -669,6 +670,7 @@ void from_json(const nlohmann::json& j, Output& output) {
     // on 1/2, which is what they always played.
     output.flipped = j.value("flipped", false);
     output.firstChannel = j.value("firstChannel", 0);
+    output.monitor = j.value("monitor", false);
 }
 
 void to_json(nlohmann::json& j, const Bus& bus) {
@@ -947,6 +949,8 @@ std::string toJson(const Scene& scene) {
     if (!scene.busRoutes.empty()) j["busRoutes"] = scene.busRoutes;
     if (!scene.busBusSends.empty()) j["busBusSends"] = scene.busBusSends;
     if (scene.audio.has_value()) j["audio"] = *scene.audio;
+    if (scene.soloMode == SoloMode::Listen) j["soloMode"] = "listen";
+    if (scene.listenAfterFader) j["listenAfterFader"] = true;
     return j.dump();
 }
 
@@ -1067,6 +1071,9 @@ SceneLoadResult fromJson(std::string_view text) {
             }
             scene.audio = std::move(settings);
         }
+        scene.soloMode = j.value("soloMode", std::string{}) == "listen" ? SoloMode::Listen
+                                                                        : SoloMode::SoloInPlace;
+        scene.listenAfterFader = j.value("listenAfterFader", false);
         result.scene = scene;
     } catch (const std::exception& e) {
         result.errors.push_back(e.what());
