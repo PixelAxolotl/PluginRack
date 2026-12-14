@@ -57,6 +57,10 @@ public:
     // No rebuilds, no notifications. The 4 Hz timer calls this on both
     // boards so a drag in one window converges in the other.
     void refreshControlValues();
+    // Locks the device picker on every strip: the second window never opens
+    // or reassigns devices, which would race the main window on the shared
+    // engine. Persists across rebuilds; new strips pick it up at creation.
+    void setDevicesLocked(bool locked);
 
     // Closes every open channel/output EQ window synchronously. Call this
     // while the engine strips are still alive (before any removeChannel /
@@ -109,6 +113,9 @@ private:
         // ChannelStrip::refreshControlValues). Dragged or focused controls
         // are left alone.
         void refreshControlValues();
+        // Disables the device picker: the controller's strips show device
+        // state but never open or reassign devices.
+        void setDevicesLocked(bool locked);
         // The gain slider takes the strip's identity colour, derived from the
         // output hue; a hue change after construction (a rename dialog, a
         // rack-side rename, a scene load) has to re-derive it, because the
@@ -240,6 +247,7 @@ private:
 
     AudioEngine& audioEngine;
     Sections sections_ = Sections::Both;
+    bool devicesLocked_ = false;
     juce::TextButton addChannelButton{"+ Ch"};
     juce::TextButton addBusButton{"+ Bus"};
     juce::TextButton addOutputButton{"+ Out"};

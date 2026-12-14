@@ -43,6 +43,9 @@ public:
     // 4 Hz timer calls this on both boards so they converge. A control the
     // user is holding or typing into is left alone.
     void refreshControlValues();
+    // Disables the device picker: the controller's strips show device state
+    // but never open or reassign devices.
+    void setDevicesLocked(bool locked);
     void openEqWindow();
     void closeEqWindow();
     void closeAllEffectWindows();

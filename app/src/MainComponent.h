@@ -96,7 +96,8 @@ private:
     bool saveDirty = false;
     bool saveStateInitialised = false;
     bool controllerMode_ = false;
-    // The main window's current view, locked out of the controller toolbar.
+    // Patches is the only exclusive view: while the main window shows it,
+    // the controller's Patches tab stays locked.
     AppView lockedView_ = AppView::Rack;
     bool viewLocked_ = false;
     juce::Rectangle<int> clockBounds;
@@ -133,6 +134,7 @@ public:
     SettingsView& getSettingsView() { return settingsView; }
     RackView& getRackView() { return rackView; }
     SavesView& getSavesView() { return savesView; }
+    IoView& getIoView() { return ioView; }
     void resized() override;
 
     // Fired when this router changes view, with the previous view: the host

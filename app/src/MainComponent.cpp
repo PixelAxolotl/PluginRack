@@ -879,6 +879,10 @@ MainComponent::MainComponent(AudioEngine* shared, bool controller)
         toolbar.setControllerMode(true);
         toolbar.onSave = [this] { showError("Scenes save on the main window."); };
         toolbar.onSnapshot = [this] { showError("Scenes save on the main window."); };
+        // Devices open on the main window only: the controller's strips show
+        // device state but their pickers stay shut.
+        mixer.setDevicesLocked(true);
+        router.getIoView().setDevicesLocked(true);
         // Save-level mutations (rename/delete/default save) write files
         // directly from the Saves view, bypassing the guarded host paths.
         router.getSavesView().setSaveMutationsAllowed(false);

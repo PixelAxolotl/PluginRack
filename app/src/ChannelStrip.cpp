@@ -890,6 +890,11 @@ void ChannelStrip::refreshControlValues() {
     soloButton.setToggleState(channel.soloed.get(), juce::dontSendNotification);
 }
 
+void ChannelStrip::setDevicesLocked(bool locked) {
+    deviceControl.setEnabled(!locked);
+    deviceControl.setAlpha(locked ? 0.5f : 1.0f);
+}
+
 void ChannelStrip::applyInputMapping() {
     const bool mono = modeCombo.getSelectedId() == 1;
     const int a = juce::jmax(0, juce::jmax(1, inputComboA.getSelectedId()) - 1);

@@ -31,6 +31,9 @@ public:
     // Device assignments changed in the engine (a background open finished);
     // update the strips in place instead of rebuilding them.
     void refreshDeviceStrips();
+    // Locks the device picker on all three boards (see
+    // MixerComponent::setDevicesLocked).
+    void setDevicesLocked(bool locked);
 
     // A strip added, removed or renamed here changes every other view.
     std::function<void()> onStructureChanged;
