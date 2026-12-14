@@ -235,7 +235,10 @@ struct TopContext { HideContext* ctx; HWND main; };
 
 BOOL CALLBACK hideTopCallback(HWND window, LPARAM param) {
     auto* top = reinterpret_cast<TopContext*>(param);
-    if (window == top->main) return TRUE;
+    // The app's own windows are never hidden, and their children are never
+    // scanned: a sweep started by one window must not touch the sibling's
+    // visible editors just because they sit higher on screen.
+    if (window == top->main || isAppWindow(window)) return TRUE;
     DWORD pid = 0;
     GetWindowThreadProcessId(window, &pid);
     if (pid != GetCurrentProcessId()) return TRUE;

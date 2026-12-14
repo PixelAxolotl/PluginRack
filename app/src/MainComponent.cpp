@@ -355,6 +355,11 @@ void ToolbarComponent::setControllerMode(bool isController) {
 void ToolbarComponent::setLockedView(AppView view) {
     viewLocked_ = true;
     lockedView_ = view;
+    // Restore the everyday tooltips first: an unlocked tab must not keep
+    // the "main window is on this view" note from its last lock.
+    racksButton.setTooltip("Rack view: plugin chains");
+    mixerButton.setTooltip("Mixer view: faders, meters, inline routing");
+    patchesButton.setTooltip("Patches view: inputs to outputs map");
     const auto lockTip = [](juce::TextButton& b, bool locked) {
         if (locked) b.setTooltip("The main window is on this view");
     };
@@ -741,17 +746,29 @@ MainComponent::MainComponent(AudioEngine* shared, bool controller)
     toolbar.setView(AppView::Rack);
     toolbar.onViewSelected = [this](AppView view) { selectView(view); };
     router.onViewChanged = [this](AppView view) {
+        // The toolbar still shows the previous view here: read it before
+        // syncing, the swap below needs it.
+        const AppView oldView = toolbar.getView();
         toolbar.setView(view);
+        if (peer_ == nullptr) return;
         // View exclusivity: the controller never shows the main window's
         // view. Toolbar tabs enforce it up front (locked tab disabled, and
-        // selectView bumps a programmatic pick); this moves the controller
-        // off when the main window takes its view. A controller dock jump
-        // onto the main view is left alone: opening the requested editor
-        // wins over the tab rule, and the next main view change re-syncs.
-        if (!isController_ && peer_ != nullptr) {
+        // selectView bumps a programmatic pick); this moves the other side
+        // off whenever a window takes a shared view.
+        if (!isController_) {
             peer_->toolbar.setLockedView(view);
             if (peer_->router.getView() == view)
                 peer_->selectView(firstControllerViewExcluding(view));
+            return;
+        }
+        // The controller landed on the main window's view through a dock
+        // jump (tabs can't pick it): swap instead of sharing — the main
+        // window takes the view the controller just left, so the requested
+        // editor still opens and no view renders twice.
+        if (peer_->router.getView() == view) {
+            const auto mainTarget = oldView != view ? oldView
+                                                    : firstControllerViewExcluding(view);
+            peer_->selectView(mainTarget);
         }
     };
     router.onStructureChanged = [this] { refreshViews(); };

@@ -33,6 +33,7 @@ public:
     void lookAndFeelChanged() override;
 
     void setView(AppView view);
+    AppView getView() const { return currentView; }
     void setClockText(const juce::String& text, bool isWarning);
     void setLatencyText(const juce::String& text, juce::Colour colour, const juce::String& tooltip);
     void setHasError(bool hasError);
