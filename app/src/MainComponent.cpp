@@ -1422,6 +1422,7 @@ void MainComponent::showMenu() {
                                                     audioEngine.setChannelLimiters(c->id, pluginrack::defaultLimiterEffects());
 audioEngine.setChannelFeedbackSuppressors(c->id, pluginrack::defaultFeedbackSuppressorEffects());
                                                     audioEngine.setChannelSpectralDenoisers(c->id, {});
+                                                    audioEngine.setChannelGenerators(c->id, {});
                                                     audioEngine.setChannelChain(c->id, AudioEngine::defaultChain());
                                                     audioEngine.setChannelGain(c->id, 0.0f);
                                                     audioEngine.setChannelTrim(c->id, 0.0f);
@@ -1454,6 +1455,7 @@ audioEngine.setChannelFeedbackSuppressors(c->id, pluginrack::defaultFeedbackSupp
                                                     audioEngine.setOutputLimiters(outputId, pluginrack::defaultLimiterEffects());
 audioEngine.setOutputFeedbackSuppressors(outputId, pluginrack::defaultFeedbackSuppressorEffects());
                                                     audioEngine.setOutputSpectralDenoisers(outputId, {});
+                                                    audioEngine.setOutputGenerators(outputId, {});
                                                     audioEngine.setOutputChain(outputId, AudioEngine::defaultChain());
                                                     audioEngine.setOutputGain(outputId, 0.0f);
                                                     audioEngine.setOutputMuted(outputId, false);
@@ -1872,6 +1874,7 @@ void MainComponent::captureSnapshotWithLive(pluginrack::Scene liveScene) {
                 baseStrip.limiterEffects = liveStrip.limiterEffects;
                 baseStrip.feedbackSuppressorEffects = liveStrip.feedbackSuppressorEffects;
                 baseStrip.spectralDenoiserEffects = liveStrip.spectralDenoiserEffects;
+                baseStrip.generatorEffects = liveStrip.generatorEffects;
             };
             // A row the live rig deleted can strand a saved cable that names
             // it. Retarget those taps to the live delete-path fallbacks so

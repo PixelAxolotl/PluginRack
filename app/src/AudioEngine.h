@@ -26,6 +26,7 @@
 #include <pluginrack/TapDelay.h>
 #include <pluginrack/MultibandEffect.h>
 #include <pluginrack/DeEsserEffect.h>
+#include <pluginrack/GeneratorEffect.h>
 #include <pluginrack/LimiterEffect.h>
 #include <pluginrack/FeedbackSuppressorEffect.h>
 
@@ -309,6 +310,8 @@ public:
         std::vector<pluginrack::FeedbackSuppressorProcessor> feedbackSuppressorProcessors;
         std::vector<pluginrack::SpectralDenoiserEffect> spectralDenoiserEffects;
         std::vector<pluginrack::SpectralDenoiserProcessor> spectralDenoiserProcessors;
+        std::vector<pluginrack::GeneratorEffect> generatorEffects;
+        std::vector<pluginrack::GeneratorProcessor> generatorProcessors;
         juce::Atomic<bool> eqBypassed{true};
         // One tap per built-in, each written at its own point in the chain:
         // eqTap after the EQ, dynamicsTap after Comp/Gate, multibandTap
@@ -444,6 +447,8 @@ public:
         std::vector<pluginrack::FeedbackSuppressorProcessor> feedbackSuppressorProcessors;
         std::vector<pluginrack::SpectralDenoiserEffect> spectralDenoiserEffects;
         std::vector<pluginrack::SpectralDenoiserProcessor> spectralDenoiserProcessors;
+        std::vector<pluginrack::GeneratorEffect> generatorEffects;
+        std::vector<pluginrack::GeneratorProcessor> generatorProcessors;
         juce::Atomic<bool> eqBypassed{true};
         // One tap per built-in, same rule as Channel.
         AnalyzerTap eqTap;
@@ -1042,6 +1047,11 @@ public:
                                      const std::vector<pluginrack::SpectralDenoiserEffect>& effects);
     void setOutputSpectralDenoisers(std::uint32_t outputId,
                                     const std::vector<pluginrack::SpectralDenoiserEffect>& effects);
+    // Test-tone generator chain items.
+    void setChannelGenerators(std::uint32_t channelId,
+                              const std::vector<pluginrack::GeneratorEffect>& effects);
+    void setOutputGenerators(std::uint32_t outputId,
+                             const std::vector<pluginrack::GeneratorEffect>& effects);
 
     // Noise-profile learning runs on the audio thread; these only flip a flag
     // or read the processor's atomic progress. The profile is handed back to
