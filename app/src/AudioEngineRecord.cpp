@@ -24,6 +24,46 @@ void AudioEngine::setBusRecordArmed(std::uint32_t busId, bool armed) {
         if (bus->id == busId) bus->recordArmed.set(armed);
 }
 
+std::vector<AudioEngine::RecordArmEntry> AudioEngine::getRecordArmEntries() const {
+    std::vector<RecordArmEntry> entries;
+    const juce::ScopedLock lock(stateLock);
+    for (const auto& channel : channels)
+        entries.push_back({pluginrack::RecordSourceKind::Channel, channel->id, channel->name,
+                           channel->recordArmed.get()});
+    for (const auto& bus : buses)
+        entries.push_back({pluginrack::RecordSourceKind::Bus, bus->id, bus->name,
+                           bus->recordArmed.get()});
+    for (const auto& output : outputs)
+        entries.push_back({pluginrack::RecordSourceKind::Output, output->id, output->name,
+                           output->recordArmed.get()});
+    return entries;
+}
+
+void AudioEngine::setRecordArmed(pluginrack::RecordSourceKind kind, std::uint32_t id, bool armed) {
+    switch (kind) {
+        case pluginrack::RecordSourceKind::Channel: setChannelRecordArmed(id, armed); break;
+        case pluginrack::RecordSourceKind::Bus: setBusRecordArmed(id, armed); break;
+        case pluginrack::RecordSourceKind::Output: setOutputRecordArmed(id, armed); break;
+    }
+}
+
+AudioEngine::RecordTrackStatus AudioEngine::takeRecordTrackStatus(int track) {
+    RecordTrackStatus status;
+    if (track < 0 || track >= getRecordTrackCount()) return status;
+    const auto& spec = recorder_.trackSpec(track);
+    status.kind = spec.kind;
+    status.id = spec.id;
+    status.numChannels = spec.numChannels;
+    const auto& names = recorder_.trackFileNames();
+    status.fileName = juce::String(static_cast<std::size_t>(track) < names.size()
+                                       ? names[static_cast<std::size_t>(track)]
+                                       : spec.name);
+    status.peak = recorder_.takeTrackPeak(track);
+    status.bytesWritten = recorder_.trackBytesWritten(track);
+    status.droppedFrames = recorder_.droppedFrames(track);
+    return status;
+}
+
 std::vector<pluginrack::RecordTrackSpec> AudioEngine::getArmedTrackSpecs() const {
     std::vector<pluginrack::RecordTrackSpec> specs;
     const juce::ScopedLock lock(stateLock);
