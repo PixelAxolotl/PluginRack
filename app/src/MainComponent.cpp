@@ -367,8 +367,9 @@ void ToolbarComponent::setLockedView(AppView view) {
     viewLocked_ = true;
     lockedView_ = view;
     // Restore the everyday tooltips first: an unlocked tab must not keep
-    // the "main window is on this view" note from its last lock.
-    racksButton.setTooltip("Rack view: plugin chains");
+    // the "main window is on this view" note from its last lock. The
+    // racks-only lock hint survives: it is the way back out of the mode.
+    if (!racksOnlyMode_) racksButton.setTooltip("Rack view: plugin chains");
     mixerButton.setTooltip("Mixer view: faders, meters, inline routing");
     patchesButton.setTooltip("Patches view: inputs to outputs map");
     ioButton.setTooltip("I/O view: input and output devices");
@@ -380,6 +381,7 @@ void ToolbarComponent::setLockedView(AppView view) {
 }
 
 void ToolbarComponent::setRacksOnlyMode(bool racksOnly) {
+    racksOnlyMode_ = racksOnly;
     // The Racks tab stays: filled blue (toggle state) is the lock indicator,
     // and right-clicking it is the way back out.
     for (auto* b : { &mixerButton, &patchesButton, &ioButton })

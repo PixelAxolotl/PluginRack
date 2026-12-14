@@ -106,6 +106,9 @@ private:
     bool saveDirty = false;
     bool saveStateInitialised = false;
     bool controllerMode_ = false;
+    // Racks-only mode (controller): the Racks tab stays filled blue as the
+    // lock indicator, and its release-hint tooltip survives view locks.
+    bool racksOnlyMode_ = false;
     // Racks is the only exclusive view: while the main window shows it,
     // the controller's Racks tab stays locked.
     AppView lockedView_ = AppView::Rack;
