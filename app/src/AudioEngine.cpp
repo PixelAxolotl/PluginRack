@@ -5150,17 +5150,6 @@ void AudioEngine::setOutputDelays(std::uint32_t outputId, const std::vector<plug
     bumpStructureRevision();
 }
 
-namespace {
-template <typename Effects, typename Processors>
-std::size_t denoiserIndex(const Effects& effects, const Processors& processors, std::uint32_t effectId) {
-    const std::size_t count = std::min(effects.size(), processors.size());
-    for (std::size_t i = 0; i < count; ++i) {
-        if (effects[i].id == effectId) return i;
-    }
-    return count;
-}
-} // namespace
-
 void AudioEngine::startChannelDenoiserLearn(std::uint32_t channelId, std::uint32_t effectId) {
     const juce::ScopedLock lock(stateLock);
     auto* channel = findChannel(channelId);

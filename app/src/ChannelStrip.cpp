@@ -867,7 +867,9 @@ void ChannelStrip::resized() {
     auto trimCaptionRow = trimCell.removeFromTop(14);
     // Learn sits on its own thin row under the knob: beside the caption it left
     // the "Trim" label only a few pixels on a narrow strip.
-    learnTrimButton->setBounds(trimCell.removeFromBottom(16).reduced(2, 0));
+    // resized() can run during construction, before the button exists.
+    auto learnRow = trimCell.removeFromBottom(16).reduced(2, 0);
+    if (learnTrimButton != nullptr) learnTrimButton->setBounds(learnRow);
     levelLabel.setBounds(trimCaptionRow);
     levelKnob.setBounds(trimCell.reduced(theme::ui::kTightGap));
     panLabel.setBounds(panCell.removeFromTop(14));

@@ -106,13 +106,13 @@ void AutoTrimButton::finish(const AudioEngine::AutoTrimStatus& status) {
     audioEngine.setChannelTrim(id, result.trimDb);
     if (onTrimApplied) onTrimApplied(result.trimDb);
     setMode(Mode::CanUndo);
-    const auto text = describe(result, result.trimDb);
+    const auto summary = describe(result, result.trimDb);
     if (result.outOfRange || result.peakAboveCeiling || result.limitedByPeak)
         juce::AlertWindow::showMessageBoxAsync(
             result.outOfRange || result.peakAboveCeiling ? juce::MessageBoxIconType::WarningIcon
                                                          : juce::MessageBoxIconType::InfoIcon,
-            "Auto trim", text);
-    setTooltip(text);
+            "Auto trim", summary);
+    setTooltip(summary);
 }
 
 juce::String AutoTrimButton::describe(const pluginrack::AutoTrimResult& r, float applied) {
