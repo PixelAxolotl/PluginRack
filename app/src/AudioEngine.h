@@ -1134,6 +1134,10 @@ public:
     pluginrack::StreamHealth getChannelHealth(std::uint32_t channelId) const;
     pluginrack::StreamHealth getOutputHealth(std::uint32_t outputId) const;
     bool getSlicedRenderEnabled() const { return slicedRender_.load(); }
+    // The K-weighted loudness meter costs four biquads per sample per strip, so
+    // it only runs while a LUFS readout is on screen (the UI turns it on).
+    void setLoudnessMeterEnabled(bool enabled) { loudnessMeterEnabled_.store(enabled); }
+    bool getLoudnessMeterEnabled() const { return loudnessMeterEnabled_.load(); }
     bool getNonFiniteScrubEnabled() const { return nonFiniteScrub_.load(); }
     bool getHealthReloadDevices() const { return healthReload_.load(); }
     // Fault containment (beta): run insert DSP in a child process. Default off;
@@ -1869,6 +1873,7 @@ private:
     TestInputFeed testInputFeed_;
     std::atomic<bool> autoReloadDevices_{false};
     std::atomic<bool> slicedRender_{false};
+    std::atomic<bool> loudnessMeterEnabled_{false};
     std::atomic<bool> nonFiniteScrub_{false};
     std::atomic<bool> healthReload_{false};
     std::atomic<bool> childProcessDsp_{false};

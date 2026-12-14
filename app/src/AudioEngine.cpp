@@ -1200,6 +1200,7 @@ void AudioEngine::render(int frames) {
         }
     }
 
+    const bool loudnessEnabled = loudnessMeterEnabled_.load(std::memory_order_relaxed);
     for (auto& channel : channels) {
         const bool silent = channel->muted.get() || (anySolo && !channel->soloed.get());
         const float gain = silent ? 0.0f : decibelsToGain(channel->gainDb.get());
@@ -1231,9 +1232,11 @@ void AudioEngine::render(int frames) {
 
         // Momentary loudness for the LUFS readout: the same block through the
         // BS.1770 K-weighting, averaged over 400 ms.
-        channel->lufs = channel->loudnessMeter.process(
-            channel->buffer.getReadPointer(0), channel->buffer.getReadPointer(1), frames,
-            currentSampleRate);
+        if (loudnessEnabled) {
+            channel->lufs = channel->loudnessMeter.process(
+                channel->buffer.getReadPointer(0), channel->buffer.getReadPointer(1), frames,
+                currentSampleRate);
+        }
     }
 
 
