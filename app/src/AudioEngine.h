@@ -1692,6 +1692,8 @@ private:
     // Persists deviceCache_ to disk and clears deviceCacheDirty_. Requires
     // deviceCacheLock_ to be held by the caller.
     void flushDeviceCacheLocked();
+    // Removes an endpoint's cached record after its cached hint failed an open.
+    void forgetDeviceCapabilities(const juce::String& endpoint);
     // Fresh cache entry only; a stale one is ignored and the live probe runs.
     std::optional<pluginrack::EndpointCapabilities> cachedCapabilities(
         const juce::String& endpoint) const;
