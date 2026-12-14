@@ -1841,6 +1841,9 @@ void AudioEngine::render(int frames) {
                              + busExtra)
             : 0;
         const auto read = busTapSource(busStrip, route->tap, busDelay);
+        // Same guard as the send loops: a tap buffer shorter than the block
+        // (mid-resize) must be skipped, not read past its end.
+        if (read.buffer->getNumSamples() < frames) continue;
         const int rightTap = (busStrip.layout == pluginrack::ChannelLayout::Mono
                               && !read.postPan)
                                  ? 0
@@ -1888,6 +1891,7 @@ void AudioEngine::render(int frames) {
             : 0;
         const auto read = tapSource(sourceChannel, route->tap, delay);
         const auto* source = read.buffer;
+        if (source->getNumSamples() < frames) continue;
         // As in the bus-send loop: only a pre-pan mono tap reads ch0; the
         // post-pan fallback and Output taps read the upmixed ch1.
         const int rightTap = (sourceChannel.layout == pluginrack::ChannelLayout::Mono
