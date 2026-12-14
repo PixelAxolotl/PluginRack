@@ -14,7 +14,8 @@ MixerComponent::OutputStrip::OutputStrip(MeterTicker& ticker,
     : output(outputState), audioEngine(engine), bus(isBus),
       outputId_(outputState.id),
       meter(ticker, gainSlider, outputState.peakL, outputState.peakR, outputState.rmsL,
-            outputState.rmsR) {
+            outputState.rmsR, nullptr, &outputState.extraMeters,
+            &outputState.programLoudness) {
     deviceControl.setTitle(output.name);
     if (bus) {
         // A bus has no device or clock; the same header shows its name and
@@ -42,6 +43,25 @@ MixerComponent::OutputStrip::OutputStrip(MeterTicker& ticker,
     });
     removeOutputButton.setTooltip(bus ? "Remove this bus" : "Remove this output");
     addAndMakeVisible(removeOutputButton);
+
+    spectrumButton.setTooltip("Open a spectrum analyzer for this strip's post-fader signal");
+    spectrumButton.setClickAction([this] {
+        if (spectrumWindow != nullptr) {
+            spectrumWindow->toFront(true);
+            return;
+        }
+        spectrumWindow = std::make_unique<SpectrumWindow>(
+            output.name, output.spectrumTap, [this] { return audioEngine.getSampleRate(); });
+        spectrumWindow->onClose = [this] {
+            // Deferred: the close button is inside the window being destroyed.
+            juce::Component::SafePointer<OutputStrip> safe(this);
+            juce::MessageManager::callAsync([safe] {
+                if (safe != nullptr) safe->spectrumWindow.reset();
+            });
+        };
+        spectrumWindow->setVisible(true);
+    });
+    addAndMakeVisible(spectrumButton);
 
     if (!bus) {
     deviceControl.setOnClick([this] {
@@ -237,6 +257,7 @@ void MixerComponent::OutputStrip::lookAndFeelChanged() {
 }
 
 MixerComponent::OutputStrip::~OutputStrip() {
+    spectrumWindow.reset();
     closeAllEffectWindows();
 }
 
@@ -643,6 +664,7 @@ void MixerComponent::OutputStrip::resized() {
     removeOutputButton.setBounds(actionsRow.removeFromRight(theme::metrics::kCloseW));
     actionsRow.removeFromRight(2);
     if (!bus) flipButton.setBounds(actionsRow.removeFromRight(theme::metrics::kActionW));
+    spectrumButton.setBounds(actionsRow.removeFromRight(theme::metrics::kActionW));
     area.removeFromTop(2);
     deviceControl.setBounds(area.removeFromTop(theme::metrics::kDeviceH));
     area.removeFromTop(4);

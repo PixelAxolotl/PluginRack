@@ -31,7 +31,8 @@ ChannelStrip::ChannelStrip(MeterTicker& ticker, AudioEngine::Channel& channelSta
       audioEngine(engine),
       channelId_(channelState.id),
       levelMeter(ticker, faderSlider, channelState.peakL, channelState.peakR,
-                 channelState.rmsL, channelState.rmsR, &channelState.lufs) {
+                 channelState.rmsL, channelState.rmsR, &channelState.lufs,
+                 &channelState.extraMeters) {
     deviceControl.setTitle(channel.name);
     refreshInput();
 

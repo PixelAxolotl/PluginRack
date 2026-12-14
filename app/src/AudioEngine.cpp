@@ -1272,6 +1272,9 @@ void AudioEngine::render(int frames) {
         channel->lufs = channel->loudnessMeter.process(
             channel->buffer.getReadPointer(0), channel->buffer.getReadPointer(1), frames,
             currentSampleRate);
+        channel->extraMeters.process(channel->buffer.getReadPointer(0),
+                                     channel->buffer.getReadPointer(1), frames,
+                                     currentSampleRate);
     }
 
 
@@ -1854,6 +1857,12 @@ void AudioEngine::render(int frames) {
         bus.peakR = meter.peakR;
         bus.rmsL = meter.rmsL;
         bus.rmsR = meter.rmsR;
+        bus.extraMeters.process(bus.buffer.getReadPointer(0), bus.buffer.getReadPointer(1),
+                                frames, currentSampleRate);
+        bus.programLoudness.process(bus.buffer.getReadPointer(0),
+                                    bus.buffer.getReadPointer(1), frames, currentSampleRate);
+        bus.spectrumTap.write(bus.buffer.getReadPointer(0), bus.buffer.getReadPointer(1),
+                              frames);
     }
 
     // Bus routes add a finished bus into its output, in parallel with any
@@ -2038,6 +2047,14 @@ void AudioEngine::render(int frames) {
         output->peakR = meter.peakR;
         output->rmsL = meter.rmsL;
         output->rmsR = meter.rmsR;
+        output->extraMeters.process(output->buffer.getReadPointer(0),
+                                    output->buffer.getReadPointer(1), frames,
+                                    currentSampleRate);
+        output->programLoudness.process(output->buffer.getReadPointer(0),
+                                        output->buffer.getReadPointer(1), frames,
+                                        currentSampleRate);
+        output->spectrumTap.write(output->buffer.getReadPointer(0),
+                                  output->buffer.getReadPointer(1), frames);
     }
     if (fadeFrames > 0) {
         sceneSwapFadeRemaining_.store(fadeRemaining - fadeFrames,

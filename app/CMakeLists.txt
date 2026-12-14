@@ -62,6 +62,8 @@ target_sources(pluginrack_app PRIVATE
     src/LevelMeter.h
     src/MeterTicker.cpp
     src/MeterTicker.h
+    src/SpectrumWindow.cpp
+    src/SpectrumWindow.h
     src/Main.cpp
     src/MainComponent.cpp
     src/MainComponent.h
