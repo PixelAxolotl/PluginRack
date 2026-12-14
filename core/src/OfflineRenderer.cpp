@@ -119,6 +119,9 @@ std::vector<std::vector<float>> renderSine(const Scene& scene,
             if (fromFile[c] != 0) {
                 if (playback[c].isOpen()) {
                     playback[c].render(inLeft[c].data(), inRight[c].data(), blockFrames);
+                    if (scene.channels[c].layout == ChannelLayout::Mono) {
+                        foldToMono(inLeft[c].data(), inRight[c].data(), blockFrames);
+                    }
                 } else {
                     std::fill_n(inLeft[c].begin(), blockFrames, 0.0f);
                     std::fill_n(inRight[c].begin(), blockFrames, 0.0f);

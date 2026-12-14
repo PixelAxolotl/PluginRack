@@ -127,6 +127,7 @@ std::vector<float> renderLive(const Scene& scene, int numFrames, int block) {
         const int n = std::min(block, numFrames - rendered);
         REQUIRE(waitFor([&] { return player.queuedSlots() >= 2 || !player.isPlaying(); }));
         player.pull(inL.data(), inR.data(), n);
+        if (scene.channels[0].layout == ChannelLayout::Mono) foldToMono(inL.data(), inR.data(), n);
         AudioBlock input{inPtrs, 2, n};
         AudioBlock output{outPtrs, 2, n};
         engine.render(std::span<const AudioBlock>(&input, 1), std::span<AudioBlock>(&output, 1));
@@ -232,6 +233,7 @@ TEST_CASE("offline render of a recording matches live playback sample for sample
         bool loop;
         int renderFrames;
         int block;
+        ChannelLayout layout = ChannelLayout::Stereo;
     };
     const Case cases[] = {
         {48000, WavSampleFormat::Float32, 2, false, 20000, 256},
@@ -239,13 +241,16 @@ TEST_CASE("offline render of a recording matches live playback sample for sample
         {44100, WavSampleFormat::Pcm24, 2, false, 20000, 256},
         {44100, WavSampleFormat::Float32, 1, true, 40000, 128}, // loops after resampling
         {22050, WavSampleFormat::Float32, 2, false, 12000, 512}, // ends mid-render: silence after
+        {44100, WavSampleFormat::Pcm24, 2, true, 20000, 256, ChannelLayout::Mono}, // stereo file on a mono strip
     };
     int index = 0;
     for (const Case& c : cases) {
         INFO("case " << index);
         const std::string file = dir.file("take" + std::to_string(index++) + ".wav");
         REQUIRE(writeSine(file, 9000, c.channels, c.fileRate, c.format));
-        const Scene scene = makeScene(file, c.loop);
+        Scene scene = makeScene(file, c.loop);
+        scene.channels[0].layout = c.layout;
+        if (c.layout == ChannelLayout::Mono) scene.channels[0].inputChannels = {0};
 
         const AllPresent registry;
         const SceneAvailability availability = resolveAvailability(scene, registry);

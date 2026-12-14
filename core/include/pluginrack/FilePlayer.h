@@ -50,6 +50,17 @@ private:
     std::vector<float> winR_;
 };
 
+// A mono-layout strip plays one side. Folding the pair to their mean keeps a
+// stereo file audible there (a mono file is unchanged: (x + x) / 2 == x) and is
+// applied identically by the live engine and the offline renderer.
+inline void foldToMono(float* left, float* right, int frames) noexcept {
+    for (int i = 0; i < frames; ++i) {
+        const float mean = 0.5f * (left[i] + right[i]);
+        left[i] = mean;
+        right[i] = mean;
+    }
+}
+
 // Synchronous stand-in for FilePlayer: the offline renderer pulls the same
 // decoded samples (same WavFileStream, same loop rule) inline, from frame 0,
 // so a bounce matches live playback of an uninterrupted file exactly.
