@@ -84,6 +84,7 @@ void copyStripFields(const LiveStrip& from, SavedStrip& to) {
     to.limiterEffects = from.limiterEffects;
     to.feedbackSuppressorEffects = from.feedbackSuppressorEffects;
     to.spectralDenoiserEffects = from.spectralDenoiserEffects;
+    to.reverbEffects = from.reverbEffects;
     to.delayEffects = from.delayEffects;
     to.chain = from.chain;
 }
@@ -355,6 +356,7 @@ juce::String AudioEngine::applySceneValues(const pluginrack::Scene& scene,
         setChannelLimiters(channel->id, wanted->limiterEffects);
         setChannelFeedbackSuppressors(channel->id, wanted->feedbackSuppressorEffects);
         setChannelSpectralDenoisers(channel->id, wanted->spectralDenoiserEffects);
+        setChannelReverbs(channel->id, wanted->reverbEffects);
         setChannelDelays(channel->id, wanted->delayEffects);
 
         for (const auto& insert : channel->inserts) {
@@ -426,6 +428,7 @@ juce::String AudioEngine::applySceneValues(const pluginrack::Scene& scene,
         setOutputLimiters(output->id, wanted->limiterEffects);
         setOutputFeedbackSuppressors(output->id, wanted->feedbackSuppressorEffects);
         setOutputSpectralDenoisers(output->id, wanted->spectralDenoiserEffects);
+        setOutputReverbs(output->id, wanted->reverbEffects);
         setOutputDelays(output->id, wanted->delayEffects);
 
         for (const auto& insert : output->inserts) {
@@ -502,6 +505,7 @@ juce::String AudioEngine::applySceneValues(const pluginrack::Scene& scene,
         setOutputLimiters(bus->id, wanted->limiterEffects);
         setOutputFeedbackSuppressors(bus->id, wanted->feedbackSuppressorEffects);
         setOutputSpectralDenoisers(bus->id, wanted->spectralDenoiserEffects);
+        setOutputReverbs(bus->id, wanted->reverbEffects);
         setOutputDelays(bus->id, wanted->delayEffects);
 
         for (const auto& insert : bus->inserts) {

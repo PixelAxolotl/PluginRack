@@ -27,6 +27,7 @@
 #include <pluginrack/MultibandEffect.h>
 #include <pluginrack/DeEsserEffect.h>
 #include <pluginrack/LimiterEffect.h>
+#include <pluginrack/ReverbEffect.h>
 #include <pluginrack/DelayEffect.h>
 #include <pluginrack/FeedbackSuppressorEffect.h>
 
@@ -310,6 +311,8 @@ public:
         std::vector<pluginrack::FeedbackSuppressorProcessor> feedbackSuppressorProcessors;
         std::vector<pluginrack::SpectralDenoiserEffect> spectralDenoiserEffects;
         std::vector<pluginrack::SpectralDenoiserProcessor> spectralDenoiserProcessors;
+        std::vector<pluginrack::ReverbEffect> reverbEffects;
+        std::vector<pluginrack::ReverbProcessor> reverbProcessors;
         std::vector<pluginrack::DelayEffect> delayEffects;
         std::vector<pluginrack::DelayProcessor> delayProcessors;
         juce::Atomic<bool> eqBypassed{true};
@@ -447,6 +450,8 @@ public:
         std::vector<pluginrack::FeedbackSuppressorProcessor> feedbackSuppressorProcessors;
         std::vector<pluginrack::SpectralDenoiserEffect> spectralDenoiserEffects;
         std::vector<pluginrack::SpectralDenoiserProcessor> spectralDenoiserProcessors;
+        std::vector<pluginrack::ReverbEffect> reverbEffects;
+        std::vector<pluginrack::ReverbProcessor> reverbProcessors;
         std::vector<pluginrack::DelayEffect> delayEffects;
         std::vector<pluginrack::DelayProcessor> delayProcessors;
         juce::Atomic<bool> eqBypassed{true};
@@ -1047,6 +1052,10 @@ public:
                                      const std::vector<pluginrack::SpectralDenoiserEffect>& effects);
     void setOutputSpectralDenoisers(std::uint32_t outputId,
                                     const std::vector<pluginrack::SpectralDenoiserEffect>& effects);
+    void setChannelReverbs(std::uint32_t channelId,
+                         const std::vector<pluginrack::ReverbEffect>& effects);
+    void setOutputReverbs(std::uint32_t outputId,
+                        const std::vector<pluginrack::ReverbEffect>& effects);
     void setChannelDelays(std::uint32_t channelId,
                          const std::vector<pluginrack::DelayEffect>& effects);
     void setOutputDelays(std::uint32_t outputId,

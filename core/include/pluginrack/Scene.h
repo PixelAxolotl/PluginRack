@@ -12,6 +12,7 @@
 #include "pluginrack/DeEsserEffect.h"
 #include "pluginrack/DelayEffect.h"
 #include "pluginrack/LimiterEffect.h"
+#include "pluginrack/ReverbEffect.h"
 #include "pluginrack/FeedbackSuppressorEffect.h"
 #include "pluginrack/SpectralDenoiserEffect.h"
 #include "pluginrack/Types.h"
@@ -79,7 +80,7 @@ struct AuxBus {
     bool operator==(const AuxBus&) const = default;
 };
 
-enum class ChainItemType { Eq, Dynamics, Insert, Multiband, DeEsser, Limiter, FeedbackSuppressor, SpectralDenoiser, Delay };
+enum class ChainItemType { Eq, Dynamics, Insert, Multiband, DeEsser, Limiter, FeedbackSuppressor, SpectralDenoiser, Delay, Reverb };
 
 struct ChainItem {
     ChainItemType type = ChainItemType::Insert;
@@ -177,6 +178,7 @@ struct Strip {
     std::vector<FeedbackSuppressorEffect> feedbackSuppressorEffects;
     std::vector<SpectralDenoiserEffect> spectralDenoiserEffects;
     std::vector<DelayEffect> delayEffects;
+    std::vector<ReverbEffect> reverbEffects;
     float multibandRtaOffsetDb = 0.0f;
     int multibandRtaWeighting = 0;
     float deEsserRtaOffsetDb = 0.0f;

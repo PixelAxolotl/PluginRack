@@ -3,6 +3,7 @@
 #include "pluginrack/DeEsserEffect.h"
 #include "pluginrack/DelayEffect.h"
 #include "pluginrack/LimiterEffect.h"
+#include "pluginrack/ReverbEffect.h"
 #include "pluginrack/SceneLimits.h"
 
 #include <cmath>
@@ -211,6 +212,18 @@ void validateDelays(const char* kind, std::uint32_t id, const std::vector<DelayE
             || !std::isfinite(e.highCutHz) || e.highCutHz < kDelayMinHighCutHz || e.highCutHz > kDelayMaxHighCutHz
             || !std::isfinite(e.mix) || e.mix < 0.0f || e.mix > 1.0f) {
             errors.push_back({SceneErrorCode::ValueOutOfRange, id, std::string(kind) + " invalid delay parameters"});
+        }
+    }
+}
+void validateReverbs(const char* kind, std::uint32_t id, const std::vector<ReverbEffect>& effects, std::vector<SceneError>& errors) {
+    if (effects.size() > 3) errors.push_back({SceneErrorCode::ValueOutOfRange, id, std::string(kind) + " reverbEffects too many"});
+    for (const auto& e : effects) {
+        if (!std::isfinite(e.size) || e.size < 0.0f || e.size > 1.0f
+            || !std::isfinite(e.damping) || e.damping < 0.0f || e.damping > 1.0f
+            || !std::isfinite(e.preDelayMs) || e.preDelayMs < 0.0f || e.preDelayMs > kReverbMaxPreDelayMs
+            || !std::isfinite(e.width) || e.width < 0.0f || e.width > 1.0f
+            || !std::isfinite(e.mix) || e.mix < 0.0f || e.mix > 1.0f) {
+            errors.push_back({SceneErrorCode::ValueOutOfRange, id, std::string(kind) + " invalid reverb parameters"});
         }
     }
 }
@@ -431,6 +444,7 @@ void validateChain(const char* kind, std::uint32_t id, const std::vector<ChainIt
             case ChainItemType::FeedbackSuppressor:
             case ChainItemType::SpectralDenoiser:
             case ChainItemType::Delay:
+            case ChainItemType::Reverb:
                 // Deliberately not checked against the strip's effects: scenes
                 // written by earlier builds carry rows such as a stale
                 // `Dynamics 2` next to effects 1 and 3, and the mixer tolerates
@@ -558,6 +572,7 @@ void validateStrip(const char* kind, const Strip& strip, std::vector<SceneError>
     validateFeedbackSuppressors(kind, strip.id, strip.feedbackSuppressorEffects, errors);
     validateSpectralDenoisers(kind, strip.id, strip.spectralDenoiserEffects, errors);
     validateDelays(kind, strip.id, strip.delayEffects, errors);
+    validateReverbs(kind, strip.id, strip.reverbEffects, errors);
     validateChain(kind, strip.id, strip.chain, strip.inserts, errors);
     validateRtaSettings(kind, strip.id, strip.eqRtaOffsetDb, strip.eqRtaWeighting,
                         errors);

@@ -307,6 +307,24 @@ void from_json(const nlohmann::json& j, DelayEffect& effect) {
     effect.mix = j.value("mix", effect.mix);
 }
 
+void to_json(nlohmann::json& j, const ReverbEffect& effect) {
+    j = nlohmann::json{{"id", effect.id}, {"bypassed", effect.bypassed},
+                       {"size", effect.size}, {"damping", effect.damping},
+                       {"preDelayMs", effect.preDelayMs}, {"width", effect.width},
+                       {"mix", effect.mix}};
+}
+
+void from_json(const nlohmann::json& j, ReverbEffect& effect) {
+    effect = ReverbEffect{};
+    effect.id = j.value("id", 1u);
+    effect.bypassed = j.value("bypassed", false);
+    effect.size = j.value("size", effect.size);
+    effect.damping = j.value("damping", effect.damping);
+    effect.preDelayMs = j.value("preDelayMs", effect.preDelayMs);
+    effect.width = j.value("width", effect.width);
+    effect.mix = j.value("mix", effect.mix);
+}
+
 void to_json(nlohmann::json& j, const FeedbackSuppressorEffect& effect) {
     j = nlohmann::json{{"id", effect.id}, {"bypassed", effect.bypassed},
                        {"strength", effect.strength},
@@ -524,6 +542,7 @@ void to_json(nlohmann::json& j, ChainItemType type) {
         case ChainItemType::FeedbackSuppressor: j = "FeedbackSuppressor"; break;
         case ChainItemType::SpectralDenoiser: j = "SpectralDenoiser"; break;
         case ChainItemType::Delay: j = "Delay"; break;
+        case ChainItemType::Reverb: j = "Reverb"; break;
     }
 }
 
@@ -538,6 +557,7 @@ void from_json(const nlohmann::json& j, ChainItemType& type) {
     else if (name == "FeedbackSuppressor") type = ChainItemType::FeedbackSuppressor;
     else if (name == "SpectralDenoiser") type = ChainItemType::SpectralDenoiser;
     else if (name == "Delay") type = ChainItemType::Delay;
+    else if (name == "Reverb") type = ChainItemType::Reverb;
     else throw nlohmann::json::other_error::create(503, "unknown ChainItemType '" + name + "'", &j);
 }
 
@@ -582,6 +602,7 @@ void to_json(nlohmann::json& j, const Strip& strip) {
         {"feedbackSuppressorEffects", strip.feedbackSuppressorEffects},
         {"spectralDenoiserEffects", strip.spectralDenoiserEffects},
         {"delayEffects", strip.delayEffects},
+        {"reverbEffects", strip.reverbEffects},
         {"multibandRtaOffsetDb", strip.multibandRtaOffsetDb},
         {"multibandRtaWeighting", strip.multibandRtaWeighting},
         {"deEsserRtaOffsetDb", strip.deEsserRtaOffsetDb},
@@ -626,6 +647,7 @@ void from_json(const nlohmann::json& j, Strip& strip) {
     if (j.contains("feedbackSuppressorEffects")) j.at("feedbackSuppressorEffects").get_to(strip.feedbackSuppressorEffects);
     if (j.contains("spectralDenoiserEffects")) j.at("spectralDenoiserEffects").get_to(strip.spectralDenoiserEffects);
     if (j.contains("delayEffects")) j.at("delayEffects").get_to(strip.delayEffects);
+    if (j.contains("reverbEffects")) j.at("reverbEffects").get_to(strip.reverbEffects);
     strip.multibandRtaOffsetDb = j.value("multibandRtaOffsetDb", 0.0f);
     strip.multibandRtaWeighting = j.value("multibandRtaWeighting", 0);
     strip.deEsserRtaOffsetDb = j.value("deEsserRtaOffsetDb", 0.0f);

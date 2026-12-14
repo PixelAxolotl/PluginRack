@@ -1422,6 +1422,7 @@ void MainComponent::showMenu() {
                                                     audioEngine.setChannelLimiters(c->id, pluginrack::defaultLimiterEffects());
 audioEngine.setChannelFeedbackSuppressors(c->id, pluginrack::defaultFeedbackSuppressorEffects());
                                                     audioEngine.setChannelSpectralDenoisers(c->id, {});
+                                                    audioEngine.setChannelReverbs(c->id, {});
                                                     audioEngine.setChannelDelays(c->id, {});
                                                     audioEngine.setChannelChain(c->id, AudioEngine::defaultChain());
                                                     audioEngine.setChannelGain(c->id, 0.0f);
@@ -1455,6 +1456,7 @@ audioEngine.setChannelFeedbackSuppressors(c->id, pluginrack::defaultFeedbackSupp
                                                     audioEngine.setOutputLimiters(outputId, pluginrack::defaultLimiterEffects());
 audioEngine.setOutputFeedbackSuppressors(outputId, pluginrack::defaultFeedbackSuppressorEffects());
                                                     audioEngine.setOutputSpectralDenoisers(outputId, {});
+                                                    audioEngine.setOutputReverbs(outputId, {});
                                                     audioEngine.setOutputDelays(outputId, {});
                                                     audioEngine.setOutputChain(outputId, AudioEngine::defaultChain());
                                                     audioEngine.setOutputGain(outputId, 0.0f);
@@ -1874,6 +1876,7 @@ void MainComponent::captureSnapshotWithLive(pluginrack::Scene liveScene) {
                 baseStrip.limiterEffects = liveStrip.limiterEffects;
                 baseStrip.feedbackSuppressorEffects = liveStrip.feedbackSuppressorEffects;
                 baseStrip.spectralDenoiserEffects = liveStrip.spectralDenoiserEffects;
+                baseStrip.reverbEffects = liveStrip.reverbEffects;
                 baseStrip.delayEffects = liveStrip.delayEffects;
             };
             // A row the live rig deleted can strand a saved cable that names

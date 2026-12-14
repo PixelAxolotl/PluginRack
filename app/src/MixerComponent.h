@@ -17,6 +17,7 @@
 #include "StripDialog.h"
 #include "Theme.h"
 #include "SpectralDenoiserWindow.h"
+#include "ReverbWindow.h"
 #include "DelayWindow.h"
 #include "ValueEditSlider.h"
 
@@ -124,6 +125,7 @@ private:
         void openLimiterWindow();
         void openFeedbackSuppressorWindow();
         void openSpectralDenoiserWindow();
+        void openReverbWindow();
         void openDelayWindow();
         void refreshDynamicsButtons();
     
@@ -203,6 +205,7 @@ private:
         LimiterWindow* limiterWindow = nullptr;
         FeedbackSuppressorWindow* feedbackSuppressorWindow = nullptr;
         DelayWindow* delayWindow = nullptr;
+        ReverbWindow* reverbWindow = nullptr;
         SpectralDenoiserWindow* spectralDenoiserWindow = nullptr;    };
 
     ChannelStrip* createChannelStrip(AudioEngine::Channel& ch);

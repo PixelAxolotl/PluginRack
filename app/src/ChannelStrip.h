@@ -14,6 +14,7 @@
 #include "LimiterWindow.h"
 #include "FeedbackSuppressorWindow.h"
 #include "SpectralDenoiserWindow.h"
+#include "ReverbWindow.h"
 #include "DelayWindow.h"
 #include "InsertHost.h"
 #include "LevelMeter.h"
@@ -53,6 +54,7 @@ public:
     void openLimiterWindow();
     void openFeedbackSuppressorWindow();
     void openSpectralDenoiserWindow();
+    void openReverbWindow();
     void openDelayWindow();
     void refreshDynamicsButtons();
 
@@ -185,6 +187,7 @@ private:
     LimiterWindow* limiterWindow = nullptr;
     FeedbackSuppressorWindow* feedbackSuppressorWindow = nullptr;
     SpectralDenoiserWindow* spectralDenoiserWindow = nullptr;
+    ReverbWindow* reverbWindow = nullptr;
     DelayWindow* delayWindow = nullptr;
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(ChannelStrip)
 };

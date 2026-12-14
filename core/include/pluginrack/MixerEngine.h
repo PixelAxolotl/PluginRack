@@ -163,6 +163,7 @@ private:
         std::vector<FeedbackSuppressorProcessor> feedbackSuppressors;
         std::vector<SpectralDenoiserProcessor> spectralDenoisers;
         std::vector<DelayProcessor> delays;
+        std::vector<ReverbProcessor> reverbs;
         std::vector<Step> steps;
     };
 

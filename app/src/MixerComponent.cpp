@@ -5,6 +5,7 @@
 #include "DeEsserWindow.h"
 #include "EffectEdits.h"
 #include "LimiterWindow.h"
+#include "ReverbWindow.h"
 #include "DelayWindow.h"
 #include "FeedbackSuppressorWindow.h"
 #include "MultibandWindow.h"
@@ -265,6 +266,11 @@ void MixerComponent::OutputStrip::closeAllEffectWindows() {
         spectralDenoiserWindow = nullptr;
         delete doomed;
     }
+    if (reverbWindow != nullptr) {
+        auto* doomed = reverbWindow;
+        reverbWindow = nullptr;
+        delete doomed;
+    }
     if (delayWindow != nullptr) {
         auto* doomed = delayWindow;
         delayWindow = nullptr;
@@ -476,6 +482,39 @@ void MixerComponent::OutputStrip::openSpectralDenoiserWindow() {
         if (safe != nullptr && safe->spectralDenoiserWindow != nullptr) {
             auto* w = safe->spectralDenoiserWindow;
             safe->spectralDenoiserWindow = nullptr;
+            delete w;
+        }
+    };
+}
+
+void MixerComponent::OutputStrip::openReverbWindow() {
+    if (reverbWindow != nullptr) { reverbWindow->toFront(true); return; }
+    if (output.reverbEffects.empty()) {
+        auto effects = output.reverbEffects;
+        effects.push_back(pluginrack::makeDefaultReverbEffect(1));
+        audioEngine.setOutputReverbs(output.id, effects);
+        audioEngine.ensureOutputChainItem(output.id, {pluginrack::ChainItemType::Reverb, 1});
+    }
+    juce::Component::SafePointer<OutputStrip> safe(this);
+    reverbWindow = new ReverbWindow(
+        "Reverb - " + output.name, output.reverbEffects.front(),
+        [safe](const pluginrack::ReverbEffect& effect, bool bypassChanged) {
+            if (safe == nullptr) return;
+            auto effects = safe->output.reverbEffects;
+            const auto it = std::find_if(effects.begin(), effects.end(), [&effect](const auto& e) {
+                return e.id == effect.id;
+            });
+            if (it == effects.end())
+                effects.push_back(effect);
+            else
+                effectedit::applyEdit(effects, effect, bypassChanged);
+            safe->audioEngine.setOutputReverbs(safe->output.id, effects);
+            safe->refreshInserts();
+        });
+    reverbWindow->onClose = [safe] {
+        if (safe != nullptr && safe->reverbWindow != nullptr) {
+            auto* w = safe->reverbWindow;
+            safe->reverbWindow = nullptr;
             delete w;
         }
     };
@@ -866,14 +905,16 @@ void MixerComponent::OutputStrip::refreshInserts() {
                    item.type == pluginrack::ChainItemType::Limiter ||
                    item.type == pluginrack::ChainItemType::FeedbackSuppressor ||
                    item.type == pluginrack::ChainItemType::SpectralDenoiser ||
-                   item.type == pluginrack::ChainItemType::Delay) {
-            const juce::String name = item.type == pluginrack::ChainItemType::Multiband ? "Multiband Comp" : item.type == pluginrack::ChainItemType::DeEsser ? "De-esser" : item.type == pluginrack::ChainItemType::Limiter ? "Limiter" : item.type == pluginrack::ChainItemType::SpectralDenoiser ? "Spectral Denoiser" : item.type == pluginrack::ChainItemType::Delay ? "Delay" : "Feedback Suppressor";
+                   item.type == pluginrack::ChainItemType::Delay ||
+                   item.type == pluginrack::ChainItemType::Reverb) {
+            const juce::String name = item.type == pluginrack::ChainItemType::Multiband ? "Multiband Comp" : item.type == pluginrack::ChainItemType::DeEsser ? "De-esser" : item.type == pluginrack::ChainItemType::Limiter ? "Limiter" : item.type == pluginrack::ChainItemType::SpectralDenoiser ? "Spectral Denoiser" : item.type == pluginrack::ChainItemType::Reverb ? "Reverb" : item.type == pluginrack::ChainItemType::Delay ? "Delay" : "Feedback Suppressor";
             bool bp = false;
             if (item.type == pluginrack::ChainItemType::Multiband) for (auto& e : output.multibandEffects) if (e.id==item.id) bp=e.bypassed;
             if (item.type == pluginrack::ChainItemType::DeEsser) for (auto& e : output.deEsserEffects) if (e.id==item.id) bp=e.bypassed;
             if (item.type == pluginrack::ChainItemType::Limiter) for (auto& e : output.limiterEffects) if (e.id==item.id) bp=e.bypassed;
             if (item.type == pluginrack::ChainItemType::FeedbackSuppressor) for (auto& e : output.feedbackSuppressorEffects) if (e.id==item.id) bp=e.bypassed;
             if (item.type == pluginrack::ChainItemType::SpectralDenoiser) for (auto& e : output.spectralDenoiserEffects) if (e.id==item.id) bp=e.bypassed;
+            if (item.type == pluginrack::ChainItemType::Reverb) for (auto& e : output.reverbEffects) if (e.id==item.id) bp=e.bypassed;
             if (item.type == pluginrack::ChainItemType::Delay) for (auto& e : output.delayEffects) if (e.id==item.id) bp=e.bypassed;
             slots[r]->setBuiltIn(item, name, bp);
         } else {
@@ -1042,6 +1083,13 @@ void MixerComponent::OutputStrip::setBuiltInBypass(pluginrack::ChainItem item, b
         if (spectralDenoiserWindow != nullptr) spectralDenoiserWindow->setBypassed(bypassed);
         return;
     }
+    if (item.type == pluginrack::ChainItemType::Reverb) {
+        auto effects = output.reverbEffects;
+        effectedit::setBypass(effects, item.id, bypassed);
+        audioEngine.setOutputReverbs(output.id, effects);
+        if (reverbWindow != nullptr) reverbWindow->setBypassed(bypassed);
+        return;
+    }
     if (item.type == pluginrack::ChainItemType::Delay) {
         auto effects = output.delayEffects;
         effectedit::setBypass(effects, item.id, bypassed);
@@ -1069,6 +1117,8 @@ void MixerComponent::OutputStrip::activateBuiltIn(pluginrack::ChainItem item) {
         openFeedbackSuppressorWindow();
     else if (item.type == pluginrack::ChainItemType::SpectralDenoiser)
         openSpectralDenoiserWindow();
+    else if (item.type == pluginrack::ChainItemType::Reverb)
+        openReverbWindow();
     else if (item.type == pluginrack::ChainItemType::Delay)
         openDelayWindow();
     // Gate and Compressor share one panel; it is where the gate row lives.
@@ -1083,6 +1133,7 @@ void MixerComponent::OutputStrip::insertBuiltIn(pluginrack::ChainItem item, int 
     if (item.type == pluginrack::ChainItemType::Limiter && std::none_of(output.limiterEffects.begin(), output.limiterEffects.end(), [&item](const auto& e){return e.id==item.id;})) { auto effects = output.limiterEffects; effects.push_back(pluginrack::makeDefaultLimiterEffect(item.id)); audioEngine.setOutputLimiters(output.id, effects); }
     if (item.type == pluginrack::ChainItemType::FeedbackSuppressor && std::none_of(output.feedbackSuppressorEffects.begin(), output.feedbackSuppressorEffects.end(), [&item](const auto& e){return e.id==item.id;})) { auto effects = output.feedbackSuppressorEffects; effects.push_back(pluginrack::makeDefaultFeedbackSuppressorEffect(item.id)); audioEngine.setOutputFeedbackSuppressors(output.id, effects); }
     if (item.type == pluginrack::ChainItemType::SpectralDenoiser && std::none_of(output.spectralDenoiserEffects.begin(), output.spectralDenoiserEffects.end(), [&item](const auto& e){return e.id==item.id;})) { auto effects = output.spectralDenoiserEffects; effects.push_back(pluginrack::makeDefaultSpectralDenoiserEffect(item.id)); audioEngine.setOutputSpectralDenoisers(output.id, effects); }
+    if (item.type == pluginrack::ChainItemType::Reverb && std::none_of(output.reverbEffects.begin(), output.reverbEffects.end(), [&item](const auto& e){return e.id==item.id;})) { auto effects = output.reverbEffects; effects.push_back(pluginrack::makeDefaultReverbEffect(item.id)); audioEngine.setOutputReverbs(output.id, effects); }
     if (item.type == pluginrack::ChainItemType::Delay && std::none_of(output.delayEffects.begin(), output.delayEffects.end(), [&item](const auto& e){return e.id==item.id;})) { auto effects = output.delayEffects; effects.push_back(pluginrack::makeDefaultDelayEffect(item.id)); audioEngine.setOutputDelays(output.id, effects); }
     if (item.type == pluginrack::ChainItemType::Dynamics) {
         for (const auto& effect : output.effects)
@@ -1153,6 +1204,9 @@ void MixerComponent::OutputStrip::eraseBuiltIn(pluginrack::ChainItem item) {
     } else if (item.type == pluginrack::ChainItemType::SpectralDenoiser
                && spectralDenoiserWindow != nullptr) {
         spectralDenoiserWindow->onClose();
+    } else if (item.type == pluginrack::ChainItemType::Reverb
+               && reverbWindow != nullptr) {
+        reverbWindow->onClose();
     } else if (item.type == pluginrack::ChainItemType::Delay
                && delayWindow != nullptr) {
         delayWindow->onClose();

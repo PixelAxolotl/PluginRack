@@ -353,6 +353,9 @@ void buildAddPluginMenu(juce::PopupMenu& menu,
     builtInMenu.addItem("Spectral Denoiser", true, false, [onBuiltIn] {
         onBuiltIn({pluginrack::ChainItemType::SpectralDenoiser, 1});
     });
+    builtInMenu.addItem("Reverb", true, false, [onBuiltIn] {
+        onBuiltIn({pluginrack::ChainItemType::Reverb, 1});
+    });
     builtInMenu.addItem("Delay", true, false, [onBuiltIn] {
         onBuiltIn({pluginrack::ChainItemType::Delay, 1});
     });
