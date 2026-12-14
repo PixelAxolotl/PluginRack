@@ -103,8 +103,9 @@ void DeviceControl::paint(juce::Graphics& g) {
 }
 
 void DeviceControl::mouseDown(const juce::MouseEvent& e) {
-    // Disabled (controller window) strips show state but never act: JUCE
-    // still routes clicks to custom mouseDown handlers, so guard here.
+    // Disabled strips show state but never act: guard here as well as in
+    // setEnabled handling, so a disabled picker cannot open the device
+    // menu or rename dialog by mouse or keyboard.
     if (!isEnabled()) return;
     pressed = true;
     repaint();
