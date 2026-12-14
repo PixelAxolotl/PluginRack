@@ -20,7 +20,7 @@ void AutoTrimLearner::start(double sampleRate, float currentTrimDb, const AutoTr
     startTrimDb_ = std::isfinite(currentTrimDb) ? currentTrimDb : 0.0f;
     meter_.reset();
     elapsedFrames_ = 0;
-    const double seconds = std::clamp<double>(settings_.durationSeconds, 1.0, 60.0);
+    const double seconds = std::clamp<double>(settings_.durationSeconds, 1.0, kMaxDurationSeconds);
     targetFrames_ = static_cast<std::size_t>(seconds * sampleRate_);
     binFrames_ = std::max<std::size_t>(1, static_cast<std::size_t>(kBinSeconds * sampleRate_));
     warmupFrames_ = static_cast<std::size_t>(kWarmupSeconds * sampleRate_);
@@ -28,7 +28,6 @@ void AutoTrimLearner::start(double sampleRate, float currentTrimDb, const AutoTr
     binPower_ = 0.0;
     peak_ = 0.0f;
     bins_.clear();
-    bins_.reserve(static_cast<std::size_t>(seconds / kBinSeconds) + 2);
     active_ = true;
 }
 

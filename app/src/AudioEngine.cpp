@@ -387,6 +387,43 @@ template bool ensureEffectForChainItem(AudioEngine::Bus& strip,
 template bool healDanglingChainRows(AudioEngine::Channel& strip);
 template bool healDanglingChainRows(AudioEngine::Output& strip);
 template bool healDanglingChainRows(AudioEngine::Bus& strip);
+// Audio-thread half of auto mic trim: runs after the channel trim, so the
+// learner hears what the chain will hear. No allocation, no locks; the
+// message thread only touches the atomics.
+inline void runAutoTrim(AudioEngine::Channel& channel, int frames, double sampleRate) {
+    auto& link = channel.autoTrim;
+    using State = AudioEngine::AutoTrimState;
+    const int command = link.command.exchange(0);
+    if (command == 1) {
+        const float trim = channel.trimDb.get();
+        link.startTrimDb.store(trim);
+        link.progress.store(0.0f);
+        link.learner.start(sampleRate, trim);
+        link.state.store(static_cast<int>(State::Learning), std::memory_order_release);
+    } else if (command == 2) {
+        link.learner.cancel();
+        link.state.store(static_cast<int>(State::Idle), std::memory_order_release);
+    }
+    if (link.state.load(std::memory_order_relaxed) != static_cast<int>(State::Learning)) return;
+    if (std::abs(channel.trimDb.get() - link.startTrimDb.load()) > 1.0e-4f) {
+        link.learner.cancel();
+        link.state.store(static_cast<int>(State::Interrupted), std::memory_order_release);
+        return;
+    }
+    link.learner.feed(channel.buffer.getReadPointer(0), channel.buffer.getReadPointer(1), frames);
+    link.progress.store(link.learner.progress());
+    if (!link.learner.complete()) return;
+    const auto result = link.learner.result();
+    link.measuredLufs.store(result.measuredLufs);
+    link.peakDbfs.store(result.peakDbfs);
+    link.idealTrimDb.store(result.idealTrimDb);
+    link.trimDb.store(result.trimDb);
+    link.shortfallDb.store(result.shortfallDb);
+    link.flags.store((result.valid ? 1 : 0) | (result.limitedByPeak ? 2 : 0)
+                     | (result.outOfRange ? 4 : 0) | (result.peakAboveCeiling ? 8 : 0));
+    link.learner.cancel();
+    link.state.store(static_cast<int>(State::Done), std::memory_order_release);
+}
 } // namespace audioengine_detail
 
 std::vector<pluginrack::ChainItem> AudioEngine::defaultChain() {
@@ -939,6 +976,7 @@ void AudioEngine::render(int frames) {
             channel->buffer.applyGain(0, 0, frames, trim);
             channel->buffer.applyGain(1, 0, frames, trim);
         }
+        audioengine_detail::runAutoTrim(*channel, frames, currentSampleRate);
         if (channel->preInsertTap.getNumSamples() >= frames) {
             channel->preInsertTap.copyFrom(0, 0, channel->buffer, 0, 0, frames);
             channel->preInsertTap.copyFrom(1, 0, channel->buffer, 1, 0, frames);
@@ -4032,6 +4070,47 @@ void AudioEngine::setChannelGain(std::uint32_t channelId, float gainDb) {
     if (auto* channel = findChannel(channelId)) {
         channel->gainDb = gainDb;
         bumpStructureRevision();
+    }
+}
+
+void AudioEngine::startChannelAutoTrim(std::uint32_t channelId) {
+    if (auto* channel = findChannel(channelId)) channel->autoTrim.command.store(1);
+}
+
+void AudioEngine::cancelChannelAutoTrim(std::uint32_t channelId) {
+    if (auto* channel = findChannel(channelId)) channel->autoTrim.command.store(2);
+}
+
+AudioEngine::AutoTrimStatus AudioEngine::getChannelAutoTrim(std::uint32_t channelId) {
+    AutoTrimStatus status;
+    auto* channel = findChannel(channelId);
+    if (channel == nullptr) return status;
+    auto& link = channel->autoTrim;
+    status.state = static_cast<AutoTrimState>(link.state.load(std::memory_order_acquire));
+    status.progress = link.progress.load();
+    status.startTrimDb = link.startTrimDb.load();
+    if (status.state == AutoTrimState::Done) {
+        const int flags = link.flags.load();
+        auto& r = status.result;
+        r.valid = (flags & 1) != 0;
+        r.limitedByPeak = (flags & 2) != 0;
+        r.outOfRange = (flags & 4) != 0;
+        r.peakAboveCeiling = (flags & 8) != 0;
+        r.measuredLufs = link.measuredLufs.load();
+        r.peakDbfs = link.peakDbfs.load();
+        r.idealTrimDb = link.idealTrimDb.load();
+        r.trimDb = link.trimDb.load();
+        r.shortfallDb = link.shortfallDb.load();
+    }
+    return status;
+}
+
+void AudioEngine::clearChannelAutoTrim(std::uint32_t channelId) {
+    if (auto* channel = findChannel(channelId)) {
+        const int state = channel->autoTrim.state.load();
+        if (state == static_cast<int>(AutoTrimState::Done)
+            || state == static_cast<int>(AutoTrimState::Interrupted))
+            channel->autoTrim.state.store(static_cast<int>(AutoTrimState::Idle));
     }
 }
 

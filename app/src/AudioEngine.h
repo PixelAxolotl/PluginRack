@@ -26,6 +26,7 @@
 #include <pluginrack/TapDelay.h>
 #include <pluginrack/MultibandEffect.h>
 #include <pluginrack/DeEsserEffect.h>
+#include <pluginrack/AutoTrim.h>
 #include <pluginrack/GeneratorEffect.h>
 #include <pluginrack/LimiterEffect.h>
 #include <pluginrack/FeedbackSuppressorEffect.h>
@@ -219,6 +220,21 @@ public:
         juce::String name;
         juce::Atomic<float> gainDb{0.0f};
         juce::Atomic<float> trimDb{0.0f};
+        // Auto mic trim: the message thread posts a command and polls state;
+        // the audio thread owns the learner and publishes the result.
+        struct AutoTrimLink {
+            pluginrack::AutoTrimLearner learner;  // audio thread only
+            std::atomic<int> command{0};           // 1 start, 2 cancel
+            std::atomic<int> state{0};             // see AutoTrimState
+            std::atomic<float> progress{0.0f};
+            std::atomic<float> startTrimDb{0.0f};
+            std::atomic<float> measuredLufs{0.0f};
+            std::atomic<float> peakDbfs{0.0f};
+            std::atomic<float> idealTrimDb{0.0f};
+            std::atomic<float> trimDb{0.0f};
+            std::atomic<float> shortfallDb{0.0f};
+            std::atomic<int> flags{0};             // bit0 valid, 1 limitedByPeak, 2 outOfRange, 3 peakAboveCeiling
+        } autoTrim;
         juce::Atomic<float> pan{0.0f};
         juce::Atomic<bool> muted{false};
         juce::Atomic<bool> soloed{false};
@@ -954,6 +970,22 @@ public:
 
     void setChannelGain(std::uint32_t channelId, float gainDb);
     void setChannelTrim(std::uint32_t channelId, float trimDb);
+
+    // Auto mic trim. start posts a ~10 s listen on the channel's post-trim
+    // signal; poll getChannelAutoTrim from the message thread. A manual trim
+    // change while listening interrupts it (the measurement would be mixed).
+    enum class AutoTrimState { Idle = 0, Learning = 1, Done = 2, Interrupted = 3 };
+    struct AutoTrimStatus {
+        AutoTrimState state = AutoTrimState::Idle;
+        float progress = 0.0f;
+        pluginrack::AutoTrimResult result;  // meaningful once state == Done
+        float startTrimDb = 0.0f;
+    };
+    void startChannelAutoTrim(std::uint32_t channelId);
+    void cancelChannelAutoTrim(std::uint32_t channelId);
+    AutoTrimStatus getChannelAutoTrim(std::uint32_t channelId);
+    // Returns a Done/Interrupted status to Idle once the UI has consumed it.
+    void clearChannelAutoTrim(std::uint32_t channelId);
     void setChannelPan(std::uint32_t channelId, float pan);
     // Rename with a reason: empty string means the name was applied, anything
     // else is the message the rename dialog shows while it stays open.

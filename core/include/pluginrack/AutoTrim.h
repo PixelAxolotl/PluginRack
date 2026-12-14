@@ -52,6 +52,11 @@ public:
     // Bins that end before this are ignored while the meter's window fills.
     static constexpr double kWarmupSeconds = 0.5;
     static constexpr int kMinGatedBins = 10;
+    // Longest supported learn window; the bin buffer is sized for it up front
+    // so start()/feed() never allocate (safe to run on the audio thread).
+    static constexpr double kMaxDurationSeconds = 60.0;
+
+    AutoTrimLearner() { bins_.reserve(static_cast<std::size_t>(kMaxDurationSeconds / kBinSeconds) + 4); }
 
     void start(double sampleRate, float currentTrimDb, const AutoTrimSettings& settings = {});
     void feed(const float* left, const float* right, int frames) noexcept;
