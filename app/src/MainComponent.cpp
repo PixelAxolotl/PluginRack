@@ -985,6 +985,35 @@ MainComponent::MainComponent(AudioEngine* shared, bool controller)
     router.getRecordView().onRecordToggle = [this] {
         if (toolbar.onRecordToggle) toolbar.onRecordToggle();
     };
+    // Record tab Play buttons: link a recorded track to the channel it was
+    // recorded from (matched by the sanitised channel name, ignoring the _2,
+    // _3 suffix added to duplicates), then start every linked channel together.
+    // Linking replaces that channel's input source until it is changed in the
+    // channel's device menu.
+    const auto linkTrack = [this](const juce::File& wav) {
+        const auto stem = wav.getFileNameWithoutExtension().toLowerCase();
+        for (const auto& channel : audioEngine.getChannels()) {
+            const auto base = juce::String(pluginrack::sanitizeTrackName(channel->name.toStdString()))
+                                  .toLowerCase();
+            if (stem == base || (stem.startsWith(base + "_") && stem.substring(base.length() + 1).containsOnly("0123456789"))) {
+                const auto error = audioEngine.setChannelPlaybackFile(channel->id, wav);
+                if (error.isNotEmpty()) showError(error);
+                return error.isEmpty();
+            }
+        }
+        return false;
+    };
+    router.getRecordView().onPlayTake = [this, linkTrack](const juce::File& folder) {
+        int linked = 0;
+        for (const auto& wav : folder.findChildFiles(juce::File::findFiles, false, "*.wav"))
+            if (linkTrack(wav)) ++linked;
+        if (linked == 0) showError("No channel in this scene matches the tracks in that take.");
+        else audioEngine.playAllLinked();
+    };
+    router.getRecordView().onPlayTrack = [this, linkTrack](const juce::File& wav) {
+        if (linkTrack(wav)) audioEngine.playAllLinked();
+        else showError("No channel in this scene matches that track.");
+    };
     toolbar.onPlayAll = [this] {
         // The button reads "Pause all" while anything plays; both go through
         // the engine's group so every channel changes on the same block.
