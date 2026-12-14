@@ -55,6 +55,7 @@ public:
 
         const double blend = 1.0 - std::exp(-static_cast<double>(frames)
                                             / (kWindowSeconds * sampleRate));
+        lastBlockPower_ = weighted;
         power_ += (weighted - power_) * blend;
         return currentLufs();
     }

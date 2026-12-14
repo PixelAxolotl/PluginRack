@@ -12,6 +12,7 @@
 #include "pluginrack/DeEsserEffect.h"
 #include "pluginrack/LimiterEffect.h"
 #include "pluginrack/FeedbackSuppressorEffect.h"
+#include "pluginrack/GeneratorEffect.h"
 #include "pluginrack/SpectralDenoiserEffect.h"
 #include "pluginrack/Types.h"
 
@@ -78,7 +79,7 @@ struct AuxBus {
     bool operator==(const AuxBus&) const = default;
 };
 
-enum class ChainItemType { Eq, Dynamics, Insert, Multiband, DeEsser, Limiter, FeedbackSuppressor, SpectralDenoiser };
+enum class ChainItemType { Eq, Dynamics, Insert, Multiband, DeEsser, Limiter, FeedbackSuppressor, SpectralDenoiser, Generator };
 
 struct ChainItem {
     ChainItemType type = ChainItemType::Insert;
@@ -175,6 +176,8 @@ struct Strip {
     std::vector<LimiterEffect> limiterEffects;
     std::vector<FeedbackSuppressorEffect> feedbackSuppressorEffects;
     std::vector<SpectralDenoiserEffect> spectralDenoiserEffects;
+    // Test-tone generators (additive; absent in older scenes).
+    std::vector<GeneratorEffect> generatorEffects;
     float multibandRtaOffsetDb = 0.0f;
     int multibandRtaWeighting = 0;
     float deEsserRtaOffsetDb = 0.0f;

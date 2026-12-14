@@ -84,6 +84,7 @@ void copyStripFields(const LiveStrip& from, SavedStrip& to) {
     to.limiterEffects = from.limiterEffects;
     to.feedbackSuppressorEffects = from.feedbackSuppressorEffects;
     to.spectralDenoiserEffects = from.spectralDenoiserEffects;
+    to.generatorEffects = from.generatorEffects;
     to.chain = from.chain;
 }
 
@@ -117,7 +118,8 @@ std::vector<const PluginHost*> copyInserts(const LiveInserts& inserts,
     return hosts;
 }
 
-} // namespace
+} // namespace
+
 
 
 pluginrack::Scene AudioEngine::makeScene(bool includePluginState) const {
@@ -361,6 +363,7 @@ juce::String AudioEngine::applySceneValues(const pluginrack::Scene& scene,
         setChannelLimiters(channel->id, wanted->limiterEffects);
         setChannelFeedbackSuppressors(channel->id, wanted->feedbackSuppressorEffects);
         setChannelSpectralDenoisers(channel->id, wanted->spectralDenoiserEffects);
+        setChannelGenerators(channel->id, wanted->generatorEffects);
 
         for (const auto& insert : channel->inserts) {
             const auto targetInsert = std::find_if(
@@ -432,6 +435,7 @@ juce::String AudioEngine::applySceneValues(const pluginrack::Scene& scene,
         setOutputLimiters(output->id, wanted->limiterEffects);
         setOutputFeedbackSuppressors(output->id, wanted->feedbackSuppressorEffects);
         setOutputSpectralDenoisers(output->id, wanted->spectralDenoiserEffects);
+        setOutputGenerators(output->id, wanted->generatorEffects);
 
         for (const auto& insert : output->inserts) {
             const auto targetInsert = std::find_if(
@@ -507,6 +511,7 @@ juce::String AudioEngine::applySceneValues(const pluginrack::Scene& scene,
         setOutputLimiters(bus->id, wanted->limiterEffects);
         setOutputFeedbackSuppressors(bus->id, wanted->feedbackSuppressorEffects);
         setOutputSpectralDenoisers(bus->id, wanted->spectralDenoiserEffects);
+        setOutputGenerators(bus->id, wanted->generatorEffects);
 
         for (const auto& insert : bus->inserts) {
             const auto targetInsert = std::find_if(

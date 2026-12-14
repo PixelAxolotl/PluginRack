@@ -14,8 +14,10 @@
 #include "LimiterWindow.h"
 #include "FeedbackSuppressorWindow.h"
 #include "SpectralDenoiserWindow.h"
+#include "GeneratorWindow.h"
 #include "InsertHost.h"
 #include "LevelMeter.h"
+#include "AutoTrimButton.h"
 #include "MeterTicker.h"
 #include "MiniButton.h"
 #include "StripDialog.h"
@@ -52,6 +54,7 @@ public:
     void openLimiterWindow();
     void openFeedbackSuppressorWindow();
     void openSpectralDenoiserWindow();
+    void openGeneratorWindow();
     void refreshDynamicsButtons();
 
     // IInsertHost
@@ -167,6 +170,7 @@ private:
 
     juce::Label levelLabel{"", "Level"};
     ValueEditSlider levelKnob;
+    std::unique_ptr<AutoTrimButton> learnTrimButton;  // auto mic trim
     juce::Label panLabel{"", "Pan"};
     ValueEditSlider panKnob;
 
@@ -185,5 +189,6 @@ private:
     LimiterWindow* limiterWindow = nullptr;
     FeedbackSuppressorWindow* feedbackSuppressorWindow = nullptr;
     SpectralDenoiserWindow* spectralDenoiserWindow = nullptr;
+    GeneratorWindow* generatorWindow = nullptr;
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(ChannelStrip)
 };

@@ -143,6 +143,16 @@ ChannelStrip::ChannelStrip(MeterTicker& ticker, AudioEngine::Channel& channelSta
     addAndMakeVisible(levelKnob);
     levelKnob.setName("Trim");
 
+    // The strip's channel is fixed, so the id never changes (cached: the
+    // channel object may be freed while the board removes the strip).
+    learnTrimButton = std::make_unique<AutoTrimButton>(
+        audioEngine, [id = channelId_]() -> std::uint32_t { return id; });
+    learnTrimButton->onTrimApplied = [this](float v) {
+        levelKnob.setValue(v, juce::dontSendNotification);
+    };
+    learnTrimButton->syncToChannel();
+    addAndMakeVisible(*learnTrimButton);
+
     panLabel.setText("PAN", juce::dontSendNotification);
     panLabel.setJustificationType(juce::Justification::centred);
     panLabel.setFont(juce::Font(juce::FontOptions(11.0f)));
@@ -451,6 +461,39 @@ void ChannelStrip::openSpectralDenoiserWindow() {
     };
 }
 
+void ChannelStrip::openGeneratorWindow() {
+    if (generatorWindow != nullptr) { generatorWindow->toFront(true); return; }
+    if (channel.generatorEffects.empty()) {
+        auto effects = channel.generatorEffects;
+        effects.push_back(pluginrack::makeDefaultGeneratorEffect(1));
+        audioEngine.setChannelGenerators(channel.id, effects);
+        audioEngine.ensureChannelChainItem(channel.id, {pluginrack::ChainItemType::Generator, 1});
+    }
+    juce::Component::SafePointer<ChannelStrip> safe(this);
+    generatorWindow = new GeneratorWindow(
+        "Generator - " + channel.name, channel.generatorEffects.front(),
+        [safe](const pluginrack::GeneratorEffect& effect, bool bypassChanged) {
+            if (safe == nullptr) return;
+            auto effects = safe->channel.generatorEffects;
+            const auto found = std::find_if(effects.begin(), effects.end(),
+                [&effect](const auto& candidate) { return candidate.id == effect.id; });
+            if (found == effects.end()) {
+                effects.push_back(effect);
+            } else {
+                effectedit::applyEdit(effects, effect, bypassChanged);
+            }
+            safe->audioEngine.setChannelGenerators(safe->channel.id, effects);
+            safe->refreshInserts();
+        });
+    generatorWindow->onClose = [safe] {
+        if (safe != nullptr && safe->generatorWindow) {
+            auto* w = safe->generatorWindow;
+            safe->generatorWindow = nullptr;
+            delete w;
+        }
+    };
+}
+
 void ChannelStrip::openDynamicsWindow(pluginrack::DynamicsEffectType type) {
     if (dynamicsWindow != nullptr) {
         dynamicsWindow->toFront(true);
@@ -623,6 +666,11 @@ void ChannelStrip::closeAllEffectWindows() {
         spectralDenoiserWindow = nullptr;
         delete doomed;
     }
+    if (generatorWindow != nullptr) {
+        auto* doomed = generatorWindow;
+        generatorWindow = nullptr;
+        delete doomed;
+    }
 }
 
 
@@ -693,7 +741,9 @@ void ChannelStrip::resized() {
     auto trimCell = gainRow.removeFromLeft(knobCellW);
     gainRow.removeFromLeft(theme::ui::kSpace1);
     auto panCell = gainRow.removeFromLeft(knobCellW);
-    levelLabel.setBounds(trimCell.removeFromTop(14));
+    auto trimCaptionRow = trimCell.removeFromTop(14);
+    learnTrimButton->setBounds(trimCaptionRow.removeFromRight(46));
+    levelLabel.setBounds(trimCaptionRow);
     levelKnob.setBounds(trimCell.reduced(theme::ui::kTightGap));
     panLabel.setBounds(panCell.removeFromTop(14));
     panKnob.setBounds(panCell.reduced(theme::ui::kTightGap));
@@ -798,6 +848,9 @@ void ChannelStrip::refreshInserts() {
         } else if (item.type == pluginrack::ChainItemType::SpectralDenoiser) {
             const auto it = std::find_if(channel.spectralDenoiserEffects.begin(), channel.spectralDenoiserEffects.end(), [id=item.id](const auto& e){return e.id==id;});
             slots[r]->setBuiltIn(item, "Spectral Denoiser", it!=channel.spectralDenoiserEffects.end() && it->bypassed);
+        } else if (item.type == pluginrack::ChainItemType::Generator) {
+            const auto it = std::find_if(channel.generatorEffects.begin(), channel.generatorEffects.end(), [id=item.id](const auto& e){return e.id==id;});
+            slots[r]->setBuiltIn(item, "Generator", it!=channel.generatorEffects.end() && it->bypassed);
         } else {
             const auto it = std::find_if(channel.effects.begin(), channel.effects.end(),
                                          [id = item.id](const auto& effect) { return effect.id == id; });
@@ -1125,6 +1178,13 @@ void ChannelStrip::setBuiltInBypass(pluginrack::ChainItem item, bool bypassed) {
         if (spectralDenoiserWindow != nullptr) spectralDenoiserWindow->setBypassed(bypassed);
         return;
     }
+    if (item.type == pluginrack::ChainItemType::Generator) {
+        auto effects = channel.generatorEffects;
+        effectedit::setBypass(effects, item.id, bypassed);
+        audioEngine.setChannelGenerators(channel.id, effects);
+        if (generatorWindow != nullptr) generatorWindow->setBypassed(bypassed);
+        return;
+    }
     auto effects = channel.effects;
     effectedit::setBypass(effects, item.id, bypassed);
     audioEngine.setChannelEffects(channel.id, effects);
@@ -1146,6 +1206,8 @@ void ChannelStrip::activateBuiltIn(pluginrack::ChainItem item) {
         openFeedbackSuppressorWindow();
     else if (item.type == pluginrack::ChainItemType::SpectralDenoiser)
         openSpectralDenoiserWindow();
+    else if (item.type == pluginrack::ChainItemType::Generator)
+        openGeneratorWindow();
     // Gate and Compressor share one panel; it is where the gate row lives.
     else
         openDynamicsWindow(pluginrack::DynamicsEffectType::Compressor);
@@ -1171,6 +1233,9 @@ void ChannelStrip::insertBuiltIn(pluginrack::ChainItem item, int chainIndex) {
     }
     if (item.type == pluginrack::ChainItemType::SpectralDenoiser && std::none_of(channel.spectralDenoiserEffects.begin(), channel.spectralDenoiserEffects.end(), [&item](const auto& e){return e.id==item.id;})) {
         auto effects = channel.spectralDenoiserEffects; effects.push_back(pluginrack::makeDefaultSpectralDenoiserEffect(item.id)); audioEngine.setChannelSpectralDenoisers(channel.id, effects);
+    }
+    if (item.type == pluginrack::ChainItemType::Generator && std::none_of(channel.generatorEffects.begin(), channel.generatorEffects.end(), [&item](const auto& e){return e.id==item.id;})) {
+        auto effects = channel.generatorEffects; effects.push_back(pluginrack::makeDefaultGeneratorEffect(item.id)); audioEngine.setChannelGenerators(channel.id, effects);
     }
     // Comp/Gate is one object: picking it restores the partner row too, so
     // the card comes back whole instead of one effect at a time.
@@ -1244,6 +1309,9 @@ void ChannelStrip::eraseBuiltIn(pluginrack::ChainItem item) {
     } else if (item.type == pluginrack::ChainItemType::SpectralDenoiser
                && spectralDenoiserWindow != nullptr) {
         spectralDenoiserWindow->onClose();
+    } else if (item.type == pluginrack::ChainItemType::Generator
+               && generatorWindow != nullptr) {
+        generatorWindow->onClose();
     }
     refreshAfterInsertChange();
 }

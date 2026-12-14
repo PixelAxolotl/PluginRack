@@ -122,6 +122,10 @@ target_sources(pluginrack_app PRIVATE
     src/LimiterWindow.cpp
     src/FeedbackSuppressorWindow.cpp
     src/LimiterWindow.h
+    src/AutoTrimButton.cpp
+    src/AutoTrimButton.h
+    src/GeneratorWindow.cpp
+    src/GeneratorWindow.h
     src/SpectralDenoiserWindow.cpp
     src/SpectralDenoiserWindow.h
     src/Theme.cpp

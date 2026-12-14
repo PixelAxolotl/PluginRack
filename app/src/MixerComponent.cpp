@@ -298,6 +298,11 @@ void MixerComponent::OutputStrip::closeAllEffectWindows() {
         spectralDenoiserWindow = nullptr;
         delete doomed;
     }
+    if (generatorWindow != nullptr) {
+        auto* doomed = generatorWindow;
+        generatorWindow = nullptr;
+        delete doomed;
+    }
 }
 
 void MixerComponent::OutputStrip::openMultibandWindow() {
@@ -504,6 +509,39 @@ void MixerComponent::OutputStrip::openSpectralDenoiserWindow() {
         if (safe != nullptr && safe->spectralDenoiserWindow != nullptr) {
             auto* w = safe->spectralDenoiserWindow;
             safe->spectralDenoiserWindow = nullptr;
+            delete w;
+        }
+    };
+}
+
+void MixerComponent::OutputStrip::openGeneratorWindow() {
+    if (generatorWindow != nullptr) { generatorWindow->toFront(true); return; }
+    if (output.generatorEffects.empty()) {
+        auto effects = output.generatorEffects;
+        effects.push_back(pluginrack::makeDefaultGeneratorEffect(1));
+        audioEngine.setOutputGenerators(output.id, effects);
+        audioEngine.ensureOutputChainItem(output.id, {pluginrack::ChainItemType::Generator, 1});
+    }
+    juce::Component::SafePointer<OutputStrip> safe(this);
+    generatorWindow = new GeneratorWindow(
+        "Generator - " + output.name, output.generatorEffects.front(),
+        [safe](const pluginrack::GeneratorEffect& effect, bool bypassChanged) {
+            if (safe == nullptr) return;
+            auto effects = safe->output.generatorEffects;
+            const auto it = std::find_if(effects.begin(), effects.end(), [&effect](const auto& e) {
+                return e.id == effect.id;
+            });
+            if (it == effects.end())
+                effects.push_back(effect);
+            else
+                effectedit::applyEdit(effects, effect, bypassChanged);
+            safe->audioEngine.setOutputGenerators(safe->output.id, effects);
+            safe->refreshInserts();
+        });
+    generatorWindow->onClose = [safe] {
+        if (safe != nullptr && safe->generatorWindow != nullptr) {
+            auto* w = safe->generatorWindow;
+            safe->generatorWindow = nullptr;
             delete w;
         }
     };
@@ -869,14 +907,16 @@ void MixerComponent::OutputStrip::refreshInserts() {
                    item.type == pluginrack::ChainItemType::DeEsser ||
                    item.type == pluginrack::ChainItemType::Limiter ||
                    item.type == pluginrack::ChainItemType::FeedbackSuppressor ||
-                   item.type == pluginrack::ChainItemType::SpectralDenoiser) {
-            const juce::String name = item.type == pluginrack::ChainItemType::Multiband ? "Multiband Comp" : item.type == pluginrack::ChainItemType::DeEsser ? "De-esser" : item.type == pluginrack::ChainItemType::Limiter ? "Limiter" : item.type == pluginrack::ChainItemType::SpectralDenoiser ? "Spectral Denoiser" : "Feedback Suppressor";
+                   item.type == pluginrack::ChainItemType::SpectralDenoiser ||
+                   item.type == pluginrack::ChainItemType::Generator) {
+            const juce::String name = item.type == pluginrack::ChainItemType::Multiband ? "Multiband Comp" : item.type == pluginrack::ChainItemType::DeEsser ? "De-esser" : item.type == pluginrack::ChainItemType::Limiter ? "Limiter" : item.type == pluginrack::ChainItemType::SpectralDenoiser ? "Spectral Denoiser" : item.type == pluginrack::ChainItemType::Generator ? "Generator" : "Feedback Suppressor";
             bool bp = false;
             if (item.type == pluginrack::ChainItemType::Multiband) for (auto& e : output.multibandEffects) if (e.id==item.id) bp=e.bypassed;
             if (item.type == pluginrack::ChainItemType::DeEsser) for (auto& e : output.deEsserEffects) if (e.id==item.id) bp=e.bypassed;
             if (item.type == pluginrack::ChainItemType::Limiter) for (auto& e : output.limiterEffects) if (e.id==item.id) bp=e.bypassed;
             if (item.type == pluginrack::ChainItemType::FeedbackSuppressor) for (auto& e : output.feedbackSuppressorEffects) if (e.id==item.id) bp=e.bypassed;
             if (item.type == pluginrack::ChainItemType::SpectralDenoiser) for (auto& e : output.spectralDenoiserEffects) if (e.id==item.id) bp=e.bypassed;
+            if (item.type == pluginrack::ChainItemType::Generator) for (auto& e : output.generatorEffects) if (e.id==item.id) bp=e.bypassed;
             slots[r]->setBuiltIn(item, name, bp);
         } else {
             const auto it = std::find_if(output.effects.begin(), output.effects.end(),
@@ -1044,6 +1084,13 @@ void MixerComponent::OutputStrip::setBuiltInBypass(pluginrack::ChainItem item, b
         if (spectralDenoiserWindow != nullptr) spectralDenoiserWindow->setBypassed(bypassed);
         return;
     }
+    if (item.type == pluginrack::ChainItemType::Generator) {
+        auto effects = output.generatorEffects;
+        effectedit::setBypass(effects, item.id, bypassed);
+        audioEngine.setOutputGenerators(output.id, effects);
+        if (generatorWindow != nullptr) generatorWindow->setBypassed(bypassed);
+        return;
+    }
     auto effects = output.effects;
     effectedit::setBypass(effects, item.id, bypassed);
     audioEngine.setOutputEffects(output.id, effects);
@@ -1064,6 +1111,8 @@ void MixerComponent::OutputStrip::activateBuiltIn(pluginrack::ChainItem item) {
         openFeedbackSuppressorWindow();
     else if (item.type == pluginrack::ChainItemType::SpectralDenoiser)
         openSpectralDenoiserWindow();
+    else if (item.type == pluginrack::ChainItemType::Generator)
+        openGeneratorWindow();
     // Gate and Compressor share one panel; it is where the gate row lives.
     else
         openDynamicsWindow(pluginrack::DynamicsEffectType::Compressor);
@@ -1076,6 +1125,7 @@ void MixerComponent::OutputStrip::insertBuiltIn(pluginrack::ChainItem item, int 
     if (item.type == pluginrack::ChainItemType::Limiter && std::none_of(output.limiterEffects.begin(), output.limiterEffects.end(), [&item](const auto& e){return e.id==item.id;})) { auto effects = output.limiterEffects; effects.push_back(pluginrack::makeDefaultLimiterEffect(item.id)); audioEngine.setOutputLimiters(output.id, effects); }
     if (item.type == pluginrack::ChainItemType::FeedbackSuppressor && std::none_of(output.feedbackSuppressorEffects.begin(), output.feedbackSuppressorEffects.end(), [&item](const auto& e){return e.id==item.id;})) { auto effects = output.feedbackSuppressorEffects; effects.push_back(pluginrack::makeDefaultFeedbackSuppressorEffect(item.id)); audioEngine.setOutputFeedbackSuppressors(output.id, effects); }
     if (item.type == pluginrack::ChainItemType::SpectralDenoiser && std::none_of(output.spectralDenoiserEffects.begin(), output.spectralDenoiserEffects.end(), [&item](const auto& e){return e.id==item.id;})) { auto effects = output.spectralDenoiserEffects; effects.push_back(pluginrack::makeDefaultSpectralDenoiserEffect(item.id)); audioEngine.setOutputSpectralDenoisers(output.id, effects); }
+    if (item.type == pluginrack::ChainItemType::Generator && std::none_of(output.generatorEffects.begin(), output.generatorEffects.end(), [&item](const auto& e){return e.id==item.id;})) { auto effects = output.generatorEffects; effects.push_back(pluginrack::makeDefaultGeneratorEffect(item.id)); audioEngine.setOutputGenerators(output.id, effects); }
     if (item.type == pluginrack::ChainItemType::Dynamics) {
         for (const auto& effect : output.effects)
             if (effect.id != item.id)
@@ -1145,6 +1195,9 @@ void MixerComponent::OutputStrip::eraseBuiltIn(pluginrack::ChainItem item) {
     } else if (item.type == pluginrack::ChainItemType::SpectralDenoiser
                && spectralDenoiserWindow != nullptr) {
         spectralDenoiserWindow->onClose();
+    } else if (item.type == pluginrack::ChainItemType::Generator
+               && generatorWindow != nullptr) {
+        generatorWindow->onClose();
     }
     refreshAfterInsertChange();
 }

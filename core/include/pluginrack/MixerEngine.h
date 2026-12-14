@@ -15,6 +15,7 @@
 #include "pluginrack/DeEsserEffect.h"
 #include "pluginrack/LimiterEffect.h"
 #include "pluginrack/FeedbackSuppressorEffect.h"
+#include "pluginrack/GeneratorEffect.h"
 #include "pluginrack/InsertChain.h"
 #include "pluginrack/Meters.h"
 #include "pluginrack/PluginHost.h"
@@ -168,6 +169,7 @@ private:
         std::vector<LimiterProcessor> limiters;
         std::vector<FeedbackSuppressorProcessor> feedbackSuppressors;
         std::vector<SpectralDenoiserProcessor> spectralDenoisers;
+        std::vector<GeneratorProcessor> generators;
         std::vector<Step> steps;
     };
 
