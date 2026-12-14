@@ -194,6 +194,7 @@ private:
         juce::Label trimLabel{"", "TRIM"};
         LevelMeter meter;
         juce::TextButton muteButton{"Mute"};
+        juce::TextButton recButton{"Rec"};
         EQWindow* eqWindow = nullptr;
         DynamicsWindow* dynamicsWindow = nullptr;
         MultibandWindow* multibandWindow = nullptr;

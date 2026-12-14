@@ -63,6 +63,11 @@ public:
     // Shows Cancel while a staged recall is loading and locks the recall
     // controls so a second selection cannot queue behind it.
     void setRestoreActive(bool active);
+    // Record button + readout. `text` is the elapsed time while recording or
+    // the pre-arm disk estimate while idle; `warning` paints it amber.
+    void setRecordState(bool recording, const juce::String& text, bool warning,
+                        const juce::String& tooltip);
+    std::function<void()> onRecordToggle;
 
     std::function<void(AppView)> onViewSelected;
     std::function<void()> onSave;
@@ -94,6 +99,8 @@ private:
     juce::TextButton savesButton{"Saves"};
     juce::TextButton menuButton{"Menu"};
     juce::TextButton controllerButton{"Controller"};
+    juce::TextButton recordButton{"Record"};
+    juce::Label recordLabel;
     juce::Image logoImage;
     juce::String clockText;
     juce::Colour clockColour = theme::dim();
@@ -428,6 +435,7 @@ private:
     void refreshDeviceStripsBoth();
     void showError(const juce::String& message);
     void timerCallback() override;
+    void updateRecordReadout();
 
     std::unique_ptr<juce::FileChooser> fileChooser;
     std::unique_ptr<AudioEngine> ownedEngine;

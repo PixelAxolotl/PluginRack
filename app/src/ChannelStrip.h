@@ -175,6 +175,8 @@ private:
     LevelMeter levelMeter;
 
     juce::TextButton muteButton{"Mute"};
+    // Record arm (session state). Shows a red dot while a take is running.
+    juce::TextButton recButton{"Rec"};
     juce::TextButton soloButton{"Solo"};
     EQWindow* eqWindow = nullptr;
     DynamicsWindow* dynamicsWindow = nullptr;

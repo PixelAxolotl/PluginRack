@@ -26,6 +26,9 @@ public:
     void setCloseToTrayEnabled(bool enabled);
     std::function<void(bool)> onLiveWarmEditorsChanged;
     void setLiveWarmEditorsEnabled(bool enabled);
+    // Fired after the user changes folder, format or tap point; Main saves them.
+    std::function<void()> onRecordSettingsChanged;
+    void refreshRecordSettings();
     std::function<void(const juce::String& themeId)> onThemeChanged;
     void setActiveTheme(const juce::String& themeId, const juce::String& statusMessage = {},
                         bool isWarning = false);
@@ -151,6 +154,13 @@ private:
     // Aligns every tap path at the outputs: shorter paths wait for the longest
     // one, including the dry route. Applied straight to the engine.
     juce::ToggleButton latencyCompensationToggle { "Latency compensation" };
+    // Live recording: where takes go and how they are written. Armed state is
+    // session-only; only folder, format and tap point persist (Main.cpp).
+    juce::TextButton recordFolderButton { "Record folder..." };
+    juce::Label recordFolderLabel;
+    juce::ComboBox recordFormatCombo;
+    juce::ComboBox recordTapCombo;
+    std::unique_ptr<juce::FileChooser> recordFolderChooser;
     juce::TextButton clearFaultsButton { "Clear Fault Quarantine" };
     juce::Label faultsLabel;
 
