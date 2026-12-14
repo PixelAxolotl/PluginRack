@@ -47,6 +47,12 @@ public:
     void mouseDown(const juce::MouseEvent& e) override;
 
     void setSelectedChannel(int channelId, bool isOutput);
+    // Controller pin: right-clicking the rack locks it to the current
+    // channel, so the main window's mirrored picks stop retargeting it.
+    // Right-click again releases. Any local navigation clears it too.
+    void setPinEnabled(bool enabled) { pinEnabled_ = enabled; }
+    bool selectionPinned() const { return selectionPinned_; }
+    void toggleSelectionPin();
     // Docks the given insert's editor in the bay (double-click from the mixer).
     // The strip must already be selected; a stale id is ignored.
     void openInsertEditor(std::uint32_t insertId);
@@ -230,6 +236,10 @@ private:
     AudioEngine& audioEngine;
     int selectedId = -1;
     bool selectedIsOutput = false;
+    // Right-click pin (controller only): blocks mirrored selection picks
+    // while set. Cleared by any local navigation or a second right-click.
+    bool pinEnabled_ = false;
+    bool selectionPinned_ = false;
     std::uint32_t focusedInsertId = 0;
 
     // Channel selector

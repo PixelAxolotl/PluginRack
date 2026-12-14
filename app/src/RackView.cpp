@@ -145,6 +145,8 @@ RackView::RackView(AudioEngine& engine) : audioEngine(engine), sideChainBar(engi
         closeDynamicsWindow();
         selectedId = newId;
         selectedIsOutput = newOut;
+        // Same take-over rule as setSelectedChannel above.
+        selectionPinned_ = false;
         focusedInsertId = 0;
         inputEditing = false;
         rebuild();
@@ -351,6 +353,10 @@ std::uint32_t RackView::selectedChainId() const {
 
 void RackView::setSelectedChannel(int channelId, bool isOutput) {
     if (channelId == selectedId && isOutput == selectedIsOutput && channelId >= 0) return;
+    // A local navigation takes over: the pin only ever blocks the main
+    // window's mirrored picks (the host checks selectionPinned first, so a
+    // mirrored pick never reaches a pinned rack).
+    selectionPinned_ = false;
     closeEffectWindows();
     closeEqWindow();
     // The dynamics panel is bound to the strip it was opened on; leaving it up
@@ -533,6 +539,11 @@ void RackView::refreshHeader() {
                                              out->rmsL, out->rmsR);
         meter->setStereo(out->layout != pluginrack::ChannelLayout::Mono);
     }
+    // Pinned to a removed channel the engine no longer knows: release rather
+    // than show a stuck pin on an empty page.
+    if (selectionPinned_ && ch == nullptr && out == nullptr) selectionPinned_ = false;
+    if (selectionPinned_)
+        subLabel.setText(subLabel.getText() + " - pinned", juce::dontSendNotification);
     if (meter != nullptr) addAndMakeVisible(*meter);
 }
 
@@ -4161,7 +4172,20 @@ void RackView::mouseDown(const juce::MouseEvent& e) {
         renameSelectedChain();
         return;
     }
+    // Controller pin: a right-click on the rack locks it to the current
+    // channel, so the main window's mixer/IO picks stop retargeting it. A
+    // second right-click releases it. Main window racks ignore this (rename
+    // above is their only right-click).
+    if (e.mods.isRightButtonDown() && pinEnabled_ && selectedId >= 0) {
+        toggleSelectionPin();
+        return;
+    }
     juce::Component::mouseDown(e);
+}
+
+void RackView::toggleSelectionPin() {
+    selectionPinned_ = !selectionPinned_;
+    refreshHeader();
 }
 
 void RackView::renameSelectedChain() {

@@ -885,12 +885,16 @@ MainComponent::MainComponent(AudioEngine* shared, bool controller)
         // Save-level mutations (rename/delete/default save) write files
         // directly from the Saves view, bypassing the guarded host paths.
         router.getSavesView().setSaveMutationsAllowed(false);
+        // Right-click pin: the controller rack can lock onto one channel so
+        // the main window's picks stop retargeting it.
+        router.getRackView().setPinEnabled(true);
     } else {
         // The tablet follows the main session: a channel picked in the main
         // Mixer or I/O view opens on the controller's rack, so the insert
         // editor is one tap away. The controller's own picks stay local.
         router.onSelectionMirrored = [this](int id, bool isOutput) {
-            if (peer_ != nullptr)
+            // A pinned controller rack stays put: the lock beats follow.
+            if (peer_ != nullptr && !peer_->router.getRackView().selectionPinned())
                 peer_->router.getRackView().setSelectedChannel(id, isOutput);
         };
     }
