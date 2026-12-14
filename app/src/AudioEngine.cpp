@@ -57,6 +57,9 @@ constexpr double kLatencyMeasureMaxSeconds = 5.0;
 // refused rename leaves the old name in place.
 constexpr int kMaxStripNameChars = 48;
 
+// A retired output stays allocated at least this long (see reclaimRetiredOutputs).
+constexpr std::uint32_t kRetiredOutputMinAgeMs = 5000;
+
 // render() must not block indefinitely, but giving up on the first failed
 // try turns an ordinary UI critical section (setters, EQ coefficient swaps)
 // into a dropped block and a permanently lower FIFO fill. Yield a handful of
@@ -663,6 +666,34 @@ void AudioEngine::pushSilenceToOutputsLocked(int frames) {
             output->output->pushSilence(frames);
         }
     }
+}
+
+OutputPlayback* AudioEngine::retireOutputLocked(std::unique_ptr<OutputPlayback> playback) {
+    auto* raw = playback.get();
+    retiredOutputs_.push_back(
+        {std::move(playback), renderEpoch_, juce::Time::getMillisecondCounter()});
+    return raw;
+}
+
+void AudioEngine::reclaimRetiredOutputs() {
+    std::vector<std::unique_ptr<OutputPlayback>> reclaimed;
+    {
+        const juce::ScopedLock lock(stateLock);
+        const auto nowMs = juce::Time::getMillisecondCounter();
+        for (std::size_t i = 0; i < retiredOutputs_.size();) {
+            auto& entry = retiredOutputs_[i];
+            const bool quiet = renderEpoch_ >= entry.epoch + 2
+                               && nowMs - entry.retiredAtMs > kRetiredOutputMinAgeMs;
+            if (quiet && (entry.playback == nullptr || entry.playback->isFullyClosed())) {
+                reclaimed.push_back(std::move(entry.playback));
+                retiredOutputs_.erase(retiredOutputs_.begin() + static_cast<std::ptrdiff_t>(i));
+            } else {
+                ++i;
+            }
+        }
+    }
+    // Destroyed here, off stateLock: the destructor closes a device manager.
+    reclaimed.clear();
 }
 
 void AudioEngine::publishRenderOutputsLocked() {
@@ -2427,8 +2458,7 @@ juce::String AudioEngine::removeOutput(std::uint32_t outputId) {
             out->output->setRenderActive(false);
         }
         if (out->output != nullptr) {
-            retiredPlayback = out->output.get();
-            retiredOutputs_.push_back(std::move(out->output));
+            retiredPlayback = retireOutputLocked(std::move(out->output));
         }
         routes.erase(std::remove_if(routes.begin(), routes.end(),
                                    [outputId](const auto& route) { return route->outputId == outputId; }),

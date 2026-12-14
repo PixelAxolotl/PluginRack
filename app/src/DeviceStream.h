@@ -334,6 +334,10 @@ public:
                       // Advisory backend type name to probe first (policy-gated).
                       const juce::String& preferredBackendHint = {});
     void close();
+    // True once close() has finished its last access to this object. A stream
+    // that was never opened reads false until close() runs, so a retire-then-
+    // close caller can never see it freed underneath it.
+    bool isFullyClosed() const { return fullyClosed_.load(std::memory_order_acquire); }
 
     double getSampleRate() const { return sampleRate; }
     int getBufferSize() const { return bufferSize; }
@@ -454,6 +458,7 @@ private:
     // until the device thread stops, but it must not read or count a FIFO the
     // engine no longer feeds.
     std::atomic<bool> closing_{false};
+    std::atomic<bool> fullyClosed_{false};
     // Watchdog liveness (see getLastCallbackMs / isDeviceStopped). Both are
     // written only by the device callback and close(); read by the message
     // thread's clock watchdog.
