@@ -60,6 +60,9 @@ constexpr int kMaxStripNameChars = 48;
 // Length of the ramp that ends a block cut short by the render deadline.
 constexpr int kCutFadeSamples = 32;
 
+// A retired output stays allocated at least this long (see reclaimRetiredOutputs).
+constexpr std::uint32_t kRetiredOutputMinAgeMs = 5000;
+
 // render() must not block indefinitely, but giving up on the first failed
 // try turns an ordinary UI critical section (setters, EQ coefficient swaps)
 // into a dropped block and a permanently lower FIFO fill. Yield a handful of
@@ -668,6 +671,34 @@ void AudioEngine::pushSilenceToOutputsLocked(int frames) {
     }
 }
 
+OutputPlayback* AudioEngine::retireOutputLocked(std::unique_ptr<OutputPlayback> playback) {
+    auto* raw = playback.get();
+    retiredOutputs_.push_back(
+        {std::move(playback), renderEpoch_, juce::Time::getMillisecondCounter()});
+    return raw;
+}
+
+void AudioEngine::reclaimRetiredOutputs() {
+    std::vector<std::unique_ptr<OutputPlayback>> reclaimed;
+    {
+        const juce::ScopedLock lock(stateLock);
+        const auto nowMs = juce::Time::getMillisecondCounter();
+        for (std::size_t i = 0; i < retiredOutputs_.size();) {
+            auto& entry = retiredOutputs_[i];
+            const bool quiet = renderEpoch_ >= entry.epoch + 2
+                               && nowMs - entry.retiredAtMs > kRetiredOutputMinAgeMs;
+            if (quiet && (entry.playback == nullptr || entry.playback->isFullyClosed())) {
+                reclaimed.push_back(std::move(entry.playback));
+                retiredOutputs_.erase(retiredOutputs_.begin() + static_cast<std::ptrdiff_t>(i));
+            } else {
+                ++i;
+            }
+        }
+    }
+    // Destroyed here, off stateLock: the destructor closes a device manager.
+    reclaimed.clear();
+}
+
 void AudioEngine::publishRenderOutputsLocked() {
     std::size_t slot = 0;
     for (auto& output : outputs) {
@@ -1214,6 +1245,7 @@ void AudioEngine::render(int frames) {
         }
     }
 
+    const bool loudnessEnabled = loudnessMeterEnabled_.load(std::memory_order_relaxed);
     for (auto& channel : channels) {
         const bool silent = channel->muted.get() || (anySolo && !channel->soloed.get());
         const float gain = silent ? 0.0f : decibelsToGain(channel->gainDb.get());
@@ -1245,9 +1277,11 @@ void AudioEngine::render(int frames) {
 
         // Momentary loudness for the LUFS readout: the same block through the
         // BS.1770 K-weighting, averaged over 400 ms.
-        channel->lufs = channel->loudnessMeter.process(
-            channel->buffer.getReadPointer(0), channel->buffer.getReadPointer(1), frames,
-            currentSampleRate);
+        if (loudnessEnabled) {
+            channel->lufs = channel->loudnessMeter.process(
+                channel->buffer.getReadPointer(0), channel->buffer.getReadPointer(1), frames,
+                currentSampleRate);
+        }
     }
 
 
@@ -1845,6 +1879,9 @@ void AudioEngine::render(int frames) {
                              + busExtra)
             : 0;
         const auto read = busTapSource(busStrip, route->tap, busDelay);
+        // Same guard as the send loops: a tap buffer shorter than the block
+        // (mid-resize) must be skipped, not read past its end.
+        if (read.buffer->getNumSamples() < frames) continue;
         const int rightTap = (busStrip.layout == pluginrack::ChannelLayout::Mono
                               && !read.postPan)
                                  ? 0
@@ -1892,6 +1929,7 @@ void AudioEngine::render(int frames) {
             : 0;
         const auto read = tapSource(sourceChannel, route->tap, delay);
         const auto* source = read.buffer;
+        if (source->getNumSamples() < frames) continue;
         // As in the bus-send loop: only a pre-pan mono tap reads ch0; the
         // post-pan fallback and Output taps read the upmixed ch1.
         const int rightTap = (sourceChannel.layout == pluginrack::ChannelLayout::Mono
@@ -2442,8 +2480,7 @@ juce::String AudioEngine::removeOutput(std::uint32_t outputId) {
             out->output->setRenderActive(false);
         }
         if (out->output != nullptr) {
-            retiredPlayback = out->output.get();
-            retiredOutputs_.push_back(std::move(out->output));
+            retiredPlayback = retireOutputLocked(std::move(out->output));
         }
         routes.erase(std::remove_if(routes.begin(), routes.end(),
                                    [outputId](const auto& route) { return route->outputId == outputId; }),

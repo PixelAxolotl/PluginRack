@@ -37,6 +37,13 @@ public:
         endpoints_[endpoint] = capabilities;
     }
 
+    // Drops one endpoint's record; returns whether it existed. Used when a
+    // cached hint made an open fail, so the bad entry cannot poison the next
+    // launch.
+    bool erase(const std::string& endpoint) {
+        return endpoints_.erase(endpoint) > 0;
+    }
+
     const EndpointCapabilities* find(const std::string& endpoint) const noexcept {
         const auto it = endpoints_.find(endpoint);
         return it == endpoints_.end() ? nullptr : &it->second;

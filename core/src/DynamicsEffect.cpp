@@ -76,6 +76,11 @@ void DynamicsProcessor::process(float* left, float* right, int frames) noexcept 
     const float closeGain = dsp::dbToGain(
         thresholdDb - std::clamp(effect_.hysteresisDb, kDynamicsMinHysteresisDb,
                                  kDynamicsMaxHysteresisDb));
+    // A peak compressor gets its attack/release from the envelope follower. The
+    // RMS detector averages over a fixed window and the gate needs both the
+    // follower (no zero-crossing chatter) and a click-free gain step, so those
+    // keep the gain smoother.
+    const bool smoothGain = gate || effect_.rmsDetector;
     const bool sidechain = effect_.sidechainHz > kDynamicsMinSidechainHz;
     if (sidechain) {
         sidechainCoeffs_ = dsp::highPass(
@@ -165,9 +170,16 @@ void DynamicsProcessor::process(float* left, float* right, int frames) noexcept 
             staticGain = std::pow(envelope_ / thresholdGain, compSlope);
         }
         const float targetGain = staticGain * makeup;
-        const float gainRate = targetGain < gain_ ? attack : release;
-        gain_ += (targetGain - gain_) * gainRate;
-        dsp::flushState(gain_);
+        if (smoothGain) {
+            const float gainRate = targetGain < gain_ ? attack : release;
+            gain_ += (targetGain - gain_) * gainRate;
+            dsp::flushState(gain_);
+        } else {
+            // The peak detector's envelope already carries attack and release;
+            // smoothing the gain with the same times again made the effective
+            // times roughly twice the knob values.
+            gain_ = targetGain;
+        }
         const float wetL = sL * gain_;
         const float wetR = sR * gain_;
         // The dry copy is the input as it arrived, with the same non-finite

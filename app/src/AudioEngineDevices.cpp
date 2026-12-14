@@ -429,8 +429,8 @@ juce::String AudioEngine::setChannelInputDeviceImpl(std::uint32_t channelId, con
     int bufferRequest =
         pluginrack::inputBufferRequest(requestedInputBufferSize_.load(), renderBlockFrames);
     // Cache-first hint: with the size on Auto, reuse the buffer this endpoint
-    // negotiated last time. A refused size still falls through to the live
-    // probe, so a stale entry can never wedge a device closed.
+    // negotiated last time. A refused size is retried once without the hint
+    // and the entry is forgotten, so a stale entry can never wedge a device.
     if (requestedInputBufferSize_.load() == 0) {
         if (cachedCap.has_value() && cachedCap->negotiatedBuffer > 0) {
             bufferRequest = cachedCap->negotiatedBuffer;
@@ -445,6 +445,7 @@ juce::String AudioEngine::setChannelInputDeviceImpl(std::uint32_t channelId, con
     struct InputOpenResult {
         juce::String error;
         int probeMs = 0;
+        bool droppedCachedBuffer = false; // the cached size was refused
     };
     auto openResult = std::make_shared<InputOpenResult>();
     const auto openName = isSystemDefaultName(deviceName) ? juce::String() : deviceName;
@@ -475,6 +476,7 @@ juce::String AudioEngine::setChannelInputDeviceImpl(std::uint32_t channelId, con
                 // default is still valid, just less predictable; better than
                 // a silent strip.
                 err.clear();
+                openResult->droppedCachedBuffer = true;
                 openErr = capture->open(openName, requestedRate, needed, err, 0,
                                         renderBlockFrames, useLowLatencyInput ? 1 : 2,
                                         inputPreferExclusive, capacityReserveFrames, backendHint);
@@ -493,6 +495,9 @@ juce::String AudioEngine::setChannelInputDeviceImpl(std::uint32_t channelId, con
     if (!openFinished && deadline) deadline->markTimedOut();
     const juce::String openErr = openFinished ? openResult->error : timedOut;
     const int probeMs = openFinished ? openResult->probeMs : 0;
+    // The cached size was refused: forget the record so a bad entry cannot
+    // keep steering later launches (a successful open records a fresh one).
+    if (openFinished && openResult->droppedCachedBuffer) forgetDeviceCapabilities(deviceName);
     juce::Logger::writeToLog("device: open endpoint=\"" + deviceName
         + "\" role=input cached=" + juce::String(cachedCap.has_value() ? 1 : 0)
         + " probe_ms=" + juce::String(probeMs)
@@ -746,8 +751,7 @@ juce::String AudioEngine::setOutputDeviceImpl(std::uint32_t outputId, const juce
             if (out->output != nullptr) {
                 // Keep the object alive: the lock-free render-miss path may
                 // still hold its raw pointer until the snapshot is rebuilt.
-                retiredOutputs_.push_back(std::move(out->output));
-                retiredPlayback = retiredOutputs_.back().get();
+                retiredPlayback = retireOutputLocked(std::move(out->output));
             }
             out->outputDeviceName.clear();
             out->outputDeviceType.clear();
@@ -989,12 +993,14 @@ juce::String AudioEngine::setOutputDeviceImpl(std::uint32_t outputId, const juce
     auto prevHolder =
         std::make_shared<std::unique_ptr<OutputPlayback>>(std::move(prevOutput));
     // Cache-first hint: reuse the buffer this endpoint negotiated last time
-    // when the user left the size on Auto. A refusal falls through to the live
-    // probe, so the cache remains advisory.
+    // when the user left the size on Auto. A refusal is retried once without
+    // the hint and the entry is forgotten, so the cache remains advisory.
     int outputBufferRequest = requestedOutputBufferSize_;
+    bool outputBufferFromCache = false;
     if (outputBufferRequest == 0) {
         if (cachedCap.has_value() && cachedCap->negotiatedBuffer > 0) {
             outputBufferRequest = cachedCap->negotiatedBuffer;
+            outputBufferFromCache = true;
         }
     }
     // The driver call cannot be interrupted, so it runs on a helper bounded by
@@ -1007,6 +1013,7 @@ juce::String AudioEngine::setOutputDeviceImpl(std::uint32_t outputId, const juce
         juce::String error;
         int duplexInputs = 0;
         int probeMs = 0;
+        bool droppedCachedBuffer = false; // the cached size was refused
     };
     auto openResult = std::make_shared<OutputOpenResult>();
     const auto role = isClock ? pluginrack::StreamRole::Clock
@@ -1019,7 +1026,7 @@ juce::String AudioEngine::setOutputDeviceImpl(std::uint32_t outputId, const juce
         [playbackHolder, prevHolder, retired = std::move(duplexRetiredCaptures), openResult,
          openName, backendHint, engineRate, outputBufferRequest,
          targetBlocks, primeBlocks, preferExclusive, renderBlockFrames, role,
-         duplexInputs]() mutable {
+         duplexInputs, outputBufferFromCache]() mutable {
             // Release the retired captures before the duplex open so a
             // single-client driver does not see the old stream still holding
             // the endpoint.
@@ -1033,6 +1040,16 @@ juce::String AudioEngine::setOutputDeviceImpl(std::uint32_t outputId, const juce
             auto openErr = playback.open(openName, engineRate, err, outputBufferRequest,
                                          targetBlocks, primeBlocks, preferExclusive,
                                          renderBlockFrames, role, duplexInputs, backendHint);
+            if (openErr.isNotEmpty() && outputBufferFromCache) {
+                // The driver will not take the size it negotiated last time.
+                // Its own default is better than a silent strip; ask again
+                // without the hint and let the caller forget the entry.
+                err.clear();
+                openResult->droppedCachedBuffer = true;
+                openErr = playback.open(openName, engineRate, err, 0,
+                                        targetBlocks, primeBlocks, preferExclusive,
+                                        renderBlockFrames, role, duplexInputs, backendHint);
+            }
             int usedDuplex = duplexInputs;
             if (openErr.isNotEmpty() && usedDuplex > 0) {
                 // This endpoint has no usable input side, or another client
@@ -1056,6 +1073,7 @@ juce::String AudioEngine::setOutputDeviceImpl(std::uint32_t outputId, const juce
     if (openFinished)
         duplexInputs = openResult->duplexInputs;
     const int probeMs = openFinished ? openResult->probeMs : 0;
+    if (openFinished && openResult->droppedCachedBuffer) forgetDeviceCapabilities(openName);
     juce::Logger::writeToLog("device: open endpoint=\"" + deviceName
         + "\" role=" + juce::String(isClock ? "clock" : "output")
         + " cached=" + juce::String(cachedCap.has_value() ? 1 : 0)
@@ -1183,7 +1201,7 @@ juce::String AudioEngine::setOutputDeviceImpl(std::uint32_t outputId, const juce
             (*prevHolder)->setRenderActive(false);
         }
         if (*prevHolder != nullptr) {
-            retiredOutputs_.push_back(std::move(*prevHolder));
+            retireOutputLocked(std::move(*prevHolder));
         }
         out->output = std::move(*playbackHolder);
         if (isClock) {
@@ -1653,6 +1671,14 @@ void AudioEngine::recordDeviceCapabilities(const juce::String& endpoint, bool in
             flushDeviceCacheLocked();
         }
     }
+}
+
+void AudioEngine::forgetDeviceCapabilities(const juce::String& endpoint) {
+    if (endpoint.isEmpty()) return;
+    const juce::ScopedLock lock(deviceCacheLock_);
+    if (!deviceCache_.erase(endpoint.toStdString())) return;
+    deviceCacheDirty_ = true;
+    if (deviceCacheBatchDepth_ == 0) flushDeviceCacheLocked();
 }
 
 juce::String AudioEngine::getClockDescription() const {

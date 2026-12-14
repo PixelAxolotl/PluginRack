@@ -419,6 +419,7 @@ void AudioEngine::rebuildAllRenderPlansLocked() {
 }
 
 void AudioEngine::pollPluginLatencyChanges() {
+    reclaimRetiredOutputs();
     std::vector<InsertSlot*> changed;
     {
         const juce::ScopedLock lock(stateLock);
@@ -714,7 +715,8 @@ int stripMultibandLatencySamples(const Strip& strip, double sampleRate) {
     }
     return samples;
 }
-} // namespace
+} // namespace
+
 
 AudioEngine::LatencyReport AudioEngine::getLatencyReport() const {
     LatencyReport report;
