@@ -44,6 +44,8 @@ private:
     int delayCapacity_ = 0;
     int delayWrite_ = 0;
     float gain_ = 1.0f;
+    // Samples the gain must still be held before it may release.
+    int holdRemaining_ = 0;
     float reductionDb_ = 0.0f;
     // Windowed-sinc interpolation kernels the true-peak detector reads.
     float historyL_[kTruePeakTaps] = {};
