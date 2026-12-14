@@ -123,3 +123,47 @@ TEST_CASE("limiter latency helper reports the look-ahead delay") {
     effect.lookaheadMs = 1.5f;
     REQUIRE(pluginrack::limiterLatencySamples(effect, 0.0) == 0);
 }
+
+TEST_CASE("limiter holds the ceiling until a peak leaves the look-ahead") {
+    // Review 01-E1: the gain dropped when a peak entered the detector but
+    // started releasing at once, so with a short release it had recovered
+    // before the peak left the look-ahead line (+14.5 dB over ceiling at
+    // 1 ms release). The gain must stay down for the whole look-ahead.
+    for (const float releaseMs : {1.0f, 5.0f, 20.0f, 100.0f}) {
+        for (const float lookaheadMs : {0.5f, 1.5f, 10.0f}) {
+            CAPTURE(releaseMs, lookaheadMs);
+            auto effect = pluginrack::makeDefaultLimiterEffect();
+            effect.ceilingDb = -1.0f;
+            effect.lookaheadMs = lookaheadMs;
+            effect.releaseMs = releaseMs;
+            pluginrack::LimiterProcessor p;
+            p.prepare(48000.0);
+            p.setEffect(effect);
+
+            // A 4-sample burst well over the ceiling, then a second smaller
+            // burst while the gain is still held, then silence.
+            constexpr int frames = 4096;
+            std::vector<float> L(frames, 0.0f);
+            std::vector<float> R(frames, 0.0f);
+            for (int i = 1000; i < 1004; ++i) L[static_cast<std::size_t>(i)] = 6.0f;
+            for (int i = 1010; i < 1013; ++i) R[static_cast<std::size_t>(i)] = -2.0f;
+
+            // Odd block sizes so the hold has to survive block boundaries.
+            for (int start = 0; start < frames;) {
+                const int n = std::min(37, frames - start);
+                p.process(L.data() + start, R.data() + start, n);
+                start += n;
+            }
+            // Measured against the sample-peak ceiling; the detector also
+            // reads inter-sample peaks, so this has a little headroom.
+            const float ceiling = std::pow(10.0f, -1.0f / 20.0f);
+            float peak = 0.0f;
+            for (int i = 0; i < frames; ++i) {
+                peak = std::max(peak, std::fabs(L[static_cast<std::size_t>(i)]));
+                peak = std::max(peak, std::fabs(R[static_cast<std::size_t>(i)]));
+            }
+            REQUIRE(peak <= ceiling * 1.0001f);
+            REQUIRE(peak > ceiling * 0.5f); // the burst still came through
+        }
+    }
+}
