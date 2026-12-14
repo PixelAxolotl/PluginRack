@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
@@ -243,6 +244,7 @@ MultiTrackRecorder::StartResult MultiTrackRecorder::start(
     diskError_.store(false);
     elapsed_.store(0);
     tap_.store(format.tap);
+    sampleFormat_ = format.sample;
     state_.store(State::Recording, std::memory_order_release);
     thread_ = std::thread([this] { writerLoop(); });
     result.ok = true;
@@ -273,6 +275,7 @@ bool MultiTrackRecorder::stop() {
             }
             gap -= n;
         }
+        t->framesWritten.store(t->writer.framesWritten(), std::memory_order_relaxed);
         ok = t->writer.finalize() && ok;
     }
     state_.store(State::Idle, std::memory_order_release);
@@ -300,6 +303,11 @@ void MultiTrackRecorder::pushBlock(RecordSourceKind kind, std::uint32_t id, cons
                     t.scratch[static_cast<std::size_t>(i)] = 0.5f * (left[i] + r[i]);
                 }
             }
+            float peak = t.peak.load(std::memory_order_relaxed);
+            for (int i = 0; i < n; ++i) {
+                peak = std::max(peak, std::max(std::fabs(left[i]), std::fabs(r[i])));
+            }
+            t.peak.store(peak, std::memory_order_relaxed);
             t.ring.push(t.scratch.data(), n);
             if (index == 0) {
                 elapsed_.fetch_add(static_cast<std::uint64_t>(frames), std::memory_order_relaxed);
@@ -322,6 +330,20 @@ std::uint64_t MultiTrackRecorder::droppedFrames() const noexcept {
     std::uint64_t total = 0;
     for (const auto& t : tracks_) total += t->ring.droppedFrames();
     return total;
+}
+
+float MultiTrackRecorder::takeTrackPeak(int track) noexcept {
+    if (track < 0 || static_cast<std::size_t>(track) >= tracks_.size()) return 0.0f;
+    return tracks_[static_cast<std::size_t>(track)]->peak.exchange(0.0f,
+                                                                    std::memory_order_relaxed);
+}
+
+std::uint64_t MultiTrackRecorder::trackBytesWritten(int track) const noexcept {
+    if (track < 0 || static_cast<std::size_t>(track) >= tracks_.size()) return 0;
+    const Track& t = *tracks_[static_cast<std::size_t>(track)];
+    return t.framesWritten.load(std::memory_order_relaxed) *
+           static_cast<std::uint64_t>(t.spec.numChannels) *
+           static_cast<std::uint64_t>(StreamingWavWriter::bytesPerSample(sampleFormat_));
 }
 
 std::uint64_t MultiTrackRecorder::droppedFrames(int track) const noexcept {
@@ -357,6 +379,7 @@ bool MultiTrackRecorder::drainOnce() {
                         {block.samples, static_cast<std::size_t>(block.frames) *
                                             static_cast<std::size_t>(t.spec.numChannels)});
                 }
+                t.framesWritten.store(t.writer.framesWritten(), std::memory_order_relaxed);
                 if (!ok) {
                     t.failed.store(true);
                     diskError_.store(true);
