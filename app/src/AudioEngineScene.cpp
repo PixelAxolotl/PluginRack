@@ -117,7 +117,7 @@ std::vector<const PluginHost*> copyInserts(const LiveInserts& inserts,
     return hosts;
 }
 
-} // namespace
+} // namespace
 
 
 pluginrack::Scene AudioEngine::makeScene(bool includePluginState) const {
