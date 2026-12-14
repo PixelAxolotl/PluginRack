@@ -522,7 +522,8 @@ void RackView::refreshHeader() {
         trimCaption.setVisible(true);
         trimKnob.setVisible(true);
         meter = std::make_unique<LevelMeter>(meterTicker, gainSlider, ch->peakL, ch->peakR,
-                                             ch->rmsL, ch->rmsR);
+                                             ch->rmsL, ch->rmsR, &ch->lufs,
+                                             &ch->extraMeters);
         meter->setStereo(ch->layout != pluginrack::ChannelLayout::Mono);
     } else if (out != nullptr) {
         nameLabel.setText(out->name, juce::dontSendNotification);
@@ -546,7 +547,8 @@ void RackView::refreshHeader() {
         trimCaption.setVisible(false);
         trimKnob.setVisible(false);
         meter = std::make_unique<LevelMeter>(meterTicker, gainSlider, out->peakL, out->peakR,
-                                             out->rmsL, out->rmsR);
+                                             out->rmsL, out->rmsR, nullptr,
+                                             &out->extraMeters, &out->programLoudness);
         meter->setStereo(out->layout != pluginrack::ChannelLayout::Mono);
     }
     // Pinned to a removed channel the engine no longer knows: release rather

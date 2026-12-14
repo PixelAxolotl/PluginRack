@@ -14,7 +14,8 @@ MixerComponent::OutputStrip::OutputStrip(MeterTicker& ticker,
     : output(outputState), audioEngine(engine), bus(isBus),
       outputId_(outputState.id),
       meter(ticker, gainSlider, outputState.peakL, outputState.peakR, outputState.rmsL,
-            outputState.rmsR) {
+            outputState.rmsR, nullptr, &outputState.extraMeters,
+            &outputState.programLoudness) {
     deviceControl.setTitle(output.name);
     if (bus) {
         // A bus has no device or clock; the same header shows its name and
