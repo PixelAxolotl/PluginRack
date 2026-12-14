@@ -753,9 +753,16 @@ void MixerComponent::OutputStrip::refresh() {
 }
 
 void MixerComponent::OutputStrip::refreshControlValues() {
-    const auto follow = [](juce::Slider& s, double engineValue) {
-        if (!s.isMouseButtonDown() && !s.hasKeyboardFocus(true))
-            s.setValue(engineValue, juce::dontSendNotification);
+    const auto held = [](juce::Slider& s) {
+        if (s.isMouseButtonDown()) return true;
+        const auto* focused = juce::Component::getCurrentlyFocusedComponent();
+        if (dynamic_cast<const juce::TextEditor*>(focused) == nullptr) return false;
+        for (const auto* c = focused; c != nullptr; c = c->getParentComponent())
+            if (c == &s) return true;
+        return false;
+    };
+    const auto follow = [&held](juce::Slider& s, double engineValue) {
+        if (!held(s)) s.setValue(engineValue, juce::dontSendNotification);
     };
     follow(gainSlider, output.gainDb.get());
     follow(trimSlider, output.trimDb.get());

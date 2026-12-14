@@ -116,6 +116,13 @@ public:
     // Device state changed underneath the strips (a background open finished):
     // refresh the device readouts in place so a missing device shows red.
     void refreshDeviceStrips();
+    // Structural catch-up for the peer window: a strip add/remove this
+    // board did not apply (peer of a narrow onStripStructureChanged path).
+    // Gives this window's strip boards the same rebuild-or-clear treatment
+    // refreshViews(true) gives the originator's, without touching views
+    // (the regular fan-out already covered those). There is no narrow path
+    // here: reading a strip bound to a removed channel is a use-after-free.
+    void syncStripBoards();
     SettingsView& getSettingsView() { return settingsView; }
     RackView& getRackView() { return rackView; }
     SavesView& getSavesView() { return savesView; }
@@ -131,6 +138,10 @@ public:
     // the peer's guarded refresh; marking and rebuilding are local state, so
     // there is no bounce back.
     std::function<void()> onMirrorPeer;
+    // Fired when this router applied a strip add/remove itself and the peer
+    // window's boards must rebuild-or-clear instead of re-reading rows.
+    // Wired by the host to the peer's syncStripBoards.
+    std::function<void()> onMirrorPeerStructure;
     // A save was renamed (old, new) or deleted (old, {}). The host keeps the
     // toolbar's active save name pointing at a file that still exists.
     std::function<void(const juce::String&, const juce::String&)> onSaveIdentityChanged;
@@ -170,6 +181,14 @@ public:
     // wires onMirrorPeer in setPeer.
     void mirrorToPeer() {
         if (onMirrorPeer) onMirrorPeer();
+    }
+    // Mirrors a strip add/remove to the peer window's boards. Chain edits
+    // keep every channel alive so the narrow path is safe for them; a
+    // removed channel frees its object, so the peer must rebuild-or-clear
+    // instead of re-reading rows. No-op until the host wires
+    // onMirrorPeerStructure in setPeer.
+    void mirrorPeerStructure() {
+        if (onMirrorPeerStructure) onMirrorPeerStructure();
     }
 
 private:
@@ -229,6 +248,11 @@ public:
         // The peer's guarded refresh stops any bounce.
         router.onMirrorPeer = [peer] {
             if (peer != nullptr) peer->refreshViewsFromPeer(/*rebuildMixer=*/false);
+        };
+        // Strip add/remove the peer's boards did not apply: they rebuild
+        // or clear instead of re-reading rows bound to freed channels.
+        router.onMirrorPeerStructure = [peer] {
+            if (peer != nullptr) peer->router.syncStripBoards();
         };
     }
     // Fan-out entry for the peer window: mirrors this window's refresh,

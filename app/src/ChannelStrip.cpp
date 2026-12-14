@@ -868,11 +868,20 @@ void ChannelStrip::refreshInput() {
 
 void ChannelStrip::refreshControlValues() {
     // dontSendNotification throughout: this follows the engine, it never
-    // writes it. A control the user is holding or typing into keeps its own
-    // drag, which already owns the engine value.
-    const auto follow = [](juce::Slider& s, double engineValue) {
-        if (!s.isMouseButtonDown() && !s.hasKeyboardFocus(true))
-            s.setValue(engineValue, juce::dontSendNotification);
+    // writes it.
+    const auto held = [](juce::Slider& s) {
+        if (s.isMouseButtonDown()) return true;
+        // Focus alone is not holding: it lingers after a drag ends, and
+        // polling must resume then. Only an open value box means the user's
+        // keystrokes would be clobbered by following the engine.
+        const auto* focused = juce::Component::getCurrentlyFocusedComponent();
+        if (dynamic_cast<const juce::TextEditor*>(focused) == nullptr) return false;
+        for (const auto* c = focused; c != nullptr; c = c->getParentComponent())
+            if (c == &s) return true;
+        return false;
+    };
+    const auto follow = [&held](juce::Slider& s, double engineValue) {
+        if (!held(s)) s.setValue(engineValue, juce::dontSendNotification);
     };
     follow(faderSlider, channel.gainDb.get());
     follow(panKnob, channel.pan.get());

@@ -3786,6 +3786,9 @@ void RackView::refreshOutputButtons() {
             if (currentChannel() == nullptr) return;
             const bool on = btn->getToggleState();
             audioEngine.setSendGain((std::uint32_t)selectedId, outId, on ? 0.0f : -60.0f);
+            // The chip shows its own toggle; the rack rows everywhere else
+            // (and the peer window) follow through the narrow notification.
+            notifyInsertsChanged();
         };
         outputHolder.addAndMakeVisible(*btn);
     }
@@ -3813,6 +3816,8 @@ void RackView::refreshOutputButtons() {
             if (currentChannel() == nullptr) return;
             const float gain = btn->getToggleState() ? 0.0f : AudioEngine::kSendOffDb;
             audioEngine.setBusSend((std::uint32_t)selectedId, busId, gain, gain);
+            // Same cross-window follow as the output send chips above.
+            notifyInsertsChanged();
         };
         outputHolder.addAndMakeVisible(*btn);
     }

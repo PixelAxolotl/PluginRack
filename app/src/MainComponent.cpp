@@ -501,6 +501,9 @@ ViewRouter::ViewRouter(AudioEngine& engine, MixerComponent& mixerViewIn)
         releaseOrphanedEditor();
         markOtherViewsDirty(AppView::IO);
         mirrorToPeer();
+        // Same structural hazard as the mixer path: the peer's boards did
+        // not apply this add/remove.
+        mirrorPeerStructure();
     };
     ioView.onInsertsChanged = [this] {
         // The I/O strip already refreshed its own chain; mark mirrored views
@@ -639,6 +642,22 @@ void ViewRouter::refreshViews() {
         case AppView::Mixer:
         case AppView::Saves:
             break;
+    }
+}
+
+void ViewRouter::syncStripBoards() {
+    if (currentView == AppView::Mixer) {
+        mixerView.rebuild();
+        clearMixerDirty();
+    } else {
+        mixerView.clearStrips();
+        markMixerDirty();
+    }
+    if (currentView == AppView::IO) {
+        ioView.rebuild();
+        clearViewDirty(AppView::IO);
+    } else {
+        ioView.markDirtyAndClearHidden();
     }
 }
 
@@ -831,7 +850,12 @@ MainComponent::MainComponent(AudioEngine* shared, bool controller)
     // Incremental strip add/remove: the mixer board already inserted or
     // removed the strip itself, so refresh mirrored views without rebuilding
     // the mixer board a second time.
-    mixer.onStripStructureChanged = [this] { refreshViews(/*rebuildMixer=*/false); };
+    mixer.onStripStructureChanged = [this] {
+        refreshViews(/*rebuildMixer=*/false);
+        // The peer board did not apply this strip add/remove: leaving it
+        // bound to a removed channel is a use-after-free on its next touch.
+        if (peer_ != nullptr) peer_->router.syncStripBoards();
+    };
     // A strip-local chain edit or rename: the strip has already refreshed
     // itself, so refresh the views that mirror engine state without rebuilding
     // the mixer board. Rebuilding it would close every strip's floating effect
