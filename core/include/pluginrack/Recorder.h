@@ -130,6 +130,17 @@ public:
     // The take's resolved file names (without extension), in track order.
     const std::vector<std::string>& trackFileNames() const noexcept { return fileNames_; }
     std::size_t trackCount() const noexcept { return tracks_.size(); }
+    // Message thread only (the track list is replaced by start()). The take's
+    // tracks stay readable after stop() until the next start().
+    const RecordTrackSpec& trackSpec(int track) const noexcept {
+        return tracks_[static_cast<std::size_t>(track)]->spec;
+    }
+    // Peak (0..1) of the audio pushed to the track since the last call; the
+    // call resets it, so a UI timer reads one decaying-peak value per tick.
+    float takeTrackPeak(int track) noexcept;
+    // WAV bytes the writer thread has flushed to the track's file so far,
+    // headers excluded. Zero for an out-of-range index.
+    std::uint64_t trackBytesWritten(int track) const noexcept;
 
 private:
     enum class State { Idle, Recording, Stopping };
@@ -140,6 +151,8 @@ private:
         std::vector<float> scratch; // audio-thread interleave buffer
         std::vector<float> drain;   // writer-thread gap buffer
         std::atomic<bool> failed{false};
+        std::atomic<float> peak{0.0f};              // audio thread max, UI reset
+        std::atomic<std::uint64_t> framesWritten{0}; // writer thread, UI read
     };
     void writerLoop();
     bool drainOnce();
@@ -154,6 +167,7 @@ private:
     std::thread thread_;
     std::string takeFolder_;
     int sampleRate_ = 48000;
+    WavSampleFormat sampleFormat_ = WavSampleFormat::Pcm24;
     int maxFrames_ = 0;
 };
 

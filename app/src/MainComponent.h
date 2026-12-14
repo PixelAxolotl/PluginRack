@@ -14,12 +14,13 @@
 #include "IoView.h"
 #include "MixerComponent.h"
 #include "PatchesView.h"
+#include "RecordView.h"
 #include "RackView.h"
 #include "SavesView.h"
 #include "SettingsView.h"
 #include "Theme.h"
 
-enum class AppView { Rack = 0, Mixer, IO, Saves, Settings, Patches };
+enum class AppView { Rack = 0, Mixer, IO, Saves, Settings, Patches, Record };
 
 // Persistent 56 px header: wordmark, view navigation, snapshot actions,
 // audio status, error affordance, scene buttons. Paints the same bar the
@@ -97,6 +98,7 @@ private:
     juce::TextButton errorButton{"!"};
     juce::TextButton saveButton{"Save"};
     juce::TextButton savesButton{"Saves"};
+    juce::TextButton recordViewButton{"Record"};
     juce::TextButton menuButton{"Menu"};
     juce::TextButton controllerButton{"Controller"};
     juce::TextButton recordButton{"Record"};
@@ -155,6 +157,7 @@ public:
     RackView& getRackView() { return rackView; }
     PatchesView& getPatchesView() { return patchesView; }
     SavesView& getSavesView() { return savesView; }
+    RecordView& getRecordView() { return recordView; }
     void resized() override;
 
     // Fired when this router changes view, with the previous view: the host
@@ -249,6 +252,7 @@ private:
     IoView ioView;
     SavesView savesView;
     SettingsView settingsView;
+    RecordView recordView;
     AppView currentView = AppView::Rack;
     std::uint32_t dirtyViews_ = 0x3Fu;
 
@@ -280,6 +284,7 @@ public:
     void saveSceneOnExit();
     void initialiseAudio();
     SettingsView& settings() { return router.getSettingsView(); }
+    RecordView& recordTab() { return router.getRecordView(); }
     RackView& rack() { return router.getRackView(); }
     AudioEngine& engine() { return audioEngine; }
     bool isController() const { return isController_; }

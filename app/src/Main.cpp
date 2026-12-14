@@ -590,6 +590,7 @@ public:
                 else if (tok == "rack" || tok == "racks") shotView = AppView::Rack;
                 else if (tok == "io" || tok == "i/o") shotView = AppView::IO;
                 else if (tok == "saves") shotView = AppView::Saves;
+                else if (tok == "record") shotView = AppView::Record;
                 else if (tok == "settings") shotView = AppView::Settings;
                 else if (tok == "patches" || tok == "patch") shotView = AppView::Patches;
                 else if (tok == "multiband" || tok == "deesser" || tok == "limiter"
@@ -739,7 +740,9 @@ public:
                                  : pluginrack::RecordTapPoint::PreFader;
                 engine.setRecordFormat(format);
                 main->settings().refreshRecordSettings();
-                main->settings().onRecordSettingsChanged = [this, main] {
+                main->recordTab().refreshSettings();
+                // Shared by Settings and the Record tab: one persistence path.
+                const auto persistRecordSettings = [this, main] {
                     auto* settings = properties.getUserSettings();
                     const auto current = main->engine().getRecordFormat();
                     settings->setValue("recordFolder", main->engine().getRecordFolder());
@@ -749,6 +752,8 @@ public:
                                        current.tap == pluginrack::RecordTapPoint::PostFader ? 1 : 0);
                     settings->saveIfNeeded();
                 };
+                main->settings().onRecordSettingsChanged = persistRecordSettings;
+                main->recordTab().onRecordSettingsChanged = persistRecordSettings;
             }
         }
 

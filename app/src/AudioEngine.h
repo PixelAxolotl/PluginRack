@@ -776,6 +776,33 @@ public:
     pluginrack::RecordFormat getRecordFormat() const { return recordFormat_; }
     double getRecordSampleRate() const { return getCurrentSampleRate(); }
 
+    // Record tab (message thread). The same session arm flags the strips
+    // toggle; there is no second copy of the state.
+    struct RecordArmEntry {
+        pluginrack::RecordSourceKind kind = pluginrack::RecordSourceKind::Channel;
+        std::uint32_t id = 0;
+        juce::String name;
+        bool armed = false;
+    };
+    // Every channel, bus and output, in mixer order.
+    std::vector<RecordArmEntry> getRecordArmEntries() const;
+    void setRecordArmed(pluginrack::RecordSourceKind kind, std::uint32_t id, bool armed);
+    // The current (or, once stopped, the last) take. Counts stay valid until
+    // the next startRecording().
+    int getRecordTrackCount() const { return static_cast<int>(recorder_.trackCount()); }
+    struct RecordTrackStatus {
+        pluginrack::RecordSourceKind kind = pluginrack::RecordSourceKind::Channel;
+        std::uint32_t id = 0;
+        int numChannels = 1;
+        juce::String fileName;       // resolved name without extension
+        float peak = 0.0f;           // 0..1 since the previous call
+        std::uint64_t bytesWritten = 0;
+        std::uint64_t droppedFrames = 0;
+    };
+    // Reading the status resets the track's peak, so one view should poll it.
+    RecordTrackStatus takeRecordTrackStatus(int track);
+    juce::File getLastTakeFolder() const { return juce::File(juce::String(recorder_.takeFolder())); }
+
     // Auto-reload: the watcher lives in Settings, but the flag and the watched
     // strips are session state, so they belong to the engine that saves them.
     void setAutoReloadDevices(bool enabled);

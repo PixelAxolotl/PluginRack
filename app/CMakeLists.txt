@@ -103,6 +103,8 @@ target_sources(pluginrack_app PRIVATE
     src/StripDialog.h
     src/SavesView.cpp
     src/SavesView.h
+    src/RecordView.cpp
+    src/RecordView.h
     src/SceneBridge.cpp
     src/SceneBridge.h
     src/SideChainBar.cpp

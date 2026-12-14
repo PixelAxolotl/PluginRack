@@ -45,7 +45,7 @@ Launch `PluginRack.exe`. Audio devices probe and open on a background thread so 
 
 ## 1.2 Workspace Views
 
-The top toolbar switches between six views and hosts **Snapshot**, the **Scenes** selector, **Save**, **Menu**, live clock status, latency readout, and the audio error indicator (`!`):
+The top toolbar switches between seven views and hosts **Snapshot**, the **Scenes** selector, **Save**, **Menu**, live clock status, latency readout, and the audio error indicator (`!`):
 
 - **Racks** — Detailed per-strip workspace with four columns:
   1. Strip controls (name, device selector, input mapping, trim, pan, gain fader, meter, mute/solo).
@@ -60,6 +60,7 @@ The top toolbar switches between six views and hosts **Snapshot**, the **Scenes*
   - Drag bus pills vertically to arrange the canvas; right-click any cable to delete that send.
 - **I/O** — Same strips as the Mixer, split across **Inputs**, **Outputs**, and **Buses** tabs so large rigs can be patched cleanly one side at a time. On the **Outputs** tab, **From** chooses which physical device channel starts a stereo output pair (e.g., `3/4` or `4/5` instead of `1/2`).
 - **Saves** — Manage named saves, load the autosave/last-session row, rename (**F2**), delete (**Delete**/**Backspace**), load (**Return**), set the startup default (**DEF**), and inspect or manage mix snapshots inside the active save.
+- **Record** — Arm tracks, start/stop a take, watch live per-track levels, elapsed time, bytes and dropped frames, and browse past takes (see *Record tab and recordings list* below).
 - **Settings** — Audio status summary, staged buffer sizes, **Round-Trip Latency** budget & measurement, **Latency Tuning**, stream hardening toggles, **Force ASIO**, **Find low-latency setting**, meter modes, **Clear Fault Quarantine**, and device reload/watchdog controls.
 
 ---
@@ -414,3 +415,7 @@ JUCE is used under its AGPL-3.0 option; this project does not hold a commercial 
 ## Live recording
 
 One WAV per armed strip, written together so files line up sample for sample. The recorder lives in `core/` (`Recorder.h`, `StreamingWav.h`): the audio thread copies blocks into pre-allocated lock-free block rings, a writer thread drains them into `<record folder>/<yyyymmdd_hhmmss>/<name>.wav` (written as `.wav.part`, renamed on stop). The track list is frozen at start; names are sanitized and de-duplicated. A full ring drops whole blocks, counts the frames, and the writer fills the hole with silence so alignment holds; the toolbar shows the drop count. Channels tap pre- or post-fader (session setting, default pre); buses and outputs record post-fader. Arming is session state, not saved in scenes. Folder, format (24-bit / 32-bit float) and tap point persist in the user settings file (`recordFolder`, `recordFloat32`, `recordPostFader`). A device reload ends the take (files are finalized); a clean quit finalizes too. Size: 24-bit mono at 48 kHz is about 518 MB per hour per track.
+
+### Record tab and recordings list
+
+The **Record** tab (toolbar, next to Saves) is the working surface for live recording. The top half has the Record button, the record folder, the format (24-bit / 32-bit float) and the pre/post-fader choice, one arm switch per channel, bus and output, and a row per track of the running take with a live level, elapsed time, bytes written and dropped frames; after Stop it keeps showing the last take. These controls read and write the same engine state as the strips and Settings; nothing is duplicated. The lower half lists the takes in the record folder, newest first (date and time, length, track count, size on disk); expand a take to see its per-channel WAVs. **Rename** renames the take folder, **Open folder** reveals it, **Delete** asks first and moves the take to the Recycle Bin (never a permanent delete). **Refresh** rescans, and a finished take triggers a rescan on its own. The scan runs on a background thread, reads only WAV headers (`core/include/pluginrack/RecordingScanner.h`) and tolerates `.wav.part` files and unreadable files. **Play** is a hook: `RecordView::onPlayTake(const juce::File& takeFolder)` and `RecordView::onPlayTrack(const juce::File& wav)`; until both are wired, the buttons are disabled with the tooltip "needs channel playback".
