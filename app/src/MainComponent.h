@@ -265,12 +265,12 @@ public:
             if (peer != nullptr) peer->router.syncStripBoards();
         };
         if (!isController_ && peer_ != nullptr) {
-            // View exclusivity starts here: the controller toolbar locks the
-            // main window's view, and the controller moves off it when both
-            // open on the same one.
+            // View exclusivity starts here: the controller toolbar locks
+            // Patches while main shows it, and the controller moves off it
+            // when both open on it. Other views render in both windows.
             peer_->toolbar.setLockedView(router.getView());
-            if (peer_->router.getView() == router.getView())
-                peer_->selectView(firstControllerViewExcluding(router.getView()));
+            if (patchesConflict(peer_->router.getView(), router.getView()))
+                peer_->selectView(controllerPatchFallback());
         }
     }
     // Fan-out entry for the peer window: mirrors this window's refresh,
@@ -278,9 +278,10 @@ public:
     // is what drops stale strips; skipping it left the peer reading freed
     // channels (crash 2026-12-14 in buildChainRows).
     void refreshViewsFromPeer(bool rebuildMixer);
-    // First controller tab that is not |taken|: the controller only shows
-    // Racks, Mixer and Patches, and never the main window's current view.
-    static AppView firstControllerViewExcluding(AppView taken);
+    // Patches is the only exclusive view: it renders in one window at a
+    // time, while Racks, Mixer and IO render in both.
+    static AppView controllerPatchFallback();
+    static bool patchesConflict(AppView controllerView, AppView mainView);
     // Mirrors the main window's scene list into the controller toolbar.
     void syncScenesFrom(const MainComponent& main);
     // A recall issued on the controller lands on the main window too, so the

@@ -253,9 +253,8 @@ void ToolbarComponent::updateNavToggles() {
     ioButton.setToggleState(currentView == AppView::IO, juce::dontSendNotification);
     savesButton.setToggleState(currentView == AppView::Saves, juce::dontSendNotification);
     settingsButton.setToggleState(currentView == AppView::Settings, juce::dontSendNotification);
-    // A locked tab cannot be picked: it is the main window's current view.
-    racksButton.setEnabled(!viewLocked_ || lockedView_ != AppView::Rack);
-    mixerButton.setEnabled(!viewLocked_ || lockedView_ != AppView::Mixer);
+    // A locked tab cannot be picked: Patches is exclusive, so its tab locks
+    // while the main window shows it. Racks, Mixer and IO stay pickable.
     patchesButton.setEnabled(!viewLocked_ || lockedView_ != AppView::Patches);
 }
 
@@ -335,14 +334,13 @@ void ToolbarComponent::setSnapshotEnabled(bool enabled) {
 }
 
 void ToolbarComponent::setControllerMode(bool isController) {
-    // Scene writes stay on the main window, a controller never opens a
-    // controller of its own, and the controller only mirrors three views:
-    // the I/O, Saves and Settings tabs live on main alone.
+    // Scene writes stay on the main window and a controller never opens a
+    // controller of its own. The controller mirrors Racks, Mixer, IO and
+    // Patches; the Saves and Settings tabs live on main alone.
     controllerMode_ = isController;
     saveButton.setEnabled(!isController);
     snapshotButton.setEnabled(!isController);
     controllerButton.setVisible(!isController);
-    ioButton.setVisible(!isController);
     savesButton.setVisible(!isController);
     settingsButton.setVisible(!isController);
     if (isController) {
@@ -360,12 +358,11 @@ void ToolbarComponent::setLockedView(AppView view) {
     racksButton.setTooltip("Rack view: plugin chains");
     mixerButton.setTooltip("Mixer view: faders, meters, inline routing");
     patchesButton.setTooltip("Patches view: inputs to outputs map");
-    const auto lockTip = [](juce::TextButton& b, bool locked) {
-        if (locked) b.setTooltip("The main window is on this view");
-    };
-    lockTip(racksButton, view == AppView::Rack);
-    lockTip(mixerButton, view == AppView::Mixer);
-    lockTip(patchesButton, view == AppView::Patches);
+    ioButton.setTooltip("I/O view: input and output devices");
+    // Patches is the only exclusive view: it is the only tab a lock can
+    // disable. Racks, Mixer and IO render in both windows at once.
+    if (view == AppView::Patches)
+        patchesButton.setTooltip("The main window is on this view");
     updateNavToggles();
 }
 
@@ -750,23 +747,22 @@ MainComponent::MainComponent(AudioEngine* shared, bool controller)
     router.onViewChanged = [this](AppView view, AppView oldView) {
         toolbar.setView(view);
         if (peer_ == nullptr) return;
-        // View exclusivity: the controller never shows the main window's
-        // view. Toolbar tabs enforce it up front (locked tab disabled, and
-        // selectView bumps a programmatic pick); this moves the other side
-        // off whenever a window takes a shared view.
+        // View exclusivity: Patches renders in one window at a time, so the
+        // controller yields it whenever the main window takes it. Toolbar
+        // tabs enforce it up front (Patches tab disabled, and selectView
+        // bumps a programmatic pick). Racks, Mixer and IO render in both.
         if (!isController_) {
             peer_->toolbar.setLockedView(view);
-            if (peer_->router.getView() == view)
-                peer_->selectView(firstControllerViewExcluding(view));
+            if (patchesConflict(peer_->router.getView(), view))
+                peer_->selectView(controllerPatchFallback());
             return;
         }
-        // The controller landed on the main window's view through a dock
-        // jump (tabs can't pick it): swap instead of sharing — the main
+        // The controller dock-jumped onto the main window's Patches (the
+        // locked tab can't pick it): swap instead of sharing — the main
         // window takes the view the controller just left, so the requested
-        // editor still opens and no view renders twice.
-        if (peer_->router.getView() == view) {
-            const auto mainTarget = oldView != view ? oldView
-                                                    : firstControllerViewExcluding(view);
+        // editor still opens. Shared views need no swap.
+        if (view == AppView::Patches && peer_->router.getView() == view) {
+            const auto mainTarget = oldView != view ? oldView : controllerPatchFallback();
             peer_->selectView(mainTarget);
         }
     };
@@ -1092,18 +1088,24 @@ void MainComponent::timerCallback() {
 }
 
 void MainComponent::selectView(AppView view) {
-    // The controller cannot take the main window's view: bump the request
-    // to the first free controller tab instead of sharing it.
-    if (isController_ && peer_ != nullptr && peer_->router.getView() == view)
-        view = firstControllerViewExcluding(view);
+    // The controller never shares Patches with the main window: bump the
+    // request to the fallback before anything changes. Racks, Mixer and IO
+    // render in both windows at once.
+    if (isController_ && peer_ != nullptr && patchesConflict(view, peer_->router.getView()))
+        view = controllerPatchFallback();
     toolbar.setView(view);
     router.setView(view);
 }
 
-AppView MainComponent::firstControllerViewExcluding(AppView taken) {
-    for (auto v : { AppView::Rack, AppView::Mixer, AppView::Patches })
-        if (v != taken) return v;
-    return AppView::Mixer; // unreachable: three choices, one taken
+// The controller mirrors Racks, Mixer, IO and Patches, but Patches renders
+// in one window at a time. A controller pick that would share Patches with
+// the main window falls back to the Rack view instead.
+AppView MainComponent::controllerPatchFallback() {
+    return AppView::Rack;
+}
+
+bool MainComponent::patchesConflict(AppView controllerView, AppView mainView) {
+    return controllerView == AppView::Patches && mainView == AppView::Patches;
 }
 
 const std::vector<std::unique_ptr<AudioEngine::Channel>>& MainComponent::getChannelsForDiagnostics() {
