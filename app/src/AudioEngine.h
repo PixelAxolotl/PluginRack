@@ -21,6 +21,9 @@
 #include <pluginrack/EqEngine.h>
 #include <pluginrack/LatencyProfile.h>
 #include <pluginrack/LoudnessMeter.h>
+#include <pluginrack/LoudnessStats.h>
+#include <pluginrack/SpectrumTap.h>
+#include <pluginrack/StripMetering.h>
 #include <pluginrack/Meters.h>
 #include <pluginrack/Scene.h>
 #include <pluginrack/TapDelay.h>
@@ -235,6 +238,9 @@ public:
         // meter belongs to the audio thread; lufs is the published value.
         juce::Atomic<float> lufs{-70.0f};
         pluginrack::LoudnessMeter loudnessMeter;
+        // True peak, sticky clip latch and phase correlation. Written by
+        // render(), read (and the latch cleared) by the UI; session-only.
+        pluginrack::StripMetering extraMeters;
         std::vector<std::unique_ptr<InsertSlot>> inserts;
         std::vector<pluginrack::ChainItem> chain;
         juce::AudioBuffer<float> buffer;
@@ -356,6 +362,14 @@ public:
         juce::Atomic<float> peakR{0.0f};
         juce::Atomic<float> rmsL{0.0f};
         juce::Atomic<float> rmsR{0.0f};
+        // True peak, clip latch and phase correlation, as on Channel.
+        pluginrack::StripMetering extraMeters;
+        // Momentary / integrated loudness and LRA for the output's meter. The
+        // UI resets the integrated figures with requestReset().
+        pluginrack::ProgramLoudness programLoudness;
+        // Mono sum of the post-fader signal for the spectrum display; only
+        // written while a UI has enabled it.
+        pluginrack::SpectrumTap spectrumTap;
         juce::Atomic<float> gainDb{0.0f};
         // Bus input trim: scales the summed sends before the chain. Outputs
         // never show or use it.
