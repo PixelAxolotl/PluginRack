@@ -142,6 +142,16 @@ ChannelStrip::ChannelStrip(MeterTicker& ticker, AudioEngine::Channel& channelSta
     addAndMakeVisible(levelKnob);
     levelKnob.setName("Trim");
 
+    // The strip's channel is fixed, so the id never changes (cached: the
+    // channel object may be freed while the board removes the strip).
+    learnTrimButton = std::make_unique<AutoTrimButton>(
+        audioEngine, [id = channelId_]() -> std::uint32_t { return id; });
+    learnTrimButton->onTrimApplied = [this](float v) {
+        levelKnob.setValue(v, juce::dontSendNotification);
+    };
+    learnTrimButton->syncToChannel();
+    addAndMakeVisible(*learnTrimButton);
+
     panLabel.setText("PAN", juce::dontSendNotification);
     panLabel.setJustificationType(juce::Justification::centred);
     panLabel.setFont(juce::Font(juce::FontOptions(11.0f)));
@@ -716,7 +726,9 @@ void ChannelStrip::resized() {
     auto trimCell = gainRow.removeFromLeft(knobCellW);
     gainRow.removeFromLeft(theme::ui::kSpace1);
     auto panCell = gainRow.removeFromLeft(knobCellW);
-    levelLabel.setBounds(trimCell.removeFromTop(14));
+    auto trimCaptionRow = trimCell.removeFromTop(14);
+    learnTrimButton->setBounds(trimCaptionRow.removeFromRight(46));
+    levelLabel.setBounds(trimCaptionRow);
     levelKnob.setBounds(trimCell.reduced(theme::ui::kTightGap));
     panLabel.setBounds(panCell.removeFromTop(14));
     panKnob.setBounds(panCell.reduced(theme::ui::kTightGap));

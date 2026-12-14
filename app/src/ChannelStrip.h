@@ -17,6 +17,7 @@
 #include "GeneratorWindow.h"
 #include "InsertHost.h"
 #include "LevelMeter.h"
+#include "AutoTrimButton.h"
 #include "MeterTicker.h"
 #include "MiniButton.h"
 #include "StripDialog.h"
@@ -169,6 +170,7 @@ private:
 
     juce::Label levelLabel{"", "Level"};
     ValueEditSlider levelKnob;
+    std::unique_ptr<AutoTrimButton> learnTrimButton;  // auto mic trim
     juce::Label panLabel{"", "Pan"};
     ValueEditSlider panKnob;
 

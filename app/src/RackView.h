@@ -24,6 +24,7 @@
 #include "NativeThumbnail.h"
 #include "PluginKnobWatcher.h"
 #include "SideChainBar.h"
+#include "AutoTrimButton.h"
 #include "StripDialog.h"
 #include "Theme.h"
 #include "TouchSlideBar.h"
@@ -285,6 +286,7 @@ private:
     ValueEditSlider gainSlider;   // vertical
     juce::Label trimCaption;
     ValueEditSlider trimKnob;     // gain/trim rotary
+    std::unique_ptr<AutoTrimButton> learnTrimButton;  // auto mic trim
     std::unique_ptr<LevelMeter> meter;
     // One beat for the single meter this view shows; the meter follows the
     // selected strip and is rebuilt on every header refresh.

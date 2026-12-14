@@ -86,6 +86,15 @@ RackView::RackView(AudioEngine& engine) : audioEngine(engine), sideChainBar(engi
     addAndMakeVisible(trimKnob);
     trimKnob.setName("Trim");
 
+    learnTrimButton = std::make_unique<AutoTrimButton>(audioEngine, [this]() -> std::uint32_t {
+        auto* ch = currentChannel();
+        return ch != nullptr ? ch->id : 0u;
+    });
+    learnTrimButton->onTrimApplied = [this](float v) {
+        trimKnob.setValue(v, juce::dontSendNotification);
+    };
+    addAndMakeVisible(*learnTrimButton);
+
     panCaption.setText("Pan", juce::dontSendNotification);
     panCaption.setJustificationType(juce::Justification::centred);
     panCaption.setFont(juce::Font(juce::FontOptions(10.0f)));
@@ -513,6 +522,7 @@ void RackView::refreshHeader() {
         refreshInputControls();
         gainSlider.setValue(ch->gainDb.get(), juce::dontSendNotification);
         trimKnob.setValue(ch->trimDb.get(), juce::dontSendNotification);
+        learnTrimButton->syncToChannel();
         panSlider.setValue(ch->pan.get(), juce::dontSendNotification);
         muteButton.setToggleState(ch->muted.get(), juce::dontSendNotification);
         soloButton.setToggleState(ch->soloed.get(), juce::dontSendNotification);
@@ -521,6 +531,7 @@ void RackView::refreshHeader() {
         panSlider.setVisible(true);
         trimCaption.setVisible(true);
         trimKnob.setVisible(true);
+        learnTrimButton->setVisible(true);
         meter = std::make_unique<LevelMeter>(meterTicker, gainSlider, ch->peakL, ch->peakR,
                                              ch->rmsL, ch->rmsR);
         meter->setStereo(ch->layout != pluginrack::ChannelLayout::Mono);
@@ -545,6 +556,7 @@ void RackView::refreshHeader() {
         panSlider.setVisible(false);
         trimCaption.setVisible(false);
         trimKnob.setVisible(false);
+        learnTrimButton->setVisible(false);
         meter = std::make_unique<LevelMeter>(meterTicker, gainSlider, out->peakL, out->peakR,
                                              out->rmsL, out->rmsR);
         meter->setStereo(out->layout != pluginrack::ChannelLayout::Mono);
@@ -4044,7 +4056,9 @@ void RackView::resized() {
         auto trimCell = controlsRow.removeFromLeft(knobCellW);
         controlsRow.removeFromLeft(theme::ui::kSpace1);
         auto panCell = controlsRow.removeFromLeft(knobCellW);
-        trimCaption.setBounds(trimCell.removeFromTop(14));
+        auto trimCaptionRow = trimCell.removeFromTop(14);
+        learnTrimButton->setBounds(trimCaptionRow.removeFromRight(46));
+        trimCaption.setBounds(trimCaptionRow);
         trimKnob.setBounds(trimCell.reduced(theme::ui::kTightGap));
         panCaption.setBounds(panCell.removeFromTop(14));
         panSlider.setBounds(panCell.reduced(theme::ui::kTightGap));
