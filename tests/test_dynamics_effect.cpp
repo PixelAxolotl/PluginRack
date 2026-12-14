@@ -268,3 +268,58 @@ TEST_CASE("compressor mix blends dry and processed") {
 }
 
 
+
+TEST_CASE("peak compressor attack is not smoothed twice") {
+    // A 0 dBFS step through a -12 dB / 4:1 compressor settles at 9 dB of gain
+    // reduction. The envelope follower alone reaches env = 1 - 1/e after one
+    // attack time constant, which is already about 6 dB of reduction (67%).
+    // Smoothing the gain with the same time again left it near 40%.
+    pluginrack::DynamicsEffect effect;
+    effect.bypassed = false;
+    effect.type = pluginrack::DynamicsEffectType::Compressor;
+    effect.thresholdDb = -12.0f;
+    effect.ratio = 4.0f;
+    effect.kneeDb = 0.0f;
+    effect.attackMs = 10.0f;
+    effect.releaseMs = 300.0f;
+    effect.makeupDb = 0.0f;
+    effect.mixPercent = 100.0f;
+    pluginrack::DynamicsProcessor processor;
+    processor.prepare(48000.0);
+    processor.setEffect(effect);
+    const int attackFrames = 480; // 10 ms
+    std::vector<float> left(48000, 1.0f);
+    std::vector<float> right(48000, 1.0f);
+    processor.process(left.data(), right.data(), static_cast<int>(left.size()));
+    const auto reductionDb = [&](int index) {
+        return -20.0f * std::log10(left[static_cast<std::size_t>(index)]);
+    };
+    const float finalDb = reductionDb(47999);
+    REQUIRE(finalDb == Catch::Approx(9.0f).margin(0.2f));
+    const float atAttack = reductionDb(attackFrames - 1);
+    REQUIRE(atAttack >= 0.55f * finalDb);
+    REQUIRE(atAttack <= 0.80f * finalDb);
+}
+
+TEST_CASE("RMS compressor still smooths gain with attack and release") {
+    // The RMS window is a fixed 10 ms, so the knob times must still shape the
+    // gain: a slow release holds the reduction after the signal stops.
+    pluginrack::DynamicsEffect effect;
+    effect.bypassed = false;
+    effect.type = pluginrack::DynamicsEffectType::Compressor;
+    effect.thresholdDb = -12.0f;
+    effect.ratio = 4.0f;
+    effect.kneeDb = 0.0f;
+    effect.attackMs = 1.0f;
+    effect.releaseMs = 500.0f;
+    effect.rmsDetector = true;
+    pluginrack::DynamicsProcessor processor;
+    processor.prepare(48000.0);
+    processor.setEffect(effect);
+    std::vector<float> loud(24000, 1.0f);
+    processor.process(loud.data(), loud.data(), static_cast<int>(loud.size()));
+    std::vector<float> quiet(2400, 0.05f); // 50 ms of quiet
+    processor.process(quiet.data(), quiet.data(), static_cast<int>(quiet.size()));
+    // 500 ms release: 50 ms later the gain is still well below unity.
+    REQUIRE(quiet.back() < 0.05f * 0.8f);
+}
