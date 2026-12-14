@@ -16,7 +16,7 @@ namespace {
 // non-ASCII record folder survives the trip on Windows.
 std::filesystem::path toFsPath(const juce::File& file) {
     return std::filesystem::path(
-        std::wstring(file.getFullPathName().toWideCharPointer().getAddress()));
+        std::wstring(file.getFullPathName().toWideCharPointer()));
 }
 
 juce::File toJuceFile(const std::filesystem::path& path) {

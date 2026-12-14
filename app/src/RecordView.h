@@ -54,6 +54,7 @@ public:
 private:
     class LevelBar final : public juce::Component {
     public:
+        LevelBar() = default;
         // Feeds one 30 Hz peak reading; the bar falls back smoothly.
         void setPeak(float peak);
         void reset();
