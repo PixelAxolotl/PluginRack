@@ -1786,12 +1786,26 @@ private:
     bool latencyProfileAwaitingOpen_ = false;
     int latencyProfileRequested_ = 0;
     // Lock-free playback snapshot for the render-miss silence path. Slots are
-    // published under stateLock and never freed until the engine is destroyed
-    // (retiredOutputs_), so the audio thread can load a pointer and push to it
-    // without racing an output swap. Closed playbacks ignore the push.
+    // published under stateLock and a replaced playback stays allocated in
+    // retiredOutputs_ until reclaimRetiredOutputs() proves the audio thread
+    // cannot hold its pointer, so the audio thread can load a pointer and push
+    // to it without racing an output swap. Closed playbacks ignore the push.
     static constexpr std::size_t kMaxRenderOutputs = 64;
     std::array<std::atomic<OutputPlayback*>, kMaxRenderOutputs> renderOutputs_{};
-    std::vector<std::unique_ptr<OutputPlayback>> retiredOutputs_;
+    // Each retired stream records the render epoch and clock time it left the
+    // snapshot. reclaimRetiredOutputs() frees it once it is closed, two blocks
+    // have rendered (so no render-miss call can still hold its pointer) and a
+    // few seconds have passed (so a caller still holding it to close() is done).
+    struct RetiredOutput {
+        std::unique_ptr<OutputPlayback> playback;
+        std::uint64_t epoch = 0;
+        std::uint32_t retiredAtMs = 0;
+    };
+    std::vector<RetiredOutput> retiredOutputs_;
+    // Requires stateLock. Returns the raw pointer the caller closes afterwards.
+    OutputPlayback* retireOutputLocked(std::unique_ptr<OutputPlayback> playback);
+    // Message thread; takes stateLock briefly and destroys outside it.
+    void reclaimRetiredOutputs();
     // Incremented once per rendered block; channels sharing an InputCapture
     // use it to read one window per block instead of consuming it per channel.
     std::uint64_t renderEpoch_ = 0;

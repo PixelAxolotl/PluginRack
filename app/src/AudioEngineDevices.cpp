@@ -751,8 +751,7 @@ juce::String AudioEngine::setOutputDeviceImpl(std::uint32_t outputId, const juce
             if (out->output != nullptr) {
                 // Keep the object alive: the lock-free render-miss path may
                 // still hold its raw pointer until the snapshot is rebuilt.
-                retiredOutputs_.push_back(std::move(out->output));
-                retiredPlayback = retiredOutputs_.back().get();
+                retiredPlayback = retireOutputLocked(std::move(out->output));
             }
             out->outputDeviceName.clear();
             out->outputDeviceType.clear();
@@ -1202,7 +1201,7 @@ juce::String AudioEngine::setOutputDeviceImpl(std::uint32_t outputId, const juce
             (*prevHolder)->setRenderActive(false);
         }
         if (*prevHolder != nullptr) {
-            retiredOutputs_.push_back(std::move(*prevHolder));
+            retireOutputLocked(std::move(*prevHolder));
         }
         out->output = std::move(*playbackHolder);
         if (isClock) {
