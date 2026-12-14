@@ -33,7 +33,6 @@ public:
     void lookAndFeelChanged() override;
 
     void setView(AppView view);
-    AppView getView() const { return currentView; }
     void setClockText(const juce::String& text, bool isWarning);
     void setLatencyText(const juce::String& text, juce::Colour colour, const juce::String& tooltip);
     void setHasError(bool hasError);
@@ -136,7 +135,10 @@ public:
     SavesView& getSavesView() { return savesView; }
     void resized() override;
 
-    std::function<void(AppView)> onViewChanged;
+    // Fired when this router changes view, with the previous view: the host
+    // syncs the toolbar and enforces controller/main view exclusivity.
+    // Unwired while the router sets its initial view in the constructor.
+    std::function<void(AppView, AppView)> onViewChanged;
     std::function<void()> onStructureChanged;
     // Fired when the Saves view loads a save, so the host can mark it as
     // the active save the toolbar Save button overwrites.

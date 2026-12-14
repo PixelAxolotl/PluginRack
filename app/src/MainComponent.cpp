@@ -586,6 +586,7 @@ void ViewRouter::markOtherViewsDirty(AppView activeView) noexcept {
 }
 
 void ViewRouter::setView(AppView view) {
+    const AppView oldView = currentView;
     currentView = view;
     if (view == AppView::Rack && isViewDirty(AppView::Rack)) {
         rackView.rebuild();
@@ -621,8 +622,9 @@ void ViewRouter::setView(AppView view) {
     // Every path that changes view must reach the toolbar, not just toolbar
     // clicks: double-clicking a strip jumps to the rack from inside a view,
     // and a stale toggle leaves the old tab lit. Guarded because the router
-    // sets its initial view before the host wires this up.
-    if (onViewChanged) onViewChanged(view);
+    // sets its initial view before the host wires this up. Carries the
+    // previous view so the host can swap sides on a conflict.
+    if (onViewChanged) onViewChanged(view, oldView);
 }
 
 void ViewRouter::refreshViews() {
@@ -745,10 +747,7 @@ MainComponent::MainComponent(AudioEngine* shared, bool controller)
 
     toolbar.setView(AppView::Rack);
     toolbar.onViewSelected = [this](AppView view) { selectView(view); };
-    router.onViewChanged = [this](AppView view) {
-        // The toolbar still shows the previous view here: read it before
-        // syncing, the swap below needs it.
-        const AppView oldView = toolbar.getView();
+    router.onViewChanged = [this](AppView view, AppView oldView) {
         toolbar.setView(view);
         if (peer_ == nullptr) return;
         // View exclusivity: the controller never shows the main window's
