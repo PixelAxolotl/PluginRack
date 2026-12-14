@@ -1235,6 +1235,10 @@ void MixerEngine::render(std::span<const AudioBlock> channelInputs,
                     state.ring.push(scratchLeft, scratchRight, frames);
                 }
             }
+            if (recorder_ != nullptr && c < channelIds_.size()) {
+                recorder_->pushBlock(RecordSourceKind::Channel, channelIds_[c],
+                                     scratchLeft, scratchRight, frames);
+            }
             if (c < channelIds_.size()) {
                 meters_.observeChannelRealtime(channelIds_[c], 0.0f);
             }
@@ -1319,6 +1323,11 @@ void MixerEngine::render(std::span<const AudioBlock> channelInputs,
                 monRight[i] += scratchRight[i];
             }
         }
+        if (recorder_ != nullptr && c < channelIds_.size() &&
+            recorder_->tapPoint() == RecordTapPoint::PreFader) {
+            recorder_->pushBlock(RecordSourceKind::Channel, channelIds_[c],
+                                 scratchLeft, scratchRight, frames);
+        }
         if (silenced || cache.gain == 0.0f) {
             for (int i = 0; i < frames; ++i) {
                 scratchLeft[i] = 0.0f;
@@ -1343,6 +1352,11 @@ void MixerEngine::render(std::span<const AudioBlock> channelInputs,
         if (c < channelTaps_.size()) {
             pushTapKind(channelTaps_[c], Tap::Kind::Output, 0,
                         scratchLeft, scratchRight, frames);
+        }
+        if (recorder_ != nullptr && c < channelIds_.size() &&
+            recorder_->tapPoint() == RecordTapPoint::PostFader) {
+            recorder_->pushBlock(RecordSourceKind::Channel, channelIds_[c],
+                                 scratchLeft, scratchRight, frames);
         }
         float channelPeak = 0.0f;
         for (int i = 0; i < frames; ++i) {
@@ -1626,6 +1640,10 @@ void MixerEngine::render(std::span<const AudioBlock> channelInputs,
         }
         if (b < busIds_.size()) {
             meters_.observeBusRealtime(busIds_[b], busPeak);
+            if (recorder_ != nullptr) {
+                recorder_->pushBlock(RecordSourceKind::Bus, busIds_[b], busLeft, busRight,
+                                     blockFrames);
+            }
         }
         // The Output tap observes post-fader including Output-point joins, so
         // a tapped and an untapped Output read see the same signal.
@@ -1826,6 +1844,10 @@ void MixerEngine::render(std::span<const AudioBlock> channelInputs,
         }
         if (o < outputIds_.size()) {
             meters_.observeOutputRealtime(outputIds_[o], outputPeak);
+            if (recorder_ != nullptr) {
+                recorder_->pushBlock(RecordSourceKind::Output, outputIds_[o], accLeft,
+                                     accRight, frames);
+            }
         }
         if (output.channels == nullptr) {
             continue;

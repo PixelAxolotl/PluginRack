@@ -1899,6 +1899,7 @@ void AudioEngine::reopenInputsAsync() {
 }
 
 void AudioEngine::openStripsDevicesAsync() {
+    interruptRecordingForReload();
     startDeviceJob([this](const std::function<bool()>& shouldExit) {
         openStripsDevicesNow(shouldExit, /*forceInputs=*/false);
     });
@@ -2221,6 +2222,7 @@ void AudioEngine::applySettingsValues(const DeviceSettings& settings) {
 
 void AudioEngine::applyDeviceSettings(const DeviceSettings& settings) {
     if (isOpeningDevices()) return;
+    interruptRecordingForReload();
     applySettingsValues(settings);
     setWatchedDevices(settings.watchedDevices);
     // A user-initiated apply must re-probe the mode: the cached answer is only

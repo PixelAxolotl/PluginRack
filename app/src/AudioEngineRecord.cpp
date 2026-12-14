@@ -1,0 +1,88 @@
+// Live multitrack recording: arm switches, take start/stop and the track list.
+// UNCOMPILED: written without a Windows toolchain; mirrors AudioEngineLatency.cpp.
+
+#include "AudioEngineInternal.h"
+
+#include <algorithm>
+#include <ctime>
+
+void AudioEngine::setChannelRecordArmed(std::uint32_t channelId, bool armed) {
+    const juce::ScopedLock lock(stateLock);
+    for (auto& channel : channels)
+        if (channel->id == channelId) channel->recordArmed.set(armed);
+}
+
+void AudioEngine::setOutputRecordArmed(std::uint32_t outputId, bool armed) {
+    const juce::ScopedLock lock(stateLock);
+    for (auto& output : outputs)
+        if (output->id == outputId) output->recordArmed.set(armed);
+}
+
+void AudioEngine::setBusRecordArmed(std::uint32_t busId, bool armed) {
+    const juce::ScopedLock lock(stateLock);
+    for (auto& bus : buses)
+        if (bus->id == busId) bus->recordArmed.set(armed);
+}
+
+std::vector<pluginrack::RecordTrackSpec> AudioEngine::getArmedTrackSpecs() const {
+    std::vector<pluginrack::RecordTrackSpec> specs;
+    const juce::ScopedLock lock(stateLock);
+    for (const auto& channel : channels) {
+        if (!channel->recordArmed.get()) continue;
+        specs.push_back({pluginrack::RecordSourceKind::Channel, channel->id,
+                         channel->name.toStdString(),
+                         channel->layout == pluginrack::ChannelLayout::Mono ? 1 : 2});
+    }
+    for (const auto& bus : buses) {
+        if (!bus->recordArmed.get()) continue;
+        specs.push_back({pluginrack::RecordSourceKind::Bus, bus->id, bus->name.toStdString(), 2});
+    }
+    for (const auto& output : outputs) {
+        if (!output->recordArmed.get()) continue;
+        specs.push_back({pluginrack::RecordSourceKind::Output, output->id,
+                         output->name.toStdString(), 2});
+    }
+    return specs;
+}
+
+AudioEngine::RecordStartResult AudioEngine::startRecording() {
+    RecordStartResult result;
+    if (recorder_.isRecording()) {
+        result.error = "Already recording.";
+        return result;
+    }
+    if (recordFolder_.isEmpty()) {
+        result.error = "Choose a record folder in Settings first.";
+        return result;
+    }
+    const auto specs = getArmedTrackSpecs();
+    int blockFrames = 0;
+    {
+        const juce::ScopedLock lock(stateLock);
+        blockFrames = renderBlockFrames_;
+    }
+    const auto started = recorder_.start(recordFolder_.toStdString(), specs,
+                                         static_cast<int>(getCurrentSampleRate()),
+                                         juce::jmax(blockFrames, 8192), recordFormat_,
+                                         std::time(nullptr));
+    result.ok = started.ok;
+    result.error = juce::String(started.error);
+    result.folder = juce::String(started.folder);
+    recordInterrupted_.store(false);
+    return result;
+}
+
+bool AudioEngine::stopRecording() {
+    return recorder_.stop();
+}
+
+double AudioEngine::getRecordElapsedSeconds() const {
+    const int rate = recorder_.sampleRate();
+    return rate > 0 ? static_cast<double>(recorder_.elapsedFrames()) / rate : 0.0;
+}
+
+void AudioEngine::interruptRecordingForReload() {
+    if (!recorder_.isRecording()) return;
+    recorder_.stop();
+    recordInterrupted_.store(true);
+}

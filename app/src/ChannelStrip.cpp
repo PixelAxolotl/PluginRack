@@ -172,7 +172,7 @@ ChannelStrip::ChannelStrip(MeterTicker& ticker, AudioEngine::Channel& channelSta
 
     addAndMakeVisible(levelMeter);
 
-    for (auto* b : {&muteButton, &soloButton}) {
+    for (auto* b : {&muteButton, &soloButton, &recButton}) {
         b->setClickingTogglesState(true);
         addAndMakeVisible(*b);
     }
@@ -183,6 +183,14 @@ ChannelStrip::ChannelStrip(MeterTicker& ticker, AudioEngine::Channel& channelSta
     soloButton.setToggleState(channel.soloed.get(), juce::dontSendNotification);
     soloButton.onClick = [this] {
         audioEngine.setChannelSoloed(channel.id, soloButton.getToggleState());
+    };
+    recButton.setToggleState(channel.recordArmed.get(), juce::dontSendNotification);
+    recButton.setTooltip("Arm this channel for recording. A take records every armed track together.");
+    recButton.onClick = [this] {
+        // The track list is fixed when a take starts; arming mid-take only
+        // affects the next one.
+        audioEngine.setChannelRecordArmed(channel.id, recButton.getToggleState());
+        refreshControlValues();
     };
 
     refreshThemeColours();
@@ -232,6 +240,10 @@ void ChannelStrip::refreshThemeColours() {
     muteButton.setColour(juce::TextButton::textColourOffId, theme::text());
     muteButton.setColour(juce::TextButton::textColourOnId, theme::onAccent(theme::red()));
 
+    recButton.setColour(juce::TextButton::buttonColourId, theme::control());
+    recButton.setColour(juce::TextButton::buttonOnColourId, theme::red());
+    recButton.setColour(juce::TextButton::textColourOffId, theme::text());
+    recButton.setColour(juce::TextButton::textColourOnId, theme::onAccent(theme::red()));
     soloButton.setColour(juce::TextButton::buttonColourId, theme::control());
     // Listen (PFL/AFL) solo uses violet so it never reads as solo-in-place.
     const auto soloOn = audioEngine.isListenSolo() ? theme::violet() : theme::amber();
@@ -703,16 +715,18 @@ void ChannelStrip::resized() {
     // fader's travel itself and keeps the readouts in the strip above the
     // travel, so it takes the fader's full height.
     auto footer = area.removeFromBottom(theme::metrics::kRowH); // M / S
-    const int half = (footer.getWidth() - theme::ui::kSpace1) / 2;
+    const int third = (footer.getWidth() - 2 * theme::ui::kSpace1) / 3;
     auto fm = area;
     auto meterColumn = fm.removeFromRight(LevelMeter::kPreferredWidth);
     fm.removeFromRight(theme::ui::kSpace1);
     faderSlider.setBounds(fm);
     levelMeter.setBounds(meterColumn);
 
-    muteButton.setBounds(footer.removeFromLeft(half));
+    muteButton.setBounds(footer.removeFromLeft(third));
     footer.removeFromLeft(theme::ui::kSpace1);
-    soloButton.setBounds(footer);
+    soloButton.setBounds(footer.removeFromLeft(third));
+    footer.removeFromLeft(theme::ui::kSpace1);
+    recButton.setBounds(footer);
 }
 
 void ChannelStrip::refreshInserts() {
@@ -890,6 +904,10 @@ void ChannelStrip::refreshControlValues() {
     follow(levelKnob, channel.trimDb.get());
     muteButton.setToggleState(channel.muted.get(), juce::dontSendNotification);
     soloButton.setToggleState(channel.soloed.get(), juce::dontSendNotification);
+    recButton.setToggleState(channel.recordArmed.get(), juce::dontSendNotification);
+    // Record dot: only armed strips that are in the running take.
+    recButton.setButtonText(channel.recordArmed.get() && audioEngine.isRecording()
+                                ? juce::String::fromUTF8("\xe2\x97\x8f Rec") : "Rec");
 }
 
 void ChannelStrip::applyInputMapping() {

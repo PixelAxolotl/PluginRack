@@ -27,6 +27,7 @@ target_sources(pluginrack_app PRIVATE
     src/AudioEngineScene.cpp
     src/AudioEngineDevices.cpp
     src/AudioEngineLatency.cpp
+    src/AudioEngineRecord.cpp
     src/ChannelStrip.cpp
     src/ChannelStrip.h
     src/ConsoleLookAndFeel.cpp
@@ -221,6 +222,7 @@ if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
         src/AudioEngineScene.cpp
         src/AudioEngineDevices.cpp
         src/AudioEngineLatency.cpp
+        src/AudioEngineRecord.cpp
         src/DeviceStream.cpp
         src/SceneBridge.cpp
         src/PluginHost.cpp

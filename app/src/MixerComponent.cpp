@@ -183,6 +183,19 @@ MixerComponent::OutputStrip::OutputStrip(MeterTicker& ticker,
         audioEngine.setOutputMuted(output.id, muteButton.getToggleState());
     };
     addAndMakeVisible(muteButton);
+    // Record arm for this output/bus (taken post-fader, post-chain).
+    recButton.setClickingTogglesState(true);
+    recButton.setToggleState(output.recordArmed.get(), juce::dontSendNotification);
+    recButton.setTooltip("Arm for recording (post-fader mix).");
+    recButton.setColour(juce::TextButton::buttonColourId, theme::control());
+    recButton.setColour(juce::TextButton::buttonOnColourId, theme::red());
+    recButton.setColour(juce::TextButton::textColourOffId, theme::text());
+    recButton.setColour(juce::TextButton::textColourOnId, theme::onAccent(theme::red()));
+    recButton.onClick = [this] {
+        if (bus) audioEngine.setBusRecordArmed(output.id, recButton.getToggleState());
+        else audioEngine.setOutputRecordArmed(output.id, recButton.getToggleState());
+    };
+    addAndMakeVisible(recButton);
 
     refreshInserts();
 }
@@ -660,7 +673,12 @@ void MixerComponent::OutputStrip::resized() {
 
     // mute at very bottom, matching the input strip's mute/solo height
     auto muteRow = area.removeFromBottom(theme::metrics::kRowH);
-    muteButton.setBounds(muteRow);
+    {
+        const int halfW = (muteRow.getWidth() - theme::ui::kSpace1) / 2;
+        muteButton.setBounds(muteRow.removeFromLeft(halfW));
+        muteRow.removeFromLeft(theme::ui::kSpace1);
+        recButton.setBounds(muteRow);
+    }
 
     // fader + meter (shorter, ~half of input height) above mute. The meter
     // lines its bars up with the fader's travel itself and keeps the readouts
@@ -767,6 +785,9 @@ void MixerComponent::OutputStrip::refreshControlValues() {
     follow(gainSlider, output.gainDb.get());
     follow(trimSlider, output.trimDb.get());
     muteButton.setToggleState(output.muted.get(), juce::dontSendNotification);
+    recButton.setToggleState(output.recordArmed.get(), juce::dontSendNotification);
+    recButton.setButtonText(output.recordArmed.get() && audioEngine.isRecording()
+                                ? juce::String::fromUTF8("\xe2\x97\x8f Rec") : "Rec");
 }
 
 void MixerComponent::OutputStrip::refreshInserts() {

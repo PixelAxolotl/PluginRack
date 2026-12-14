@@ -232,6 +232,15 @@ ToolbarComponent::ToolbarComponent() {
     addAndMakeVisible(sceneSelector);
     addAndMakeVisible(cancelRestoreButton);
     addAndMakeVisible(latencyLabel);
+    recordButton.setClickingTogglesState(false);
+    theme::ui::styleButton(recordButton);
+    recordButton.setTooltip("Start or stop recording every armed track into one timestamped folder");
+    recordButton.onClick = [this] { if (onRecordToggle) onRecordToggle(); };
+    addAndMakeVisible(recordButton);
+    recordLabel.setJustificationType(juce::Justification::centredRight);
+    recordLabel.setFont(theme::ui::captionFont());
+    recordLabel.setColour(juce::Label::textColourId, theme::dim());
+    addAndMakeVisible(recordLabel);
     addAndMakeVisible(errorButton);
     addAndMakeVisible(saveButton);
     addAndMakeVisible(menuButton);
@@ -294,6 +303,18 @@ void ToolbarComponent::setLatencyText(const juce::String& text, juce::Colour col
     latencyLabel.setText(text, juce::dontSendNotification);
     latencyLabel.setColour(juce::Label::textColourId, colour);
     latencyLabel.setTooltip(tooltip);
+}
+
+void ToolbarComponent::setRecordState(bool recording, const juce::String& text, bool warning,
+                                      const juce::String& tooltip) {
+    // Record dot on the button while a take runs.
+    recordButton.setButtonText(recording ? juce::String::fromUTF8("\xe2\x97\x8f Stop") : "Record");
+    recordButton.setColour(juce::TextButton::textColourOffId,
+                           recording ? theme::red() : theme::text());
+    recordLabel.setText(text, juce::dontSendNotification);
+    recordLabel.setColour(juce::Label::textColourId,
+                          warning ? theme::amber() : (recording ? theme::red() : theme::dim()));
+    recordLabel.setTooltip(tooltip);
 }
 
 void ToolbarComponent::setHasError(bool hasError) {
@@ -485,6 +506,10 @@ void ToolbarComponent::resized() {
     }
     area.removeFromRight(8);
     latencyLabel.setBounds(area.removeFromRight(128));
+    area.removeFromRight(8);
+    recordButton.setBounds(area.removeFromRight(76));
+    area.removeFromRight(4);
+    recordLabel.setBounds(area.removeFromRight(150));
     clockBounds = area;
 }
 
@@ -912,6 +937,15 @@ MainComponent::MainComponent(AudioEngine* shared, bool controller)
             }));
     };
     toolbar.onMenu = [this] { showMenu(); };
+    toolbar.onRecordToggle = [this] {
+        if (audioEngine.isRecording()) {
+            if (!audioEngine.stopRecording())
+                showError("A recording file could not be finalized. Check free disk space.");
+            return;
+        }
+        const auto started = audioEngine.startRecording();
+        if (!started.ok) showError(started.error);
+    };
     toolbar.onSnapshot = [this] { captureSnapshot(); };
     toolbar.onControllerWindow = [this] {
         if (onOpenSecondWindow) onOpenSecondWindow();
@@ -1020,8 +1054,43 @@ MainComponent::MainComponent(AudioEngine* shared, bool controller)
     setSize(1600, 900);
 }
 
+void MainComponent::updateRecordReadout() {
+    if (audioEngine.takeRecordInterruptedFlag())
+        showError("Recording stopped because audio devices were reloaded. Files up to that point were saved.");
+    if (audioEngine.isRecording()) {
+        const auto secs = static_cast<int>(audioEngine.getRecordElapsedSeconds());
+        juce::String text = juce::String::formatted("REC %02d:%02d:%02d", secs / 3600,
+                                                    (secs / 60) % 60, secs % 60);
+        const auto dropped = audioEngine.getRecordDroppedFrames();
+        const bool diskError = audioEngine.getRecordDiskError();
+        juce::String tip = "Recording to " + audioEngine.getRecordFolder();
+        if (diskError) text = "DISK ERROR " + text;
+        else if (dropped > 0) text = "DROPS " + juce::String((juce::int64) dropped) + " " + text;
+        if (diskError || dropped > 0)
+            tip = "Warning: the disk could not keep up. Dropped frames were written as silence.";
+        toolbar.setRecordState(true, text, diskError || dropped > 0, tip);
+        return;
+    }
+    // Disk estimate shown before arming/starting.
+    const auto armed = audioEngine.getArmedTrackSpecs();
+    if (armed.empty()) {
+        toolbar.setRecordState(false, {}, false, {});
+        return;
+    }
+    const auto perHour = pluginrack::estimateBytesPerHour(
+        static_cast<int>(audioEngine.getRecordSampleRate()),
+        audioEngine.getRecordFormat().sample, armed);
+    const double gbPerHour = static_cast<double>(perHour) / 1.0e9;
+    toolbar.setRecordState(false,
+                           juce::String(static_cast<int>(armed.size())) + " armed, ~"
+                               + juce::String(gbPerHour, 2) + " GB/h",
+                           false,
+                           "Estimated disk use per hour for the armed tracks at the current format");
+}
+
 void MainComponent::timerCallback() {
     if (recallProbePending_) startRecallProbeIfRequested();
+    updateRecordReadout();
     // The controller shares the main window's engine: it reads levels and
     // status but never drives measurement, clock failover, device probing,
     // autosave or scene bookkeeping. Those have a single owner.

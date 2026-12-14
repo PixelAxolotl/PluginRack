@@ -344,6 +344,7 @@ app/     JUCE GUI application (AudioEngine, DeviceStream, VST3 host/IPC, UI view
     AudioEngineScene.cpp      makeScene(), applySceneValues(), staged restore & commit
     AudioEngineDevices.cpp    Device open/reload, clock failover/reclaim, health, device settings
     AudioEngineLatency.cpp    Latency profile & report, plugin latency polling, alignment & plan rebuilds
+    AudioEngineRecord.cpp     Live multitrack recording: arm switches, take start/stop, armed track list
     AudioEngineInternal.*     Shared helpers in namespace audioengine_detail
     MainComponent.*, RackView.*, MixerComponent.*, PatchesView.*, IoView.*, SavesView.*, SettingsView.*
     PluginHost.*, PluginProcessHost.*, RestrictedHost.*, PluginUiHost.*, PluginUiHostClient.*, PluginLibrary.*, PluginMenu.*
@@ -351,7 +352,7 @@ core/    Platform-independent C++20 audio/routing core (no JUCE dependency)
   include/pluginrack/         Scene, SceneDocument, SceneCodec, SceneValidator, SceneLimits, MixerEngine,
                               EqEngine, DynamicsEffect, MultibandEffect, DeEsserEffect, LimiterEffect,
                               FeedbackSuppressorEffect, SpectralDenoiserEffect, Meters, LoudnessMeter,
-                              OfflineRenderer, WavWriter, ClockFailover, LatencyProfile, etc.
+                              OfflineRenderer, WavWriter, StreamingWav, Recorder, ClockFailover, LatencyProfile, etc.
   src/
 tests/   Catch2 tests for core DSP/scenes/routing and source-level audio-path invariants (test_underrun_paths.cpp)
 tools/   render_cli (pluginrack-render), build-and-copy.ps1, juce-patches/
@@ -402,3 +403,7 @@ PluginRack is free software: you can redistribute it and/or modify it under the 
 If you distribute a binary, the AGPL requires offering the corresponding source (including any modifications) to its recipients; the public repository at the release tag serves as that source offer.
 
 JUCE is used under its AGPL-3.0 option; this project does not hold a commercial JUCE license. VST is a trademark of Steinberg Media Technologies GmbH.
+
+## Live recording
+
+One WAV per armed strip, written together so files line up sample for sample. The recorder lives in `core/` (`Recorder.h`, `StreamingWav.h`): the audio thread copies blocks into pre-allocated lock-free block rings, a writer thread drains them into `<record folder>/<yyyymmdd_hhmmss>/<name>.wav` (written as `.wav.part`, renamed on stop). The track list is frozen at start; names are sanitized and de-duplicated. A full ring drops whole blocks, counts the frames, and the writer fills the hole with silence so alignment holds; the toolbar shows the drop count. Channels tap pre- or post-fader (session setting, default pre); buses and outputs record post-fader. Arming is session state, not saved in scenes. Folder, format (24-bit / 32-bit float) and tap point persist in the user settings file (`recordFolder`, `recordFloat32`, `recordPostFader`). A device reload ends the take (files are finalized); a clean quit finalizes too. Size: 24-bit mono at 48 kHz is about 518 MB per hour per track.
