@@ -1459,6 +1459,24 @@ void MixerComponent::refreshStrips() {
     }
 }
 
+void MixerComponent::refreshInsertRows() {
+    for (auto* s : strips) {
+        if (s == nullptr) continue;
+        s->refreshInserts();
+        s->resized();
+    }
+    for (auto* s : outputStrips) {
+        if (s == nullptr) continue;
+        s->refreshInserts();
+        s->resized();
+    }
+    for (auto* s : busStrips) {
+        if (s == nullptr) continue;
+        s->refreshInserts();
+        s->resized();
+    }
+}
+
 int MixerComponent::channelIndexForId(std::uint32_t id) const {
     for (int i = 0; i < strips.size(); ++i) {
         if (strips[i] != nullptr && strips[i]->getChannelId() == id) return i;

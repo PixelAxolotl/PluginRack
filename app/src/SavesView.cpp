@@ -507,7 +507,10 @@ void SavesView::rebuildRowComponents() {
             selectedName = entries[(size_t)i].name;
             updateSelection();
         };
-        row->onLoad = [this, i] { loadSave(entries[(size_t)i]); };
+        // The Load button is disabled in read-only (controller) mode, and the
+        // keyboard must not reach the loader either: leaving onLoad wired
+        // would show a refused-load warning on every Return keypress.
+        if (saveMutationsAllowed_) row->onLoad = [this, i] { loadSave(entries[(size_t)i]); };
         row->onToggleExpand = [this, name = entry.name] {
             // Toggling rebuilds the row list, so defer it out of this button's
             // own click handler. Rebuilding inside the handler would delete the

@@ -46,6 +46,13 @@ public:
     // existing strips without rebuilding them. Used when a background device
     // open finishes, so a device that no longer exists turns red immediately.
     void refreshStrips();
+    // Re-reads every strip's insert rows in place without rebuilding the
+    // board and without firing onInsertsChanged. Used by the second window's
+    // peer refresh: the originating window already notified its host, and
+    // firing here would bounce the notification back across the peer link.
+    // Each strip is re-laid-out like refreshAfterInsertChange does, minus
+    // the notification.
+    void refreshInsertRows();
 
     // Closes every open channel/output EQ window synchronously. Call this
     // while the engine strips are still alive (before any removeChannel /

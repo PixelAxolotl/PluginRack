@@ -925,7 +925,7 @@ void MainComponent::timerCallback() {
     // times a minute and flip the affected strips to red.
     if (!isController_ && !audioEngine.isOpeningDevices() && ++availabilityTicks_ >= 40) {
         availabilityTicks_ = 0;
-        if (audioEngine.refreshDeviceAvailability()) router.refreshDeviceStrips();
+        if (audioEngine.refreshDeviceAvailability()) refreshDeviceStripsBoth();
     }
 
     const auto report = audioEngine.getLatencyReport();
@@ -3057,6 +3057,10 @@ void MainComponent::refreshViewsFromPeer() {
     if (refreshingPeer_) return;
     refreshingPeer_ = true;
     refreshViews(/*rebuildMixer=*/false);
+    // The mixer board never rebuilds on peer refresh (that would close
+    // floating editors), and refreshViews leaves its insert rows untouched:
+    // re-read them in place so the peer's channel rows follow chain edits.
+    mixer.refreshInsertRows();
     refreshingPeer_ = false;
 }
 
@@ -3072,6 +3076,11 @@ void MainComponent::mirrorRecallFrom(const MainComponent& controller) {
     defaultScene_ = controller.defaultScene_;
     namedSaveDirty_ = controller.namedSaveDirty_;
     sceneChangedSinceSave_ = controller.sceneChangedSinceSave_;
+    // The autosave deadlines travel with the dirty flag: the poll only arms
+    // the max-staleness deadline on a false->true transition, so adopting
+    // the flag without its timestamps would leave the backstop disarmed.
+    autosaveDueSinceMs_ = controller.autosaveDueSinceMs_;
+    lastSceneChangeMs_ = controller.lastSceneChangeMs_;
     refreshSceneSelector();
 }
 
