@@ -165,11 +165,10 @@ ToolbarComponent::ToolbarComponent() {
         b->setClickingTogglesState(true);
         theme::ui::styleButton(*b);
     }
-    theme::ui::styleButton(racksOnlyButton);
-    racksOnlyButton.setClickingTogglesState(true);
-    racksOnlyButton.setTooltip("Racks-only mode: the controller keeps Racks and the main window leaves it");
-    racksOnlyButton.onClick = [this] { if (onRacksOnlyToggled) onRacksOnlyToggled(); };
-    racksOnlyButton.setVisible(false);
+    // Right-clicking the controller's Racks tab toggles racks-only mode
+    // (locked = tab filled blue). The tab button ignores right-clicks
+    // itself, so this listens in on them.
+    racksButton.addMouseListener(this, false);
 
     racksButton.onClick = [this] { selectView(AppView::Rack); };
     mixerButton.onClick = [this] { selectView(AppView::Mixer); };
@@ -237,13 +236,20 @@ ToolbarComponent::ToolbarComponent() {
     addAndMakeVisible(saveButton);
     addAndMakeVisible(menuButton);
     addAndMakeVisible(controllerButton);
-    addAndMakeVisible(racksOnlyButton);
 
     updateNavToggles();
 }
 
-void ToolbarComponent::selectView(AppView view) {
-    setView(view);
+void ToolbarComponent::mouseDown(const juce::MouseEvent& e) {
+    // Controller gesture: right-clicking the Racks tab toggles racks-only
+    // mode. Main window ignores it.
+    if (controllerMode_ && e.mods.isRightButtonDown()
+        && (e.eventComponent == &racksButton || e.originalComponent == &racksButton)) {
+        if (onRacksOnlyToggled) onRacksOnlyToggled();
+    }
+}
+
+void ToolbarComponent::selectView(AppView view) {    setView(view);
     if (onViewSelected) onViewSelected(view);
 }
 
@@ -316,7 +322,7 @@ void ToolbarComponent::lookAndFeelChanged() {
     for (auto* b : { &racksButton, &mixerButton, &patchesButton, &ioButton,
                      &savesButton, &settingsButton, &cancelRestoreButton,
                      &saveButton, &snapshotButton, &menuButton, &controllerButton,
-                     &racksOnlyButton, &errorButton }) {
+                     &errorButton }) {
         theme::ui::styleButton(*b);
     }
     errorButton.setColour(juce::TextButton::textColourOffId, theme::red());
@@ -348,7 +354,6 @@ void ToolbarComponent::setControllerMode(bool isController) {
     saveButton.setEnabled(!isController);
     snapshotButton.setEnabled(!isController);
     controllerButton.setVisible(!isController);
-    racksOnlyButton.setVisible(isController);
     savesButton.setVisible(!isController);
     settingsButton.setVisible(!isController);
     if (isController) {
@@ -375,10 +380,13 @@ void ToolbarComponent::setLockedView(AppView view) {
 }
 
 void ToolbarComponent::setRacksOnlyMode(bool racksOnly) {
-    // The toggle itself stays: it is the way back out.
-    for (auto* b : { &racksButton, &mixerButton, &patchesButton, &ioButton })
+    // The Racks tab stays: filled blue (toggle state) is the lock indicator,
+    // and right-clicking it is the way back out.
+    for (auto* b : { &mixerButton, &patchesButton, &ioButton })
         b->setVisible(!racksOnly);
-    racksOnlyButton.setToggleState(racksOnly, juce::dontSendNotification);
+    racksButton.setTooltip(racksOnly ? "Racks locked to this controller (right-click to release)"
+                                    : "Rack view: plugin chains");
+    updateNavToggles();
     resized();
 }
 
@@ -451,11 +459,6 @@ void ToolbarComponent::resized() {
     placeNav(ioButton, 48);
     placeNav(savesButton, 64);
     placeNav(settingsButton, 64);
-    if (racksOnlyButton.isVisible()) {
-        area.removeFromLeft(8);
-        racksOnlyButton.setBounds(area.removeFromLeft(96));
-        area.removeFromLeft(4);
-    }
 
     menuButton.setBounds(area.removeFromRight(60));
     area.removeFromRight(8);

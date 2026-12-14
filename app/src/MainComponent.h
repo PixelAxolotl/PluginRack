@@ -30,6 +30,7 @@ public:
 
     void paint(juce::Graphics& g) override;
     void resized() override;
+    void mouseDown(const juce::MouseEvent& e) override;
     void lookAndFeelChanged() override;
 
     void setView(AppView view);
@@ -93,7 +94,6 @@ private:
     juce::TextButton savesButton{"Saves"};
     juce::TextButton menuButton{"Menu"};
     juce::TextButton controllerButton{"Controller"};
-    juce::TextButton racksOnlyButton{"Racks only"};
     juce::Image logoImage;
     juce::String clockText;
     juce::Colour clockColour = theme::dim();
