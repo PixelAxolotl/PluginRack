@@ -21,6 +21,7 @@ namespace pluginrack {
 
 namespace {
 
+constexpr std::size_t kMaxPlaybackPathChars = 4096;
 constexpr float kMinGainDb = -60.0f;
 constexpr float kMaxGainDb = 12.0f;
 constexpr float kMinTrimDb = -12.0f;
@@ -688,6 +689,12 @@ std::vector<SceneError> validate(const Scene& scene) {
                               "channel " + std::to_string(channel.id) +
                                   " uses a virtual input; virtual endpoints are "
                                   "planned but not implemented yet"});
+        }
+        if (channel.playbackFile.size() > kMaxPlaybackPathChars ||
+            channel.playbackFile.find('\0') != std::string::npos) {
+            errors.push_back({SceneErrorCode::ValueOutOfRange, channel.id,
+                              "channel " + std::to_string(channel.id) +
+                                  " playbackFile is not a usable path"});
         }
         if (!std::isfinite(channel.trimDb) || channel.trimDb < kMinTrimDb ||
             channel.trimDb > kMaxTrimDb) {

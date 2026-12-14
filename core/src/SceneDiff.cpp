@@ -17,6 +17,8 @@ void clearChannelIdentity(Channel& channel) {
     clearIdentity(channel);
     channel.sourceKind = SourceKind::Hardware;
     channel.sourceDeviceId.clear();
+    channel.playbackFile.clear();
+    channel.playbackLoop = false;
     channel.inputChannels.clear();
 }
 

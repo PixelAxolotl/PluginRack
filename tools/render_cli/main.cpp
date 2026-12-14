@@ -237,6 +237,9 @@ int main(int argc, char** argv) {
     const AllDevicesPresent registry;
     const pluginrack::SceneAvailability availability =
         pluginrack::resolveAvailability(scene, registry);
+    for (const std::string& warning : availability.warnings) {
+        std::cerr << "warning: " << warning << "\n";
+    }
     if (!render_limits::secondsWithinLimit(seconds, scene.sampleRate)) {
         std::cerr << "error: --seconds must be between 0 and "
                   << render_limits::kMaxSeconds << " and fit in the frame count\n";
@@ -253,12 +256,17 @@ int main(int argc, char** argv) {
     pluginrack::IPluginFactory* factory =
         ignoreInserts ? static_cast<pluginrack::IPluginFactory*>(&bypassedFactory) : nullptr;
     std::vector<std::vector<float>> buffers;
+    std::vector<std::string> renderWarnings;
     try {
         buffers = pluginrack::renderSine(scene, availability,
-                                         static_cast<float>(toneHz), 1.0f, numFrames, factory);
+                                         static_cast<float>(toneHz), 1.0f, numFrames, factory,
+                                         &renderWarnings);
     } catch (const std::exception& e) {
         std::cerr << "error: " << e.what() << "\n";
         return 1;
+    }
+    for (const std::string& warning : renderWarnings) {
+        std::cerr << "warning: " << warning << "\n";
     }
 
     std::error_code ec;

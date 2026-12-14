@@ -165,6 +165,10 @@ pluginrack::Scene AudioEngine::makeScene(bool includePluginState) const {
         copyStripFields(*channel, savedChannel);
         savedChannel.sourceKind = channel->sourceKind;
         savedChannel.sourceDeviceId = channel->sourceDeviceId;
+        // Recorded-track source: the path and loop flag are scene state, the
+        // transport position is not.
+        savedChannel.playbackFile = channel->playbackFile;
+        savedChannel.playbackLoop = channel->playbackLoop;
         savedChannel.inputChannels = channel->inputChannels;
         savedChannel.trimDb = channel->trimDb.get();
         savedChannel.pan = channel->pan.get();
@@ -1208,6 +1212,9 @@ juce::String AudioEngine::commitSceneRestoreWholeRig() {
 
     if (job.openDevicesNow)
         openStripsDevicesAsync();
+    // Recorded-track channels open their files now, after the strips are live:
+    // a missing file leaves silence and a message on the strip, never a failed load.
+    refreshPlaybackSources();
 
     const juce::String errors = job.errors;
     restoreJob_.reset();
@@ -1388,6 +1395,9 @@ juce::String AudioEngine::commitSceneRestorePerStrip() {
 
     if (job.openDevicesNow)
         openStripsDevicesAsync();
+    // Recorded-track channels open their files now, after the strips are live:
+    // a missing file leaves silence and a message on the strip, never a failed load.
+    refreshPlaybackSources();
 
     const juce::String errors = job.errors;
     restoreJob_.reset();

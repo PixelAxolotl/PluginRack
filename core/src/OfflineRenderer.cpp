@@ -9,6 +9,7 @@
 #include <string>
 
 #include "pluginrack/AudioBlock.h"
+#include "pluginrack/FilePlayer.h"
 #include "pluginrack/MixerEngine.h"
 
 namespace pluginrack {
@@ -42,7 +43,8 @@ bool hasActiveInserts(const Scene& scene) {
 std::vector<std::vector<float>> renderSine(const Scene& scene,
                                            const SceneAvailability& availability,
                                            float toneHz, float amplitude,
-                                           int numFrames, IPluginFactory* factory) {
+                                           int numFrames, IPluginFactory* factory,
+                                           std::vector<std::string>* warnings) {
     MixerEngine engine;
     if (factory != nullptr) {
         engine.setPluginFactory(factory);
@@ -90,10 +92,43 @@ std::vector<std::vector<float>> renderSine(const Scene& scene,
         outPtrs[o] = {outLeft[o].data(), outRight[o].data()};
     }
 
+    // Recorded-track channels read their file inline; an unreadable file is
+    // silence plus a warning.
+    std::vector<OfflineFilePlayback> playback(numChannels);
+    std::vector<char> fromFile(numChannels, 0);
+    for (std::size_t c = 0; c < numChannels; ++c) {
+        const Channel& channel = scene.channels[c];
+        if (channel.sourceKind != SourceKind::Recording) {
+            continue;
+        }
+        fromFile[c] = 1;
+        if (channel.playbackFile.empty()) {
+            continue;
+        }
+        std::string openError;
+        if (!playback[c].open(channel.playbackFile, sampleRate, channel.playbackLoop, &openError) &&
+            warnings != nullptr) {
+            warnings->push_back("recording '" + channel.playbackFile + "' unreadable: " + openError);
+        }
+    }
+
     int rendered = 0;
     while (rendered < numFrames) {
         const int blockFrames = std::min(kBlockFrames, numFrames - rendered);
         for (std::size_t c = 0; c < numChannels; ++c) {
+            if (fromFile[c] != 0) {
+                if (playback[c].isOpen()) {
+                    playback[c].render(inLeft[c].data(), inRight[c].data(), blockFrames);
+                    if (scene.channels[c].layout == ChannelLayout::Mono) {
+                        foldToMono(inLeft[c].data(), inRight[c].data(), blockFrames);
+                    }
+                } else {
+                    std::fill_n(inLeft[c].begin(), blockFrames, 0.0f);
+                    std::fill_n(inRight[c].begin(), blockFrames, 0.0f);
+                }
+                inputBlocks[c] = AudioBlock{inPtrs[c].data(), 2, blockFrames};
+                continue;
+            }
             for (int i = 0; i < blockFrames; ++i) {
                 const double phase =
                     phaseStep * static_cast<double>(rendered + i);

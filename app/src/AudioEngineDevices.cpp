@@ -159,6 +159,8 @@ juce::String AudioEngine::reassignChannelInputDevice(std::uint32_t channelId,
 
 juce::String AudioEngine::setChannelInputDevice(std::uint32_t channelId, const juce::String& deviceName) {
     const auto error = reassignChannelInputDevice(channelId, deviceName);
+    // Picking a device (or "None") ends a recorded-track source; no-op otherwise.
+    if (error.isEmpty()) clearChannelPlayback(channelId);
     if (error.isEmpty()) bumpStructureRevision();
     return error;
 }

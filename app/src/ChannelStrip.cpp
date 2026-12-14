@@ -47,6 +47,41 @@ ChannelStrip::ChannelStrip(MeterTicker& ticker, AudioEngine::Channel& channelSta
     };
     addAndMakeVisible(inputChip);
 
+    // Recorded-track transport: shown in place of the input chip while the
+    // source is a recording. All state lives in the engine's player.
+    playButton.setFontSize(10.0f);
+    playButton.setTooltip("Play / pause this recording");
+    playButton.setClickAction([this] {
+        const auto state = audioEngine.getChannelPlaybackState(channel.id);
+        if (state.state == pluginrack::FilePlayer::State::Playing)
+            audioEngine.pauseChannelPlayback(channel.id);
+        else
+            audioEngine.playChannelPlayback(channel.id);
+        refreshPlaybackControls();
+    });
+    stopButton.setFontSize(10.0f);
+    stopButton.setTooltip("Stop and rewind this recording");
+    stopButton.setClickAction([this] {
+        audioEngine.stopChannelPlayback(channel.id);
+        refreshPlaybackControls();
+    });
+    loopButton.setFontSize(9.5f);
+    loopButton.setTooltip("Loop this recording");
+    loopButton.setClickAction([this] {
+        audioEngine.setChannelPlaybackLoop(channel.id, !loopButton.getToggleState());
+        refreshPlaybackControls();
+    });
+    playbackBar.onSeek = [this](double fraction) {
+        const auto state = audioEngine.getChannelPlaybackState(channel.id);
+        audioEngine.seekChannelPlayback(channel.id, fraction * state.lengthSeconds);
+    };
+    for (auto* c : std::initializer_list<juce::Component*>{&playButton, &stopButton, &loopButton,
+                                                           &playbackBar}) {
+        addChildComponent(*c);
+        c->setVisible(recordingMode_); // a strip rebuilt around a recording source
+    }
+    inputChip.setVisible(!recordingMode_);
+
     removeChannelButton.setFontSize(13.0f);
     removeChannelButton.setClickAction([this] {
         juce::Component::SafePointer<ChannelStrip> safe(this);
@@ -74,6 +109,14 @@ ChannelStrip::ChannelStrip(MeterTicker& ticker, AudioEngine::Channel& channelSta
         // strips) and a safe pointer for the UI half.
         auto* engine = &audioEngine;
         juce::Component::SafePointer<ChannelStrip> safe(this);
+        // Recorded-track source entries (a file chooser or a recorded take).
+        DeviceMenu::RecordingChoices recording;
+        recording.takes = audioEngine.listRecordedTakes();
+        recording.currentFile = juce::String(audioEngine.getChannelPlaybackState(channelId).file);
+        recording.onBrowse = [safe] { if (safe != nullptr) safe->browseForRecording(); };
+        recording.onChooseFile = [safe](juce::File file) {
+            if (safe != nullptr) safe->chooseRecording(file);
+        };
         DeviceMenu::showDeviceMenu(true, deviceControl, current.deviceName,
                                   audioEngine.getAvailableInputDevices(),
                                   [engine, channelId, safe](juce::String chosen) {
@@ -87,7 +130,7 @@ ChannelStrip::ChannelStrip(MeterTicker& ticker, AudioEngine::Channel& channelSta
                     }
                 });
             });
-        });
+        }, &recording);
     });
     deviceControl.setOnRename([this] {
         juce::Component::SafePointer<ChannelStrip> safe(this);
@@ -835,10 +878,19 @@ void ChannelStrip::resized() {
     deviceControl.setBounds(area.removeFromTop(theme::metrics::kDeviceH));
     area.removeFromTop(theme::ui::kSpace1);
 
-    // Input chip, or the mapping controls it swaps into when clicked.
-    // While editing the combos get their own row and the chip keeps a
-    // full-width row below, so the stereo pair never squeezes it to ~18 px.
-    if (inputEditing) {
+    // A recorded-track source has no input mapping: the chip row becomes the
+    // transport (play, stop, loop) with the position bar on a thin row below.
+    if (recordingMode_) {
+        auto transportRow = area.removeFromTop(theme::metrics::kFieldH);
+        const int buttonW = juce::jmax(20, (transportRow.getWidth() - 2 * theme::ui::kTightGap) / 4);
+        playButton.setBounds(transportRow.removeFromLeft(buttonW));
+        transportRow.removeFromLeft(theme::ui::kTightGap);
+        stopButton.setBounds(transportRow.removeFromLeft(buttonW));
+        transportRow.removeFromLeft(theme::ui::kTightGap);
+        loopButton.setBounds(transportRow);
+        area.removeFromTop(theme::ui::kTightGap);
+        playbackBar.setBounds(area.removeFromTop(theme::metrics::kActionH));
+    } else if (inputEditing) {
         auto editRow = area.removeFromTop(theme::metrics::kFieldH);
         modeCombo.setBounds(editRow.removeFromLeft(44));
         editRow.removeFromLeft(theme::ui::kTightGap);
@@ -1038,8 +1090,11 @@ void ChannelStrip::refreshInput() {
     // Device name/error are written by the device-opener worker: take a locked
     // snapshot instead of reading the strip fields directly.
     const auto deviceState = audioEngine.getChannelDeviceState(channel.id);
+    const auto playback = audioEngine.getChannelPlaybackState(channel.id);
+    recordingMode_ = playback.isRecordingSource;
     const bool mono = channel.layout == pluginrack::ChannelLayout::Mono;
-    const bool hasInputDevice = deviceState.deviceName.isNotEmpty();
+    // A recorded track has no physical input to map or split.
+    const bool hasInputDevice = deviceState.deviceName.isNotEmpty() && !recordingMode_;
     // Splitting is only possible with two or more physical inputs, and a
     // channel already running mono has nothing left to split; hide the button
     // instead of offering a click that can only explain it cannot run.
@@ -1064,12 +1119,65 @@ void ChannelStrip::refreshInput() {
     modeCombo.setVisible(hasInputDevice && inputEditing);
     inputComboA.setVisible(hasInputDevice && inputEditing);
     inputComboB.setVisible(hasInputDevice && inputEditing && !mono);
-    deviceControl.setDeviceName(deviceState.deviceName);
-    deviceControl.setBackendType(deviceState.deviceType);
-    // The device control already shows the error in red (and its tooltip), so
-    // it is not repeated a second time under the input chip.
-    deviceControl.setError(deviceState.error);
+    inputChip.setVisible(!recordingMode_);
+    for (auto* c : std::initializer_list<juce::Component*>{&playButton, &stopButton, &loopButton,
+                                                           &playbackBar})
+        c->setVisible(recordingMode_);
+    if (recordingMode_) {
+        deviceControl.setDeviceName("Recording: "
+                                    + juce::File(playback.file).getFileNameWithoutExtension());
+        deviceControl.setBackendType("REC");
+        deviceControl.setError(playback.error);
+        refreshPlaybackControls();
+    } else {
+        deviceControl.setDeviceName(deviceState.deviceName);
+        deviceControl.setBackendType(deviceState.deviceType);
+        // The device control already shows the error in red (and its tooltip), so
+        // it is not repeated a second time under the input chip.
+        deviceControl.setError(deviceState.error);
+    }
     resized();
+}
+
+void ChannelStrip::refreshPlaybackControls() {
+    if (!recordingMode_) return;
+    const auto state = audioEngine.getChannelPlaybackState(channel.id);
+    const bool playing = state.state == pluginrack::FilePlayer::State::Playing;
+    // Pause glyph while playing, play glyph otherwise.
+    playButton.setLabel(playing ? juce::String::fromUTF8("\xe2\x8f\xb8")
+                                : juce::String::fromUTF8("\xe2\x96\xb6"));
+    playButton.setToggleState(playing);
+    playButton.setEnabledState(state.hasPlayer);
+    stopButton.setEnabledState(state.hasPlayer);
+    loopButton.setToggleState(state.loop);
+    playbackBar.setActive(state.hasPlayer);
+    playbackBar.setPosition(state.lengthSeconds > 0.0 ? state.positionSeconds / state.lengthSeconds : 0.0,
+                            state.positionSeconds, state.lengthSeconds);
+    if (state.underruns > 0)
+        playbackBar.setTooltip("Playback position - click or drag to seek\nDisk underruns: "
+                               + juce::String(static_cast<juce::int64>(state.underruns)));
+}
+
+void ChannelStrip::browseForRecording() {
+    const juce::File start = audioEngine.getRecordFolder().isNotEmpty()
+                                 ? juce::File(audioEngine.getRecordFolder())
+                                 : juce::File::getSpecialLocation(juce::File::userMusicDirectory);
+    recordingChooser = std::make_unique<juce::FileChooser>("Choose a recording to play", start, "*.wav");
+    juce::Component::SafePointer<ChannelStrip> safe(this);
+    recordingChooser->launchAsync(
+        juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
+        [safe](const juce::FileChooser& chooser) {
+            const auto file = chooser.getResult();
+            if (safe == nullptr || file == juce::File()) return;
+            safe->chooseRecording(file);
+        });
+}
+
+void ChannelStrip::chooseRecording(const juce::File& file) {
+    const auto error = audioEngine.setChannelPlaybackFile(channel.id, file);
+    refreshInput();
+    if (error.isNotEmpty())
+        juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon, "PluginRack", error);
 }
 
 void ChannelStrip::refreshControlValues() {
@@ -1094,6 +1202,12 @@ void ChannelStrip::refreshControlValues() {
     follow(levelKnob, channel.trimDb.get());
     muteButton.setToggleState(channel.muted.get(), juce::dontSendNotification);
     soloButton.setToggleState(channel.soloed.get(), juce::dontSendNotification);
+    // The source can change under the strip (a scene recall, another view's
+    // menu): rebuild the row when it does, otherwise follow the transport.
+    if (audioEngine.getChannelPlaybackState(channel.id).isRecordingSource != recordingMode_)
+        refreshInput();
+    else
+        refreshPlaybackControls();
     recButton.setToggleState(channel.recordArmed.get(), juce::dontSendNotification);
     // Record dot: only armed strips that are in the running take.
     recButton.setButtonText(channel.recordArmed.get() && audioEngine.isRecording()

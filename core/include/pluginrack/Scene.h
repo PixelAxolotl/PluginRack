@@ -217,6 +217,12 @@ struct Channel : Strip {
 
     SourceKind sourceKind = SourceKind::Hardware;
     std::string sourceDeviceId;
+    // SourceKind::Recording only (additive optional fields; absent in older
+    // scenes, which therefore load unchanged). The WAV to play through the
+    // strip and whether it loops. An empty or missing file is silence, never a
+    // load error; the transport position is session state and is not saved.
+    std::string playbackFile;
+    bool playbackLoop = false;
     std::vector<int> inputChannels{0};
     float trimDb = 0.0f;
     float pan = 0.0f;

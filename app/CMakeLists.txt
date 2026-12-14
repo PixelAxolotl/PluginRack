@@ -28,6 +28,7 @@ target_sources(pluginrack_app PRIVATE
     src/AudioEngineDevices.cpp
     src/AudioEngineLatency.cpp
     src/AudioEngineRecord.cpp
+    src/AudioEnginePlayback.cpp
     src/ChannelStrip.cpp
     src/ChannelStrip.h
     src/ConsoleLookAndFeel.cpp
@@ -48,6 +49,7 @@ target_sources(pluginrack_app PRIVATE
     src/IoView.h
     src/LatencyBudgetView.h
     src/PageHeader.h
+    src/PlaybackBar.h
     src/RealtimeThread.h
     src/DeviceMenu.h
     src/DynamicsWindow.cpp
@@ -239,6 +241,7 @@ if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
         src/AudioEngineDevices.cpp
         src/AudioEngineLatency.cpp
         src/AudioEngineRecord.cpp
+        src/AudioEnginePlayback.cpp
         src/DeviceStream.cpp
         src/SceneBridge.cpp
         src/PluginHost.cpp

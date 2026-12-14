@@ -1050,11 +1050,26 @@ void AudioEngine::render(int frames) {
             buffer.getWritePointer(0) + start, buffer.getWritePointer(1) + start, count);
     };
 
+    // One latch per render pass: every recorded-track player applies the same
+    // group command (start, pause, stop) on this block, never one apart.
+    playbackGroup_.beginBlock();
     // buffers are preallocated in prepareToPlay; clear used range only.
     for (auto& channel : channels) {
         channel->buffer.clear(0, frames);
         if (testInputFeed_) {
             testInputFeed_(*channel, frames);
+        } else if (channel->sourceKind == pluginrack::SourceKind::Recording) {
+            // A recorded track in place of a device: the ring was filled by the
+            // player's reader thread, this only pops (no allocation, locks or IO).
+            if (channel->player != nullptr) {
+                channel->player->pull(channel->buffer.getWritePointer(0),
+                                      channel->buffer.getWritePointer(1), frames);
+                // A mono strip plays one side; fold a stereo file to it.
+                if (channel->layout == pluginrack::ChannelLayout::Mono) {
+                    pluginrack::foldToMono(channel->buffer.getWritePointer(0),
+                                           channel->buffer.getWritePointer(1), frames);
+                }
+            }
         } else if (channel->duplexInput.get()) {
             pullDuplexInput(*channel, frames);
         } else if (channel->input) {
@@ -5526,6 +5541,10 @@ juce::String AudioEngine::prepareSceneRestore(const pluginrack::Scene& scene, bo
         channel->soloed = savedChannel.soloed;
         channel->sourceKind = savedChannel.sourceKind;
         channel->sourceDeviceId = savedChannel.sourceDeviceId;
+        // The player itself is opened after the commit (refreshPlaybackSources),
+        // never inside the restore: a missing file must not block the load.
+        channel->playbackFile = savedChannel.playbackFile;
+        channel->playbackLoop = savedChannel.playbackLoop;
         channel->layout = savedChannel.layout;
         channel->inputChannels = savedChannel.inputChannels;
         if (channel->inputChannels.empty()) {
@@ -5913,6 +5932,11 @@ juce::String AudioEngine::prepareSceneRestore(const pluginrack::Scene& scene, bo
     // commit runs after several message-loop turns, and the caller's scene may
     // be gone by then.
     for (const auto& savedChannel : scene.channels) {
+        if (savedChannel.sourceKind == pluginrack::SourceKind::Recording) {
+            // A recorded track has no device; keep it off every device pass.
+            job.desiredInputDevices[savedChannel.id] = silentDeviceName();
+            continue;
+        }
         const juce::String sceneDevice(savedChannel.sourceDeviceId);
         if (sceneDevice.isNotEmpty()) {
             job.desiredInputDevices[savedChannel.id] = sceneDevice;

@@ -12,6 +12,7 @@ void to_json(nlohmann::json& j, SourceKind kind) {
         case SourceKind::Hardware: j = "Hardware"; break;
         case SourceKind::SystemLoopback: j = "SystemLoopback"; break;
         case SourceKind::VirtualInput: j = "VirtualInput"; break;
+        case SourceKind::Recording: j = "Recording"; break;
     }
 }
 
@@ -23,6 +24,8 @@ void from_json(const nlohmann::json& j, SourceKind& kind) {
         kind = SourceKind::SystemLoopback;
     } else if (name == "VirtualInput") {
         kind = SourceKind::VirtualInput;
+    } else if (name == "Recording") {
+        kind = SourceKind::Recording;
     } else {
         throw nlohmann::json::other_error::create(502, "unknown SourceKind '" + name + "'", &j);
     }
@@ -755,6 +758,8 @@ void to_json(nlohmann::json& j, const Channel& channel) {
     to_json(j, static_cast<const Strip&>(channel));
     j["sourceKind"] = channel.sourceKind;
     j["sourceDeviceId"] = channel.sourceDeviceId;
+    if (!channel.playbackFile.empty()) j["playbackFile"] = channel.playbackFile;
+    if (channel.playbackLoop) j["playbackLoop"] = true;
     j["inputChannels"] = channel.inputChannels;
     j["trimDb"] = channel.trimDb;
     j["pan"] = channel.pan;
@@ -768,6 +773,8 @@ void from_json(const nlohmann::json& j, Channel& channel) {
         j.at("sourceKind").get_to(channel.sourceKind);
     }
     channel.sourceDeviceId = j.value("sourceDeviceId", std::string{});
+    channel.playbackFile = j.value("playbackFile", std::string{});
+    channel.playbackLoop = j.value("playbackLoop", false);
     if (j.contains("inputChannels")) {
         j.at("inputChannels").get_to(channel.inputChannels);
     } else if (channel.layout == ChannelLayout::Stereo) {
