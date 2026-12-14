@@ -939,7 +939,9 @@ MainComponent::MainComponent(AudioEngine* shared, bool controller)
         // editor is one tap away. The controller's own picks stay local.
         router.onSelectionMirrored = [this](int id, bool isOutput) {
             // A pinned controller rack stays put: the lock beats follow.
-            if (peer_ != nullptr && !peer_->router.getRackView().selectionPinned())
+            if (second_window::shouldFollowMirroredPick(
+                    peer_ != nullptr,
+                    peer_ != nullptr && peer_->router.getRackView().selectionPinned()))
                 peer_->router.getRackView().setSelectedChannel(id, isOutput);
         };
         router.onRackJumpRequested = [this](int id, bool isOutput, std::uint32_t insertId) {
@@ -947,7 +949,8 @@ MainComponent::MainComponent(AudioEngine* shared, bool controller)
             // main-side double-click or dock jump lands there instead of
             // opening a view the main window no longer has. An explicit open
             // overrides a pin; passive follow does not.
-            if (!controllerRacksOnly_ || peer_ == nullptr) return false;
+            if (!second_window::shouldRedirectRackJump(controllerRacksOnly_, peer_ != nullptr))
+                return false;
             peer_->router.getRackView().setSelectedChannel(id, isOutput);
             if (insertId != 0) peer_->router.getRackView().openInsertEditor(insertId);
             return true;
@@ -1171,7 +1174,8 @@ void MainComponent::selectView(AppView view) {
     // Racks-only mode: the main window has no Racks — a programmatic pick
     // lands on Mixer. The controller side is already locked to Rack (its
     // tabs are hidden), so it never reaches this branch with another view.
-    if (!isController_ && controllerRacksOnly_ && view == AppView::Rack)
+    if (!isController_ && !second_window::mainMayShowRacks(controllerRacksOnly_) &&
+        view == AppView::Rack)
         view = AppView::Mixer;
     // The controller never shares Racks with the main window: bump the
     // request to the fallback before anything changes. Mixer, IO and
@@ -1212,7 +1216,8 @@ AppView MainComponent::controllerRackFallback() {
 }
 
 bool MainComponent::racksConflict(AppView controllerView, AppView mainView) {
-    return controllerView == AppView::Rack && mainView == AppView::Rack;
+    return second_window::racksConflict(controllerView == AppView::Rack,
+                                        mainView == AppView::Rack);
 }
 
 const std::vector<std::unique_ptr<AudioEngine::Channel>>& MainComponent::getChannelsForDiagnostics() {
@@ -3260,7 +3265,8 @@ void MainComponent::refreshViews(bool rebuildMixer) {
     // same rebuild decision, so a structural change drops its stale strips
     // instead of leaving them bound to freed channels. The refreshingPeer_
     // flag stops the call bouncing back.
-    if (peer_ != nullptr && !refreshingPeer_) peer_->refreshViewsFromPeer(rebuildMixer);
+    if (second_window::shouldFanOutToPeer(peer_ != nullptr, refreshingPeer_))
+        peer_->refreshViewsFromPeer(rebuildMixer);
 }
 
 void MainComponent::refreshViewsFromPeer(bool rebuildMixer) {
