@@ -346,6 +346,10 @@ bool MixerEngine::prepare(const Scene& scene, int maxBlockFrames, std::string* e
                     added = spectralDenoiserLatencySamples(
                         strip.spectralDenoiserEffects[*index]);
                 }
+            } else if (item.type == ChainItemType::Delay) {
+                if (const auto index = findByEffectId(strip.delayEffects, item.id)) {
+                    added = delayLatencySamples(strip.delayEffects[*index], sampleRate);
+                }
             } else if (item.type == ChainItemType::Eq) {
                 // Offline keeps only the bypass flag, so it stands in for the
                 // live engine's separate eqBypassed argument.
@@ -886,6 +890,13 @@ MixerEngine::StripDsp MixerEngine::buildStrip(const Strip& source, double sample
         processor.setEffect(effect);
         strip.spectralDenoisers.push_back(std::move(processor));
     }
+    strip.delays.reserve(source.delayEffects.size());
+    for (const DelayEffect& effect : source.delayEffects) {
+        DelayProcessor processor;
+        processor.prepare(sampleRate);
+        processor.setEffect(effect);
+        strip.delays.push_back(std::move(processor));
+    }
 
     // Resolve the running order once. The scene's chain names effects by id;
     // an effect the chain leaves out does not run at all, matching live render,
@@ -945,6 +956,13 @@ MixerEngine::StripDsp MixerEngine::buildStrip(const Strip& source, double sample
             break;
         case ChainItemType::SpectralDenoiser:
             if (const auto index = findByEffectId(source.spectralDenoiserEffects, item.id)) {
+                addStep(*index);
+            } else {
+                addStep(static_cast<std::size_t>(-1));
+            }
+            break;
+        case ChainItemType::Delay:
+            if (const auto index = findByEffectId(source.delayEffects, item.id)) {
                 addStep(*index);
             } else {
                 addStep(static_cast<std::size_t>(-1));
@@ -1019,6 +1037,9 @@ void MixerEngine::processStripRange(StripDsp& strip, float* left, float* right, 
             break;
         case ChainItemType::SpectralDenoiser:
             if (step.index < strip.spectralDenoisers.size()) strip.spectralDenoisers[step.index].process(left, right, frames);
+            break;
+        case ChainItemType::Delay:
+            if (step.index < strip.delays.size()) strip.delays[step.index].process(left, right, frames);
             break;
         case ChainItemType::Eq:
             // Same order as live render: the EQ runs at the row, and its tap

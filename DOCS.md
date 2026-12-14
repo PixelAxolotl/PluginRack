@@ -113,6 +113,7 @@ All built-in effects can be added and reordered alongside VST3 plugins on channe
 | **Limiter** | True/inter-sample peak limiter with **Input Gain**, **Ceiling**, **Lookahead**, **Release**, presets, and live input/reduction/output history graph. |
 | **Feedback Suppressor** | Automatic narrow-notch feedback hunter with **Cuts** (strength), **Attenuation**, **GR Mult**, **Input Sens**, **Detector HPF**/**LPF**, **Attack**, **Hold**, **Release**, **Confirm**, live IN/OUT meters, and RTA trace with **Z/A/C** weighting. |
 | **Spectral Denoiser** | FFT-based noise reduction supporting **512**, **1024**, **2048**, or **4096**-sample FFT sizes. |
+| **Delay** | Stereo delay with **Time** (1-2000 ms), **Feedback** (capped at 95%), feedback **Low Cut** / **High Cut** filters, **Ping-Pong** mode, and **Mix**. Adds no latency. |
 
 ---
 

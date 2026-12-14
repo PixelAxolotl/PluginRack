@@ -17,6 +17,7 @@
 #include "StripDialog.h"
 #include "Theme.h"
 #include "SpectralDenoiserWindow.h"
+#include "DelayWindow.h"
 #include "ValueEditSlider.h"
 
 class MixerComponent final : public juce::Component {
@@ -123,6 +124,7 @@ private:
         void openLimiterWindow();
         void openFeedbackSuppressorWindow();
         void openSpectralDenoiserWindow();
+        void openDelayWindow();
         void refreshDynamicsButtons();
     
         // IInsertHost
@@ -200,6 +202,7 @@ private:
         DeEsserWindow* deEsserWindow = nullptr;
         LimiterWindow* limiterWindow = nullptr;
         FeedbackSuppressorWindow* feedbackSuppressorWindow = nullptr;
+        DelayWindow* delayWindow = nullptr;
         SpectralDenoiserWindow* spectralDenoiserWindow = nullptr;    };
 
     ChannelStrip* createChannelStrip(AudioEngine::Channel& ch);

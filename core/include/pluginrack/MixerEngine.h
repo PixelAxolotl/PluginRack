@@ -162,6 +162,7 @@ private:
         std::vector<LimiterProcessor> limiters;
         std::vector<FeedbackSuppressorProcessor> feedbackSuppressors;
         std::vector<SpectralDenoiserProcessor> spectralDenoisers;
+        std::vector<DelayProcessor> delays;
         std::vector<Step> steps;
     };
 

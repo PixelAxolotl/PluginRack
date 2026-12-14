@@ -121,6 +121,8 @@ target_sources(pluginrack_app PRIVATE
     src/LimiterWindow.h
     src/SpectralDenoiserWindow.cpp
     src/SpectralDenoiserWindow.h
+    src/DelayWindow.cpp
+    src/DelayWindow.h
     src/Theme.cpp
     src/Theme.h
     src/ValueEditSlider.cpp

@@ -436,6 +436,39 @@ void ChannelStrip::openSpectralDenoiserWindow() {
     };
 }
 
+void ChannelStrip::openDelayWindow() {
+    if (delayWindow != nullptr) { delayWindow->toFront(true); return; }
+    if (channel.delayEffects.empty()) {
+        auto effects = channel.delayEffects;
+        effects.push_back(pluginrack::makeDefaultDelayEffect(1));
+        audioEngine.setChannelDelays(channel.id, effects);
+        audioEngine.ensureChannelChainItem(channel.id, {pluginrack::ChainItemType::Delay, 1});
+    }
+    juce::Component::SafePointer<ChannelStrip> safe(this);
+    delayWindow = new DelayWindow(
+        "Delay - " + channel.name, channel.delayEffects.front(),
+        [safe](const pluginrack::DelayEffect& effect, bool bypassChanged) {
+            if (safe == nullptr) return;
+            auto effects = safe->channel.delayEffects;
+            const auto found = std::find_if(effects.begin(), effects.end(),
+                [&effect](const auto& candidate) { return candidate.id == effect.id; });
+            if (found == effects.end()) {
+                effects.push_back(effect);
+            } else {
+                effectedit::applyEdit(effects, effect, bypassChanged);
+            }
+            safe->audioEngine.setChannelDelays(safe->channel.id, effects);
+            safe->refreshInserts();
+        });
+    delayWindow->onClose = [safe] {
+        if (safe != nullptr && safe->delayWindow) {
+            auto* w = safe->delayWindow;
+            safe->delayWindow = nullptr;
+            delete w;
+        }
+    };
+}
+
 void ChannelStrip::openDynamicsWindow(pluginrack::DynamicsEffectType type) {
     if (dynamicsWindow != nullptr) {
         dynamicsWindow->toFront(true);
@@ -606,6 +639,11 @@ void ChannelStrip::closeAllEffectWindows() {
     if (spectralDenoiserWindow != nullptr) {
         auto* doomed = spectralDenoiserWindow;
         spectralDenoiserWindow = nullptr;
+        delete doomed;
+    }
+    if (delayWindow != nullptr) {
+        auto* doomed = delayWindow;
+        delayWindow = nullptr;
         delete doomed;
     }
 }
@@ -781,6 +819,9 @@ void ChannelStrip::refreshInserts() {
         } else if (item.type == pluginrack::ChainItemType::SpectralDenoiser) {
             const auto it = std::find_if(channel.spectralDenoiserEffects.begin(), channel.spectralDenoiserEffects.end(), [id=item.id](const auto& e){return e.id==id;});
             slots[r]->setBuiltIn(item, "Spectral Denoiser", it!=channel.spectralDenoiserEffects.end() && it->bypassed);
+        } else if (item.type == pluginrack::ChainItemType::Delay) {
+            const auto it = std::find_if(channel.delayEffects.begin(), channel.delayEffects.end(), [id=item.id](const auto& e){return e.id==id;});
+            slots[r]->setBuiltIn(item, "Delay", it!=channel.delayEffects.end() && it->bypassed);
         } else {
             const auto it = std::find_if(channel.effects.begin(), channel.effects.end(),
                                          [id = item.id](const auto& effect) { return effect.id == id; });
@@ -1104,6 +1145,13 @@ void ChannelStrip::setBuiltInBypass(pluginrack::ChainItem item, bool bypassed) {
         if (spectralDenoiserWindow != nullptr) spectralDenoiserWindow->setBypassed(bypassed);
         return;
     }
+    if (item.type == pluginrack::ChainItemType::Delay) {
+        auto effects = channel.delayEffects;
+        effectedit::setBypass(effects, item.id, bypassed);
+        audioEngine.setChannelDelays(channel.id, effects);
+        if (delayWindow != nullptr) delayWindow->setBypassed(bypassed);
+        return;
+    }
     auto effects = channel.effects;
     effectedit::setBypass(effects, item.id, bypassed);
     audioEngine.setChannelEffects(channel.id, effects);
@@ -1125,6 +1173,8 @@ void ChannelStrip::activateBuiltIn(pluginrack::ChainItem item) {
         openFeedbackSuppressorWindow();
     else if (item.type == pluginrack::ChainItemType::SpectralDenoiser)
         openSpectralDenoiserWindow();
+    else if (item.type == pluginrack::ChainItemType::Delay)
+        openDelayWindow();
     // Gate and Compressor share one panel; it is where the gate row lives.
     else
         openDynamicsWindow(pluginrack::DynamicsEffectType::Compressor);
@@ -1150,6 +1200,9 @@ void ChannelStrip::insertBuiltIn(pluginrack::ChainItem item, int chainIndex) {
     }
     if (item.type == pluginrack::ChainItemType::SpectralDenoiser && std::none_of(channel.spectralDenoiserEffects.begin(), channel.spectralDenoiserEffects.end(), [&item](const auto& e){return e.id==item.id;})) {
         auto effects = channel.spectralDenoiserEffects; effects.push_back(pluginrack::makeDefaultSpectralDenoiserEffect(item.id)); audioEngine.setChannelSpectralDenoisers(channel.id, effects);
+    }
+    if (item.type == pluginrack::ChainItemType::Delay && std::none_of(channel.delayEffects.begin(), channel.delayEffects.end(), [&item](const auto& e){return e.id==item.id;})) {
+        auto effects = channel.delayEffects; effects.push_back(pluginrack::makeDefaultDelayEffect(item.id)); audioEngine.setChannelDelays(channel.id, effects);
     }
     // Comp/Gate is one object: picking it restores the partner row too, so
     // the card comes back whole instead of one effect at a time.
@@ -1223,6 +1276,9 @@ void ChannelStrip::eraseBuiltIn(pluginrack::ChainItem item) {
     } else if (item.type == pluginrack::ChainItemType::SpectralDenoiser
                && spectralDenoiserWindow != nullptr) {
         spectralDenoiserWindow->onClose();
+    } else if (item.type == pluginrack::ChainItemType::Delay
+               && delayWindow != nullptr) {
+        delayWindow->onClose();
     }
     refreshAfterInsertChange();
 }
