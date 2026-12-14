@@ -161,7 +161,7 @@ ToolbarComponent::ToolbarComponent() {
     setOpaque(true);
     logoImage = appLogoImage();
     for (auto* b : { &racksButton, &mixerButton, &patchesButton, &ioButton,
-                     &savesButton, &settingsButton }) {
+                     &savesButton, &recordViewButton, &settingsButton }) {
         b->setClickingTogglesState(true);
         theme::ui::styleButton(*b);
     }
@@ -175,6 +175,7 @@ ToolbarComponent::ToolbarComponent() {
     patchesButton.onClick = [this] { selectView(AppView::Patches); };
     ioButton.onClick = [this] { selectView(AppView::IO); };
     savesButton.onClick = [this] { selectView(AppView::Saves); };
+    recordViewButton.onClick = [this] { selectView(AppView::Record); };
     settingsButton.onClick = [this] { selectView(AppView::Settings); };
 
     racksButton.setTooltip("Rack view: plugin chains");
@@ -182,6 +183,7 @@ ToolbarComponent::ToolbarComponent() {
     patchesButton.setTooltip("Patches view: inputs to outputs map");
     ioButton.setTooltip("I/O view: input and output devices");
     savesButton.setTooltip("Saves view: saved scenes");
+    recordViewButton.setTooltip("Record view: armed tracks, live levels and past takes");
     settingsButton.setTooltip("Settings view: buffer, latency tuning, diagnostics");
 
     snapshotButton.setTooltip("Capture the current mix as a scene in this save");
@@ -227,6 +229,7 @@ ToolbarComponent::ToolbarComponent() {
     addAndMakeVisible(patchesButton);
     addAndMakeVisible(ioButton);
     addAndMakeVisible(savesButton);
+    addAndMakeVisible(recordViewButton);
     addAndMakeVisible(settingsButton);
     addAndMakeVisible(snapshotButton);
     addAndMakeVisible(sceneSelector);
@@ -273,6 +276,7 @@ void ToolbarComponent::updateNavToggles() {
     patchesButton.setToggleState(currentView == AppView::Patches, juce::dontSendNotification);
     ioButton.setToggleState(currentView == AppView::IO, juce::dontSendNotification);
     savesButton.setToggleState(currentView == AppView::Saves, juce::dontSendNotification);
+    recordViewButton.setToggleState(currentView == AppView::Record, juce::dontSendNotification);
     settingsButton.setToggleState(currentView == AppView::Settings, juce::dontSendNotification);
     // A locked tab cannot be picked: Racks is exclusive, so its tab locks
     // while the main window shows it. Mixer, IO and Patches stay pickable.
@@ -341,7 +345,7 @@ void ToolbarComponent::setSaveState(const juce::String& saveName, bool dirty) {
 void ToolbarComponent::lookAndFeelChanged() {
     logoImage = appLogoImage();
     for (auto* b : { &racksButton, &mixerButton, &patchesButton, &ioButton,
-                     &savesButton, &settingsButton, &cancelRestoreButton,
+                     &savesButton, &recordViewButton, &settingsButton, &cancelRestoreButton,
                      &saveButton, &snapshotButton, &menuButton, &controllerButton,
                      &errorButton }) {
         theme::ui::styleButton(*b);
@@ -376,6 +380,7 @@ void ToolbarComponent::setControllerMode(bool isController) {
     snapshotButton.setEnabled(!isController);
     controllerButton.setVisible(!isController);
     savesButton.setVisible(!isController);
+    recordViewButton.setVisible(!isController);
     settingsButton.setVisible(!isController);
     if (isController) {
         saveButton.setTooltip("Scenes save on the main window");
@@ -481,6 +486,7 @@ void ToolbarComponent::resized() {
     placeNav(patchesButton, 76);
     placeNav(ioButton, 48);
     placeNav(savesButton, 64);
+    placeNav(recordViewButton, 64);
     placeNav(settingsButton, 64);
 
     menuButton.setBounds(area.removeFromRight(60));
@@ -563,7 +569,8 @@ ViewRouter::ViewRouter(AudioEngine& engine, MixerComponent& mixerViewIn)
                                ? onMoveSceneRequested(saveName, sceneIndex, delta)
                                : juce::String("Snapshot move is unavailable.");
                 })
-    , settingsView(audioEngine) {
+    , settingsView(audioEngine)
+    , recordView(audioEngine) {
     rackView.onJumpToMixer = [this] { setView(AppView::Mixer); };
     rackView.onStructureChanged = [this] {
         if (onStructureChanged) onStructureChanged();
@@ -633,6 +640,7 @@ ViewRouter::ViewRouter(AudioEngine& engine, MixerComponent& mixerViewIn)
     addAndMakeVisible(ioView);
     addAndMakeVisible(savesView);
     addAndMakeVisible(settingsView);
+    addAndMakeVisible(recordView);
     setView(AppView::Rack);
 }
 
@@ -683,6 +691,7 @@ void ViewRouter::setView(AppView view) {
     ioView.setVisible(view == AppView::IO);
     savesView.setVisible(view == AppView::Saves);
     settingsView.setVisible(view == AppView::Settings);
+    recordView.setVisible(view == AppView::Record);
 
     // Every path that changes view must reach the toolbar, not just toolbar
     // clicks: double-clicking a strip jumps to the rack from inside a view,
@@ -733,6 +742,7 @@ void ViewRouter::refreshViews() {
             break;
         case AppView::Mixer:
         case AppView::Saves:
+        case AppView::Record:
             break;
     }
 }
@@ -773,6 +783,7 @@ void ViewRouter::resized() {
     ioView.setBounds(getLocalBounds());
     savesView.setBounds(getLocalBounds());
     settingsView.setBounds(getLocalBounds());
+    recordView.setBounds(getLocalBounds());
 }
 
 MainComponent::MainComponent() : MainComponent(nullptr, false) {}
@@ -945,6 +956,11 @@ MainComponent::MainComponent(AudioEngine* shared, bool controller)
         }
         const auto started = audioEngine.startRecording();
         if (!started.ok) showError(started.error);
+    };
+    // The Record tab starts and stops takes through the same handler as the
+    // toolbar button, so there is one code path for a take.
+    router.getRecordView().onRecordToggle = [this] {
+        if (toolbar.onRecordToggle) toolbar.onRecordToggle();
     };
     toolbar.onSnapshot = [this] { captureSnapshot(); };
     toolbar.onControllerWindow = [this] {
