@@ -752,6 +752,16 @@ void MixerComponent::OutputStrip::refresh() {
     flipButton.setToggleState(output.flipped.get());
 }
 
+void MixerComponent::OutputStrip::refreshControlValues() {
+    const auto follow = [](juce::Slider& s, double engineValue) {
+        if (!s.isMouseButtonDown() && !s.hasKeyboardFocus(true))
+            s.setValue(engineValue, juce::dontSendNotification);
+    };
+    follow(gainSlider, output.gainDb.get());
+    follow(trimSlider, output.trimDb.get());
+    muteButton.setToggleState(output.muted.get(), juce::dontSendNotification);
+}
+
 void MixerComponent::OutputStrip::refreshInserts() {
     // The compressor and the gate share the Dynamics card, so rows are not a
     // one-to-one map of the chain any more.
@@ -1474,6 +1484,22 @@ void MixerComponent::refreshInsertRows() {
         if (s == nullptr) continue;
         s->refreshInserts();
         s->resized();
+    }
+}
+
+void MixerComponent::refreshControlValues() {
+    // Value convergence only: no rebuilds, no notifications, never touches
+    // the insert rows. Strips bound to a removed channel are never reached
+    // here — structural changes rebuild the visible board and clear hidden
+    // ones before any timer tick can run.
+    for (auto* s : strips) {
+        if (s != nullptr) s->refreshControlValues();
+    }
+    for (auto* s : outputStrips) {
+        if (s != nullptr) s->refreshControlValues();
+    }
+    for (auto* s : busStrips) {
+        if (s != nullptr) s->refreshControlValues();
     }
 }
 

@@ -999,6 +999,16 @@ void MainComponent::timerCallback() {
           nowMs - autosaveDueSinceMs_ >= kAutosaveMaxStalenessMs))) {
         autosaveIfChanged();
     }
+    // Control-value convergence for the second window: a fader/knob drag
+    // writes the engine but no view refresh, so the other window's strip
+    // would sit stale until the next rebuild. Re-read both boards' values
+    // from the engine every tick instead. Skipped mid-restore while strips
+    // are being swapped; the post-restore rebuild plus the next ticks
+    // converge them. Single writer: the main window owns this.
+    if (!audioEngine.isSceneRestoreActive()) {
+        mixer.refreshControlValues();
+        if (peer_ != nullptr) peer_->mixer.refreshControlValues();
+    }
 }
 
 void MainComponent::selectView(AppView view) {
@@ -3047,20 +3057,21 @@ void MainComponent::refreshViews(bool rebuildMixer) {
         }
     }
     router.refreshViews();
-    // Second window fan-out: the peer mirrors engine state in its own views.
-    // refreshViewsFromPeer rebuilds nothing that would close floating
-    // editors, and the refreshingPeer_ flag stops the call bouncing back.
-    if (peer_ != nullptr && !refreshingPeer_) peer_->refreshViewsFromPeer();
+    // Second window fan-out: the peer mirrors this window's refresh with the
+    // same rebuild decision, so a structural change drops its stale strips
+    // instead of leaving them bound to freed channels. The refreshingPeer_
+    // flag stops the call bouncing back.
+    if (peer_ != nullptr && !refreshingPeer_) peer_->refreshViewsFromPeer(rebuildMixer);
 }
 
-void MainComponent::refreshViewsFromPeer() {
+void MainComponent::refreshViewsFromPeer(bool rebuildMixer) {
     if (refreshingPeer_) return;
     refreshingPeer_ = true;
-    refreshViews(/*rebuildMixer=*/false);
-    // The mixer board never rebuilds on peer refresh (that would close
-    // floating editors), and refreshViews leaves its insert rows untouched:
-    // re-read them in place so the peer's channel rows follow chain edits.
-    mixer.refreshInsertRows();
+    refreshViews(rebuildMixer);
+    // A rebuild already produced fresh rows; otherwise re-read the insert
+    // rows in place (chain edits keep every channel object alive, so the
+    // peer's strips are still bound).
+    if (!rebuildMixer) mixer.refreshInsertRows();
     refreshingPeer_ = false;
 }
 

@@ -37,6 +37,12 @@ public:
     void lookAndFeelChanged() override;
     void refreshInserts();
     void refreshInput();
+    // Re-reads the gain/pan/trim/mute/solo controls from the engine without
+    // rebuilding anything. A drag in the other window (or a scene recall that
+    // skips the board rebuild) moves the engine value under this strip; the
+    // 4 Hz timer calls this on both boards so they converge. A control the
+    // user is holding or typing into is left alone.
+    void refreshControlValues();
     void openEqWindow();
     void closeEqWindow();
     void closeAllEffectWindows();

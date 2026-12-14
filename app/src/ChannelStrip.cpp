@@ -866,6 +866,21 @@ void ChannelStrip::refreshInput() {
     resized();
 }
 
+void ChannelStrip::refreshControlValues() {
+    // dontSendNotification throughout: this follows the engine, it never
+    // writes it. A control the user is holding or typing into keeps its own
+    // drag, which already owns the engine value.
+    const auto follow = [](juce::Slider& s, double engineValue) {
+        if (!s.isMouseButtonDown() && !s.hasKeyboardFocus(true))
+            s.setValue(engineValue, juce::dontSendNotification);
+    };
+    follow(faderSlider, channel.gainDb.get());
+    follow(panKnob, channel.pan.get());
+    follow(levelKnob, channel.trimDb.get());
+    muteButton.setToggleState(channel.muted.get(), juce::dontSendNotification);
+    soloButton.setToggleState(channel.soloed.get(), juce::dontSendNotification);
+}
+
 void ChannelStrip::applyInputMapping() {
     const bool mono = modeCombo.getSelectedId() == 1;
     const int a = juce::jmax(0, juce::jmax(1, inputComboA.getSelectedId()) - 1);

@@ -53,6 +53,10 @@ public:
     // Each strip is re-laid-out like refreshAfterInsertChange does, minus
     // the notification.
     void refreshInsertRows();
+    // Re-reads every strip's gain/trim/pan/mute controls from the engine.
+    // No rebuilds, no notifications. The 4 Hz timer calls this on both
+    // boards so a drag in one window converges in the other.
+    void refreshControlValues();
 
     // Closes every open channel/output EQ window synchronously. Call this
     // while the engine strips are still alive (before any removeChannel /
@@ -101,6 +105,10 @@ private:
         // refresh a peer window's rows; the notification stays private to the
         // strip's own refreshAfterInsertChange path.
         void refreshInserts();
+        // Re-reads the gain/trim/mute controls from the engine (see
+        // ChannelStrip::refreshControlValues). Dragged or focused controls
+        // are left alone.
+        void refreshControlValues();
         // The gain slider takes the strip's identity colour, derived from the
         // output hue; a hue change after construction (a rename dialog, a
         // rack-side rename, a scene load) has to re-derive it, because the

@@ -225,14 +225,17 @@ public:
     void setPeer(MainComponent* peer) {
         peer_ = peer;
         // Narrow ViewRouter changes (I/O strip, insert edits) reach the peer
-        // through here. The peer's guarded refresh stops any bounce.
+        // through here. Chain edits never destroy channels, so no rebuild.
+        // The peer's guarded refresh stops any bounce.
         router.onMirrorPeer = [peer] {
-            if (peer != nullptr) peer->refreshViewsFromPeer();
+            if (peer != nullptr) peer->refreshViewsFromPeer(/*rebuildMixer=*/false);
         };
     }
-    // Fan-out entry for the peer window: refreshes this window's mirrored
-    // views without rebuilding boards that would close floating editors.
-    void refreshViewsFromPeer();
+    // Fan-out entry for the peer window: mirrors this window's refresh,
+    // including the board rebuild when the change was structural. A rebuild
+    // is what drops stale strips; skipping it left the peer reading freed
+    // channels (crash 2026-12-14 in buildChainRows).
+    void refreshViewsFromPeer(bool rebuildMixer);
     // Mirrors the main window's scene list into the controller toolbar.
     void syncScenesFrom(const MainComponent& main);
     // A recall issued on the controller lands on the main window too, so the
