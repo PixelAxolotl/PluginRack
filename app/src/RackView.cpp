@@ -4225,6 +4225,37 @@ void RackView::toggleSelectionPin() {
     refreshHeader();
 }
 
+void RackView::refreshControlValues() {
+    // Same convergence contract as the mixer strips: the 4 Hz timer re-reads
+    // both windows' rack headers from the engine, so a gain drag on one
+    // window's rack page shows on the other's. A control being held or typed
+    // into is left alone.
+    auto* ch = currentChannel();
+    auto* out = currentOutput();
+    if (ch == nullptr && out == nullptr) return;
+    const auto held = [](juce::Slider& s) {
+        if (s.isMouseButtonDown()) return true;
+        const auto* focused = juce::Component::getCurrentlyFocusedComponent();
+        if (dynamic_cast<const juce::TextEditor*>(focused) == nullptr) return false;
+        for (const auto* c = focused; c != nullptr; c = c->getParentComponent())
+            if (c == &s) return true;
+        return false;
+    };
+    const auto follow = [&held](juce::Slider& s, double engineValue) {
+        if (!held(s)) s.setValue(engineValue, juce::dontSendNotification);
+    };
+    if (ch != nullptr) {
+        follow(gainSlider, ch->gainDb.get());
+        follow(trimKnob, ch->trimDb.get());
+        follow(panSlider, ch->pan.get());
+        muteButton.setToggleState(ch->muted.get(), juce::dontSendNotification);
+        soloButton.setToggleState(ch->soloed.get(), juce::dontSendNotification);
+    } else {
+        follow(gainSlider, out->gainDb.get());
+        muteButton.setToggleState(out->muted.get(), juce::dontSendNotification);
+    }
+}
+
 void RackView::setRacksOnlyMode(bool racksOnly) {
     if (racksOnlyMode_ == racksOnly) return;
     racksOnlyMode_ = racksOnly;

@@ -53,6 +53,10 @@ public:
     void setPinEnabled(bool enabled) { pinEnabled_ = enabled; }
     bool selectionPinned() const { return selectionPinned_; }
     void toggleSelectionPin();
+    // Re-reads the header gain/trim/pan/mute controls from the engine (see
+    // ChannelStrip::refreshControlValues). Dragged or focused controls are
+    // left alone. Called on both windows by the 4 Hz timer.
+    void refreshControlValues();
     // Racks-only mode: hides the in-rack Mixer jump, which would leave Racks
     // while the main tab stays locked out.
     void setRacksOnlyMode(bool racksOnly);

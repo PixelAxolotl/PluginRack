@@ -1159,7 +1159,11 @@ void MainComponent::timerCallback() {
     // converge them. Single writer: the main window owns this.
     if (!audioEngine.isSceneRestoreActive()) {
         mixer.refreshControlValues();
-        if (peer_ != nullptr) peer_->mixer.refreshControlValues();
+        router.getRackView().refreshControlValues();
+        if (peer_ != nullptr) {
+            peer_->mixer.refreshControlValues();
+            peer_->router.getRackView().refreshControlValues();
+        }
     }
 }
 
