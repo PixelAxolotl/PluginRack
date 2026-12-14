@@ -2,6 +2,10 @@ name: CI
 
 on:
   push:
+    branches:
+      - main
+    tags:
+      - "**"
     # A docs-only push cannot break the build, so it skips the expensive jobs.
     # Pull requests stay unfiltered: every change is still validated before
     # merge, and a filtered workflow would leave required checks pending.

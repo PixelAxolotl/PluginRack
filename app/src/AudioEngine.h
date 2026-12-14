@@ -1266,6 +1266,10 @@ public:
     pluginrack::StreamHealth getChannelHealth(std::uint32_t channelId) const;
     pluginrack::StreamHealth getOutputHealth(std::uint32_t outputId) const;
     bool getSlicedRenderEnabled() const { return slicedRender_.load(); }
+    // The K-weighted loudness meter costs four biquads per sample per strip, so
+    // it only runs while a LUFS readout is on screen (the UI turns it on).
+    void setLoudnessMeterEnabled(bool enabled) { loudnessMeterEnabled_.store(enabled); }
+    bool getLoudnessMeterEnabled() const { return loudnessMeterEnabled_.load(); }
     bool getNonFiniteScrubEnabled() const { return nonFiniteScrub_.load(); }
     bool getHealthReloadDevices() const { return healthReload_.load(); }
     // Fault containment (beta): run insert DSP in a child process. Default off;
@@ -1833,6 +1837,8 @@ private:
     // Persists deviceCache_ to disk and clears deviceCacheDirty_. Requires
     // deviceCacheLock_ to be held by the caller.
     void flushDeviceCacheLocked();
+    // Removes an endpoint's cached record after its cached hint failed an open.
+    void forgetDeviceCapabilities(const juce::String& endpoint);
     // Fresh cache entry only; a stale one is ignored and the live probe runs.
     std::optional<pluginrack::EndpointCapabilities> cachedCapabilities(
         const juce::String& endpoint) const;
@@ -1936,12 +1942,26 @@ private:
     bool latencyProfileAwaitingOpen_ = false;
     int latencyProfileRequested_ = 0;
     // Lock-free playback snapshot for the render-miss silence path. Slots are
-    // published under stateLock and never freed until the engine is destroyed
-    // (retiredOutputs_), so the audio thread can load a pointer and push to it
-    // without racing an output swap. Closed playbacks ignore the push.
+    // published under stateLock and a replaced playback stays allocated in
+    // retiredOutputs_ until reclaimRetiredOutputs() proves the audio thread
+    // cannot hold its pointer, so the audio thread can load a pointer and push
+    // to it without racing an output swap. Closed playbacks ignore the push.
     static constexpr std::size_t kMaxRenderOutputs = 64;
     std::array<std::atomic<OutputPlayback*>, kMaxRenderOutputs> renderOutputs_{};
-    std::vector<std::unique_ptr<OutputPlayback>> retiredOutputs_;
+    // Each retired stream records the render epoch and clock time it left the
+    // snapshot. reclaimRetiredOutputs() frees it once it is closed, two blocks
+    // have rendered (so no render-miss call can still hold its pointer) and a
+    // few seconds have passed (so a caller still holding it to close() is done).
+    struct RetiredOutput {
+        std::unique_ptr<OutputPlayback> playback;
+        std::uint64_t epoch = 0;
+        std::uint32_t retiredAtMs = 0;
+    };
+    std::vector<RetiredOutput> retiredOutputs_;
+    // Requires stateLock. Returns the raw pointer the caller closes afterwards.
+    OutputPlayback* retireOutputLocked(std::unique_ptr<OutputPlayback> playback);
+    // Message thread; takes stateLock briefly and destroys outside it.
+    void reclaimRetiredOutputs();
     // Incremented once per rendered block; channels sharing an InputCapture
     // use it to read one window per block instead of consuming it per channel.
     std::uint64_t renderEpoch_ = 0;
@@ -2021,6 +2041,7 @@ private:
     TestInputFeed testInputFeed_;
     std::atomic<bool> autoReloadDevices_{false};
     std::atomic<bool> slicedRender_{false};
+    std::atomic<bool> loudnessMeterEnabled_{false};
     std::atomic<bool> nonFiniteScrub_{false};
     std::atomic<bool> healthReload_{false};
     std::atomic<bool> childProcessDsp_{false};

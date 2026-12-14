@@ -124,7 +124,6 @@ std::vector<const PluginHost*> copyInserts(const LiveInserts& inserts,
 } // namespace
 
 
-
 pluginrack::Scene AudioEngine::makeScene(bool includePluginState) const {
     pluginrack::Scene scene;
     // Plugin state capture is plugin code of unbounded length, and render()
@@ -861,7 +860,7 @@ std::uint32_t AudioEngine::carryOverSceneDevicesLocked(
     // snapshot, closed by the caller once the lock is released.
     for (auto& p : pool) {
         oldPlaybacks.push_back(p.playback.get());
-        retiredOutputs_.push_back(std::move(p.playback));
+        retireOutputLocked(std::move(p.playback));
     }
 
     // Capture carry-over: hand the live ring to the fresh channels when the

@@ -1509,6 +1509,7 @@ juce::String OutputPlayback::open(const juce::String& preferredDeviceName,
     latencySamples.store(deviceOutputLatency + bufferSize,
                          std::memory_order_relaxed);
 
+    fullyClosed_.store(false, std::memory_order_release);
     manager.addAudioCallback(this);
     // Seed the watchdog clock: a device that opens but never delivers a
     // callback is treated as dead after the grace period, not as healthy
@@ -1549,6 +1550,8 @@ void OutputPlayback::close() {
     pushFadeInPending = false;
     lowWatermarkActive = false;
     resamplePhase_ = 0.0;
+    // Last statement: after this the object may be destroyed by another thread.
+    fullyClosed_.store(true, std::memory_order_release);
 }
 
 void OutputPlayback::setTargetFillBlocks(int blocks) {

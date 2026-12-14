@@ -97,3 +97,20 @@ TEST_CASE("a stale cache falls through to the live probe", "[device][cache]") {
     REQUIRE(resolved.has_value());
     CHECK(resolved->negotiatedRate == 96000);
 }
+
+TEST_CASE("erase forgets one endpoint so a bad cached buffer cannot persist", "[device][cache]") {
+    DeviceCache cache;
+    cache.put("USB Audio", usbCapabilities());
+    cache.put("Built-in Output", usbCapabilities());
+
+    CHECK(cache.erase("USB Audio"));
+    CHECK(cache.find("USB Audio") == nullptr);
+    CHECK(cache.find("Built-in Output") != nullptr);
+    CHECK_FALSE(cache.erase("USB Audio"));
+
+    // The erase survives a save and reload.
+    const auto reloaded = DeviceCache::fromJson(cache.toJson());
+    REQUIRE(reloaded.has_value());
+    CHECK(reloaded->find("USB Audio") == nullptr);
+    CHECK(reloaded->size() == 1);
+}

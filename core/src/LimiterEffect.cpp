@@ -42,6 +42,7 @@ void LimiterProcessor::setEffect(const LimiterEffect& effect) {
 
 void LimiterProcessor::reset() noexcept {
     gain_ = 1.0f; reductionDb_ = 0.0f;
+    holdRemaining_ = 0;
     delayWrite_ = 0;
     for (auto& v : delayL_) v = 0.0f;
     for (auto& v : delayR_) v = 0.0f;
@@ -143,9 +144,17 @@ void LimiterProcessor::process(float* left, float* right, int frames) noexcept {
         historyWrite_ = (historyWrite_ + 1) % kTruePeakTaps;
         const float needed = level > ceilingGain && level > 1.0e-8f ? ceilingGain / level : 1.0f;
         const float targetGain = std::min(1.0f, needed);
-        // Attack instantly (lookahead gives the warning), release slowly.
-        if (targetGain < gain_) gain_ = targetGain;
-        else gain_ += (targetGain - gain_) * release;
+        // Attack instantly (lookahead gives the warning). A peak seen now
+        // leaves the delay line `la` samples later, so the gain must stay
+        // down until then; only after that hold does it release slowly.
+        if (targetGain <= gain_) {
+            gain_ = targetGain;
+            holdRemaining_ = la;
+        } else if (holdRemaining_ > 0) {
+            --holdRemaining_;
+        } else {
+            gain_ += (targetGain - gain_) * release;
+        }
         dsp::flushState(gain_);
         const float finalL = delayedL * gain_;
         const float finalR = delayedR * gain_;

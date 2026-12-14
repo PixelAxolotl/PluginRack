@@ -155,7 +155,7 @@ RackView::RackView(AudioEngine& engine) : audioEngine(engine), sideChainBar(engi
         selectedId = newId;
         selectedIsOutput = newOut;
         // Same take-over rule as setSelectedChannel above.
-        selectionPinned_ = false;
+        pin_.onLocalSelect();
         focusedInsertId = 0;
         inputEditing = false;
         rebuild();
@@ -365,8 +365,7 @@ void RackView::setSelectedChannel(int channelId, bool isOutput) {
     // click on the already-selected channel still fires selection, and that
     // intent takes over. Mirrored picks never reach a pinned rack (the host
     // checks selectionPinned first), so this only ever sees local intent.
-    const bool wasPinned = selectionPinned_;
-    selectionPinned_ = false;
+    const bool wasPinned = pin_.onLocalSelect();
     if (channelId == selectedId && isOutput == selectedIsOutput && channelId >= 0) {
         // Nothing else changes on this path, so the header keeps showing
         // the stale "- pinned" suffix unless it is refreshed here.
@@ -465,7 +464,7 @@ void RackView::ensureSelection() {
         selectedIsOutput = fallbackIsOutput;
         // The pin belonged to the removed strip: a fallback must never
         // inherit it (the header's dead-pin check is only the backstop).
-        selectionPinned_ = false;
+        pin_.onFallback();
     }
 }
 
@@ -565,8 +564,8 @@ void RackView::refreshHeader() {
     }
     // Pinned to a removed channel the engine no longer knows: release rather
     // than show a stuck pin on an empty page.
-    if (selectionPinned_ && ch == nullptr && out == nullptr) selectionPinned_ = false;
-    if (selectionPinned_)
+    if (ch == nullptr && out == nullptr) pin_.onChannelMissing();
+    if (pin_.pinned)
         subLabel.setText(subLabel.getText() + " - pinned", juce::dontSendNotification);
     if (meter != nullptr) addAndMakeVisible(*meter);
 }
@@ -4213,7 +4212,7 @@ void RackView::rebuild() {
     soloButton.setVisible(hasChain && currentChannel() != nullptr);
     // Racks-only controller: the Mixer jump would leave Racks while the
     // main tab stays locked out, so the button hides for the mode.
-    mixerButton.setVisible(hasChain && !racksOnlyMode_);
+    mixerButton.setVisible(second_window::mixerJumpVisible(hasChain, racksOnlyMode_));
     channelCombo.setVisible(true);
     insertsHeader.setVisible(hasChain);
     slotViewport.setVisible(hasChain);
@@ -4530,9 +4529,9 @@ void RackView::mouseDown(const juce::MouseEvent& e) {
     if (e.mods.isRightButtonDown() && e.originalComponent == &nameLabel && selectedId >= 0) {
         // Controller: the label hosts both gestures, so offer pin and rename
         // together. Main keeps its direct rename.
-        if (pinEnabled_) {
+        if (pin_.enabled) {
             juce::PopupMenu menu;
-            menu.addItem(1, selectionPinned_ ? "Unpin rack" : "Pin rack to this channel");
+            menu.addItem(1, pin_.pinned ? "Unpin rack" : "Pin rack to this channel");
             menu.addItem(2, "Rename...");
             juce::Component::SafePointer<RackView> safe(this);
             menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&nameLabel),
@@ -4550,7 +4549,7 @@ void RackView::mouseDown(const juce::MouseEvent& e) {
     // channel, so the main window's mixer/IO picks stop retargeting it. A
     // second right-click releases it. Main window racks ignore this (rename
     // above is their only right-click).
-    if (e.mods.isRightButtonDown() && pinEnabled_ && selectedId >= 0) {
+    if (e.mods.isRightButtonDown() && pin_.enabled && selectedId >= 0) {
         toggleSelectionPin();
         return;
     }
@@ -4558,8 +4557,7 @@ void RackView::mouseDown(const juce::MouseEvent& e) {
 }
 
 void RackView::toggleSelectionPin() {
-    selectionPinned_ = !selectionPinned_;
-    refreshHeader();
+    if (pin_.toggle(selectedId >= 0)) refreshHeader();
 }
 
 void RackView::refreshControlValues() {
@@ -4571,12 +4569,12 @@ void RackView::refreshControlValues() {
     auto* out = currentOutput();
     if (ch == nullptr && out == nullptr) return;
     const auto held = [](juce::Slider& s) {
-        if (s.isMouseButtonDown()) return true;
+        bool typing = false;
         const auto* focused = juce::Component::getCurrentlyFocusedComponent();
-        if (dynamic_cast<const juce::TextEditor*>(focused) == nullptr) return false;
-        for (const auto* c = focused; c != nullptr; c = c->getParentComponent())
-            if (c == &s) return true;
-        return false;
+        if (dynamic_cast<const juce::TextEditor*>(focused) != nullptr)
+            for (const auto* c = focused; c != nullptr; c = c->getParentComponent())
+                if (c == &s) { typing = true; break; }
+        return !second_window::shouldFollowEngineValue(s.isMouseButtonDown(), typing);
     };
     const auto follow = [&held](juce::Slider& s, double engineValue) {
         if (!held(s)) s.setValue(engineValue, juce::dontSendNotification);
