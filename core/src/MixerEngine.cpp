@@ -1,6 +1,7 @@
 #include "pluginrack/MixerEngine.h"
 
 #include <algorithm>
+#include <utility>
 #include <cmath>
 #include <cstdint>
 #include <optional>
@@ -98,7 +99,8 @@ bool MixerEngine::prepare(const Scene& scene, int maxBlockFrames, std::string* e
         channelIndex.emplace(channel.id, i);
         const float theta = (channel.pan + 1.0f) * kPi / 4.0f;
         ChannelCache cache;
-        cache.gain = dbToLinear(channel.gainDb + channel.trimDb);
+        cache.gain = dbToLinear(channel.gainDb);
+        cache.trim = dbToLinear(channel.trimDb);
         cache.panLeft = std::cos(theta);
         cache.panRight = std::sin(theta);
         cache.muted = channel.muted;
@@ -113,9 +115,13 @@ bool MixerEngine::prepare(const Scene& scene, int maxBlockFrames, std::string* e
     outputGains_.reserve(scene.outputs.size());
     outputMuted_.clear();
     outputMuted_.reserve(scene.outputs.size());
+    outputMono_.clear();
+    outputFlipped_.clear();
     for (const Output& output : scene.outputs) {
         outputGains_.push_back(dbToLinear(output.gainDb));
         outputMuted_.push_back(output.muted ? 1 : 0);
+        outputMono_.push_back(output.layout == pluginrack::ChannelLayout::Mono ? 1 : 0);
+        outputFlipped_.push_back(output.flipped ? 1 : 0);
     }
 
     routes_.clear();
@@ -842,6 +848,7 @@ MixerEngine::StripDsp MixerEngine::buildStrip(const Strip& source, double sample
     strip.eq.prepare(sampleRate);
     strip.eq.setBands(source.eqBands);
     strip.eq.setDelayMs(source.eqDelayMs);
+    strip.eq.setPhaseFlip(source.eqPhaseFlip);
     strip.eqEnabled = source.eqEnabled;
 
     strip.dynamics.reserve(source.effects.size());
@@ -1199,6 +1206,14 @@ void MixerEngine::render(std::span<const AudioBlock> channelInputs,
             for (int i = 0; i < frames; ++i) {
                 scratchLeft[i] = 0.0f;
                 scratchRight[i] = 0.0f;
+            }
+        }
+        // Trim sits at the strip input, ahead of the Input tap and every chain
+        // row, like the live engine: dynamics and VSTs see the trimmed level.
+        if (cache.trim != 1.0f) {
+            for (int i = 0; i < frames; ++i) {
+                scratchLeft[i] *= cache.trim;
+                scratchRight[i] *= cache.trim;
             }
         }
         // A stopped channel that already has silence at its input has nothing
@@ -1753,6 +1768,15 @@ void MixerEngine::render(std::span<const AudioBlock> channelInputs,
                     joinOutFeed(k);
                 }
             }
+        }
+        // Layout fold then flip, after the post-fader joins and before the
+        // copy-out, in the live engine's order. A muted or disabled output is
+        // already silent, so the stages are harmless there.
+        if (o < outputMono_.size() && outputMono_[o] != 0) {
+            for (int i = 0; i < frames; ++i) accRight[i] = accLeft[i];
+        }
+        if (o < outputFlipped_.size() && outputFlipped_[o] != 0) {
+            for (int i = 0; i < frames; ++i) std::swap(accLeft[i], accRight[i]);
         }
     }
 
