@@ -272,6 +272,47 @@ void from_json(const nlohmann::json& j, DeEsserEffect& effect) {
     effect.releaseMs = j.value("releaseMs", effect.releaseMs);
 }
 
+void to_json(nlohmann::json& j, GeneratorWaveform waveform) {
+    switch (waveform) {
+        case GeneratorWaveform::Sine: j = "Sine"; break;
+        case GeneratorWaveform::PinkNoise: j = "PinkNoise"; break;
+        case GeneratorWaveform::WhiteNoise: j = "WhiteNoise"; break;
+        case GeneratorWaveform::LogSweep: j = "LogSweep"; break;
+    }
+}
+
+void from_json(const nlohmann::json& j, GeneratorWaveform& waveform) {
+    const auto name = j.get<std::string>();
+    if (name == "Sine") waveform = GeneratorWaveform::Sine;
+    else if (name == "PinkNoise") waveform = GeneratorWaveform::PinkNoise;
+    else if (name == "WhiteNoise") waveform = GeneratorWaveform::WhiteNoise;
+    else if (name == "LogSweep") waveform = GeneratorWaveform::LogSweep;
+    else throw nlohmann::json::other_error::create(502, "unknown GeneratorWaveform '" + name + "'", &j);
+}
+
+void to_json(nlohmann::json& j, const GeneratorEffect& effect) {
+    j = nlohmann::json{{"id", effect.id}, {"bypassed", effect.bypassed}, {"muted", effect.muted},
+                       {"waveform", effect.waveform}, {"levelDb", effect.levelDb},
+                       {"frequencyHz", effect.frequencyHz}, {"sweepStartHz", effect.sweepStartHz},
+                       {"sweepEndHz", effect.sweepEndHz}, {"sweepSeconds", effect.sweepSeconds},
+                       {"addToSignal", effect.addToSignal}, {"seed", effect.seed}};
+}
+
+void from_json(const nlohmann::json& j, GeneratorEffect& effect) {
+    effect = GeneratorEffect{};
+    effect.id = j.value("id", 1u);
+    effect.bypassed = j.value("bypassed", false);
+    effect.muted = j.value("muted", false);
+    if (j.contains("waveform")) j.at("waveform").get_to(effect.waveform);
+    effect.levelDb = j.value("levelDb", effect.levelDb);
+    effect.frequencyHz = j.value("frequencyHz", effect.frequencyHz);
+    effect.sweepStartHz = j.value("sweepStartHz", effect.sweepStartHz);
+    effect.sweepEndHz = j.value("sweepEndHz", effect.sweepEndHz);
+    effect.sweepSeconds = j.value("sweepSeconds", effect.sweepSeconds);
+    effect.addToSignal = j.value("addToSignal", false);
+    effect.seed = j.value("seed", effect.seed);
+}
+
 void to_json(nlohmann::json& j, const LimiterEffect& effect) {
     j = nlohmann::json{{"id", effect.id}, {"bypassed", effect.bypassed},
                        {"inputGainDb", effect.inputGainDb}, {"ceilingDb", effect.ceilingDb},
@@ -504,6 +545,7 @@ void to_json(nlohmann::json& j, ChainItemType type) {
         case ChainItemType::Limiter: j = "Limiter"; break;
         case ChainItemType::FeedbackSuppressor: j = "FeedbackSuppressor"; break;
         case ChainItemType::SpectralDenoiser: j = "SpectralDenoiser"; break;
+        case ChainItemType::Generator: j = "Generator"; break;
     }
 }
 
@@ -517,6 +559,7 @@ void from_json(const nlohmann::json& j, ChainItemType& type) {
     else if (name == "Limiter") type = ChainItemType::Limiter;
     else if (name == "FeedbackSuppressor") type = ChainItemType::FeedbackSuppressor;
     else if (name == "SpectralDenoiser") type = ChainItemType::SpectralDenoiser;
+    else if (name == "Generator") type = ChainItemType::Generator;
     else throw nlohmann::json::other_error::create(503, "unknown ChainItemType '" + name + "'", &j);
 }
 
@@ -560,6 +603,7 @@ void to_json(nlohmann::json& j, const Strip& strip) {
         {"limiterEffects", strip.limiterEffects},
         {"feedbackSuppressorEffects", strip.feedbackSuppressorEffects},
         {"spectralDenoiserEffects", strip.spectralDenoiserEffects},
+        {"generatorEffects", strip.generatorEffects},
         {"multibandRtaOffsetDb", strip.multibandRtaOffsetDb},
         {"multibandRtaWeighting", strip.multibandRtaWeighting},
         {"deEsserRtaOffsetDb", strip.deEsserRtaOffsetDb},
@@ -603,6 +647,7 @@ void from_json(const nlohmann::json& j, Strip& strip) {
     if (j.contains("limiterEffects")) j.at("limiterEffects").get_to(strip.limiterEffects);
     if (j.contains("feedbackSuppressorEffects")) j.at("feedbackSuppressorEffects").get_to(strip.feedbackSuppressorEffects);
     if (j.contains("spectralDenoiserEffects")) j.at("spectralDenoiserEffects").get_to(strip.spectralDenoiserEffects);
+    if (j.contains("generatorEffects")) j.at("generatorEffects").get_to(strip.generatorEffects);
     strip.multibandRtaOffsetDb = j.value("multibandRtaOffsetDb", 0.0f);
     strip.multibandRtaWeighting = j.value("multibandRtaWeighting", 0);
     strip.deEsserRtaOffsetDb = j.value("deEsserRtaOffsetDb", 0.0f);
