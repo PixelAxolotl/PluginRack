@@ -15,6 +15,7 @@
 #include "LimiterWindow.h"
 #include "FeedbackSuppressorWindow.h"
 #include "SpectralDenoiserWindow.h"
+#include "SaturationWindow.h"
 #include "ReverbWindow.h"
 #include "DelayWindow.h"
 #include "MultibandWindow.h"
@@ -207,7 +208,7 @@ private:
     void closeEffectWindows();
     void focusDeEsser();
     void focusLimiter();
-    void focusFeedbackSuppressor();    void focusSpectralDenoiser();    void focusReverb();    void focusDelay();    void focusDynamics(pluginrack::DynamicsEffectType type);
+    void focusFeedbackSuppressor();    void focusSpectralDenoiser();    void focusSaturation();    void focusReverb();    void focusDelay();    void focusDynamics(pluginrack::DynamicsEffectType type);
     void closeDynamicsWindow();
     void refreshDynamicsButtons();
     void renameSelectedChain();
@@ -304,7 +305,7 @@ private:
     MultibandWindow* multibandWindow = nullptr;
     DeEsserWindow* deEsserWindow = nullptr;
     LimiterWindow* limiterWindow = nullptr;
-    FeedbackSuppressorWindow* feedbackSuppressorWindow = nullptr;    DelayWindow* delayWindow = nullptr;    ReverbWindow* reverbWindow = nullptr;    SpectralDenoiserWindow* spectralDenoiserWindow = nullptr;    juce::Component* focusedEffectWindow = nullptr;
+    FeedbackSuppressorWindow* feedbackSuppressorWindow = nullptr;    DelayWindow* delayWindow = nullptr;    ReverbWindow* reverbWindow = nullptr;    SaturationWindow* saturationWindow = nullptr;    SpectralDenoiserWindow* spectralDenoiserWindow = nullptr;    juce::Component* focusedEffectWindow = nullptr;
     bool eqFocused = false;
     bool dynamicsFocused = false;
     juce::Viewport slotViewport;
@@ -317,6 +318,7 @@ private:
     InsertSlotComponent* deEsserCard = nullptr;
     InsertSlotComponent* limiterCard = nullptr;
     InsertSlotComponent* spectralDenoiserCard = nullptr;
+    InsertSlotComponent* saturationCard = nullptr;
     InsertSlotComponent* reverbCard = nullptr;
     InsertSlotComponent* delayCard = nullptr;
     MiniSpectrum multibandSpectrum;

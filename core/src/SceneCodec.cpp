@@ -325,6 +325,42 @@ void from_json(const nlohmann::json& j, ReverbEffect& effect) {
     effect.mix = j.value("mix", effect.mix);
 }
 
+void to_json(nlohmann::json& j, SaturationCurve curve) {
+    switch (curve) {
+        case SaturationCurve::SoftClip: j = "SoftClip"; break;
+        case SaturationCurve::Tube: j = "Tube"; break;
+        case SaturationCurve::Tape: j = "Tape"; break;
+    }
+}
+
+void from_json(const nlohmann::json& j, SaturationCurve& curve) {
+    const auto name = j.get<std::string>();
+    if (name == "SoftClip") curve = SaturationCurve::SoftClip;
+    else if (name == "Tube") curve = SaturationCurve::Tube;
+    else if (name == "Tape") curve = SaturationCurve::Tape;
+    else throw nlohmann::json::other_error::create(504, "unknown SaturationCurve '" + name + "'", &j);
+}
+
+void to_json(nlohmann::json& j, const SaturationEffect& effect) {
+    j = nlohmann::json{{"id", effect.id}, {"bypassed", effect.bypassed},
+                       {"driveDb", effect.driveDb}, {"curve", effect.curve},
+                       {"tone", effect.tone}, {"mix", effect.mix},
+                       {"outputDb", effect.outputDb},
+                       {"oversampling", effect.oversampling}};
+}
+
+void from_json(const nlohmann::json& j, SaturationEffect& effect) {
+    effect = SaturationEffect{};
+    effect.id = j.value("id", 1u);
+    effect.bypassed = j.value("bypassed", false);
+    effect.driveDb = j.value("driveDb", effect.driveDb);
+    if (j.contains("curve")) j.at("curve").get_to(effect.curve);
+    effect.tone = j.value("tone", effect.tone);
+    effect.mix = j.value("mix", effect.mix);
+    effect.outputDb = j.value("outputDb", effect.outputDb);
+    effect.oversampling = j.value("oversampling", effect.oversampling);
+}
+
 void to_json(nlohmann::json& j, const FeedbackSuppressorEffect& effect) {
     j = nlohmann::json{{"id", effect.id}, {"bypassed", effect.bypassed},
                        {"strength", effect.strength},
@@ -543,6 +579,7 @@ void to_json(nlohmann::json& j, ChainItemType type) {
         case ChainItemType::SpectralDenoiser: j = "SpectralDenoiser"; break;
         case ChainItemType::Delay: j = "Delay"; break;
         case ChainItemType::Reverb: j = "Reverb"; break;
+        case ChainItemType::Saturation: j = "Saturation"; break;
     }
 }
 
@@ -558,6 +595,7 @@ void from_json(const nlohmann::json& j, ChainItemType& type) {
     else if (name == "SpectralDenoiser") type = ChainItemType::SpectralDenoiser;
     else if (name == "Delay") type = ChainItemType::Delay;
     else if (name == "Reverb") type = ChainItemType::Reverb;
+    else if (name == "Saturation") type = ChainItemType::Saturation;
     else throw nlohmann::json::other_error::create(503, "unknown ChainItemType '" + name + "'", &j);
 }
 
@@ -603,6 +641,7 @@ void to_json(nlohmann::json& j, const Strip& strip) {
         {"spectralDenoiserEffects", strip.spectralDenoiserEffects},
         {"delayEffects", strip.delayEffects},
         {"reverbEffects", strip.reverbEffects},
+        {"saturationEffects", strip.saturationEffects},
         {"multibandRtaOffsetDb", strip.multibandRtaOffsetDb},
         {"multibandRtaWeighting", strip.multibandRtaWeighting},
         {"deEsserRtaOffsetDb", strip.deEsserRtaOffsetDb},
@@ -648,6 +687,7 @@ void from_json(const nlohmann::json& j, Strip& strip) {
     if (j.contains("spectralDenoiserEffects")) j.at("spectralDenoiserEffects").get_to(strip.spectralDenoiserEffects);
     if (j.contains("delayEffects")) j.at("delayEffects").get_to(strip.delayEffects);
     if (j.contains("reverbEffects")) j.at("reverbEffects").get_to(strip.reverbEffects);
+    if (j.contains("saturationEffects")) j.at("saturationEffects").get_to(strip.saturationEffects);
     strip.multibandRtaOffsetDb = j.value("multibandRtaOffsetDb", 0.0f);
     strip.multibandRtaWeighting = j.value("multibandRtaWeighting", 0);
     strip.deEsserRtaOffsetDb = j.value("deEsserRtaOffsetDb", 0.0f);

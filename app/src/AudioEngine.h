@@ -27,6 +27,7 @@
 #include <pluginrack/MultibandEffect.h>
 #include <pluginrack/DeEsserEffect.h>
 #include <pluginrack/LimiterEffect.h>
+#include <pluginrack/SaturationEffect.h>
 #include <pluginrack/ReverbEffect.h>
 #include <pluginrack/DelayEffect.h>
 #include <pluginrack/FeedbackSuppressorEffect.h>
@@ -311,6 +312,8 @@ public:
         std::vector<pluginrack::FeedbackSuppressorProcessor> feedbackSuppressorProcessors;
         std::vector<pluginrack::SpectralDenoiserEffect> spectralDenoiserEffects;
         std::vector<pluginrack::SpectralDenoiserProcessor> spectralDenoiserProcessors;
+        std::vector<pluginrack::SaturationEffect> saturationEffects;
+        std::vector<pluginrack::SaturationProcessor> saturationProcessors;
         std::vector<pluginrack::ReverbEffect> reverbEffects;
         std::vector<pluginrack::ReverbProcessor> reverbProcessors;
         std::vector<pluginrack::DelayEffect> delayEffects;
@@ -450,6 +453,8 @@ public:
         std::vector<pluginrack::FeedbackSuppressorProcessor> feedbackSuppressorProcessors;
         std::vector<pluginrack::SpectralDenoiserEffect> spectralDenoiserEffects;
         std::vector<pluginrack::SpectralDenoiserProcessor> spectralDenoiserProcessors;
+        std::vector<pluginrack::SaturationEffect> saturationEffects;
+        std::vector<pluginrack::SaturationProcessor> saturationProcessors;
         std::vector<pluginrack::ReverbEffect> reverbEffects;
         std::vector<pluginrack::ReverbProcessor> reverbProcessors;
         std::vector<pluginrack::DelayEffect> delayEffects;
@@ -1052,6 +1057,10 @@ public:
                                      const std::vector<pluginrack::SpectralDenoiserEffect>& effects);
     void setOutputSpectralDenoisers(std::uint32_t outputId,
                                     const std::vector<pluginrack::SpectralDenoiserEffect>& effects);
+    void setChannelSaturations(std::uint32_t channelId,
+                         const std::vector<pluginrack::SaturationEffect>& effects);
+    void setOutputSaturations(std::uint32_t outputId,
+                        const std::vector<pluginrack::SaturationEffect>& effects);
     void setChannelReverbs(std::uint32_t channelId,
                          const std::vector<pluginrack::ReverbEffect>& effects);
     void setOutputReverbs(std::uint32_t outputId,
@@ -1504,6 +1513,15 @@ private:
             for (const auto& effect : strip.spectralDenoiserEffects) {
                 if (effect.id == item.id)
                     return pluginrack::spectralDenoiserLatencySamples(effect);
+            }
+            return 0;
+        }
+        if (item.type == pluginrack::ChainItemType::Saturation) {
+            for (const auto& effect : strip.saturationEffects) {
+                if (effect.id == item.id)
+                    return effect.bypassed
+                               ? 0
+                               : pluginrack::saturationLatencySamples(effect, sampleRate);
             }
             return 0;
         }

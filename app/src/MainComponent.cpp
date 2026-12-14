@@ -1422,6 +1422,7 @@ void MainComponent::showMenu() {
                                                     audioEngine.setChannelLimiters(c->id, pluginrack::defaultLimiterEffects());
 audioEngine.setChannelFeedbackSuppressors(c->id, pluginrack::defaultFeedbackSuppressorEffects());
                                                     audioEngine.setChannelSpectralDenoisers(c->id, {});
+                                                    audioEngine.setChannelSaturations(c->id, {});
                                                     audioEngine.setChannelReverbs(c->id, {});
                                                     audioEngine.setChannelDelays(c->id, {});
                                                     audioEngine.setChannelChain(c->id, AudioEngine::defaultChain());
@@ -1456,6 +1457,7 @@ audioEngine.setChannelFeedbackSuppressors(c->id, pluginrack::defaultFeedbackSupp
                                                     audioEngine.setOutputLimiters(outputId, pluginrack::defaultLimiterEffects());
 audioEngine.setOutputFeedbackSuppressors(outputId, pluginrack::defaultFeedbackSuppressorEffects());
                                                     audioEngine.setOutputSpectralDenoisers(outputId, {});
+                                                    audioEngine.setOutputSaturations(outputId, {});
                                                     audioEngine.setOutputReverbs(outputId, {});
                                                     audioEngine.setOutputDelays(outputId, {});
                                                     audioEngine.setOutputChain(outputId, AudioEngine::defaultChain());
@@ -1876,6 +1878,7 @@ void MainComponent::captureSnapshotWithLive(pluginrack::Scene liveScene) {
                 baseStrip.limiterEffects = liveStrip.limiterEffects;
                 baseStrip.feedbackSuppressorEffects = liveStrip.feedbackSuppressorEffects;
                 baseStrip.spectralDenoiserEffects = liveStrip.spectralDenoiserEffects;
+                baseStrip.saturationEffects = liveStrip.saturationEffects;
                 baseStrip.reverbEffects = liveStrip.reverbEffects;
                 baseStrip.delayEffects = liveStrip.delayEffects;
             };

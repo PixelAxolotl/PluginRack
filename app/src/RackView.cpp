@@ -690,6 +690,7 @@ void RackView::refreshSlots() {
     deEsserCard = nullptr;
     limiterCard = nullptr;
     spectralDenoiserCard = nullptr;
+    saturationCard = nullptr;
     reverbCard = nullptr;
     delayCard = nullptr;
     dynamicsCard = nullptr;
@@ -813,8 +814,8 @@ void RackView::refreshSlots() {
             slot->setMiniView(std::move(mini));
             slot->setSelected(eqFocused);
             eqCard = slot;
-        } else if (item.type == pluginrack::ChainItemType::Multiband || item.type == pluginrack::ChainItemType::DeEsser || item.type == pluginrack::ChainItemType::Limiter || item.type == pluginrack::ChainItemType::FeedbackSuppressor || item.type == pluginrack::ChainItemType::SpectralDenoiser || item.type == pluginrack::ChainItemType::Delay || item.type == pluginrack::ChainItemType::Reverb) {
-            const juce::String name = item.type == pluginrack::ChainItemType::Multiband ? "Multiband Comp" : item.type == pluginrack::ChainItemType::DeEsser ? "De-esser" : item.type == pluginrack::ChainItemType::Limiter ? "Limiter" : item.type == pluginrack::ChainItemType::SpectralDenoiser ? "Spectral Denoiser" : item.type == pluginrack::ChainItemType::Reverb ? "Reverb" : item.type == pluginrack::ChainItemType::Delay ? "Delay" : "Feedback Suppressor";
+        } else if (item.type == pluginrack::ChainItemType::Multiband || item.type == pluginrack::ChainItemType::DeEsser || item.type == pluginrack::ChainItemType::Limiter || item.type == pluginrack::ChainItemType::FeedbackSuppressor || item.type == pluginrack::ChainItemType::SpectralDenoiser || item.type == pluginrack::ChainItemType::Delay || item.type == pluginrack::ChainItemType::Reverb || item.type == pluginrack::ChainItemType::Saturation) {
+            const juce::String name = item.type == pluginrack::ChainItemType::Multiband ? "Multiband Comp" : item.type == pluginrack::ChainItemType::DeEsser ? "De-esser" : item.type == pluginrack::ChainItemType::Limiter ? "Limiter" : item.type == pluginrack::ChainItemType::SpectralDenoiser ? "Spectral Denoiser" : item.type == pluginrack::ChainItemType::Saturation ? "Saturation" : item.type == pluginrack::ChainItemType::Reverb ? "Reverb" : item.type == pluginrack::ChainItemType::Delay ? "Delay" : "Feedback Suppressor";
             bool bp = false;
             if (auto* ch = currentChannel()) {
                 if (item.type == pluginrack::ChainItemType::Multiband) for (auto& e : ch->multibandEffects) if (e.id==item.id) bp=e.bypassed;
@@ -822,6 +823,7 @@ void RackView::refreshSlots() {
                 if (item.type == pluginrack::ChainItemType::Limiter) for (auto& e : ch->limiterEffects) if (e.id==item.id) bp=e.bypassed;
                 if (item.type == pluginrack::ChainItemType::FeedbackSuppressor) for (auto& e : ch->feedbackSuppressorEffects) if (e.id==item.id) bp=e.bypassed;
                 if (item.type == pluginrack::ChainItemType::SpectralDenoiser) for (auto& e : ch->spectralDenoiserEffects) if (e.id==item.id) bp=e.bypassed;
+                if (item.type == pluginrack::ChainItemType::Saturation) for (auto& e : ch->saturationEffects) if (e.id==item.id) bp=e.bypassed;
                 if (item.type == pluginrack::ChainItemType::Reverb) for (auto& e : ch->reverbEffects) if (e.id==item.id) bp=e.bypassed;
                 if (item.type == pluginrack::ChainItemType::Delay) for (auto& e : ch->delayEffects) if (e.id==item.id) bp=e.bypassed;
             } else if (auto* out = currentOutput()) {
@@ -830,6 +832,7 @@ void RackView::refreshSlots() {
                 if (item.type == pluginrack::ChainItemType::Limiter) for (auto& e : out->limiterEffects) if (e.id==item.id) bp=e.bypassed;
                 if (item.type == pluginrack::ChainItemType::FeedbackSuppressor) for (auto& e : out->feedbackSuppressorEffects) if (e.id==item.id) bp=e.bypassed;
                 if (item.type == pluginrack::ChainItemType::SpectralDenoiser) for (auto& e : out->spectralDenoiserEffects) if (e.id==item.id) bp=e.bypassed;
+                if (item.type == pluginrack::ChainItemType::Saturation) for (auto& e : out->saturationEffects) if (e.id==item.id) bp=e.bypassed;
                 if (item.type == pluginrack::ChainItemType::Reverb) for (auto& e : out->reverbEffects) if (e.id==item.id) bp=e.bypassed;
                 if (item.type == pluginrack::ChainItemType::Delay) for (auto& e : out->delayEffects) if (e.id==item.id) bp=e.bypassed;
             }
@@ -867,6 +870,17 @@ void RackView::refreshSlots() {
                 }
                 if (found != nullptr)
                     builtInLatency = pluginrack::spectralDenoiserLatencySamples(*found);
+            } else if (item.type == pluginrack::ChainItemType::Saturation) {
+                const pluginrack::SaturationEffect* found = nullptr;
+                if (selectedChannel != nullptr) {
+                    for (const auto& e : selectedChannel->saturationEffects)
+                        if (e.id == item.id) { found = &e; break; }
+                } else if (selectedOutput != nullptr) {
+                    for (const auto& e : selectedOutput->saturationEffects)
+                        if (e.id == item.id) { found = &e; break; }
+                }
+                if (found != nullptr)
+                    builtInLatency = pluginrack::saturationLatencySamples(*found, liveRateHz);
             }
             slot->setBuiltIn(item, name, bp, builtInLatency, liveRateHz);
             if (item.type == pluginrack::ChainItemType::Multiband) {
@@ -922,6 +936,9 @@ void RackView::refreshSlots() {
                 // latency readout, same rule Patches uses per row.
                 slot->setSelected(spectralDenoiserWindow != nullptr);
                 spectralDenoiserCard = slot;
+            } else if (item.type == pluginrack::ChainItemType::Saturation) {
+                slot->setSelected(saturationWindow != nullptr);
+                saturationCard = slot;
             } else if (item.type == pluginrack::ChainItemType::Reverb) {
                 slot->setSelected(reverbWindow != nullptr);
                 reverbCard = slot;
@@ -1237,6 +1254,20 @@ void RackView::timerCallback() {
                 }
                 spectralDenoiserCard->setBuiltInLatency(
                     found != nullptr ? pluginrack::spectralDenoiserLatencySamples(*found) : 0,
+                    rateHz);
+            }
+            if (saturationCard != nullptr) {
+                const auto itemId = saturationCard->chainItemId().id;
+                const pluginrack::SaturationEffect* found = nullptr;
+                if (ch != nullptr) {
+                    for (const auto& e : ch->saturationEffects)
+                        if (e.id == itemId) { found = &e; break; }
+                } else if (out != nullptr) {
+                    for (const auto& e : out->saturationEffects)
+                        if (e.id == itemId) { found = &e; break; }
+                }
+                saturationCard->setBuiltInLatency(
+                    found != nullptr ? pluginrack::saturationLatencySamples(*found, rateHz) : 0,
                     rateHz);
             }
             for (const auto& kv : vstCards)
@@ -1643,6 +1674,8 @@ void RackView::refreshEditor() {
                 ? hasRow(pluginrack::ChainItemType::FeedbackSuppressor)
             : spectralDenoiserWindow != nullptr
                 ? hasRow(pluginrack::ChainItemType::SpectralDenoiser)
+            : saturationWindow != nullptr
+                ? hasRow(pluginrack::ChainItemType::Saturation)
             : reverbWindow != nullptr
                 ? hasRow(pluginrack::ChainItemType::Reverb)
             : delayWindow != nullptr
@@ -3104,6 +3137,7 @@ void RackView::closeEffectWindows() {
     feedbackSuppressorWindow = nullptr;
     delayWindow = nullptr;
     reverbWindow = nullptr;
+    saturationWindow = nullptr;
     spectralDenoiserWindow = nullptr;
     eqFocused = false;
     dynamicsFocused = false;
@@ -3522,6 +3556,70 @@ void RackView::focusSpectralDenoiser() {
         });
     window->onClose = [safe] { if (safe != nullptr) safe->closeEffectWindows(); };
     spectralDenoiserWindow = window;
+    focusedEffectWindow = window;
+    hideDockedEditor();
+    editorHolder.addAndMakeVisible(window);
+    resized();
+}
+
+void RackView::focusSaturation() {
+    closeEffectWindows();
+    closeEqWindow();
+    closeDynamicsWindow();
+
+    juce::Component::SafePointer<RackView> safe(this);
+    const bool isOutput = selectedIsOutput;
+    const pluginrack::SaturationEffect* initial = nullptr;
+
+    if (isOutput) {
+        auto* output = currentOutput();
+        if (output == nullptr) return;
+        if (output->saturationEffects.empty()) {
+            auto effects = output->saturationEffects;
+            effects.push_back(pluginrack::makeDefaultSaturationEffect(1));
+            audioEngine.setOutputSaturations(output->id, effects);
+            audioEngine.ensureOutputChainItem(output->id, {pluginrack::ChainItemType::Saturation, 1});
+        }
+        initial = &output->saturationEffects.front();
+    } else {
+        auto* channel = currentChannel();
+        if (channel == nullptr) return;
+        if (channel->saturationEffects.empty()) {
+            auto effects = channel->saturationEffects;
+            effects.push_back(pluginrack::makeDefaultSaturationEffect(1));
+            audioEngine.setChannelSaturations(channel->id, effects);
+            audioEngine.ensureChannelChainItem(channel->id, {pluginrack::ChainItemType::Saturation, 1});
+        }
+        initial = &channel->saturationEffects.front();
+    }
+
+    auto* window = new SaturationWindow(
+        "Saturation - " + juce::String(isOutput ? currentOutput()->name : currentChannel()->name),
+        *initial,
+        [safe, isOutput](const pluginrack::SaturationEffect& effect, bool bypassChanged) {
+            if (safe == nullptr) return;
+            if (isOutput) {
+                auto* output = safe->currentOutput();
+                if (output == nullptr) return;
+                auto effects = output->saturationEffects;
+                const auto it = std::find_if(effects.begin(), effects.end(),
+                    [&effect](const auto& e) { return e.id == effect.id; });
+                if (it == effects.end()) effects.push_back(effect);
+                else effectedit::applyEdit(effects, effect, bypassChanged);
+                safe->audioEngine.setOutputSaturations(output->id, effects);
+            } else {
+                auto* channel = safe->currentChannel();
+                if (channel == nullptr) return;
+                auto effects = channel->saturationEffects;
+                const auto it = std::find_if(effects.begin(), effects.end(),
+                    [&effect](const auto& e) { return e.id == effect.id; });
+                if (it == effects.end()) effects.push_back(effect);
+                else effectedit::applyEdit(effects, effect, bypassChanged);
+                safe->audioEngine.setChannelSaturations(channel->id, effects);
+            }
+        });
+    window->onClose = [safe] { if (safe != nullptr) safe->closeEffectWindows(); };
+    saturationWindow = window;
     focusedEffectWindow = window;
     hideDockedEditor();
     editorHolder.addAndMakeVisible(window);
@@ -4654,6 +4752,19 @@ void RackView::setBuiltInBypass(pluginrack::ChainItem item, bool bypassed) {
             audioEngine.setChannelSpectralDenoisers(channel->id, effects);
         }
         if (spectralDenoiserWindow != nullptr) spectralDenoiserWindow->setBypassed(bypassed);
+    } else if (item.type == pluginrack::ChainItemType::Saturation) {
+        if (selectedIsOutput) {
+            if (auto* output = currentOutput()) {
+                auto effects = output->saturationEffects;
+                effectedit::setBypass(effects, item.id, bypassed);
+                audioEngine.setOutputSaturations(output->id, effects);
+            }
+        } else if (auto* channel = currentChannel()) {
+            auto effects = channel->saturationEffects;
+            effectedit::setBypass(effects, item.id, bypassed);
+            audioEngine.setChannelSaturations(channel->id, effects);
+        }
+        if (saturationWindow != nullptr) saturationWindow->setBypassed(bypassed);
     } else if (item.type == pluginrack::ChainItemType::Reverb) {
         if (selectedIsOutput) {
             if (auto* output = currentOutput()) {
@@ -4725,6 +4836,7 @@ void RackView::activateBuiltIn(pluginrack::ChainItem item) {
     else if (item.type == pluginrack::ChainItemType::Limiter) focusLimiter();
     else if (item.type == pluginrack::ChainItemType::FeedbackSuppressor) focusFeedbackSuppressor();
     else if (item.type == pluginrack::ChainItemType::SpectralDenoiser) focusSpectralDenoiser();
+    else if (item.type == pluginrack::ChainItemType::Saturation) focusSaturation();
     else if (item.type == pluginrack::ChainItemType::Reverb) focusReverb();
     else if (item.type == pluginrack::ChainItemType::Delay) focusDelay();
 }
@@ -4742,6 +4854,7 @@ void RackView::insertBuiltIn(pluginrack::ChainItem item, int chainIndex) {
             if (item.type == pluginrack::ChainItemType::Limiter && std::none_of(output->limiterEffects.begin(), output->limiterEffects.end(), [&item](const auto& e){return e.id==item.id;})) { auto fx = output->limiterEffects; fx.push_back(pluginrack::makeDefaultLimiterEffect(item.id)); audioEngine.setOutputLimiters(output->id, fx); }
             if (item.type == pluginrack::ChainItemType::FeedbackSuppressor && std::none_of(output->feedbackSuppressorEffects.begin(), output->feedbackSuppressorEffects.end(), [&item](const auto& e){return e.id==item.id;})) { auto fx = output->feedbackSuppressorEffects; fx.push_back(pluginrack::makeDefaultFeedbackSuppressorEffect(item.id)); audioEngine.setOutputFeedbackSuppressors(output->id, fx); }
             if (item.type == pluginrack::ChainItemType::SpectralDenoiser && std::none_of(output->spectralDenoiserEffects.begin(), output->spectralDenoiserEffects.end(), [&item](const auto& e){return e.id==item.id;})) { auto fx = output->spectralDenoiserEffects; fx.push_back(pluginrack::makeDefaultSpectralDenoiserEffect(item.id)); audioEngine.setOutputSpectralDenoisers(output->id, fx); }
+            if (item.type == pluginrack::ChainItemType::Saturation && std::none_of(output->saturationEffects.begin(), output->saturationEffects.end(), [&item](const auto& e){return e.id==item.id;})) { auto fx = output->saturationEffects; fx.push_back(pluginrack::makeDefaultSaturationEffect(item.id)); audioEngine.setOutputSaturations(output->id, fx); }
             if (item.type == pluginrack::ChainItemType::Reverb && std::none_of(output->reverbEffects.begin(), output->reverbEffects.end(), [&item](const auto& e){return e.id==item.id;})) { auto fx = output->reverbEffects; fx.push_back(pluginrack::makeDefaultReverbEffect(item.id)); audioEngine.setOutputReverbs(output->id, fx); }
             if (item.type == pluginrack::ChainItemType::Delay && std::none_of(output->delayEffects.begin(), output->delayEffects.end(), [&item](const auto& e){return e.id==item.id;})) { auto fx = output->delayEffects; fx.push_back(pluginrack::makeDefaultDelayEffect(item.id)); audioEngine.setOutputDelays(output->id, fx); }
         }
@@ -4751,6 +4864,7 @@ void RackView::insertBuiltIn(pluginrack::ChainItem item, int chainIndex) {
         if (item.type == pluginrack::ChainItemType::Limiter && std::none_of(channel->limiterEffects.begin(), channel->limiterEffects.end(), [&item](const auto& e){return e.id==item.id;})) { auto fx = channel->limiterEffects; fx.push_back(pluginrack::makeDefaultLimiterEffect(item.id)); audioEngine.setChannelLimiters(channel->id, fx); }
         if (item.type == pluginrack::ChainItemType::FeedbackSuppressor && std::none_of(channel->feedbackSuppressorEffects.begin(), channel->feedbackSuppressorEffects.end(), [&item](const auto& e){return e.id==item.id;})) { auto fx = channel->feedbackSuppressorEffects; fx.push_back(pluginrack::makeDefaultFeedbackSuppressorEffect(item.id)); audioEngine.setChannelFeedbackSuppressors(channel->id, fx); }
         if (item.type == pluginrack::ChainItemType::SpectralDenoiser && std::none_of(channel->spectralDenoiserEffects.begin(), channel->spectralDenoiserEffects.end(), [&item](const auto& e){return e.id==item.id;})) { auto fx = channel->spectralDenoiserEffects; fx.push_back(pluginrack::makeDefaultSpectralDenoiserEffect(item.id)); audioEngine.setChannelSpectralDenoisers(channel->id, fx); }
+        if (item.type == pluginrack::ChainItemType::Saturation && std::none_of(channel->saturationEffects.begin(), channel->saturationEffects.end(), [&item](const auto& e){return e.id==item.id;})) { auto fx = channel->saturationEffects; fx.push_back(pluginrack::makeDefaultSaturationEffect(item.id)); audioEngine.setChannelSaturations(channel->id, fx); }
         if (item.type == pluginrack::ChainItemType::Reverb && std::none_of(channel->reverbEffects.begin(), channel->reverbEffects.end(), [&item](const auto& e){return e.id==item.id;})) { auto fx = channel->reverbEffects; fx.push_back(pluginrack::makeDefaultReverbEffect(item.id)); audioEngine.setChannelReverbs(channel->id, fx); }
         if (item.type == pluginrack::ChainItemType::Delay && std::none_of(channel->delayEffects.begin(), channel->delayEffects.end(), [&item](const auto& e){return e.id==item.id;})) { auto fx = channel->delayEffects; fx.push_back(pluginrack::makeDefaultDelayEffect(item.id)); audioEngine.setChannelDelays(channel->id, fx); }
     }
@@ -4829,6 +4943,10 @@ void RackView::eraseBuiltIn(pluginrack::ChainItem item) {
     }
     if (item.type == pluginrack::ChainItemType::SpectralDenoiser
         && spectralDenoiserWindow != nullptr) {
+        closeEffectWindows();
+    }
+    if (item.type == pluginrack::ChainItemType::Saturation
+        && saturationWindow != nullptr) {
         closeEffectWindows();
     }
     if (item.type == pluginrack::ChainItemType::Reverb

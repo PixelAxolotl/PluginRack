@@ -164,6 +164,7 @@ private:
         std::vector<SpectralDenoiserProcessor> spectralDenoisers;
         std::vector<DelayProcessor> delays;
         std::vector<ReverbProcessor> reverbs;
+        std::vector<SaturationProcessor> saturations;
         std::vector<Step> steps;
     };
 

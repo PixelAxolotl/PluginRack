@@ -66,6 +66,7 @@ juce::String chainItemLabel(const AudioEngine::Channel& channel,
     case pluginrack::ChainItemType::Limiter: return "Limiter";
     case pluginrack::ChainItemType::FeedbackSuppressor: return "Feedback Suppressor";
     case pluginrack::ChainItemType::SpectralDenoiser: return "Spectral Denoiser";
+    case pluginrack::ChainItemType::Saturation: return "Saturation";
     case pluginrack::ChainItemType::Reverb: return "Reverb";
     case pluginrack::ChainItemType::Delay: return "Delay";
     case pluginrack::ChainItemType::Dynamics: {
@@ -97,6 +98,7 @@ juce::String chainItemLabel(const AudioEngine::Output& strip,
     case pluginrack::ChainItemType::Limiter: return "Limiter";
     case pluginrack::ChainItemType::FeedbackSuppressor: return "Feedback Suppressor";
     case pluginrack::ChainItemType::SpectralDenoiser: return "Spectral Denoiser";
+    case pluginrack::ChainItemType::Saturation: return "Saturation";
     case pluginrack::ChainItemType::Reverb: return "Reverb";
     case pluginrack::ChainItemType::Delay: return "Delay";
     case pluginrack::ChainItemType::Dynamics: {

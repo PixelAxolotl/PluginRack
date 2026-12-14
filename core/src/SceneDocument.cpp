@@ -57,6 +57,7 @@ void copyStripMix(Strip& destination, const Strip& source) {
     destination.spectralDenoiserEffects = source.spectralDenoiserEffects;
     destination.delayEffects = source.delayEffects;
     destination.reverbEffects = source.reverbEffects;
+    destination.saturationEffects = source.saturationEffects;
     destination.multibandRtaOffsetDb = source.multibandRtaOffsetDb;
     destination.multibandRtaWeighting = source.multibandRtaWeighting;
     destination.deEsserRtaOffsetDb = source.deEsserRtaOffsetDb;

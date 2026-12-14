@@ -436,6 +436,39 @@ void ChannelStrip::openSpectralDenoiserWindow() {
     };
 }
 
+void ChannelStrip::openSaturationWindow() {
+    if (saturationWindow != nullptr) { saturationWindow->toFront(true); return; }
+    if (channel.saturationEffects.empty()) {
+        auto effects = channel.saturationEffects;
+        effects.push_back(pluginrack::makeDefaultSaturationEffect(1));
+        audioEngine.setChannelSaturations(channel.id, effects);
+        audioEngine.ensureChannelChainItem(channel.id, {pluginrack::ChainItemType::Saturation, 1});
+    }
+    juce::Component::SafePointer<ChannelStrip> safe(this);
+    saturationWindow = new SaturationWindow(
+        "Saturation - " + channel.name, channel.saturationEffects.front(),
+        [safe](const pluginrack::SaturationEffect& effect, bool bypassChanged) {
+            if (safe == nullptr) return;
+            auto effects = safe->channel.saturationEffects;
+            const auto found = std::find_if(effects.begin(), effects.end(),
+                [&effect](const auto& candidate) { return candidate.id == effect.id; });
+            if (found == effects.end()) {
+                effects.push_back(effect);
+            } else {
+                effectedit::applyEdit(effects, effect, bypassChanged);
+            }
+            safe->audioEngine.setChannelSaturations(safe->channel.id, effects);
+            safe->refreshInserts();
+        });
+    saturationWindow->onClose = [safe] {
+        if (safe != nullptr && safe->saturationWindow) {
+            auto* w = safe->saturationWindow;
+            safe->saturationWindow = nullptr;
+            delete w;
+        }
+    };
+}
+
 void ChannelStrip::openReverbWindow() {
     if (reverbWindow != nullptr) { reverbWindow->toFront(true); return; }
     if (channel.reverbEffects.empty()) {
@@ -674,6 +707,11 @@ void ChannelStrip::closeAllEffectWindows() {
         spectralDenoiserWindow = nullptr;
         delete doomed;
     }
+    if (saturationWindow != nullptr) {
+        auto* doomed = saturationWindow;
+        saturationWindow = nullptr;
+        delete doomed;
+    }
     if (reverbWindow != nullptr) {
         auto* doomed = reverbWindow;
         reverbWindow = nullptr;
@@ -857,6 +895,9 @@ void ChannelStrip::refreshInserts() {
         } else if (item.type == pluginrack::ChainItemType::SpectralDenoiser) {
             const auto it = std::find_if(channel.spectralDenoiserEffects.begin(), channel.spectralDenoiserEffects.end(), [id=item.id](const auto& e){return e.id==id;});
             slots[r]->setBuiltIn(item, "Spectral Denoiser", it!=channel.spectralDenoiserEffects.end() && it->bypassed);
+        } else if (item.type == pluginrack::ChainItemType::Saturation) {
+            const auto it = std::find_if(channel.saturationEffects.begin(), channel.saturationEffects.end(), [id=item.id](const auto& e){return e.id==id;});
+            slots[r]->setBuiltIn(item, "Saturation", it!=channel.saturationEffects.end() && it->bypassed);
         } else if (item.type == pluginrack::ChainItemType::Reverb) {
             const auto it = std::find_if(channel.reverbEffects.begin(), channel.reverbEffects.end(), [id=item.id](const auto& e){return e.id==id;});
             slots[r]->setBuiltIn(item, "Reverb", it!=channel.reverbEffects.end() && it->bypassed);
@@ -1186,6 +1227,13 @@ void ChannelStrip::setBuiltInBypass(pluginrack::ChainItem item, bool bypassed) {
         if (spectralDenoiserWindow != nullptr) spectralDenoiserWindow->setBypassed(bypassed);
         return;
     }
+    if (item.type == pluginrack::ChainItemType::Saturation) {
+        auto effects = channel.saturationEffects;
+        effectedit::setBypass(effects, item.id, bypassed);
+        audioEngine.setChannelSaturations(channel.id, effects);
+        if (saturationWindow != nullptr) saturationWindow->setBypassed(bypassed);
+        return;
+    }
     if (item.type == pluginrack::ChainItemType::Reverb) {
         auto effects = channel.reverbEffects;
         effectedit::setBypass(effects, item.id, bypassed);
@@ -1221,6 +1269,8 @@ void ChannelStrip::activateBuiltIn(pluginrack::ChainItem item) {
         openFeedbackSuppressorWindow();
     else if (item.type == pluginrack::ChainItemType::SpectralDenoiser)
         openSpectralDenoiserWindow();
+    else if (item.type == pluginrack::ChainItemType::Saturation)
+        openSaturationWindow();
     else if (item.type == pluginrack::ChainItemType::Reverb)
         openReverbWindow();
     else if (item.type == pluginrack::ChainItemType::Delay)
@@ -1250,6 +1300,9 @@ void ChannelStrip::insertBuiltIn(pluginrack::ChainItem item, int chainIndex) {
     }
     if (item.type == pluginrack::ChainItemType::SpectralDenoiser && std::none_of(channel.spectralDenoiserEffects.begin(), channel.spectralDenoiserEffects.end(), [&item](const auto& e){return e.id==item.id;})) {
         auto effects = channel.spectralDenoiserEffects; effects.push_back(pluginrack::makeDefaultSpectralDenoiserEffect(item.id)); audioEngine.setChannelSpectralDenoisers(channel.id, effects);
+    }
+    if (item.type == pluginrack::ChainItemType::Saturation && std::none_of(channel.saturationEffects.begin(), channel.saturationEffects.end(), [&item](const auto& e){return e.id==item.id;})) {
+        auto effects = channel.saturationEffects; effects.push_back(pluginrack::makeDefaultSaturationEffect(item.id)); audioEngine.setChannelSaturations(channel.id, effects);
     }
     if (item.type == pluginrack::ChainItemType::Reverb && std::none_of(channel.reverbEffects.begin(), channel.reverbEffects.end(), [&item](const auto& e){return e.id==item.id;})) {
         auto effects = channel.reverbEffects; effects.push_back(pluginrack::makeDefaultReverbEffect(item.id)); audioEngine.setChannelReverbs(channel.id, effects);
@@ -1329,6 +1382,9 @@ void ChannelStrip::eraseBuiltIn(pluginrack::ChainItem item) {
     } else if (item.type == pluginrack::ChainItemType::SpectralDenoiser
                && spectralDenoiserWindow != nullptr) {
         spectralDenoiserWindow->onClose();
+    } else if (item.type == pluginrack::ChainItemType::Saturation
+               && saturationWindow != nullptr) {
+        saturationWindow->onClose();
     } else if (item.type == pluginrack::ChainItemType::Reverb
                && reverbWindow != nullptr) {
         reverbWindow->onClose();
