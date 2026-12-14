@@ -316,6 +316,75 @@ TEST_CASE("channel trim adds to the fader gain") {
     }
 }
 
+TEST_CASE("channel phase flip inverts the bounce") {
+    constexpr int kFrames = 128;
+    const auto render = [&](bool flip) {
+        pluginrack::Scene scene = makeScene();
+        addChannel(scene, 1);
+        scene.channels.front().eqEnabled = true; // the flip runs with the EQ, as live
+        scene.channels.front().eqPhaseFlip = flip;
+        addOutput(scene, 1);
+        addRoute(scene, 1, 1);
+        pluginrack::MixerEngine engine = prepareEngine(scene);
+        StereoBuffer in(kFrames, 0.25f);
+        StereoBuffer out(kFrames, 0.0f);
+        const pluginrack::AudioBlock inputs[] = {in.inputBlock()};
+        pluginrack::AudioBlock outputs[] = {out.outputBlock()};
+        engine.render(inputs, outputs);
+        return out;
+    };
+    const StereoBuffer plain = render(false);
+    const StereoBuffer flipped = render(true);
+    for (std::size_t i = 0; i < static_cast<std::size_t>(kFrames); ++i) {
+        REQUIRE(plain.left[i] != 0.0f);
+        REQUIRE(flipped.left[i] == Catch::Approx(-plain.left[i]));
+        REQUIRE(flipped.right[i] == Catch::Approx(-plain.right[i]));
+    }
+}
+
+TEST_CASE("flipped output swaps left and right") {
+    pluginrack::Scene scene = makeScene();
+    addChannel(scene, 1, 0.0f, -1.0f);
+    addOutput(scene, 1);
+    scene.outputs.front().flipped = true;
+    addRoute(scene, 1, 1);
+    pluginrack::MixerEngine engine = prepareEngine(scene);
+
+    constexpr int kFrames = 64;
+    StereoBuffer in(kFrames, 0.5f);
+    StereoBuffer out(kFrames, 0.0f);
+    const pluginrack::AudioBlock inputs[] = {in.inputBlock()};
+    pluginrack::AudioBlock outputs[] = {out.outputBlock()};
+    engine.render(inputs, outputs);
+
+    // Hard-left source: the signal lands on the right once flipped.
+    for (int i = 0; i < kFrames; ++i) {
+        REQUIRE(out.left[static_cast<std::size_t>(i)] == Catch::Approx(0.0f).margin(1e-6));
+        REQUIRE(out.right[static_cast<std::size_t>(i)] == Catch::Approx(0.5f));
+    }
+}
+
+TEST_CASE("mono output copies left over right like the live engine") {
+    pluginrack::Scene scene = makeScene();
+    addChannel(scene, 1, 0.0f, -1.0f);
+    addOutput(scene, 1);
+    scene.outputs.front().layout = pluginrack::ChannelLayout::Mono;
+    addRoute(scene, 1, 1);
+    pluginrack::MixerEngine engine = prepareEngine(scene);
+
+    constexpr int kFrames = 64;
+    StereoBuffer in(kFrames, 0.5f);
+    StereoBuffer out(kFrames, 0.0f);
+    const pluginrack::AudioBlock inputs[] = {in.inputBlock()};
+    pluginrack::AudioBlock outputs[] = {out.outputBlock()};
+    engine.render(inputs, outputs);
+
+    for (int i = 0; i < kFrames; ++i) {
+        REQUIRE(out.left[static_cast<std::size_t>(i)] == Catch::Approx(0.5f));
+        REQUIRE(out.right[static_cast<std::size_t>(i)] == Catch::Approx(0.5f));
+    }
+}
+
 TEST_CASE("mixer gate attenuates channel audio below threshold") {
     pluginrack::Scene scene = makeScene();
     addChannel(scene, 1);

@@ -61,6 +61,7 @@ public:
 private:
     struct ChannelCache {
         float gain = 0.0f;
+        float trim = 1.0f; // applied at the strip input, before the chain
         float panLeft = 0.0f;
         float panRight = 0.0f;
         bool muted = false;
@@ -195,6 +196,8 @@ private:
     // Output fader/mute, applied after the output inserts like the app.
     std::vector<float> outputGains_;
     std::vector<char> outputMuted_;
+    std::vector<char> outputMono_;    // layout Mono: copy L over R after the fader
+    std::vector<char> outputFlipped_; // swap L/R after the layout fold
     std::vector<float> scratch_;
     std::vector<float> accumulators_;
     std::vector<float> busBuffers_;
