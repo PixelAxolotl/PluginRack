@@ -547,6 +547,8 @@ void AudioEngine::prepareToPlayImpl(int maxBlockFrames, bool openInputs) {
         maxBlockFrames_ = newBlock;
         tapScratch.setSize(2, maxBlockFrames_, false, true, true);
         tapScratch.clear();
+        monitorScratch.setSize(2, maxBlockFrames_, false, true, true);
+        monitorScratch.clear();
         currentBufferSize = newBlock;
         prepareRate = currentSampleRate > 0.0 ? currentSampleRate : 48000.0;
         // The clock has negotiated. Settle every capture's read delay on the
@@ -991,6 +993,15 @@ void AudioEngine::render(int frames) {
     for (const auto& channel : channels) {
         anySolo = anySolo || channel->soloed.get();
     }
+    // Listen solo needs a monitor output; without one soloing stays in place.
+    Output* monitorOutput = nullptr;
+    for (auto& output : outputs) {
+        if (output->monitor.get()) { monitorOutput = output.get(); break; }
+    }
+    const bool listen = listenSolo_.load() && monitorOutput != nullptr &&
+                        monitorScratch.getNumSamples() >= frames;
+    const bool listenAfter = listenAfterFader_.load();
+    if (listen) monitorScratch.clear(0, frames);
 
     const auto recordChildFaultIfFailed = [&](InsertSlot& insert) {
         const auto status = insert.pluginHost.childHostStatus();
@@ -1201,7 +1212,7 @@ void AudioEngine::render(int frames) {
     }
 
     for (auto& channel : channels) {
-        const bool silent = channel->muted.get() || (anySolo && !channel->soloed.get());
+        const bool silent = channel->muted.get() || (anySolo && !listen && !channel->soloed.get());
         const float gain = silent ? 0.0f : decibelsToGain(channel->gainDb.get());
         const float theta = (channel->pan.get() + 1.0f) * juce::MathConstants<float>::pi / 4.0f;
         // PAN EVERYWHERE (09-R1): a mono strip is upmixed to dual-mono before
@@ -1210,8 +1221,17 @@ void AudioEngine::render(int frames) {
         if (channel->layout == pluginrack::ChannelLayout::Mono) {
             channel->buffer.copyFrom(1, 0, channel->buffer, 0, 0, frames);
         }
+        const bool listenFeed = listen && anySolo && channel->soloed.get();
+        if (listenFeed && !listenAfter) {
+            monitorScratch.addFrom(0, 0, channel->buffer, 0, 0, frames);
+            monitorScratch.addFrom(1, 0, channel->buffer, 1, 0, frames);
+        }
         channel->buffer.applyGain(0, 0, frames, gain * std::cos(theta));
         channel->buffer.applyGain(1, 0, frames, gain * std::sin(theta));
+        if (listenFeed && listenAfter) {
+            monitorScratch.addFrom(0, 0, channel->buffer, 0, 0, frames);
+            monitorScratch.addFrom(1, 0, channel->buffer, 1, 0, frames);
+        }
         if (channel->postFaderTap.getNumSamples() >= frames) {
             channel->postFaderTap.copyFrom(0, 0, channel->buffer, 0, 0, frames);
             channel->postFaderTap.copyFrom(1, 0, channel->buffer, 1, 0, frames);
@@ -1909,6 +1929,13 @@ void AudioEngine::render(int frames) {
         if (sendGainR != 0.0f) {
             sumBuffer->addFrom(sumRight, 0, *source, rightTap, 0, frames, sendGainR);
         }
+    }
+
+    // Listen solo: while anything is soloed the monitor output carries the
+    // soloed sum instead of its normal mix.
+    if (listen && anySolo && monitorOutput != nullptr) {
+        monitorOutput->buffer.copyFrom(0, 0, monitorScratch, 0, 0, frames);
+        monitorOutput->buffer.copyFrom(1, 0, monitorScratch, 1, 0, frames);
     }
 
     // Outputs are summed (bus and direct routes) before any output chain, so
@@ -4236,6 +4263,36 @@ void AudioEngine::setOutputFlipped(std::uint32_t outputId, bool flipped) {
     }
 }
 
+void AudioEngine::setOutputMonitor(std::uint32_t outputId, bool monitor) {
+    bool found = false;
+    for (auto& output : outputs) {
+        if (output->id == outputId) {
+            output->monitor = monitor;
+            found = true;
+        } else if (monitor) {
+            output->monitor = false;
+        }
+    }
+    if (found) bumpStructureRevision();
+}
+
+void AudioEngine::setListenSolo(bool listen) {
+    listenSolo_.store(listen);
+    bumpStructureRevision();
+}
+
+void AudioEngine::setListenAfterFader(bool afterFader) {
+    listenAfterFader_.store(afterFader);
+    bumpStructureRevision();
+}
+
+bool AudioEngine::hasMonitorOutput() const {
+    for (const auto& output : outputs) {
+        if (output->monitor.get()) return true;
+    }
+    return false;
+}
+
 void AudioEngine::setOutputFirstChannel(std::uint32_t outputId, int firstChannel) {
     // The pair starts on any device channel, like an input mapping: a device
     // that numbers its outputs 1, 2, 3, ... can host a pair on 3/4.
@@ -5046,6 +5103,8 @@ juce::String AudioEngine::prepareSceneRestore(const pluginrack::Scene& scene, bo
     auto& maxOutputId = job.maxOutputId;
     job.sampleRate = sampleRate;
     job.bufferSize = bufferSize;
+    listenSolo_.store(scene.soloMode == pluginrack::SoloMode::Listen);
+    listenAfterFader_.store(scene.listenAfterFader);
 
     for (const auto& savedChannel : scene.channels) {
         if (reuseUnchangedStrips) {
@@ -5205,6 +5264,7 @@ juce::String AudioEngine::prepareSceneRestore(const pluginrack::Scene& scene, bo
         output->name = savedOutput.name;
         output->layout = savedOutput.layout;
         output->flipped = savedOutput.flipped;
+        output->monitor = savedOutput.monitor;
         output->firstChannel = savedOutput.firstChannel;
         output->gainDb = savedOutput.gainDb;
         output->muted = savedOutput.muted;

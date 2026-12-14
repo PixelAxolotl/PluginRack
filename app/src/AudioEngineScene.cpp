@@ -117,7 +117,8 @@ std::vector<const PluginHost*> copyInserts(const LiveInserts& inserts,
     return hosts;
 }
 
-} // namespace
+} // namespace
+
 
 pluginrack::Scene AudioEngine::makeScene(bool includePluginState) const {
     pluginrack::Scene scene;
@@ -175,6 +176,7 @@ pluginrack::Scene AudioEngine::makeScene(bool includePluginState) const {
         // therefore stays OutputKind::Physical.
         savedOutput.deviceId = output->outputDeviceName.toStdString();
         savedOutput.flipped = output->flipped.get();
+        savedOutput.monitor = output->monitor.get();
         savedOutput.firstChannel = output->firstChannel;
         outputHosts.push_back(
             copyInserts(output->inserts, savedOutput.inserts, includePluginState));
@@ -242,6 +244,9 @@ pluginrack::Scene AudioEngine::makeScene(bool includePluginState) const {
     // The tuning the session runs with travels with the save, so loading it
     // restores the same buffers, stream modes and device watchdog.
     scene.audio = getDeviceSettings();
+    scene.soloMode = listenSolo_.load() ? pluginrack::SoloMode::Listen
+                                        : pluginrack::SoloMode::SoloInPlace;
+    scene.listenAfterFader = listenAfterFader_.load();
 
     if (!includePluginState) return scene;
 
@@ -318,6 +323,8 @@ juce::String AudioEngine::applySceneValues(const pluginrack::Scene& scene,
                                            const pluginrack::Scene& live) {
     if (isSceneRestoreActive()) return "The scene is still loading.";
     juce::StringArray errors;
+    listenSolo_.store(scene.soloMode == pluginrack::SoloMode::Listen);
+    listenAfterFader_.store(scene.listenAfterFader);
 
     for (const auto& channel : channels) {
         const auto wanted = std::find_if(
@@ -404,6 +411,7 @@ juce::String AudioEngine::applySceneValues(const pluginrack::Scene& scene,
         setOutputGain(output->id, wanted->gainDb);
         setOutputMuted(output->id, wanted->muted);
         setOutputFlipped(output->id, wanted->flipped);
+        setOutputMonitor(output->id, wanted->monitor);
         setOutputEq(output->id, wanted->eqBands);
         setOutputEqBypassed(output->id, !wanted->eqEnabled);
         setOutputEqDelay(output->id, wanted->eqDelayMs);

@@ -233,9 +233,11 @@ void ChannelStrip::refreshThemeColours() {
     muteButton.setColour(juce::TextButton::textColourOnId, theme::onAccent(theme::red()));
 
     soloButton.setColour(juce::TextButton::buttonColourId, theme::control());
-    soloButton.setColour(juce::TextButton::buttonOnColourId, theme::amber());
+    // Listen (PFL/AFL) solo uses violet so it never reads as solo-in-place.
+    const auto soloOn = audioEngine.isListenSolo() ? theme::violet() : theme::amber();
+    soloButton.setColour(juce::TextButton::buttonOnColourId, soloOn);
     soloButton.setColour(juce::TextButton::textColourOffId, theme::text());
-    soloButton.setColour(juce::TextButton::textColourOnId, theme::onAccent(theme::amber()));
+    soloButton.setColour(juce::TextButton::textColourOnId, theme::onAccent(soloOn));
 
     repaint();
 }

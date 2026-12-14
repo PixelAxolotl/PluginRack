@@ -363,6 +363,8 @@ public:
         juce::Atomic<bool> muted{false};
         pluginrack::ChannelLayout layout = pluginrack::ChannelLayout::Stereo;
         juce::Atomic<bool> flipped{false};
+        // Monitor output for Listen solo (at most one; see setOutputMonitor).
+        juce::Atomic<bool> monitor{false};
         // Device channel pair this output plays on, as a zero-based even
         // offset: 0 = device channels 1/2, 2 = 3/4. Guarded by stateLock:
         // setOutputFirstChannel writes it, the device opener reads it, and
@@ -976,6 +978,15 @@ public:
     void setOutputName(std::uint32_t outputId, const juce::String& name);
     void setOutputLayout(std::uint32_t outputId, pluginrack::ChannelLayout layout);
     void setOutputFlipped(std::uint32_t outputId, bool flipped);
+    // Marks one output as the monitor (clears the flag on every other output).
+    void setOutputMonitor(std::uint32_t outputId, bool monitor);
+    // Listen solo (PFL/AFL to the monitor output) instead of solo-in-place.
+    // Session-wide; saved in the scene. Listen needs a monitor output.
+    void setListenSolo(bool listen);
+    bool isListenSolo() const noexcept { return listenSolo_.load(); }
+    void setListenAfterFader(bool afterFader);
+    bool isListenAfterFader() const noexcept { return listenAfterFader_.load(); }
+    bool hasMonitorOutput() const;
     // Picks which device channel pair this output plays on (0 = 1/2, 2 = 3/4).
     // Odd or negative values snap to the pair below. The pair only takes
     // effect on a live stream, so a device-carrying output reopens alone on
@@ -1750,6 +1761,11 @@ private:
     // Scratch for reading a tap at a compensation delay. 2 x maxBlockFrames,
     // allocated in prepareToPlayImpl.
     juce::AudioBuffer<float> tapScratch;
+    // Sum of soloed channels for Listen solo. 2 x maxBlockFrames, allocated
+    // in prepareToPlayImpl.
+    juce::AudioBuffer<float> monitorScratch;
+    std::atomic<bool> listenSolo_{false};
+    std::atomic<bool> listenAfterFader_{false};
     // Guards the tap compensation maths; toggled from Settings.
     // Written by the Settings switch and by a scene load (which may run
     // outside stateLock), read by render under it, so it is atomic.

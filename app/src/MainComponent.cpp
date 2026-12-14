@@ -1515,6 +1515,37 @@ audioEngine.setOutputFeedbackSuppressors(outputId, pluginrack::defaultFeedbackSu
         }
     }
 
+    // Solo behaviour: solo-in-place, or Listen (PFL/AFL) on the monitor output.
+    {
+        menu.addSeparator();
+        const bool listen = audioEngine.isListenSolo();
+        const bool after = audioEngine.isListenAfterFader();
+        const auto setSolo = [this](bool listenOn, bool afterOn) {
+            audioEngine.setListenSolo(listenOn);
+            audioEngine.setListenAfterFader(afterOn);
+            sendLookAndFeelChange();
+        };
+        juce::PopupMenu soloMenu;
+        soloMenu.addItem("Solo in place", true, !listen, [setSolo] { setSolo(false, false); });
+        soloMenu.addItem("Listen (PFL) on monitor output", true, listen && !after,
+                         [setSolo] { setSolo(true, false); });
+        soloMenu.addItem("Listen (AFL) on monitor output", true, listen && after,
+                         [setSolo] { setSolo(true, true); });
+        menu.addSubMenu("Solo mode", soloMenu);
+
+        juce::PopupMenu monitorMenu;
+        monitorMenu.addItem("None", true, !audioEngine.hasMonitorOutput(), [this] {
+            for (const auto& output : audioEngine.getOutputs())
+                audioEngine.setOutputMonitor(output->id, false);
+        });
+        for (const auto& output : audioEngine.getOutputs()) {
+            const auto id = output->id;
+            monitorMenu.addItem(output->name, true, output->monitor.get(),
+                                [this, id] { audioEngine.setOutputMonitor(id, true); });
+        }
+        menu.addSubMenu("Monitor output", monitorMenu);
+    }
+
     menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(toolbar.getMenuTarget()));
 }
 
