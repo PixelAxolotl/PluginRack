@@ -352,11 +352,12 @@ std::uint32_t RackView::selectedChainId() const {
 }
 
 void RackView::setSelectedChannel(int channelId, bool isOutput) {
-    if (channelId == selectedId && isOutput == selectedIsOutput && channelId >= 0) return;
-    // A local navigation takes over: the pin only ever blocks the main
-    // window's mirrored picks (the host checks selectionPinned first, so a
-    // mirrored pick never reaches a pinned rack).
+    // Cleared first, before the same-channel early return: a local strip
+    // click on the already-selected channel still fires selection, and that
+    // intent takes over. Mirrored picks never reach a pinned rack (the host
+    // checks selectionPinned first), so this only ever sees local intent.
     selectionPinned_ = false;
+    if (channelId == selectedId && isOutput == selectedIsOutput && channelId >= 0) return;
     closeEffectWindows();
     closeEqWindow();
     // The dynamics panel is bound to the strip it was opened on; leaving it up
@@ -447,6 +448,9 @@ void RackView::ensureSelection() {
         }
         selectedId = fallbackId;
         selectedIsOutput = fallbackIsOutput;
+        // The pin belonged to the removed strip: a fallback must never
+        // inherit it (the header's dead-pin check is only the backstop).
+        selectionPinned_ = false;
     }
 }
 
@@ -4169,6 +4173,21 @@ void RackView::jumpToMixer() {
 
 void RackView::mouseDown(const juce::MouseEvent& e) {
     if (e.mods.isRightButtonDown() && e.originalComponent == &nameLabel && selectedId >= 0) {
+        // Controller: the label hosts both gestures, so offer pin and rename
+        // together. Main keeps its direct rename.
+        if (pinEnabled_) {
+            juce::PopupMenu menu;
+            menu.addItem(1, selectionPinned_ ? "Unpin rack" : "Pin rack to this channel");
+            menu.addItem(2, "Rename...");
+            juce::Component::SafePointer<RackView> safe(this);
+            menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&nameLabel),
+                               [safe](int result) {
+                                   if (safe == nullptr) return;
+                                   if (result == 1) safe->toggleSelectionPin();
+                                   else if (result == 2) safe->renameSelectedChain();
+                               });
+            return;
+        }
         renameSelectedChain();
         return;
     }
