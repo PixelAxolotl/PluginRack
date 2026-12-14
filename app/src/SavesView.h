@@ -47,6 +47,11 @@ public:
     ~SavesView() override;
 
     void rebuild();
+    // Save-level mutations (rename/delete a save file, change the default
+    // save) write through SceneBridge from this view's own buttons, bypassing
+    // the host's guarded paths. The controller disables them; scene recall
+    // stays enabled.
+    void setSaveMutationsAllowed(bool allowed) { saveMutationsAllowed_ = allowed; }
     // Marks the scene that is live right now. Only the save currently loaded
     // can have an active scene; the others show their snapshots without one.
     void setLiveScene(const juce::String& saveName, int sceneIndex);
@@ -222,6 +227,9 @@ private:
     juce::String liveSaveName;
     int liveSceneIndex = -1;
     std::atomic<bool> loading_{false};
+    // False on the controller window: save rename/delete/default buttons are
+    // disabled and their handlers refuse, since they write files directly.
+    bool saveMutationsAllowed_ = true;
 
     static constexpr int kRowHeight = 64;
     static constexpr int kRowGap = 8;

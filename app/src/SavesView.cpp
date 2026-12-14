@@ -520,6 +520,7 @@ void SavesView::rebuildRowComponents() {
             });
         };
         row->onSetDefault = [this, name = entry.name] {
+            if (!saveMutationsAllowed_) return;
             // A real toggle: switching the active default off clears it, so the
             // next launch restores the last exit autosave instead of this save.
             const juce::String nextDefault =
@@ -533,27 +534,31 @@ void SavesView::rebuildRowComponents() {
         };
         row->onRename = [this, name = entry.name] { promptRename(name); };
         row->onDelete = [this, name = entry.name] { confirmDelete(name); };
-        row->setLoadEnabled(!loading_.load());
-        row->setActionsEnabled(!loading_.load());
+        row->setLoadEnabled(!loading_.load() && saveMutationsAllowed_);
+        row->setActionsEnabled(!loading_.load() && saveMutationsAllowed_);
         content.addAndMakeVisible(row.get());
         rows.push_back(std::move(row));
 
         if (!expanded) continue;
         const bool liveRow = (entry.name == "Autosave" ? juce::String() : entry.name) == liveSaveName;
         for (int s = 0; s < (int)entry.sceneNames.size(); ++s) {
-            const bool canDelete = liveRow && entry.sceneNames[(size_t)s] != "Default";
-            const bool canSetDefault = liveRow;
+            const bool canDelete = liveRow && saveMutationsAllowed_
+                && entry.sceneNames[(size_t)s] != "Default";
+            const bool canSetDefault = liveRow && saveMutationsAllowed_;
             const bool isDefault = entry.defaultScene == s;
             auto sceneRow = std::make_unique<SceneRowComponent>(entry.sceneNames[(size_t)s],
                                                                liveRow && s == liveSceneIndex,
                                                                liveRow, canDelete,
                                                                isDefault, canSetDefault,
-                                                               liveRow);
+                                                               liveRow && saveMutationsAllowed_);
             sceneRow->setRecallEnabled(!loading_.load());
             sceneRow->setDeleteEnabled(!loading_.load());
             sceneRow->setMoveEnabled(s > 1, !isDefault && s + 1 < (int)entry.sceneNames.size());
-            if (liveRow) {
-                sceneRow->onRecall = [this, i, s] { recallSceneFromSave(i, s); };
+            // Recall stays available on the controller; the mutation rows are
+            // host-guarded anyway, but they are not wired at all when saves
+            // are read-only so they never prompt.
+            if (liveRow) sceneRow->onRecall = [this, i, s] { recallSceneFromSave(i, s); };
+            if (liveRow && saveMutationsAllowed_) {
                 sceneRow->onRename = [this, i, s] { promptRenameScene(i, s); };
                 sceneRow->onDuplicate = [this, i, s] { duplicateSceneFromSave(i, s); };
                 sceneRow->onMoveUp = [this, i, s] { moveSceneFromSave(i, s, -1); };
@@ -612,8 +617,8 @@ void SavesView::updateSelection() {
 void SavesView::setLoading(bool isLoading) {
     header.setStatus(isLoading ? "Loading..." : juce::String());
     for (auto& row : rows) {
-        row->setLoadEnabled(!isLoading);
-        row->setActionsEnabled(!isLoading);
+        row->setLoadEnabled(!isLoading && saveMutationsAllowed_);
+        row->setActionsEnabled(!isLoading && saveMutationsAllowed_);
     }
     for (auto& ref : sceneRows) {
         ref.row->setRecallEnabled(!isLoading);
@@ -842,6 +847,7 @@ void SavesView::moveSceneFromSave(int entryIndex, int sceneIndex, int delta) {
 }
 
 void SavesView::promptRename(const juce::String& oldName) {
+    if (!saveMutationsAllowed_) return;
     auto* w = new juce::AlertWindow("Rename Save", "New name for '" + oldName + "'.", juce::MessageBoxIconType::QuestionIcon);
     w->addTextEditor("name", oldName, "New name");
     w->addButton("Rename", 1, juce::KeyPress(juce::KeyPress::returnKey));
@@ -865,6 +871,7 @@ void SavesView::promptRename(const juce::String& oldName) {
 }
 
 void SavesView::confirmDelete(const juce::String& name) {
+    if (!saveMutationsAllowed_) return;
     int scenes = 0;
     const auto file = SceneBridge::getSaveFile(name);
     if (file.existsAsFile()) {

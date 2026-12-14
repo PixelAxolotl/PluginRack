@@ -20,3 +20,8 @@ TEST_CASE("controller cannot overwrite saves", "[second-window-guard]") {
   CHECK(second_window::canAutosaveFrom(true) == true);
   CHECK(second_window::canAutosaveFrom(false) == false);
 }
+
+TEST_CASE("controller cannot load saves", "[second-window-guard]") {
+  CHECK(second_window::canLoadSaveFrom(true) == true);
+  CHECK(second_window::canLoadSaveFrom(false) == false);
+}

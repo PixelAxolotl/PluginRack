@@ -500,12 +500,14 @@ ViewRouter::ViewRouter(AudioEngine& engine, MixerComponent& mixerViewIn)
         // in place; mark every other view dirty so it rebuilds on next visit.
         releaseOrphanedEditor();
         markOtherViewsDirty(AppView::IO);
+        mirrorToPeer();
     };
     ioView.onInsertsChanged = [this] {
         // The I/O strip already refreshed its own chain; mark mirrored views
         // dirty without rebuilding the active I/O board.
         releaseOrphanedEditor();
         markOtherViewsDirty(AppView::IO);
+        mirrorToPeer();
     };
     ioView.onSelectionChanged = [this](int id, bool isOutput) {
         rackView.setSelectedChannel(id, isOutput);
@@ -703,6 +705,10 @@ MainComponent::MainComponent(AudioEngine* shared, bool controller)
     router.onStructureChanged = [this] { refreshViews(); };
     router.onRestoreRequested = [this](const pluginrack::Scene& scene,
                                        std::function<void(const juce::String&)> finished) {
+        // Full save loads reopen devices and replace the rig's identity: the
+        // controller recalls scenes instead (mix-only, no device changes).
+        if (!second_window::canLoadSaveFrom(!isController_))
+            return juce::String("Saves load on the main window.");
         if (!namedSaveDirty_) return applySceneAsync(scene, true, std::move(finished));
 
         // Opening another save replaces the rig. The autosave keeps the current
@@ -809,6 +815,9 @@ MainComponent::MainComponent(AudioEngine* shared, bool controller)
         toolbar.setControllerMode(true);
         toolbar.onSave = [this] { showError("Scenes save on the main window."); };
         toolbar.onSnapshot = [this] { showError("Scenes save on the main window."); };
+        // Save-level mutations (rename/delete/default save) write files
+        // directly from the Saves view, bypassing the guarded host paths.
+        router.getSavesView().setSaveMutationsAllowed(false);
     }
     toolbar.onCancelRestore = [this] {
         if (audioEngine.cancelSceneRestore("Scene recall cancelled.")) {
@@ -827,19 +836,30 @@ MainComponent::MainComponent(AudioEngine* shared, bool controller)
     // itself, so refresh the views that mirror engine state without rebuilding
     // the mixer board. Rebuilding it would close every strip's floating effect
     // window and drop scroll/focus for the strips the user did not touch.
-    mixer.onInsertsChanged = [this] { router.refreshViews(); };
+    // Goes through refreshViews so the peer window follows the same change.
+    mixer.onInsertsChanged = [this] { refreshViews(/*rebuildMixer=*/false); };
     // The rack applies chain/insert edits to its own rows, so a card add,
     // remove or drag must not rebuild the mixer board and close the other
     // strips' floating windows. Route those through the narrow notification
     // and mark Mixer dirty so its insert rows rebuild on the next switch.
+    // Goes through refreshViews so the peer window follows the same change.
     router.getRackView().onInsertsChanged = [this] {
         router.markMixerDirty();
-        router.refreshViews();
+        refreshViews(/*rebuildMixer=*/false);
     };
 
     // All device/plugin work is deferred to the first paint (see paint()):
     // starting it from the constructor ran it before the window had drawn,
     // which is what made startup look like a hang.
+    // Both routers own docked editors, and each ViewRouter construction
+    // overwrites the process-global remove hook: re-register it here so one
+    // plugin removal releases both windows' editors while their processors
+    // are still alive. The peer is read at call time, so the controller
+    // overwriting this last still covers main through its peer link.
+    pluginRemovingHook() = [this] {
+        router.releaseDockedEditor();
+        if (peer_ != nullptr) peer_->router.releaseDockedEditor();
+    };
     startTimerHz(4);
     const auto nowMs = juce::Time::getMillisecondCounterHiRes();
     nextScenePollMs_ = nowMs + kScenePollIntervalMs;
@@ -880,7 +900,7 @@ void MainComponent::timerCallback() {
             // their device readouts still show the pre-open state. Refresh them
             // now: a device that no longer exists has to turn red, not stay
             // green.
-            router.refreshDeviceStrips();
+            refreshDeviceStripsBoth();
             if (deviceErrors.isNotEmpty())
                 showError("Some audio devices could not be opened:\n" + deviceErrors);
         }
@@ -888,10 +908,10 @@ void MainComponent::timerCallback() {
         // disabled, or closed by the OS). Check its heartbeat every tick so
         // the other outputs hand over to a promoted output or the internal
         // clock instead of going silent for up to ten seconds.
-        if (!isController_ && audioEngine.checkClockHealth()) router.refreshDeviceStrips();
+        if (!isController_ && audioEngine.checkClockHealth()) refreshDeviceStripsBoth();
         // The preferred first output takes the clock back after its endpoint
         // returns (promoted output) or is reopened (internal-clock fallback).
-        if (!isController_ && audioEngine.maybeReclaimClock()) router.refreshDeviceStrips();
+        if (!isController_ && audioEngine.maybeReclaimClock()) refreshDeviceStripsBoth();
         // With no clock output the strips already say so on their own device
         // rows; repeating it as a warning in the header only adds noise over
         // the output strips. The Menu keeps the full clock line.
@@ -1109,9 +1129,12 @@ void MainComponent::showMenu() {
     // Grouped under one label so "Load Scene" is found by its old name instead
     // of hiding in a flat list.
     juce::PopupMenu sceneMenu;
-    sceneMenu.addItem("Save Scene As...", [this] { saveSceneAs(); });
-    sceneMenu.addItem("Load Scene", [this] { loadScene(true); });
-    sceneMenu.addItem("Restore Scene Before Last Load", previousScene_.has_value(), false,
+    // Save/load entries are main-only: the controller recalls scenes but
+    // never replaces the rig's identity (guarded in the functions too).
+    sceneMenu.addItem("Save Scene As...", !isController_, false, [this] { saveSceneAs(); });
+    sceneMenu.addItem("Load Scene", !isController_, false, [this] { loadScene(true); });
+    sceneMenu.addItem("Restore Scene Before Last Load",
+                      !isController_ && previousScene_.has_value(), false,
                       [this] { undoLastLoad(); });
     sceneMenu.addItem("Open Scenes Folder", [this] {
         const auto dir = SceneBridge::getSceneFile().getParentDirectory();
@@ -2023,6 +2046,7 @@ juce::String MainComponent::recallSceneAt(int index, std::function<void(const ju
         sceneChangedSinceSave_ = false;
         namedSaveDirty_ = false;
         refreshSceneSelector();
+        if (isController_ && peer_ != nullptr) peer_->mirrorRecallFrom(*this);
         if (onFinished) onFinished({});
         return {};
     }
@@ -2040,7 +2064,8 @@ juce::String MainComponent::recallSceneAt(int index, std::function<void(const ju
         lastSceneChangeMs_ = autosaveDueSinceMs_;
         namedSaveDirty_ = false;
         refreshSceneSelector();
-        router.refreshViews();
+        if (isController_ && peer_ != nullptr) peer_->mirrorRecallFrom(*this);
+        refreshViews(/*rebuildMixer=*/false);
         if (valueError.isNotEmpty()) {
             showError("Scene \"" + juce::String(scenes_[static_cast<std::size_t>(index)].name) +
                       "\" was recalled, but some plugin settings could not be applied:\n" +
@@ -2112,6 +2137,8 @@ juce::String MainComponent::recallSceneAt(int index, std::function<void(const ju
                 safe->lastSceneChangeMs_ = safe->autosaveDueSinceMs_;
                 safe->namedSaveDirty_ = false;
                 safe->refreshSceneSelector();
+                if (safe->isController_ && safe->peer_ != nullptr)
+                    safe->peer_->mirrorRecallFrom(*safe);
                 if (pluginErrors.isNotEmpty()) {
                     safe->showError("Scene \"" + juce::String(sceneName) +
                                     "\" was recalled, but some plugins could not be loaded:\n" +
@@ -2321,7 +2348,9 @@ juce::String MainComponent::recallSavedScene(const juce::String& saveName, int s
             safe->lastSceneChangeMs_ = safe->autosaveDueSinceMs_;
             safe->namedSaveDirty_ = false;
             safe->refreshSceneSelector();
-            safe->router.refreshViews();
+            if (safe->isController_ && safe->peer_ != nullptr)
+                safe->peer_->mirrorRecallFrom(*safe);
+            safe->refreshViews(/*rebuildMixer=*/false);
             if (pluginErrors.isNotEmpty()) {
                 safe->showError("Scene \"" + juce::String(sceneName) +
                                 "\" was recalled, but some plugins could not be loaded:\n" +
@@ -2547,6 +2576,10 @@ juce::String MainComponent::moveSceneInSave(const juce::String& saveName, int sc
 }
 
 void MainComponent::undoLastLoad() {
+    if (isController_) {
+        showError("Saves load on the main window.");
+        return;
+    }
     if (!previousScene_.has_value() || refuseSaveWhileRestoring()) return;
     const auto scene = *previousScene_;
     juce::Component::SafePointer<MainComponent> safe(this);
@@ -2574,6 +2607,10 @@ void MainComponent::undoLastLoad() {
 }
 
 void MainComponent::loadScene(bool showMissingMessage) {
+    if (isController_) {
+        showError("Saves load on the main window.");
+        return;
+    }
     juce::String error;
     auto saved = SceneBridge::loadDefaultOrLast(error);
     if (error.isNotEmpty()) { showError(error); return; }
@@ -3017,19 +3054,37 @@ void MainComponent::refreshViews(bool rebuildMixer) {
 }
 
 void MainComponent::refreshViewsFromPeer() {
+    if (refreshingPeer_) return;
     refreshingPeer_ = true;
     refreshViews(/*rebuildMixer=*/false);
     refreshingPeer_ = false;
 }
 
+void MainComponent::refreshDeviceStripsBoth() {
+    router.refreshDeviceStrips();
+    if (peer_ != nullptr) peer_->router.refreshDeviceStrips();
+}
+
+void MainComponent::mirrorRecallFrom(const MainComponent& controller) {
+    activeSaveName_ = controller.activeSaveName_;
+    scenes_ = controller.scenes_;
+    activeScene_ = controller.activeScene_;
+    defaultScene_ = controller.defaultScene_;
+    namedSaveDirty_ = controller.namedSaveDirty_;
+    sceneChangedSinceSave_ = controller.sceneChangedSinceSave_;
+    refreshSceneSelector();
+}
+
 void MainComponent::syncScenesFrom(const MainComponent& main) {
     // Controller mirror of the main window's scene list: recall works from
     // either window, writes stay main-only (guarded at every write path).
+    // The dirty flag mirrors too, so a controller recall cannot skip the
+    // unsaved-changes prompt when the main window has edits.
     activeSaveName_ = main.activeSaveName_;
     scenes_ = main.scenes_;
     activeScene_ = main.activeScene_;
     defaultScene_ = main.defaultScene_;
-    namedSaveDirty_ = false;
+    namedSaveDirty_ = main.namedSaveDirty_;
     refreshSceneSelector();
 }
 

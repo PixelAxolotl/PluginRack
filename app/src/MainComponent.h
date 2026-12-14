@@ -118,6 +118,7 @@ public:
     void refreshDeviceStrips();
     SettingsView& getSettingsView() { return settingsView; }
     RackView& getRackView() { return rackView; }
+    SavesView& getSavesView() { return savesView; }
     void resized() override;
 
     std::function<void(AppView)> onViewChanged;
@@ -125,6 +126,11 @@ public:
     // Fired when the Saves view loads a save, so the host can mark it as
     // the active save the toolbar Save button overwrites.
     std::function<void(const juce::String&)> onSaveLoaded;
+    // Fired when this router applied a narrow change itself (I/O strip or
+    // insert edit) and the peer window must mirror it. Wired by the host to
+    // the peer's guarded refresh; marking and rebuilding are local state, so
+    // there is no bounce back.
+    std::function<void()> onMirrorPeer;
     // A save was renamed (old, new) or deleted (old, {}). The host keeps the
     // toolbar's active save name pointing at a file that still exists.
     std::function<void(const juce::String&, const juce::String&)> onSaveIdentityChanged;
@@ -160,6 +166,11 @@ public:
         rackView.releaseEditorsNow();
     }
     void releaseOrphanedEditor() { rackView.releaseOrphanedDockedEditor(); }
+    // Mirrors a narrow local change to the peer window. No-op until the host
+    // wires onMirrorPeer in setPeer.
+    void mirrorToPeer() {
+        if (onMirrorPeer) onMirrorPeer();
+    }
 
 private:
     static constexpr std::uint32_t viewBit(AppView view) noexcept {
@@ -211,12 +222,22 @@ public:
     RackView& rack() { return router.getRackView(); }
     AudioEngine& engine() { return audioEngine; }
     bool isController() const { return isController_; }
-    void setPeer(MainComponent* peer) { peer_ = peer; }
+    void setPeer(MainComponent* peer) {
+        peer_ = peer;
+        // Narrow ViewRouter changes (I/O strip, insert edits) reach the peer
+        // through here. The peer's guarded refresh stops any bounce.
+        router.onMirrorPeer = [peer] {
+            if (peer != nullptr) peer->refreshViewsFromPeer();
+        };
+    }
     // Fan-out entry for the peer window: refreshes this window's mirrored
     // views without rebuilding boards that would close floating editors.
     void refreshViewsFromPeer();
     // Mirrors the main window's scene list into the controller toolbar.
     void syncScenesFrom(const MainComponent& main);
+    // A recall issued on the controller lands on the main window too, so the
+    // selector, Save button and dirty prompt agree on both windows.
+    void mirrorRecallFrom(const MainComponent& controller);
     std::function<void()> onOpenSecondWindow;
     std::function<void()> onSceneListChanged;
 
@@ -312,6 +333,9 @@ private:
     void showMenu();
     void showAudioErrors();
     void refreshViews(bool rebuildMixer = true);
+    // Device-health readout refresh on both windows: the controller never
+    // probes, but it displays the same strips.
+    void refreshDeviceStripsBoth();
     void showError(const juce::String& message);
     void timerCallback() override;
 
