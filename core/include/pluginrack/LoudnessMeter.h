@@ -29,6 +29,7 @@ public:
             }
         }
         power_ = 0.0;
+        lastBlockPower_ = 0.0;
         prepared_ = false;
     }
 
@@ -52,9 +53,14 @@ public:
 
         const double blend = 1.0 - std::exp(-static_cast<double>(frames)
                                             / (kWindowSeconds * sampleRate));
+        lastBlockPower_ = weighted;
         power_ += (weighted - power_) * blend;
         return currentLufs();
     }
+
+    // Unsmoothed K-weighted mean-square power of the most recent block (0 until
+    // a block has been processed). Lets a caller average its own windows.
+    double lastBlockPower() const noexcept { return lastBlockPower_; }
 
     float currentLufs() const noexcept {
         if (!(power_ > 1.0e-10)) {
@@ -140,6 +146,7 @@ private:
     float state_[2][2][2]{};
     double rate_ = 0.0;
     double power_ = 0.0;
+    double lastBlockPower_ = 0.0;
     bool prepared_ = false;
 };
 
