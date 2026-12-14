@@ -506,6 +506,8 @@ AudioEngine::AudioEngine() {
 
 AudioEngine::~AudioEngine() {
     latencyPollTimer.stopTimer();
+    // Clean quit: finalize every take file (header sizes + rename).
+    recorder_.stop();
     abortSceneRestore();
     prepareAliveToken_->store(false, std::memory_order_release);
     stopInternalClock();
@@ -1207,11 +1209,27 @@ void AudioEngine::render(int frames) {
         // PAN EVERYWHERE (09-R1): a mono strip is upmixed to dual-mono before
         // the pan law, so every post-pan tap (bus sends, output routes) carries
         // true L and R. Pre-pan taps were already pushed during the chain run.
+        // Pre-fader record tap: after the chain, before fader/mute/solo/pan.
+        // A mono strip has no valid right channel yet, so it feeds left twice.
+        if (channel->recordArmed.get() && recorder_.isRecording()
+            && recorder_.tapPoint() == pluginrack::RecordTapPoint::PreFader) {
+            const float* recLeft = channel->buffer.getReadPointer(0);
+            recorder_.pushBlock(pluginrack::RecordSourceKind::Channel, channel->id, recLeft,
+                                channel->layout == pluginrack::ChannelLayout::Mono
+                                    ? recLeft : channel->buffer.getReadPointer(1),
+                                frames);
+        }
         if (channel->layout == pluginrack::ChannelLayout::Mono) {
             channel->buffer.copyFrom(1, 0, channel->buffer, 0, 0, frames);
         }
         channel->buffer.applyGain(0, 0, frames, gain * std::cos(theta));
         channel->buffer.applyGain(1, 0, frames, gain * std::sin(theta));
+        if (channel->recordArmed.get() && recorder_.isRecording()
+            && recorder_.tapPoint() == pluginrack::RecordTapPoint::PostFader) {
+            recorder_.pushBlock(pluginrack::RecordSourceKind::Channel, channel->id,
+                                channel->buffer.getReadPointer(0),
+                                channel->buffer.getReadPointer(1), frames);
+        }
         if (channel->postFaderTap.getNumSamples() >= frames) {
             channel->postFaderTap.copyFrom(0, 0, channel->buffer, 0, 0, frames);
             channel->postFaderTap.copyFrom(1, 0, channel->buffer, 1, 0, frames);
@@ -1805,6 +1823,11 @@ void AudioEngine::render(int frames) {
             bus.outputTapRing.push(bus.postFaderTap.getReadPointer(0),
                                    bus.postFaderTap.getReadPointer(1), frames);
         }
+        if (bus.recordArmed.get() && recorder_.isRecording()) {
+            recorder_.pushBlock(pluginrack::RecordSourceKind::Bus, bus.id,
+                                bus.buffer.getReadPointer(0), bus.buffer.getReadPointer(1),
+                                frames);
+        }
         const auto meter = measureStereoBlock(bus.buffer, frames);
         bus.peak = meters.observeBusRealtime(bus.id, juce::jmax(meter.peakL, meter.peakR));
         bus.peakL = meter.peakL;
@@ -1975,6 +1998,11 @@ void AudioEngine::render(int frames) {
         if (output->postFaderTap.getNumSamples() >= frames) {
             output->postFaderTap.copyFrom(0, 0, output->buffer, 0, 0, frames);
             output->postFaderTap.copyFrom(1, 0, output->buffer, 1, 0, frames);
+        }
+        if (output->recordArmed.get() && recorder_.isRecording()) {
+            recorder_.pushBlock(pluginrack::RecordSourceKind::Output, output->id,
+                                output->buffer.getReadPointer(0),
+                                output->buffer.getReadPointer(1), frames);
         }
         const auto meter = measureStereoBlock(output->buffer, frames);
         output->peak = meters.observeOutputRealtime(output->id,

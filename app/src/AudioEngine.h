@@ -22,6 +22,7 @@
 #include <pluginrack/LatencyProfile.h>
 #include <pluginrack/LoudnessMeter.h>
 #include <pluginrack/Meters.h>
+#include <pluginrack/Recorder.h>
 #include <pluginrack/Scene.h>
 #include <pluginrack/TapDelay.h>
 #include <pluginrack/MultibandEffect.h>
@@ -220,6 +221,8 @@ public:
         juce::Atomic<float> trimDb{0.0f};
         juce::Atomic<float> pan{0.0f};
         juce::Atomic<bool> muted{false};
+        // Session-only record arm (never saved in a scene).
+        juce::Atomic<bool> recordArmed{false};
         juce::Atomic<bool> soloed{false};
         juce::Atomic<float> peak{0.0f};
         // Per-side peaks for the stereo meter, written by render()
@@ -361,6 +364,8 @@ public:
         // never show or use it.
         juce::Atomic<float> trimDb{0.0f};
         juce::Atomic<bool> muted{false};
+        // Session-only record arm (never saved in a scene).
+        juce::Atomic<bool> recordArmed{false};
         pluginrack::ChannelLayout layout = pluginrack::ChannelLayout::Stereo;
         juce::Atomic<bool> flipped{false};
         // Device channel pair this output plays on, as a zero-based even
@@ -685,6 +690,39 @@ public:
     void applyDeviceSettings(const DeviceSettings& settings);
     // Reopens every device with the current settings (no setting change).
     void reloadAllDevicesAsync();
+
+    // ---- Live multitrack recording (UNCOMPILED: app/ is Windows-only) ----
+    // Arm switches live on the strips (channels, outputs, buses) and are
+    // session state. startRecording() freezes the track list of armed strips;
+    // strips added or removed afterwards do not change the take.
+    struct RecordStartResult {
+        bool ok = false;
+        juce::String error;
+        juce::String folder;
+    };
+    void setChannelRecordArmed(std::uint32_t channelId, bool armed);
+    void setOutputRecordArmed(std::uint32_t outputId, bool armed);
+    void setBusRecordArmed(std::uint32_t busId, bool armed);
+    RecordStartResult startRecording();
+    // Finalizes every file. Returns false if one failed to finalize.
+    bool stopRecording();
+    // Message thread: ends a take before a device reload changes rate/streams.
+    void interruptRecordingForReload();
+    bool isRecording() const { return recorder_.isRecording(); }
+    // Frames recorded so far / frames lost to full rings, for the UI.
+    double getRecordElapsedSeconds() const;
+    std::uint64_t getRecordDroppedFrames() const { return recorder_.droppedFrames(); }
+    bool getRecordDiskError() const { return recorder_.hadDiskError(); }
+    // Set when a device reload or rate change ended the take; cleared by read.
+    bool takeRecordInterruptedFlag() { return recordInterrupted_.exchange(false); }
+    // Armed strips for the disk-usage estimate shown before recording.
+    std::vector<pluginrack::RecordTrackSpec> getArmedTrackSpecs() const;
+    // Persisted by Main.cpp through the user settings, not by scenes.
+    void setRecordFolder(const juce::String& folder) { recordFolder_ = folder; }
+    juce::String getRecordFolder() const { return recordFolder_; }
+    void setRecordFormat(const pluginrack::RecordFormat& format) { recordFormat_ = format; }
+    pluginrack::RecordFormat getRecordFormat() const { return recordFormat_; }
+    double getRecordSampleRate() const { return getCurrentSampleRate(); }
 
     // Auto-reload: the watcher lives in Settings, but the flag and the watched
     // strips are session state, so they belong to the engine that saves them.
@@ -1761,6 +1799,12 @@ private:
     // that lands mid-reprepare can never hand a plugin more frames than it
     // allocated for. Guarded by stateLock.
     int renderBlockFrames_ = 256;
+    // Live recorder: audio thread pushes through pushRecordTap, the recorder's
+    // own writer thread drains. Format/folder are message-thread state.
+    pluginrack::MultiTrackRecorder recorder_;
+    pluginrack::RecordFormat recordFormat_;
+    juce::String recordFolder_;
+    std::atomic<bool> recordInterrupted_{false};
     std::atomic<std::uint64_t> renderMisses_{0};
     // Stage timings of the latest render sample, ns, plus the steady-clock
     // millisecond when it was taken. The audio thread writes the five values
