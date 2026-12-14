@@ -414,6 +414,8 @@ SettingsView::SettingsView(AudioEngine& engine)
         LevelMeter::setReadoutMode(meterReadoutButton.getToggleState()
                                        ? LevelMeter::Readout::Lufs
                                        : LevelMeter::Readout::Rms);
+        // The engine only runs the K-weighting while a LUFS readout is shown.
+        audioEngine.setLoudnessMeterEnabled(LevelMeter::readoutMode() == LevelMeter::Readout::Lufs);
         meterReadoutButton.setButtonText(LevelMeter::readoutMode() == LevelMeter::Readout::Lufs
                                              ? "LUFS" : "RMS");
     };
