@@ -5,8 +5,21 @@
 #include <functional>
 
 namespace DeviceMenu {
+// "Recording" source entries for a channel input menu (UNCOMPILED): play a
+// recorded WAV instead of a device. Pass nullptr for outputs.
+struct RecordingChoices {
+    // Take folders under the record folder, newest first
+    // (<record folder>/<yyyymmdd_hhmmss>/<channel>.wav).
+    juce::Array<juce::File> takes;
+    // Full path of the strip's current recording source, or empty.
+    juce::String currentFile;
+    std::function<void()> onBrowse;
+    std::function<void(juce::File)> onChooseFile;
+};
+
 // The list is the same for both directions; only the header differs.
 void showDeviceMenu(bool forInput, juce::Component& target, const juce::String& current,
                     const juce::StringArray& devices,
-                    std::function<void(juce::String)> onChoose);
+                    std::function<void(juce::String)> onChoose,
+                    const RecordingChoices* recording = nullptr);
 }

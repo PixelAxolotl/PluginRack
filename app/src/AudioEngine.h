@@ -25,6 +25,7 @@
 #include <pluginrack/SpectrumTap.h>
 #include <pluginrack/StripMetering.h>
 #include <pluginrack/Meters.h>
+#include <pluginrack/FilePlayer.h>
 #include <pluginrack/Recorder.h>
 #include <pluginrack/Scene.h>
 #include <pluginrack/TapDelay.h>
@@ -372,6 +373,16 @@ public:
         juce::String inputError;
         pluginrack::SourceKind sourceKind = pluginrack::SourceKind::Hardware;
         std::string sourceDeviceId;
+        // SourceKind::Recording (UNCOMPILED): a recorded WAV plays in place of
+        // a device and the strip keeps the silent device name, so no device
+        // pass ever opens anything for it. Guarded by stateLock. The player is
+        // pulled by render() under that lock and replaced only on the message
+        // thread; a missing or unreadable file leaves it null (silence) with
+        // the reason in playbackError.
+        std::string playbackFile;
+        bool playbackLoop = false;
+        juce::String playbackError;
+        std::shared_ptr<pluginrack::FilePlayer> player;
         pluginrack::ChannelLayout layout = pluginrack::ChannelLayout::Stereo;
         std::vector<int> inputChannels{0, 1};
         // Shared per-device capture; several logical channels may map into it.
@@ -775,6 +786,57 @@ public:
     void setRecordFormat(const pluginrack::RecordFormat& format) { recordFormat_ = format; }
     pluginrack::RecordFormat getRecordFormat() const { return recordFormat_; }
     double getRecordSampleRate() const { return getCurrentSampleRate(); }
+
+    // ---- Recorded-track playback (UNCOMPILED: app/ is Windows-only) ----
+    // A channel can take a recorded WAV as its input source instead of a
+    // device. The track runs through the strip's EQ, effects and sends like
+    // live audio. The file path and loop flag are saved with the scene
+    // (Channel::playbackFile / playbackLoop); transport state is session only.
+    //
+    // Stable entry points for other code:
+    //   setChannelPlaybackFile(channelId, file)  - choose the track ({} clears it)
+    //   playAllLinked() / stopAllLinked()        - start or stop every
+    //                                              recording channel on the same
+    //                                              render block (sample-aligned)
+    // All of these run on the message thread and return at once (a file that
+    // cannot be opened is reported in the returned string / PlaybackState).
+    struct PlaybackState {
+        bool isRecordingSource = false;
+        bool hasPlayer = false;
+        juce::String file;      // full path as saved in the scene
+        juce::String error;     // why there is no player ("File not found...")
+        pluginrack::FilePlayer::State state = pluginrack::FilePlayer::State::Stopped;
+        bool loop = false;
+        double positionSeconds = 0.0;
+        double lengthSeconds = 0.0;
+        std::uint64_t underruns = 0;
+    };
+    // Returns an error message, or an empty string. When the file cannot be
+    // opened the channel still becomes a Recording source that remembers the
+    // path (so the scene saves it and a later rescan can find it) and plays
+    // silence.
+    juce::String setChannelPlaybackFile(std::uint32_t channelId, const juce::File& file);
+    // Back to the silent input: drops the player and the saved path.
+    void clearChannelPlayback(std::uint32_t channelId);
+    void setChannelPlaybackLoop(std::uint32_t channelId, bool loop);
+    void playChannelPlayback(std::uint32_t channelId);
+    void pauseChannelPlayback(std::uint32_t channelId);
+    void stopChannelPlayback(std::uint32_t channelId);
+    void seekChannelPlayback(std::uint32_t channelId, double seconds);
+    PlaybackState getChannelPlaybackState(std::uint32_t channelId) const;
+    // Every channel whose source is a recording with an open player. Play
+    // resumes from the first member's position and starts all of them on the
+    // same render block.
+    bool playAllLinked();
+    void pauseAllLinked();
+    void stopAllLinked();
+    int getLinkedPlaybackCount() const;
+    bool isAnyLinkedPlaying() const;
+    // Take folders under the record folder (<yyyymmdd_hhmmss>), newest first.
+    juce::Array<juce::File> listRecordedTakes(int maxTakes = 20) const;
+    // Message thread, ~250 ms: opens players that a scene restore or an engine
+    // rate change left missing. Cheap when nothing needs doing.
+    void refreshPlaybackSources();
 
     // Auto-reload: the watcher lives in Settings, but the flag and the watched
     // strips are session state, so they belong to the engine that saves them.
@@ -1511,12 +1573,17 @@ private:
     // recall job; plugin latency changes need a steady poll.
     struct LatencyPollTimer final : juce::Timer {
         explicit LatencyPollTimer(AudioEngine& ownerIn) : owner(ownerIn) {}
-        void timerCallback() override { owner.pollPluginLatencyChanges(); }
+        void timerCallback() override {
+            owner.pollPluginLatencyChanges();
+            owner.refreshPlaybackSources();
+        }
         AudioEngine& owner;
     };
     LatencyPollTimer latencyPollTimer{*this};
 
     Channel* findChannel(std::uint32_t channelId);
+    // Locked copy of a recording channel's player (null when it has none).
+    std::shared_ptr<pluginrack::FilePlayer> findPlayer(std::uint32_t channelId) const;
     InsertSlot* findInsert(std::uint32_t channelId, std::uint32_t insertId);
     Output* findOutput(std::uint32_t outputId);
     InsertSlot* findOutputInsert(std::uint32_t outputId, std::uint32_t insertId);
@@ -1916,6 +1983,9 @@ private:
     // Live recorder: audio thread pushes through pushRecordTap, the recorder's
     // own writer thread drains. Format/folder are message-thread state.
     pluginrack::MultiTrackRecorder recorder_;
+    // Starts every recording channel on one render block; beginBlock() runs at
+    // the top of each render pass. Members are the Channel::player objects.
+    pluginrack::PlaybackGroup playbackGroup_;
     pluginrack::RecordFormat recordFormat_;
     juce::String recordFolder_;
     std::atomic<bool> recordInterrupted_{false};

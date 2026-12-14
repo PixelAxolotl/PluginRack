@@ -23,6 +23,7 @@
 #include "AutoTrimButton.h"
 #include "MeterTicker.h"
 #include "MiniButton.h"
+#include "PlaybackBar.h"
 #include "StripDialog.h"
 #include "Theme.h"
 #include "ValueEditSlider.h"
@@ -114,6 +115,11 @@ private:
     void layoutSlots();
     int chainBoundaryY(int targetIndex) const;
     void applyInputMapping();
+    // Recorded-track source (UNCOMPILED): the choose-file flow and the
+    // transport row that replaces the input chip while a recording is the source.
+    void browseForRecording();
+    void chooseRecording(const juce::File& file);
+    void refreshPlaybackControls();
     void splitIntoMonoChannels();
     void rebuildInputCombos(int count);
     void paintDragHandle(juce::Graphics& g) const;
@@ -136,6 +142,14 @@ private:
 
     juce::TextButton inputChip;
     bool inputEditing = false;
+    // True while the strip's source is a recorded track. Mirrors the engine
+    // (refreshed with the input) so resized() can swap the chip for transport.
+    bool recordingMode_ = false;
+    MiniButton playButton{juce::String::fromUTF8("\xe2\x96\xb6")};
+    MiniButton stopButton{juce::String::fromUTF8("\xe2\x96\xa0")};
+    MiniButton loopButton{"Loop"};
+    PlaybackBar playbackBar;
+    std::unique_ptr<juce::FileChooser> recordingChooser;
     juce::Rectangle<int> dragHandleBounds;
     bool dragHandleVisible = false;
     bool draggingHandle = false;

@@ -237,6 +237,14 @@ ToolbarComponent::ToolbarComponent() {
     recordButton.setTooltip("Start or stop recording every armed track into one timestamped folder");
     recordButton.onClick = [this] { if (onRecordToggle) onRecordToggle(); };
     addAndMakeVisible(recordButton);
+    theme::ui::styleButton(playAllButton);
+    playAllButton.setTooltip("Start every recorded-track channel together, sample-aligned");
+    playAllButton.onClick = [this] { if (onPlayAll) onPlayAll(); };
+    addChildComponent(playAllButton);
+    theme::ui::styleButton(stopAllButton);
+    stopAllButton.setTooltip("Stop and rewind every recorded-track channel");
+    stopAllButton.onClick = [this] { if (onStopAll) onStopAll(); };
+    addChildComponent(stopAllButton);
     recordLabel.setJustificationType(juce::Justification::centredRight);
     recordLabel.setFont(theme::ui::captionFont());
     recordLabel.setColour(juce::Label::textColourId, theme::dim());
@@ -315,6 +323,15 @@ void ToolbarComponent::setRecordState(bool recording, const juce::String& text, 
     recordLabel.setColour(juce::Label::textColourId,
                           warning ? theme::amber() : (recording ? theme::red() : theme::dim()));
     recordLabel.setTooltip(tooltip);
+}
+
+void ToolbarComponent::setPlaybackState(int linkedCount, bool anyPlaying) {
+    const bool show = linkedCount > 0;
+    playAllButton.setButtonText(anyPlaying ? "Pause all" : "Play all");
+    if (playAllButton.isVisible() == show) return;
+    playAllButton.setVisible(show);
+    stopAllButton.setVisible(show);
+    resized();
 }
 
 void ToolbarComponent::setHasError(bool hasError) {
@@ -506,6 +523,12 @@ void ToolbarComponent::resized() {
     }
     area.removeFromRight(8);
     latencyLabel.setBounds(area.removeFromRight(128));
+    if (playAllButton.isVisible()) {
+        area.removeFromRight(8);
+        stopAllButton.setBounds(area.removeFromRight(72));
+        area.removeFromRight(4);
+        playAllButton.setBounds(area.removeFromRight(76));
+    }
     area.removeFromRight(8);
     recordButton.setBounds(area.removeFromRight(76));
     area.removeFromRight(4);
@@ -946,6 +969,13 @@ MainComponent::MainComponent(AudioEngine* shared, bool controller)
         const auto started = audioEngine.startRecording();
         if (!started.ok) showError(started.error);
     };
+    toolbar.onPlayAll = [this] {
+        // The button reads "Pause all" while anything plays; both go through
+        // the engine's group so every channel changes on the same block.
+        if (audioEngine.isAnyLinkedPlaying()) audioEngine.pauseAllLinked();
+        else audioEngine.playAllLinked();
+    };
+    toolbar.onStopAll = [this] { audioEngine.stopAllLinked(); };
     toolbar.onSnapshot = [this] { captureSnapshot(); };
     toolbar.onControllerWindow = [this] {
         if (onOpenSecondWindow) onOpenSecondWindow();
@@ -1099,6 +1129,8 @@ void MainComponent::timerCallback() {
         queueDeferredStartup();
     if (recallProbePending_) startRecallProbeIfRequested();
     updateRecordReadout();
+    toolbar.setPlaybackState(audioEngine.getLinkedPlaybackCount(),
+                             audioEngine.isAnyLinkedPlaying());
     // The controller shares the main window's engine: it reads levels and
     // status but never drives measurement, clock failover, device probing,
     // autosave or scene bookkeeping. Those have a single owner.
@@ -2319,6 +2351,8 @@ void carryLiveDevices(pluginrack::Scene& target, const pluginrack::Scene& live) 
         if (match == live.channels.end()) continue;
         channel.sourceKind = match->sourceKind;
         channel.sourceDeviceId = match->sourceDeviceId;
+        channel.playbackFile = match->playbackFile;
+        channel.playbackLoop = match->playbackLoop;
         channel.inputChannels = match->inputChannels;
     }
     for (auto& output : target.outputs) {

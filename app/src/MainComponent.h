@@ -68,6 +68,12 @@ public:
     void setRecordState(bool recording, const juce::String& text, bool warning,
                         const juce::String& tooltip);
     std::function<void()> onRecordToggle;
+    // Recorded-track playback (UNCOMPILED): "Play all" starts every recording
+    // channel on the same block, "Stop all" stops and rewinds them. The pair is
+    // shown only while at least one channel plays a recording.
+    void setPlaybackState(int linkedCount, bool anyPlaying);
+    std::function<void()> onPlayAll;
+    std::function<void()> onStopAll;
 
     std::function<void(AppView)> onViewSelected;
     std::function<void()> onSave;
@@ -100,6 +106,8 @@ private:
     juce::TextButton menuButton{"Menu"};
     juce::TextButton controllerButton{"Controller"};
     juce::TextButton recordButton{"Record"};
+    juce::TextButton playAllButton{"Play all"};
+    juce::TextButton stopAllButton{"Stop all"};
     juce::Label recordLabel;
     juce::Image logoImage;
     juce::String clockText;

@@ -177,6 +177,9 @@ bool FilePlayer::open(const std::string& path, int engineRate, int maxBlockFrame
 }
 
 void FilePlayer::close() {
+    if (PlaybackGroup* group = group_.load(std::memory_order_acquire)) {
+        group->remove(*this); // never leave a dangling member behind
+    }
     if (thread_.joinable()) {
         quit_.store(true, std::memory_order_release);
         thread_.join();
