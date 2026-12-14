@@ -96,6 +96,11 @@ private:
         void paint(juce::Graphics& g) override;
         void lookAndFeelChanged() override;
         void refresh();
+        // In-place insert-row refresh without notifications (no onInsertsChanged
+        // bounce). Public like ChannelStrip::refreshInserts so the board can
+        // refresh a peer window's rows; the notification stays private to the
+        // strip's own refreshAfterInsertChange path.
+        void refreshInserts();
         // The gain slider takes the strip's identity colour, derived from the
         // output hue; a hue change after construction (a rename dialog, a
         // rack-side rename, a scene load) has to re-derive it, because the
@@ -156,7 +161,6 @@ private:
         std::function<void()> onDragHandleFinished;
 
     private:
-        void refreshInserts();
         int chainBoundaryY(int targetIndex) const;
         void paintDragHandle(juce::Graphics& g) const;
 
