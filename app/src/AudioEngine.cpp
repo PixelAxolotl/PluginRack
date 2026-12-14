@@ -57,6 +57,9 @@ constexpr double kLatencyMeasureMaxSeconds = 5.0;
 // refused rename leaves the old name in place.
 constexpr int kMaxStripNameChars = 48;
 
+// Length of the ramp that ends a block cut short by the render deadline.
+constexpr int kCutFadeSamples = 32;
+
 // render() must not block indefinitely, but giving up on the first failed
 // try turns an ordinary UI critical section (setters, EQ coefficient swaps)
 // into a dropped block and a permanently lower FIFO fill. Yield a handful of
@@ -895,10 +898,25 @@ void AudioEngine::render(int frames) {
                                 ? pluginrack::deadlineBudgetMs(frames, currentSampleRate, 0.8)
                                 : 0.0;
     bool partial = false;
+    // Frames [0, validFrames) were rendered in time. A slice that misses the
+    // deadline cuts the block there; stages after it still run the slices that
+    // were already good instead of discarding the whole block.
+    int validFrames = frames;
+    // Once a stage has overrun, the slices before the cut get the full block
+    // period as their budget (the original 0.8 is already spent), so a stage
+    // that cannot finish them either still falls back to silence.
+    const double salvageBudgetMs = slicingEnabled
+                                       ? pluginrack::deadlineBudgetMs(frames, currentSampleRate, 1.0)
+                                       : 0.0;
     int scrubbedThisBlock = 0;
     const auto budgetSpent = [&] {
         return pluginrack::deadlineExceededMs(
-            static_cast<double>(elapsedNanos()) / 1.0e6, budgetMs);
+            static_cast<double>(elapsedNanos()) / 1.0e6, partial ? salvageBudgetMs : budgetMs);
+    };
+    // True when the slice starting at `start` must be skipped: it lies past
+    // the cut an earlier stage made, or the deadline is spent.
+    const auto sliceSkipped = [&](int start) {
+        return start >= validFrames || budgetSpent();
     };
     const auto scrubRange = [&](juce::AudioBuffer<float>& buffer, int start, int count) {
         if (!scrubEnabled) return;
@@ -1094,20 +1112,16 @@ void AudioEngine::render(int frames) {
     // instead of serializing N IPC round trips on the audio thread.
     constexpr std::size_t kMaxWavefrontStrips = pluginrack::kMaxChannels;
     if (!channels.empty()) {
-        if (partial) {
-            for (auto& channel : channels) {
-                channel->buffer.clear(0, frames);
-                pushSkippedTapSilence(*channel, 0, frames);
-            }
-        } else {
+        {
             for (int slice = 0; slice < slices.count; ++slice) {
                 const int start = slices.offsetAt(slice);
                 const int count = slices.framesAt(slice);
-                if (budgetSpent()) {
+                if (sliceSkipped(start)) {
                     for (auto& channel : channels) {
                         channel->buffer.clear(start, frames - start);
                         pushSkippedTapSilence(*channel, start, frames - start);
                     }
+                    validFrames = juce::jmin(validFrames, start);
                     partial = true;
                     break;
                 }
@@ -1524,21 +1538,15 @@ void AudioEngine::render(int frames) {
 
     const auto processOutputStage = [&](auto& strips) {
         if (strips.empty()) return;
-        if (partial) {
-            for (auto& strip : strips) {
-                strip->buffer.clear(0, frames);
-                pushSkippedTapSilence(*strip, 0, frames);
-            }
-            return;
-        }
         for (int slice = 0; slice < slices.count; ++slice) {
             const int start = slices.offsetAt(slice);
             const int count = slices.framesAt(slice);
-            if (budgetSpent()) {
+            if (sliceSkipped(start)) {
                 for (auto& strip : strips) {
                     strip->buffer.clear(start, frames - start);
                     pushSkippedTapSilence(*strip, start, frames - start);
                 }
+                validFrames = juce::jmin(validFrames, start);
                 partial = true;
                 break;
             }
@@ -1639,17 +1647,13 @@ void AudioEngine::render(int frames) {
     // pushes, and publishes fader/post-fader/compensation for downstream.
     const auto runSingleBusStrip = [&](Output* strip) {
         if (strip == nullptr) return;
-        if (partial) {
-            strip->buffer.clear(0, frames);
-            pushSkippedTapSilence(*strip, 0, frames);
-            return;
-        }
         for (int slice = 0; slice < slices.count; ++slice) {
             const int start = slices.offsetAt(slice);
             const int count = slices.framesAt(slice);
-            if (budgetSpent()) {
+            if (sliceSkipped(start)) {
                 strip->buffer.clear(start, frames - start);
                 pushSkippedTapSilence(*strip, start, frames - start);
+                validFrames = juce::jmin(validFrames, start);
                 partial = true;
                 break;
             }
@@ -1965,6 +1969,17 @@ void AudioEngine::render(int frames) {
                                / static_cast<float>(fadeTotal);
             output->buffer.setSample(0, i, output->buffer.getSample(0, i) * gain);
             output->buffer.setSample(1, i, output->buffer.getSample(1, i) * gain);
+        }
+        // A deadline cut ends the signal at validFrames: ramp the last few
+        // samples down so the cut is not a hard step.
+        if (validFrames > 0 && validFrames < frames) {
+            const int ramp = juce::jmin(kCutFadeSamples, validFrames);
+            for (int i = 0; i < ramp; ++i) {
+                const float gain = static_cast<float>(ramp - 1 - i) / static_cast<float>(ramp);
+                const int index = validFrames - ramp + i;
+                output->buffer.setSample(0, index, output->buffer.getSample(0, index) * gain);
+                output->buffer.setSample(1, index, output->buffer.getSample(1, index) * gain);
+            }
         }
         // Mute lands after the joins and the scene fade: a muted output is
         // silent even for feeds landing past its fader.
