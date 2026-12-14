@@ -3876,7 +3876,9 @@ void RackView::rebuild() {
     inputComboB.setVisible(false);
     muteButton.setVisible(hasChain);
     soloButton.setVisible(hasChain && currentChannel() != nullptr);
-    mixerButton.setVisible(hasChain);
+    // Racks-only controller: the Mixer jump would leave Racks while the
+    // main tab stays locked out, so the button hides for the mode.
+    mixerButton.setVisible(hasChain && !racksOnlyMode_);
     channelCombo.setVisible(true);
     insertsHeader.setVisible(hasChain);
     slotViewport.setVisible(hasChain);
@@ -3985,7 +3987,17 @@ void RackView::resized() {
     // the strip above that travel for the Peak/RMS readouts.
     if (meter != nullptr) meter->setBounds(meterColumn);
 
-    if (soloButton.isVisible()) {
+    if (!mixerButton.isVisible()) {
+        // Racks-only controller: the Mixer jump is gone, so mute (and solo)
+        // share the row it leaves behind instead of leaving a gap.
+        const int n = soloButton.isVisible() ? 2 : 1;
+        const int w = (btnRow.getWidth() - (n - 1) * theme::ui::kSpace1) / n;
+        muteButton.setBounds(btnRow.removeFromLeft(w));
+        if (soloButton.isVisible()) {
+            btnRow.removeFromLeft(theme::ui::kSpace1);
+            soloButton.setBounds(btnRow);
+        }
+    } else if (soloButton.isVisible()) {
         const int third = btnRow.getWidth() / 3 - theme::ui::kSpace1;
         muteButton.setBounds(btnRow.removeFromLeft(third));
         btnRow.removeFromLeft(theme::ui::kSpace1);
@@ -4211,6 +4223,12 @@ void RackView::mouseDown(const juce::MouseEvent& e) {
 void RackView::toggleSelectionPin() {
     selectionPinned_ = !selectionPinned_;
     refreshHeader();
+}
+
+void RackView::setRacksOnlyMode(bool racksOnly) {
+    if (racksOnlyMode_ == racksOnly) return;
+    racksOnlyMode_ = racksOnly;
+    rebuild();
 }
 
 void RackView::renameSelectedChain() {

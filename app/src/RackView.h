@@ -53,6 +53,9 @@ public:
     void setPinEnabled(bool enabled) { pinEnabled_ = enabled; }
     bool selectionPinned() const { return selectionPinned_; }
     void toggleSelectionPin();
+    // Racks-only mode: hides the in-rack Mixer jump, which would leave Racks
+    // while the main tab stays locked out.
+    void setRacksOnlyMode(bool racksOnly);
     // Docks the given insert's editor in the bay (double-click from the mixer).
     // The strip must already be selected; a stale id is ignored.
     void openInsertEditor(std::uint32_t insertId);
@@ -240,6 +243,8 @@ private:
     // while set. Cleared by any local navigation or a second right-click.
     bool pinEnabled_ = false;
     bool selectionPinned_ = false;
+    // Racks-only mode (controller): the in-rack Mixer jump hides with it.
+    bool racksOnlyMode_ = false;
     std::uint32_t focusedInsertId = 0;
 
     // Channel selector

@@ -1185,6 +1185,7 @@ void MainComponent::applyRacksOnlyMain() {
 
 void MainComponent::applyRacksOnlyController() {
     toolbar.setRacksOnlyMode(controllerRacksOnly_);
+    router.getRackView().setRacksOnlyMode(controllerRacksOnly_);
     if (controllerRacksOnly_) {
         selectView(AppView::Rack);
     } else if (peer_ != nullptr) {
