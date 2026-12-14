@@ -859,13 +859,15 @@ void ChannelStrip::resized() {
 
     // Trim and Pan share one row, above the chain: the first two things a
     // channel is reached for sit where the eye lands, not below eight slots.
-    auto gainRow = area.removeFromTop(74);
+    auto gainRow = area.removeFromTop(88);
     const int knobCellW = (gainRow.getWidth() - theme::ui::kSpace1) / 2;
     auto trimCell = gainRow.removeFromLeft(knobCellW);
     gainRow.removeFromLeft(theme::ui::kSpace1);
     auto panCell = gainRow.removeFromLeft(knobCellW);
     auto trimCaptionRow = trimCell.removeFromTop(14);
-    learnTrimButton->setBounds(trimCaptionRow.removeFromRight(46));
+    // Learn sits on its own thin row under the knob: beside the caption it left
+    // the "Trim" label only a few pixels on a narrow strip.
+    learnTrimButton->setBounds(trimCell.removeFromBottom(16).reduced(2, 0));
     levelLabel.setBounds(trimCaptionRow);
     levelKnob.setBounds(trimCell.reduced(theme::ui::kTightGap));
     panLabel.setBounds(panCell.removeFromTop(14));
