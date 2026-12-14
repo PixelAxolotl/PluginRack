@@ -1603,10 +1603,12 @@ audioEngine.setOutputFeedbackSuppressors(outputId, pluginrack::defaultFeedbackSu
             sendLookAndFeelChange();
         };
         juce::PopupMenu soloMenu;
-        soloMenu.addItem("Solo in place", true, !listen, [setSolo] { setSolo(false, false); });
-        soloMenu.addItem("Listen (PFL) on monitor output", true, listen && !after,
+        soloMenu.addItem("Solo in place (mutes others on all outputs)", true, !listen, [setSolo] { setSolo(false, false); });
+        soloMenu.addItem(juce::String("Listen (PFL, before fader) on monitor output")
+                         + (audioEngine.hasMonitorOutput() ? "" : "  - set a monitor output first"), true, listen && !after,
                          [setSolo] { setSolo(true, false); });
-        soloMenu.addItem("Listen (AFL) on monitor output", true, listen && after,
+        soloMenu.addItem(juce::String("Listen (AFL, after fader) on monitor output")
+                         + (audioEngine.hasMonitorOutput() ? "" : "  - set a monitor output first"), true, listen && after,
                          [setSolo] { setSolo(true, true); });
         menu.addSubMenu("Solo mode", soloMenu);
 
@@ -1614,11 +1616,15 @@ audioEngine.setOutputFeedbackSuppressors(outputId, pluginrack::defaultFeedbackSu
         monitorMenu.addItem("None", true, !audioEngine.hasMonitorOutput(), [this] {
             for (const auto& output : audioEngine.getOutputs())
                 audioEngine.setOutputMonitor(output->id, false);
+            sendLookAndFeelChange();
         });
         for (const auto& output : audioEngine.getOutputs()) {
             const auto id = output->id;
             monitorMenu.addItem(output->name, true, output->monitor.get(),
-                                [this, id] { audioEngine.setOutputMonitor(id, true); });
+                                [this, id] {
+                                    audioEngine.setOutputMonitor(id, true);
+                                    sendLookAndFeelChange();
+                                });
         }
         menu.addSubMenu("Monitor output", monitorMenu);
     }

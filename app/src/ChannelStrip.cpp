@@ -261,6 +261,15 @@ void ChannelStrip::refreshThemeColours() {
     soloButton.setColour(juce::TextButton::buttonOnColourId, soloOn);
     soloButton.setColour(juce::TextButton::textColourOffId, theme::text());
     soloButton.setColour(juce::TextButton::textColourOnId, theme::onAccent(soloOn));
+    soloButton.setTooltip(
+        !audioEngine.isListenSolo()
+            ? "Solo in place: silences every other channel on all outputs. "
+              "Menu > Solo mode switches to headphone listening."
+        : audioEngine.hasMonitorOutput()
+            ? "Listen solo: plays soloed channels on the monitor output only. "
+              "Your other outputs keep the normal mix."
+            : "Listen solo is on, but no monitor output is set (Menu > Monitor output), "
+              "so solo is acting as solo in place.");
 
     repaint();
 }

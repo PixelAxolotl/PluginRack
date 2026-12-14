@@ -162,7 +162,9 @@ LevelMeter::LevelMeter(MeterTicker& meterTicker, juce::Slider& faderToFollow,
     }
     setTooltip("Peak, RMS, momentary loudness (LUFS) and the held peak "
                "(interval is set in Settings). Click the peak readout for true "
-               "peak, the clip marker to clear it; right-click for more.");
+               "peak, the clip marker to clear it (it also clears itself after a few seconds). "
+               "The thin bar under the readouts is stereo phase correlation: right of "
+               "centre is in phase, left of centre (red) is out of phase. Right-click for more.");
     ticker.add(*this);
 }
 
@@ -243,7 +245,11 @@ void LevelMeter::paint(juce::Graphics& g) {
         // on stereo strips that carry the extra feeds and have the height.
         if (extraMeters != nullptr && stereo && readoutHeight >= 24) {
             const auto gauge = readouts.removeFromBottom(3);
-            const auto track = gauge.reduced(1, 0).toFloat();
+            // Span exactly the bars' own width (not the scale column) so the
+            // centre tick sits between the left and right bar.
+            const auto track = juce::Rectangle<float>((float)content.getX(), (float)gauge.getY(),
+                                                      (float)content.getWidth(),
+                                                      (float)gauge.getHeight());
             g.setColour(theme::bg());
             g.fillRect(track);
             const float centreX = track.getCentreX();
@@ -487,6 +493,18 @@ void LevelMeter::tick() {
                                                   displayedTruePeak * 0.85f));
         displayedCorrelation = extraMeters->correlation();
         clipShown = extraMeters->clipLatched();
+        // The marker clears itself a few seconds after the last clip (a
+        // click clears it sooner); if the signal is still clipping it simply
+        // relights on the next block.
+        if (!clipShown) {
+            clipSince = 0;
+        } else if (clipSince == 0) {
+            clipSince = now;
+        } else if (now - clipSince >= kClipHoldMs) {
+            extraMeters->clearClip();
+            clipShown = extraMeters->clipLatched();
+            clipSince = 0;
+        }
     }
     if (programLoudness != nullptr) {
         displayedIntegrated = juce::jlimit(-70.0f, 10.0f, programLoudness->integratedLufs());

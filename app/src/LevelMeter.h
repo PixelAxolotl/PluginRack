@@ -118,6 +118,9 @@ private:
     float displayedIntegrated = -70.0f;
     float displayedRange = 0.0f;
     bool clipShown = false;
+    juce::uint32 clipSince = 0;
+    // How long the clip marker stays lit before clearing itself.
+    static constexpr juce::uint32 kClipHoldMs = 4000;
     LoudnessView loudnessView = LoudnessView::Momentary;
     juce::Rectangle<int> peakRowBounds;
     juce::Rectangle<int> loudnessRowBounds;
