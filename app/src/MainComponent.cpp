@@ -165,6 +165,11 @@ ToolbarComponent::ToolbarComponent() {
         b->setClickingTogglesState(true);
         theme::ui::styleButton(*b);
     }
+    theme::ui::styleButton(racksOnlyButton);
+    racksOnlyButton.setClickingTogglesState(true);
+    racksOnlyButton.setTooltip("Racks-only mode: the controller keeps Racks and the main window leaves it");
+    racksOnlyButton.onClick = [this] { if (onRacksOnlyToggled) onRacksOnlyToggled(); };
+    racksOnlyButton.setVisible(false);
 
     racksButton.onClick = [this] { selectView(AppView::Rack); };
     mixerButton.onClick = [this] { selectView(AppView::Mixer); };
@@ -232,6 +237,7 @@ ToolbarComponent::ToolbarComponent() {
     addAndMakeVisible(saveButton);
     addAndMakeVisible(menuButton);
     addAndMakeVisible(controllerButton);
+    addAndMakeVisible(racksOnlyButton);
 
     updateNavToggles();
 }
@@ -310,7 +316,7 @@ void ToolbarComponent::lookAndFeelChanged() {
     for (auto* b : { &racksButton, &mixerButton, &patchesButton, &ioButton,
                      &savesButton, &settingsButton, &cancelRestoreButton,
                      &saveButton, &snapshotButton, &menuButton, &controllerButton,
-                     &errorButton }) {
+                     &racksOnlyButton, &errorButton }) {
         theme::ui::styleButton(*b);
     }
     errorButton.setColour(juce::TextButton::textColourOffId, theme::red());
@@ -342,6 +348,7 @@ void ToolbarComponent::setControllerMode(bool isController) {
     saveButton.setEnabled(!isController);
     snapshotButton.setEnabled(!isController);
     controllerButton.setVisible(!isController);
+    racksOnlyButton.setVisible(isController);
     savesButton.setVisible(!isController);
     settingsButton.setVisible(!isController);
     if (isController) {
@@ -364,6 +371,24 @@ void ToolbarComponent::setLockedView(AppView view) {
     // disable. Mixer, IO and Patches render in both windows at once.
     if (view == AppView::Rack)
         racksButton.setTooltip("The main window is on this view");
+    updateNavToggles();
+}
+
+void ToolbarComponent::setRacksOnlyMode(bool racksOnly) {
+    // The toggle itself stays: it is the way back out.
+    for (auto* b : { &racksButton, &mixerButton, &patchesButton, &ioButton })
+        b->setVisible(!racksOnly);
+    racksOnlyButton.setToggleState(racksOnly, juce::dontSendNotification);
+    resized();
+}
+
+void ToolbarComponent::setRacksTabNote(const juce::String& note) {
+    racksButton.setTooltip(note);
+}
+
+void ToolbarComponent::clearLockedView() {
+    viewLocked_ = false;
+    racksButton.setTooltip("Rack view: plugin chains");
     updateNavToggles();
 }
 
@@ -426,6 +451,11 @@ void ToolbarComponent::resized() {
     placeNav(ioButton, 48);
     placeNav(savesButton, 64);
     placeNav(settingsButton, 64);
+    if (racksOnlyButton.isVisible()) {
+        area.removeFromLeft(8);
+        racksOnlyButton.setBounds(area.removeFromLeft(96));
+        area.removeFromLeft(4);
+    }
 
     menuButton.setBounds(area.removeFromRight(60));
     area.removeFromRight(8);
@@ -541,14 +571,17 @@ ViewRouter::ViewRouter(AudioEngine& engine, MixerComponent& mixerViewIn)
     };
     // A VST double-click on either strip board jumps to the rack and docks
     // that insert's editor: the selection resets insert focus, so the insert
-    // opens after the view switch.
+    // opens after the view switch. The host can redirect the jump (racks-only
+    // mode lands it on the controller's rack instead).
     const auto openInsertInRack = [this](std::uint32_t insertId, int id, bool isOutput) {
+        if (onRackJumpRequested && onRackJumpRequested(id, isOutput, insertId)) return;
         rackView.setSelectedChannel(id, isOutput);
         setView(AppView::Rack);
         rackView.openInsertEditor(insertId);
     };
     ioView.onInsertEditorRequested = openInsertInRack;
     ioView.onDoubleClicked = [this](int id, bool isOutput) {
+        if (onRackJumpRequested && onRackJumpRequested(id, isOutput, 0)) return;
         rackView.setSelectedChannel(id, isOutput);
         setView(AppView::Rack);
     };
@@ -557,7 +590,9 @@ ViewRouter::ViewRouter(AudioEngine& engine, MixerComponent& mixerViewIn)
         if (onSelectionMirrored) onSelectionMirrored(id, isOutput);
     };
     mixerView.onDoubleClicked = [this](int id, bool isOutput) {
-        // Channels and outputs both open on their rack page.
+        // Channels and outputs both open on their rack page (redirectable
+        // like the dock jump above).
+        if (onRackJumpRequested && onRackJumpRequested(id, isOutput, 0)) return;
         rackView.setSelectedChannel(id, isOutput);
         setView(AppView::Rack);
     };
@@ -888,6 +923,11 @@ MainComponent::MainComponent(AudioEngine* shared, bool controller)
         // Right-click pin: the controller rack can lock onto one channel so
         // the main window's picks stop retargeting it.
         router.getRackView().setPinEnabled(true);
+        // Racks-only toggle: the controller keeps Racks alone and the main
+        // window leaves it; main-side dock jumps open on this side instead.
+        toolbar.onRacksOnlyToggled = [this] {
+            setControllerRacksOnly(!controllerRacksOnly_);
+        };
     } else {
         // The tablet follows the main session: a channel picked in the main
         // Mixer or I/O view opens on the controller's rack, so the insert
@@ -896,6 +936,16 @@ MainComponent::MainComponent(AudioEngine* shared, bool controller)
             // A pinned controller rack stays put: the lock beats follow.
             if (peer_ != nullptr && !peer_->router.getRackView().selectionPinned())
                 peer_->router.getRackView().setSelectedChannel(id, isOutput);
+        };
+        router.onRackJumpRequested = [this](int id, bool isOutput, std::uint32_t insertId) {
+            // Racks-only mode: the rack lives on the controller side, so a
+            // main-side double-click or dock jump lands there instead of
+            // opening a view the main window no longer has. An explicit open
+            // overrides a pin; passive follow does not.
+            if (!controllerRacksOnly_ || peer_ == nullptr) return false;
+            peer_->router.getRackView().setSelectedChannel(id, isOutput);
+            if (insertId != 0) peer_->router.getRackView().openInsertEditor(insertId);
+            return true;
         };
     }
     toolbar.onCancelRestore = [this] {
@@ -1109,6 +1159,11 @@ void MainComponent::timerCallback() {
 }
 
 void MainComponent::selectView(AppView view) {
+    // Racks-only mode: the main window has no Racks — a programmatic pick
+    // lands on Mixer. The controller side is already locked to Rack (its
+    // tabs are hidden), so it never reaches this branch with another view.
+    if (!isController_ && controllerRacksOnly_ && view == AppView::Rack)
+        view = AppView::Mixer;
     // The controller never shares Racks with the main window: bump the
     // request to the fallback before anything changes. Mixer, IO and
     // Patches render in both windows at once.
@@ -1116,6 +1171,27 @@ void MainComponent::selectView(AppView view) {
         view = controllerRackFallback();
     toolbar.setView(view);
     router.setView(view);
+}
+
+void MainComponent::applyRacksOnlyMain() {
+    if (controllerRacksOnly_) {
+        toolbar.setLockedView(AppView::Rack);
+        toolbar.setRacksTabNote("Racks live on the controller while racks-only mode is on");
+        if (router.getView() == AppView::Rack) selectView(AppView::Mixer);
+    } else {
+        toolbar.clearLockedView();
+    }
+}
+
+void MainComponent::applyRacksOnlyController() {
+    toolbar.setRacksOnlyMode(controllerRacksOnly_);
+    if (controllerRacksOnly_) {
+        selectView(AppView::Rack);
+    } else if (peer_ != nullptr) {
+        // Back to shared tabs: re-track the main window's view for the
+        // Racks lock instead of the stale mode state.
+        toolbar.setLockedView(peer_->router.getView());
+    }
 }
 
 // The controller mirrors Racks, Mixer, IO and Patches, but Racks renders

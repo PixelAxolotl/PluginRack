@@ -51,6 +51,14 @@ public:
     // a time, so its tab locks while the main window shows it. Called on
     // the controller toolbar whenever the main window changes view.
     void setLockedView(AppView view);
+    // Racks-only mode (controller): the controller keeps Racks alone while
+    // the main window leaves it. The tab buttons hide on the controller;
+    // the toggle itself stays visible.
+    void setRacksOnlyMode(bool racksOnly);
+    // Main window self-lock note while racks-only mode is on, and the
+    // unlock that hands the Racks tab back when the mode ends.
+    void setRacksTabNote(const juce::String& note);
+    void clearLockedView();
     // Shows Cancel while a staged recall is loading and locks the recall
     // controls so a second selection cannot queue behind it.
     void setRestoreActive(bool active);
@@ -59,6 +67,7 @@ public:
     std::function<void()> onSave;
     std::function<void()> onMenu;
     std::function<void()> onControllerWindow;
+    std::function<void()> onRacksOnlyToggled;
     std::function<void()> onSnapshot;
     std::function<void(int)> onSceneSelected;
     std::function<void()> onCancelRestore;
@@ -84,6 +93,7 @@ private:
     juce::TextButton savesButton{"Saves"};
     juce::TextButton menuButton{"Menu"};
     juce::TextButton controllerButton{"Controller"};
+    juce::TextButton racksOnlyButton{"Racks only"};
     juce::Image logoImage;
     juce::String clockText;
     juce::Colour clockColour = theme::dim();
@@ -159,6 +169,11 @@ public:
     // a tablet follows the main session's selection. Only the main window
     // wires it: the controller's own picks stay local.
     std::function<void(int, bool)> onSelectionMirrored;
+    // Fired before a Mixer/I/O double-click or dock jump opens a rack page.
+    // Returning true claims the jump (racks-only mode opens it on the
+    // controller's rack instead of this router's). Insert id 0 means the
+    // jump shows the page without docking an editor.
+    std::function<bool(int, bool, std::uint32_t)> onRackJumpRequested;
     // A save was renamed (old, new) or deleted (old, {}). The host keeps the
     // toolbar's active save name pointing at a file that still exists.
     std::function<void(const juce::String&, const juce::String&)> onSaveIdentityChanged;
@@ -258,6 +273,22 @@ public:
     RackView& rack() { return router.getRackView(); }
     AudioEngine& engine() { return audioEngine; }
     bool isController() const { return isController_; }
+    // Racks-only mode: the controller keeps Racks alone and the main window
+    // leaves it; main-side dock jumps open on the controller instead.
+    // Order is fixed, not entry-point dependent: the main window leaves
+    // Racks before the controller claims it, so the exclusivity swap never
+    // fires in between.
+    void setControllerRacksOnly(bool on) {
+        if (controllerRacksOnly_ == on
+            && (peer_ == nullptr || peer_->controllerRacksOnly_ == on))
+            return;
+        controllerRacksOnly_ = on;
+        if (peer_ != nullptr) peer_->controllerRacksOnly_ = on;
+        MainComponent* main = isController_ ? peer_ : this;
+        MainComponent* controller = isController_ ? this : peer_;
+        if (main != nullptr) main->applyRacksOnlyMain();
+        if (controller != nullptr) controller->applyRacksOnlyController();
+    }
     void setPeer(MainComponent* peer) {
         peer_ = peer;
         // Narrow ViewRouter changes (I/O strip, insert edits) reach the peer
@@ -477,6 +508,10 @@ private:
     // view stay local because every view object is per-window.
     bool isController_ = false;
     MainComponent* peer_ = nullptr;
+    // Racks-only mode flag, mirrored to the peer by setControllerRacksOnly.
+    bool controllerRacksOnly_ = false;
+    void applyRacksOnlyMain();
+    void applyRacksOnlyController();
     bool refreshingPeer_ = false;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(MainComponent)

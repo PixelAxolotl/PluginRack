@@ -2070,7 +2070,17 @@ public:
             return;
         }
         secondWindow =
-            std::make_unique<SecondWindow>(main->engine(), [this] { saveControllerBounds(); });
+            std::make_unique<SecondWindow>(main->engine(), [this] {
+                saveControllerBounds();
+                // Closing the controller hands Racks back: a hidden racks-only
+                // controller would leave the main window locked out of its own
+                // view with no visible way back in.
+                if (mainWindow != nullptr) {
+                    if (auto* m = dynamic_cast<MainComponent*>(
+                            mainWindow->getContentComponent()))
+                        m->setControllerRacksOnly(false);
+                }
+            });
         auto* controller = secondWindow->controller();
         // Peer fan-out both directions; selection and current view stay local
         // because every view object belongs to exactly one window.
