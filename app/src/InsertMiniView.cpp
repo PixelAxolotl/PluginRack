@@ -4,6 +4,7 @@
 #include <cmath>
 
 #include "DynamicsCurveComponent.h"
+#include "EffectGraphs.h"
 #include "MultibandCurveComponent.h"
 
 namespace {
@@ -130,6 +131,52 @@ void InsertMiniView::setLimiter(const pluginrack::LimiterEffect& effect) {
 void InsertMiniView::setLimiterGain(float newInputDb, float newGainDb) {
     if (kind != Kind::Limiter) return;
     setLiveGain(newInputDb, newGainDb);
+}
+
+void InsertMiniView::showReverb(const pluginrack::ReverbEffect& effect) {
+    kind = Kind::Reverb;
+    reverb = effect;
+    resized();
+    repaint();
+}
+
+void InsertMiniView::showDelay(const pluginrack::DelayEffect& effect) {
+    kind = Kind::Delay;
+    delay = effect;
+    resized();
+    repaint();
+}
+
+void InsertMiniView::showSaturation(const pluginrack::SaturationEffect& effect) {
+    kind = Kind::Saturation;
+    saturation = effect;
+    saturationLiveDb = -100.0f;
+    resized();
+    repaint();
+}
+
+void InsertMiniView::setReverb(const pluginrack::ReverbEffect& effect) {
+    if (kind != Kind::Reverb) return;
+    if (reverb == effect) return;
+    reverb = effect;
+    repaint();
+}
+
+void InsertMiniView::setDelay(const pluginrack::DelayEffect& effect) {
+    if (kind != Kind::Delay) return;
+    if (delay == effect) return;
+    delay = effect;
+    repaint();
+}
+
+void InsertMiniView::setSaturation(const pluginrack::SaturationEffect& effect, float liveInputDb) {
+    if (kind != Kind::Saturation) return;
+    // Quantise the dot to half a dB so a steady signal does not repaint every tick.
+    const float quantised = std::round(liveInputDb * 2.0f) * 0.5f;
+    if (saturation == effect && saturationLiveDb == quantised) return;
+    saturation = effect;
+    saturationLiveDb = quantised;
+    repaint();
 }
 
 void InsertMiniView::showVst() {
@@ -292,6 +339,15 @@ void InsertMiniView::paint(juce::Graphics& g) {
         case Kind::Multiband: paintMultiband(g); break;
         case Kind::DeEsser: paintDeEsser(g); break;
         case Kind::Limiter: paintLimiter(g); break;
+        case Kind::Reverb:
+            effectgraphs::drawReverb(g, bounds.reduced(2.0f), reverb, true);
+            break;
+        case Kind::Delay:
+            effectgraphs::drawDelay(g, bounds.reduced(2.0f), delay, true);
+            break;
+        case Kind::Saturation:
+            effectgraphs::drawSaturation(g, bounds.reduced(2.0f), saturation, true, saturationLiveDb);
+            break;
         case Kind::Eq: break; // the embedded curve paints itself
         case Kind::None: break;
     }

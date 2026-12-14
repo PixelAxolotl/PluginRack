@@ -10,10 +10,13 @@
 #include <vector>
 
 #include <pluginrack/DeEsserEffect.h>
+#include <pluginrack/DelayEffect.h>
 #include <pluginrack/DynamicsEffect.h>
 #include <pluginrack/EqEngine.h>
 #include <pluginrack/LimiterEffect.h>
 #include <pluginrack/MultibandEffect.h>
+#include <pluginrack/ReverbEffect.h>
+#include <pluginrack/SaturationEffect.h>
 #include <pluginrack/TraceData.h>
 
 #include "EQCurveComponent.h"
@@ -29,7 +32,7 @@ class InsertMiniView final : public juce::Component {
 public:
     static constexpr int kHeight = 120;
 
-    enum class Kind { None, Eq, Dynamics, Multiband, DeEsser, Limiter, Vst };
+    enum class Kind { None, Eq, Dynamics, Multiband, DeEsser, Limiter, Reverb, Delay, Saturation, Vst };
 
     InsertMiniView();
 
@@ -42,6 +45,10 @@ public:
     void showMultiband(const pluginrack::MultibandEffect& effect, double sampleRateHz);
     void showDeEsser(const pluginrack::DeEsserEffect& effect, double sampleRateHz);
     void showLimiter(const pluginrack::LimiterEffect& effect);
+    // Reverb / Delay / Saturation: pictures drawn from the settings alone.
+    void showReverb(const pluginrack::ReverbEffect& effect);
+    void showDelay(const pluginrack::DelayEffect& effect);
+    void showSaturation(const pluginrack::SaturationEffect& effect);
     void showVst();
 
     Kind getKind() const { return kind; }
@@ -69,6 +76,10 @@ public:
     // Limiter live state: ceiling line plus the GR bar.
     void setLimiter(const pluginrack::LimiterEffect& effect);
     void setLimiterGain(float inputDb, float gainDb);
+    void setReverb(const pluginrack::ReverbEffect& effect);
+    void setDelay(const pluginrack::DelayEffect& effect);
+    // Live dot on the transfer curve; pass <= -90 dB to hide it.
+    void setSaturation(const pluginrack::SaturationEffect& effect, float liveInputDb);
 
     void resized() override;
     void paint(juce::Graphics& g) override;
@@ -88,6 +99,10 @@ private:
     pluginrack::MultibandEffect multiband;
     pluginrack::DeEsserEffect deEsser;
     pluginrack::LimiterEffect limiter;
+    pluginrack::ReverbEffect reverb;
+    pluginrack::DelayEffect delay;
+    pluginrack::SaturationEffect saturation;
+    float saturationLiveDb = -100.0f;
     bool hasGate = false;
     juce::Image vstSnapshot;
     float inputDb = -60.0f;

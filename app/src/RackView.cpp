@@ -957,12 +957,51 @@ void RackView::refreshSlots() {
                 slot->setSelected(generatorWindow != nullptr);
                 generatorCard = slot;
             } else if (item.type == pluginrack::ChainItemType::Saturation) {
+                auto mini = std::make_unique<InsertMiniView>();
+                const auto* selectedEffect = [&] {
+                    if (selectedChannel != nullptr) {
+                        for (const auto& e : selectedChannel->saturationEffects)
+                            if (e.id == item.id) return &e;
+                    } else if (selectedOutput != nullptr) {
+                        for (const auto& e : selectedOutput->saturationEffects)
+                            if (e.id == item.id) return &e;
+                    }
+                    return static_cast<const pluginrack::SaturationEffect*>(nullptr);
+                }();
+                if (selectedEffect != nullptr) mini->showSaturation(*selectedEffect);
+                slot->setMiniView(std::move(mini));
                 slot->setSelected(saturationWindow != nullptr);
                 saturationCard = slot;
             } else if (item.type == pluginrack::ChainItemType::Reverb) {
+                auto mini = std::make_unique<InsertMiniView>();
+                const auto* selectedEffect = [&] {
+                    if (selectedChannel != nullptr) {
+                        for (const auto& e : selectedChannel->reverbEffects)
+                            if (e.id == item.id) return &e;
+                    } else if (selectedOutput != nullptr) {
+                        for (const auto& e : selectedOutput->reverbEffects)
+                            if (e.id == item.id) return &e;
+                    }
+                    return static_cast<const pluginrack::ReverbEffect*>(nullptr);
+                }();
+                if (selectedEffect != nullptr) mini->showReverb(*selectedEffect);
+                slot->setMiniView(std::move(mini));
                 slot->setSelected(reverbWindow != nullptr);
                 reverbCard = slot;
             } else if (item.type == pluginrack::ChainItemType::Delay) {
+                auto mini = std::make_unique<InsertMiniView>();
+                const auto* selectedEffect = [&] {
+                    if (selectedChannel != nullptr) {
+                        for (const auto& e : selectedChannel->delayEffects)
+                            if (e.id == item.id) return &e;
+                    } else if (selectedOutput != nullptr) {
+                        for (const auto& e : selectedOutput->delayEffects)
+                            if (e.id == item.id) return &e;
+                    }
+                    return static_cast<const pluginrack::DelayEffect*>(nullptr);
+                }();
+                if (selectedEffect != nullptr) mini->showDelay(*selectedEffect);
+                slot->setMiniView(std::move(mini));
                 slot->setSelected(delayWindow != nullptr);
                 delayCard = slot;
             }
@@ -1299,7 +1338,7 @@ void RackView::timerCallback() {
     // card can't show the Multiband's output and vice versa. Re-armed
     // every tick because closing another view's panel switches taps off.
     auto* tap = (eqCard != nullptr || multibandCard != nullptr || deEsserCard != nullptr
-                 || limiterCard != nullptr || dynamicsCard != nullptr)
+                 || limiterCard != nullptr || dynamicsCard != nullptr || saturationCard != nullptr)
                     ? currentTap()
                     : nullptr;
     auto* eqTap = eqCard != nullptr ? currentPluginTap(pluginrack::ChainItemType::Eq) : nullptr;
@@ -1447,6 +1486,60 @@ void RackView::timerCallback() {
                                      : -std::max(0.0f, levelDb - effect->ceilingDb);
                 mini->setLimiterGain(levelDb, gr);
             }
+        }
+    }
+
+    // Reverb, Delay and Saturation thumbnails follow the engine's settings
+    // (the editor edits them while the card stays on screen). Saturation also
+    // gets a live input dot from the strip tap: the level at the end of the
+    // chain, so it is indicative rather than the level at this insert.
+    if (reverbCard != nullptr) {
+        const auto itemId = reverbCard->chainItemId().id;
+        const pluginrack::ReverbEffect* found = nullptr;
+        if (auto* channel = currentChannel()) {
+            for (const auto& e : channel->reverbEffects)
+                if (e.id == itemId) { found = &e; break; }
+        } else if (auto* output = currentOutput()) {
+            for (const auto& e : output->reverbEffects)
+                if (e.id == itemId) { found = &e; break; }
+        }
+        if (found != nullptr)
+            if (auto* mini = reverbCard->miniView()) mini->setReverb(*found);
+    }
+    if (delayCard != nullptr) {
+        const auto itemId = delayCard->chainItemId().id;
+        const pluginrack::DelayEffect* found = nullptr;
+        if (auto* channel = currentChannel()) {
+            for (const auto& e : channel->delayEffects)
+                if (e.id == itemId) { found = &e; break; }
+        } else if (auto* output = currentOutput()) {
+            for (const auto& e : output->delayEffects)
+                if (e.id == itemId) { found = &e; break; }
+        }
+        if (found != nullptr)
+            if (auto* mini = delayCard->miniView()) mini->setDelay(*found);
+    }
+    if (saturationCard != nullptr) {
+        const auto itemId = saturationCard->chainItemId().id;
+        const pluginrack::SaturationEffect* found = nullptr;
+        if (auto* channel = currentChannel()) {
+            for (const auto& e : channel->saturationEffects)
+                if (e.id == itemId) { found = &e; break; }
+        } else if (auto* output = currentOutput()) {
+            for (const auto& e : output->saturationEffects)
+                if (e.id == itemId) { found = &e; break; }
+        }
+        if (found != nullptr) {
+            float liveDb = -100.0f;
+            if (tap != nullptr) {
+                tap->snapshot(false, tapLeft.data(), tapRight.data(), kLevelFrames);
+                float peak = 0.0f;
+                for (int i = 0; i < kLevelFrames; ++i)
+                    peak = std::max(peak, std::max(std::abs(tapLeft[static_cast<std::size_t>(i)]),
+                                                   std::abs(tapRight[static_cast<std::size_t>(i)])));
+                if (peak > 1.0e-4f) liveDb = 20.0f * std::log10(peak);
+            }
+            if (auto* mini = saturationCard->miniView()) mini->setSaturation(*found, liveDb);
         }
     }
 
