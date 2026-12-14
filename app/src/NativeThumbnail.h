@@ -57,6 +57,14 @@ void clearWindowClip(void* windowHandle);
 // of windows hidden (usually 0).
 int hideOffscreenJuceChildren(void* mainWindowHandle, int* visibleJuceChildren = nullptr);
 
+// Registers a top-level app window (main or second) that the hide helpers
+// must never touch. Dock flows enumerate every top-level window of the
+// process, and with two app windows open the sibling satisfies the
+// parked-above/overlap heuristics — hiding it is what read as "the main
+// window minimized itself" when a plugin was opened on the other window.
+void addAppWindow(void* windowHandle);
+void removeAppWindow(void* windowHandle);
+
 // Hides every visible JUCE window of the app whose rectangle intersects
 // |screenRect|, except |keepWindow|. Some plugins expose their editor as more
 // than one native window; hiding only the window returned by pluginWindowOf()

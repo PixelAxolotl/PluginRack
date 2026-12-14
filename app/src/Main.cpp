@@ -9,6 +9,7 @@
 #include "NamedEvent.h"
 #include "NamedSection.h"
 #include "NativeChrome.h"
+#include "NativeThumbnail.h"
 #include "PluginHost.h"
 #include "PluginHostIpc.h"
 #include "PluginLibrary.h"
@@ -282,13 +283,21 @@ public:
         setResizeLimits(1180, 700, 10000, 10000);
         centreWithSize(1600, 900);
         setVisible(true);
+        // The dock hide-sweeps must never mistake this window for a parked
+        // plugin editor (fatal once a second top-level window exists).
+        if (auto* peer = getPeer())
+            nativedisplay::addAppWindow(peer->getNativeHandle());
         nativeChrome::applyWindowTitleBarTheme(*this, !theme::isLight());
         // Anchor floating editors and dialogs to this window's screen, so they
         // open on the monitor the app was moved to instead of the primary one.
         theme::ui::setAppWindowAnchor(this);
     }
 
-    ~MainWindow() override { theme::ui::setAppWindowAnchor(nullptr); }
+    ~MainWindow() override {
+        theme::ui::setAppWindowAnchor(nullptr);
+        if (auto* peer = getPeer())
+            nativedisplay::removeAppWindow(peer->getNativeHandle());
+    }
 
     void refreshWindowIcon() {
         const void* data = theme::isLight() ? static_cast<const void*>(AppLogos::logo_light_png)
@@ -334,6 +343,13 @@ public:
         centreWithSize(1600, 900);
         nativeChrome::applyWindowTitleBarTheme(*this, !theme::isLight());
         setVisible(true);
+        if (auto* peer = getPeer())
+            nativedisplay::addAppWindow(peer->getNativeHandle());
+    }
+
+    ~SecondWindow() override {
+        if (auto* peer = getPeer())
+            nativedisplay::removeAppWindow(peer->getNativeHandle());
     }
 
     MainComponent* controller() {
@@ -2063,6 +2079,9 @@ public:
         main->onSceneListChanged = [this] { syncControllerScenes(); };
         controller->syncScenesFrom(*main);
         restoreControllerBounds();
+        // View exclusivity from the first frame: the controller opens off
+        // the main window's view (selectView enforces the tab rule).
+        controller->selectView(AppView::Rack);
         secondWindow->toFront(true);
     }
 

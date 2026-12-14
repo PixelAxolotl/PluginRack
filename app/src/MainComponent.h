@@ -47,6 +47,10 @@ public:
     // Controller (second-window) mode: Save/Snapshot/Controller buttons are
     // disabled because scene writes stay on the main window.
     void setControllerMode(bool isController);
+    // View exclusivity for the controller: the main window's current view is
+    // off-limits, so one view never renders twice. Called on the controller
+    // toolbar whenever the main window changes view.
+    void setLockedView(AppView view);
     // Shows Cancel while a staged recall is loading and locks the recall
     // controls so a second selection cannot queue behind it.
     void setRestoreActive(bool active);
@@ -92,6 +96,9 @@ private:
     bool saveDirty = false;
     bool saveStateInitialised = false;
     bool controllerMode_ = false;
+    // The main window's current view, locked out of the controller toolbar.
+    AppView lockedView_ = AppView::Rack;
+    bool viewLocked_ = false;
     juce::Rectangle<int> clockBounds;
     AppView currentView = AppView::Rack;
 
@@ -254,12 +261,23 @@ public:
         router.onMirrorPeerStructure = [peer] {
             if (peer != nullptr) peer->router.syncStripBoards();
         };
+        if (!isController_ && peer_ != nullptr) {
+            // View exclusivity starts here: the controller toolbar locks the
+            // main window's view, and the controller moves off it when both
+            // open on the same one.
+            peer_->toolbar.setLockedView(router.getView());
+            if (peer_->router.getView() == router.getView())
+                peer_->selectView(firstControllerViewExcluding(router.getView()));
+        }
     }
     // Fan-out entry for the peer window: mirrors this window's refresh,
     // including the board rebuild when the change was structural. A rebuild
     // is what drops stale strips; skipping it left the peer reading freed
     // channels (crash 2026-12-14 in buildChainRows).
     void refreshViewsFromPeer(bool rebuildMixer);
+    // First controller tab that is not |taken|: the controller only shows
+    // Racks, Mixer and Patches, and never the main window's current view.
+    static AppView firstControllerViewExcluding(AppView taken);
     // Mirrors the main window's scene list into the controller toolbar.
     void syncScenesFrom(const MainComponent& main);
     // A recall issued on the controller lands on the main window too, so the

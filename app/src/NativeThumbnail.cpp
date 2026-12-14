@@ -26,6 +26,49 @@ void* pluginWindowOf(juce::Component& editor) {
 
 #if JUCE_WINDOWS
 namespace {
+// Top-level app windows (main + controller). The dock hide-sweeps below
+// enumerate every window of the process, so without this list the sibling
+// app window matches the parked/offscreen heuristics and gets hidden.
+std::vector<HWND>& appWindowList() {
+    static std::vector<HWND> windows;
+    return windows;
+}
+bool isAppWindow(HWND window) {
+    // IsWindow first: a destroyed window's recycled handle must not keep
+    // matching after the app window that owned it is gone.
+    if (window == nullptr || ::IsWindow(window) == FALSE) return false;
+    for (auto* w : appWindowList())
+        if (w == window) return true;
+    return false;
+}
+} // namespace
+#endif
+
+void addAppWindow(void* windowHandle) {
+   #if JUCE_WINDOWS
+    auto* window = static_cast<HWND>(windowHandle);
+    if (window == nullptr || isAppWindow(window)) return;
+    appWindowList().push_back(window);
+   #else
+    juce::ignoreUnused(windowHandle);
+   #endif
+}
+
+void removeAppWindow(void* windowHandle) {
+   #if JUCE_WINDOWS
+    auto* window = static_cast<HWND>(windowHandle);
+    auto& windows = appWindowList();
+    for (auto it = windows.begin(); it != windows.end();) {
+        if (*it == window || ::IsWindow(*it) == FALSE) it = windows.erase(it);
+        else ++it;
+    }
+   #else
+    juce::ignoreUnused(windowHandle);
+   #endif
+}
+
+#if JUCE_WINDOWS
+namespace {
 
 // PrintWindow's PW_RENDERFULLCONTENT: without it a window that composes
 // through DirectComposition (most plugin UIs) returns an empty bitmap.
@@ -166,6 +209,9 @@ struct HideContext { RECT app; int hidden = 0; int seen = 0; };
 
 void hideIfOffscreen(HWND window, HideContext& ctx, bool countSeen) {
     if (window == nullptr || IsWindowVisible(window) == FALSE) return;
+    // Never the app's own windows: with two top-level windows open, the
+    // sibling satisfies the parked-above check below and would vanish.
+    if (isAppWindow(window)) return;
     wchar_t className[64] {};
     if (GetClassNameW(window, className, 64) <= 0) return;
     if (std::wcsncmp(className, L"JUCE_", 5) != 0) return;
@@ -341,6 +387,9 @@ struct RectHideContext {
 void hideIfInRect(HWND window, RectHideContext& ctx) {
     if (window == nullptr || window == ctx.main) return;
     if (window == ctx.keep || window == ctx.keep2) return;
+    // Same sibling rule as the offscreen sweep: the other app window always
+    // intersects the dock area and must never be hidden.
+    if (isAppWindow(window)) return;
     // Never hide an ancestor of a window we are keeping: pluginWindowOf() can
     // return the plugin's view, whose parent is the JUCE host window that is
     // actually on screen.
@@ -387,6 +436,8 @@ BOOL CALLBACK hideOtherTopCallback(HWND window, LPARAM param) {
     auto& ctx = *reinterpret_cast<HideTopContext*>(param);
     if (window == nullptr || window == ctx.main || window == ctx.keep || window == ctx.keep2)
         return TRUE;
+    // The sibling app window is not a stray editor copy.
+    if (isAppWindow(window)) return TRUE;
     if (IsWindowVisible(window) == FALSE) return TRUE;
     DWORD pid = 0;
     GetWindowThreadProcessId(window, &pid);

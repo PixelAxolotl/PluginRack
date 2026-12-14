@@ -253,6 +253,10 @@ void ToolbarComponent::updateNavToggles() {
     ioButton.setToggleState(currentView == AppView::IO, juce::dontSendNotification);
     savesButton.setToggleState(currentView == AppView::Saves, juce::dontSendNotification);
     settingsButton.setToggleState(currentView == AppView::Settings, juce::dontSendNotification);
+    // A locked tab cannot be picked: it is the main window's current view.
+    racksButton.setEnabled(!viewLocked_ || lockedView_ != AppView::Rack);
+    mixerButton.setEnabled(!viewLocked_ || lockedView_ != AppView::Mixer);
+    patchesButton.setEnabled(!viewLocked_ || lockedView_ != AppView::Patches);
 }
 
 void ToolbarComponent::setClockText(const juce::String& text, bool isWarning) {
@@ -331,17 +335,33 @@ void ToolbarComponent::setSnapshotEnabled(bool enabled) {
 }
 
 void ToolbarComponent::setControllerMode(bool isController) {
-    // Scene writes stay on the main window, and a controller never opens a
-    // controller of its own: one controller window at most.
+    // Scene writes stay on the main window, a controller never opens a
+    // controller of its own, and the controller only mirrors three views:
+    // the I/O, Saves and Settings tabs live on main alone.
     controllerMode_ = isController;
     saveButton.setEnabled(!isController);
     snapshotButton.setEnabled(!isController);
     controllerButton.setVisible(!isController);
+    ioButton.setVisible(!isController);
+    savesButton.setVisible(!isController);
+    settingsButton.setVisible(!isController);
     if (isController) {
         saveButton.setTooltip("Scenes save on the main window");
         snapshotButton.setTooltip("Scenes save on the main window");
         resized();
     }
+}
+
+void ToolbarComponent::setLockedView(AppView view) {
+    viewLocked_ = true;
+    lockedView_ = view;
+    const auto lockTip = [](juce::TextButton& b, bool locked) {
+        if (locked) b.setTooltip("The main window is on this view");
+    };
+    lockTip(racksButton, view == AppView::Rack);
+    lockTip(mixerButton, view == AppView::Mixer);
+    lockTip(patchesButton, view == AppView::Patches);
+    updateNavToggles();
 }
 
 void ToolbarComponent::setRestoreActive(bool active) {
@@ -392,17 +412,17 @@ void ToolbarComponent::resized() {
     auto area = getLocalBounds().reduced(8, 12);
     area.removeFromLeft(190); // painted wordmark space
 
-    racksButton.setBounds(area.removeFromLeft(64));
-    area.removeFromLeft(4);
-    mixerButton.setBounds(area.removeFromLeft(64));
-    area.removeFromLeft(4);
-    patchesButton.setBounds(area.removeFromLeft(76));
-    area.removeFromLeft(4);
-    ioButton.setBounds(area.removeFromLeft(48));
-    area.removeFromLeft(4);
-    savesButton.setBounds(area.removeFromLeft(64));
-    area.removeFromLeft(4);
-    settingsButton.setBounds(area.removeFromLeft(64));
+    const auto placeNav = [&](juce::TextButton& b, int w) {
+        if (!b.isVisible()) return;
+        b.setBounds(area.removeFromLeft(w));
+        area.removeFromLeft(4);
+    };
+    placeNav(racksButton, 64);
+    placeNav(mixerButton, 64);
+    placeNav(patchesButton, 76);
+    placeNav(ioButton, 48);
+    placeNav(savesButton, 64);
+    placeNav(settingsButton, 64);
 
     menuButton.setBounds(area.removeFromRight(60));
     area.removeFromRight(8);
@@ -719,8 +739,21 @@ MainComponent::MainComponent(AudioEngine* shared, bool controller)
     addAndMakeVisible(router);
 
     toolbar.setView(AppView::Rack);
-    toolbar.onViewSelected = [this](AppView view) { router.setView(view); };
-    router.onViewChanged = [this](AppView view) { toolbar.setView(view); };
+    toolbar.onViewSelected = [this](AppView view) { selectView(view); };
+    router.onViewChanged = [this](AppView view) {
+        toolbar.setView(view);
+        // View exclusivity: the controller never shows the main window's
+        // view. Toolbar tabs enforce it up front (locked tab disabled, and
+        // selectView bumps a programmatic pick); this moves the controller
+        // off when the main window takes its view. A controller dock jump
+        // onto the main view is left alone: opening the requested editor
+        // wins over the tab rule, and the next main view change re-syncs.
+        if (!isController_ && peer_ != nullptr) {
+            peer_->toolbar.setLockedView(view);
+            if (peer_->router.getView() == view)
+                peer_->selectView(firstControllerViewExcluding(view));
+        }
+    };
     router.onStructureChanged = [this] { refreshViews(); };
     router.onRestoreRequested = [this](const pluginrack::Scene& scene,
                                        std::function<void(const juce::String&)> finished) {
@@ -1043,8 +1076,18 @@ void MainComponent::timerCallback() {
 }
 
 void MainComponent::selectView(AppView view) {
+    // The controller cannot take the main window's view: bump the request
+    // to the first free controller tab instead of sharing it.
+    if (isController_ && peer_ != nullptr && peer_->router.getView() == view)
+        view = firstControllerViewExcluding(view);
     toolbar.setView(view);
     router.setView(view);
+}
+
+AppView MainComponent::firstControllerViewExcluding(AppView taken) {
+    for (auto v : { AppView::Rack, AppView::Mixer, AppView::Patches })
+        if (v != taken) return v;
+    return AppView::Mixer; // unreachable: three choices, one taken
 }
 
 const std::vector<std::unique_ptr<AudioEngine::Channel>>& MainComponent::getChannelsForDiagnostics() {
