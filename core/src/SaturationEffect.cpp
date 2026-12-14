@@ -180,8 +180,8 @@ void SaturationProcessor::setEffect(const SaturationEffect& effect) {
     wasBypassed_ = effect_.bypassed;
 }
 
-float SaturationProcessor::shape(float x) const noexcept {
-    switch (effect_.curve) {
+float saturationShape(SaturationCurve curve, float x) noexcept {
+    switch (curve) {
         case SaturationCurve::Tube:
             // Asymmetric: the positive half clips harder than the negative
             // one, which adds even harmonics. Unity slope at the origin.
@@ -194,6 +194,8 @@ float SaturationProcessor::shape(float x) const noexcept {
             return std::tanh(x);
     }
 }
+
+float SaturationProcessor::shape(float x) const noexcept { return saturationShape(effect_.curve, x); }
 
 float SaturationProcessor::processSample(Channel& ch, float in, int factor, float drive, float toneT,
                                          float outGain, float mix, int latency) noexcept {

@@ -8,6 +8,35 @@
 namespace pluginrack {
 
 inline constexpr float kReverbMaxPreDelayMs = 200.0f;
+// Decay time at size = 0 and size = 1; size maps between them exponentially.
+inline constexpr float kReverbMinRt60 = 0.25f;
+inline constexpr float kReverbMaxRt60 = 6.0f;
+// Early reflections: 12 taps (ms after the pre-delayed input) fed from the
+// mono pre-delay ring. The editor draws the same table the DSP reads.
+inline constexpr int kReverbEarlyTapCount = 12;
+inline constexpr float kReverbEarlyTapMs[kReverbEarlyTapCount] = {
+    3.1f, 5.7f, 8.3f, 11.9f, 14.3f, 18.1f, 22.7f, 26.9f, 31.3f, 36.7f, 41.9f, 47.3f};
+// Tap t is scaled by 0.88^t and alternates sign; kReverbEarlyGain is the
+// level of the whole early block against the tail.
+inline constexpr float kReverbEarlyGain = 0.4f;
+// Per-tap decay factor and channel weights (tap t: t % 3 == 1 -> both sides
+// at 0.5, even -> left, odd -> right).
+inline constexpr float kReverbEarlyTapDecay = 0.88f;
+// Left/right weight of early tap t (see above).
+inline void reverbEarlyTapWeights(int t, float& left, float& right) noexcept {
+    left = 0.0f;
+    right = 0.0f;
+    if ((t % 3) == 1) {
+        left = 0.5f;
+        right = 0.5f;
+    } else if ((t & 1) == 0) {
+        left = 1.0f;
+    } else {
+        right = 1.0f;
+    }
+}
+// RT60 in seconds for a size in 0..1 (clamped).
+float reverbRt60Seconds(float size) noexcept;
 
 // Algorithmic stereo reverb: a mono pre-delay feeds four series diffusion
 // allpasses and an 8-line feedback delay network (Householder mixing, per-line
@@ -35,7 +64,7 @@ class ReverbProcessor {
 public:
     static constexpr int kLines = 8;
     static constexpr int kDiffusers = 4;
-    static constexpr int kEarlyTaps = 12;
+    static constexpr int kEarlyTaps = kReverbEarlyTapCount;
 
     // Allocates every delay line for this rate. Not real-time safe;
     // process() never allocates.

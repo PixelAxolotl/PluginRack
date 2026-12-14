@@ -19,9 +19,9 @@ constexpr float kDiffuserFeedback = 0.6f;
 // Early reflections: taps (ms after the pre-delayed input) with alternating
 // sign and side. They fill the first 50 ms so the reverb starts as a dense
 // wash at pre-delay 0 instead of a gap followed by a burst.
-constexpr float kEarlyTapMs[ReverbProcessor::kEarlyTaps] = {3.1f, 5.7f, 8.3f, 11.9f, 14.3f, 18.1f,
-                                                            22.7f, 26.9f, 31.3f, 36.7f, 41.9f, 47.3f};
-constexpr float kEarlyGain = 0.4f;
+// The tap table and gain live in ReverbEffect.h so the editor draws the same
+// reflections the DSP reads.
+constexpr float kEarlyGain = kReverbEarlyGain;
 constexpr float kEarlyMaxMs = 48.0f;
 // Injection into the lines and tap gain out are chosen so a full-scale noise
 // input gives a wet level close to the dry level at mix = 1.
@@ -30,8 +30,6 @@ constexpr float kTapScale = 1.45f;
 constexpr float kInjectSign[ReverbProcessor::kLines] = {1, -1, 1, 1, -1, 1, -1, -1};
 constexpr float kTapSignL[ReverbProcessor::kLines] = {1, 0, -1, 0, 1, 0, -1, 0};
 constexpr float kTapSignR[ReverbProcessor::kLines] = {0, 1, 0, -1, 0, 1, 0, -1};
-constexpr float kMinRt60 = 0.25f;
-constexpr float kMaxRt60 = 6.0f;
 // Damping coefficient at damping = 1 for a 32 ms line; shorter lines get
 // proportionally less, so the high-frequency decay per second does not depend
 // on how long a line is (a fixed value per pass made short lines hiss away).
@@ -53,6 +51,11 @@ ReverbEffect makeDefaultReverbEffect(std::uint32_t id) {
 }
 
 std::vector<ReverbEffect> defaultReverbEffects() { return {makeDefaultReverbEffect(1)}; }
+
+float reverbRt60Seconds(float size) noexcept {
+    const float s = std::clamp(fx::sanitize(size), 0.0f, 1.0f);
+    return kReverbMinRt60 * std::pow(kReverbMaxRt60 / kReverbMinRt60, s);
+}
 
 int reverbLatencySamples(const ReverbEffect&, double) noexcept { return 0; }
 
@@ -137,7 +140,7 @@ void ReverbProcessor::process(float* left, float* right, int frames) noexcept {
         || lines_[0].buffer.empty()) return;
     const float size = std::clamp(fx::sanitize(effect_.size), 0.0f, 1.0f);
     // Exponential size -> decay time: 0.25 s .. 6 s.
-    rt60_.setTarget(kMinRt60 * std::pow(kMaxRt60 / kMinRt60, size));
+    rt60_.setTarget(reverbRt60Seconds(size));
     damping_.setTarget(std::clamp(fx::sanitize(effect_.damping), 0.0f, 1.0f));
     width_.setTarget(std::clamp(fx::sanitize(effect_.width), 0.0f, 1.0f));
     mix_.setTarget(std::clamp(fx::sanitize(effect_.mix), 0.0f, 1.0f));
@@ -174,7 +177,7 @@ void ReverbProcessor::process(float* left, float* right, int frames) noexcept {
         float earlyR = 0.0f;
         for (int t = 0; t < kEarlyTaps; ++t) {
             float pos = static_cast<float>(preWrite_ - 1) - preSamples
-                        - kEarlyTapMs[t] * 0.001f * static_cast<float>(sampleRate_);
+                        - kReverbEarlyTapMs[t] * 0.001f * static_cast<float>(sampleRate_);
             while (pos < 0.0f) pos += static_cast<float>(preCapacity_);
             int a = static_cast<int>(pos);
             if (a >= preCapacity_) a -= preCapacity_;
@@ -183,15 +186,12 @@ void ReverbProcessor::process(float* left, float* right, int frames) noexcept {
             const float f = pos - static_cast<float>(a);
             const float v = preDelay_[static_cast<std::size_t>(a)] * (1.0f - f)
                             + preDelay_[static_cast<std::size_t>(b)] * f;
-            const float amp = std::pow(0.88f, static_cast<float>(t)) * ((t & 1) ? -1.0f : 1.0f);
-            if ((t % 3) == 1) {
-                earlyL += v * amp * 0.5f;
-                earlyR += v * amp * 0.5f;
-            } else if ((t & 1) == 0) {
-                earlyL += v * amp;
-            } else {
-                earlyR += v * amp;
-            }
+            const float amp = std::pow(kReverbEarlyTapDecay, static_cast<float>(t)) * ((t & 1) ? -1.0f : 1.0f);
+            float weightL;
+            float weightR;
+            reverbEarlyTapWeights(t, weightL, weightR);
+            earlyL += v * amp * weightL;
+            earlyR += v * amp * weightR;
         }
 
         // Input diffusion: smears each transient into a burst so the network

@@ -33,6 +33,9 @@ struct SaturationEffect {
     bool operator==(const SaturationEffect&) const = default;
 };
 
+// The waveshaper itself (no drive, tone or mix), shared by the DSP and the
+// editor's transfer-curve view so the two cannot drift apart.
+float saturationShape(SaturationCurve curve, float x) noexcept;
 SaturationEffect makeDefaultSaturationEffect(std::uint32_t id = 1);
 std::vector<SaturationEffect> defaultSaturationEffects();
 // An unsupported value falls back to 2x; 1, 2 and 4 pass through.
