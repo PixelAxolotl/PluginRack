@@ -96,8 +96,8 @@ private:
     bool saveDirty = false;
     bool saveStateInitialised = false;
     bool controllerMode_ = false;
-    // Patches is the only exclusive view: while the main window shows it,
-    // the controller's Patches tab stays locked.
+    // Racks is the only exclusive view: while the main window shows it,
+    // the controller's Racks tab stays locked.
     AppView lockedView_ = AppView::Rack;
     bool viewLocked_ = false;
     juce::Rectangle<int> clockBounds;
@@ -268,11 +268,11 @@ public:
         };
         if (!isController_ && peer_ != nullptr) {
             // View exclusivity starts here: the controller toolbar locks
-            // Patches while main shows it, and the controller moves off it
+            // Racks while main shows it, and the controller moves off it
             // when both open on it. Other views render in both windows.
             peer_->toolbar.setLockedView(router.getView());
-            if (patchesConflict(peer_->router.getView(), router.getView()))
-                peer_->selectView(controllerPatchFallback());
+            if (racksConflict(peer_->router.getView(), router.getView()))
+                peer_->selectView(controllerRackFallback());
         }
     }
     // Fan-out entry for the peer window: mirrors this window's refresh,
@@ -280,10 +280,10 @@ public:
     // is what drops stale strips; skipping it left the peer reading freed
     // channels (crash 2026-12-14 in buildChainRows).
     void refreshViewsFromPeer(bool rebuildMixer);
-    // Patches is the only exclusive view: it renders in one window at a
-    // time, while Racks, Mixer and IO render in both.
-    static AppView controllerPatchFallback();
-    static bool patchesConflict(AppView controllerView, AppView mainView);
+    // Racks is the only exclusive view: it renders in one window at a
+    // time, while Mixer, IO and Patches render in both.
+    static AppView controllerRackFallback();
+    static bool racksConflict(AppView controllerView, AppView mainView);
     // Mirrors the main window's scene list into the controller toolbar.
     void syncScenesFrom(const MainComponent& main);
     // A recall issued on the controller lands on the main window too, so the

@@ -253,9 +253,10 @@ void ToolbarComponent::updateNavToggles() {
     ioButton.setToggleState(currentView == AppView::IO, juce::dontSendNotification);
     savesButton.setToggleState(currentView == AppView::Saves, juce::dontSendNotification);
     settingsButton.setToggleState(currentView == AppView::Settings, juce::dontSendNotification);
-    // A locked tab cannot be picked: Patches is exclusive, so its tab locks
-    // while the main window shows it. Racks, Mixer and IO stay pickable.
-    patchesButton.setEnabled(!viewLocked_ || lockedView_ != AppView::Patches);
+    // A locked tab cannot be picked: Racks is exclusive, so its tab locks
+    // while the main window shows it. Mixer, IO and Patches stay pickable.
+    patchesButton.setEnabled(true);
+    racksButton.setEnabled(!viewLocked_ || lockedView_ != AppView::Rack);
 }
 
 void ToolbarComponent::setClockText(const juce::String& text, bool isWarning) {
@@ -359,10 +360,10 @@ void ToolbarComponent::setLockedView(AppView view) {
     mixerButton.setTooltip("Mixer view: faders, meters, inline routing");
     patchesButton.setTooltip("Patches view: inputs to outputs map");
     ioButton.setTooltip("I/O view: input and output devices");
-    // Patches is the only exclusive view: it is the only tab a lock can
-    // disable. Racks, Mixer and IO render in both windows at once.
-    if (view == AppView::Patches)
-        patchesButton.setTooltip("The main window is on this view");
+    // Racks is the only exclusive view: it is the only tab a lock can
+    // disable. Mixer, IO and Patches render in both windows at once.
+    if (view == AppView::Rack)
+        racksButton.setTooltip("The main window is on this view");
     updateNavToggles();
 }
 
@@ -747,22 +748,22 @@ MainComponent::MainComponent(AudioEngine* shared, bool controller)
     router.onViewChanged = [this](AppView view, AppView oldView) {
         toolbar.setView(view);
         if (peer_ == nullptr) return;
-        // View exclusivity: Patches renders in one window at a time, so the
+        // View exclusivity: Racks renders in one window at a time, so the
         // controller yields it whenever the main window takes it. Toolbar
-        // tabs enforce it up front (Patches tab disabled, and selectView
-        // bumps a programmatic pick). Racks, Mixer and IO render in both.
+        // tabs enforce it up front (Racks tab disabled, and selectView
+        // bumps a programmatic pick). Mixer, IO and Patches render in both.
         if (!isController_) {
             peer_->toolbar.setLockedView(view);
-            if (patchesConflict(peer_->router.getView(), view))
-                peer_->selectView(controllerPatchFallback());
+            if (racksConflict(peer_->router.getView(), view))
+                peer_->selectView(controllerRackFallback());
             return;
         }
-        // The controller dock-jumped onto the main window's Patches (the
+        // The controller dock-jumped onto the main window's Racks (the
         // locked tab can't pick it): swap instead of sharing — the main
         // window takes the view the controller just left, so the requested
         // editor still opens. Shared views need no swap.
-        if (view == AppView::Patches && peer_->router.getView() == view) {
-            const auto mainTarget = oldView != view ? oldView : controllerPatchFallback();
+        if (view == AppView::Rack && peer_->router.getView() == view) {
+            const auto mainTarget = oldView != view ? oldView : controllerRackFallback();
             peer_->selectView(mainTarget);
         }
     };
@@ -1092,24 +1093,24 @@ void MainComponent::timerCallback() {
 }
 
 void MainComponent::selectView(AppView view) {
-    // The controller never shares Patches with the main window: bump the
-    // request to the fallback before anything changes. Racks, Mixer and IO
-    // render in both windows at once.
-    if (isController_ && peer_ != nullptr && patchesConflict(view, peer_->router.getView()))
-        view = controllerPatchFallback();
+    // The controller never shares Racks with the main window: bump the
+    // request to the fallback before anything changes. Mixer, IO and
+    // Patches render in both windows at once.
+    if (isController_ && peer_ != nullptr && racksConflict(view, peer_->router.getView()))
+        view = controllerRackFallback();
     toolbar.setView(view);
     router.setView(view);
 }
 
-// The controller mirrors Racks, Mixer, IO and Patches, but Patches renders
-// in one window at a time. A controller pick that would share Patches with
-// the main window falls back to the Rack view instead.
-AppView MainComponent::controllerPatchFallback() {
-    return AppView::Rack;
+// The controller mirrors Racks, Mixer, IO and Patches, but Racks renders
+// in one window at a time. A controller pick that would share Racks with
+// the main window falls back to the Mixer view instead.
+AppView MainComponent::controllerRackFallback() {
+    return AppView::Mixer;
 }
 
-bool MainComponent::patchesConflict(AppView controllerView, AppView mainView) {
-    return controllerView == AppView::Patches && mainView == AppView::Patches;
+bool MainComponent::racksConflict(AppView controllerView, AppView mainView) {
+    return controllerView == AppView::Rack && mainView == AppView::Rack;
 }
 
 const std::vector<std::unique_ptr<AudioEngine::Channel>>& MainComponent::getChannelsForDiagnostics() {

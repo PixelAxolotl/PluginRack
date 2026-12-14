@@ -103,6 +103,9 @@ void DeviceControl::paint(juce::Graphics& g) {
 }
 
 void DeviceControl::mouseDown(const juce::MouseEvent& e) {
+    // Disabled (controller window) strips show state but never act: JUCE
+    // still routes clicks to custom mouseDown handlers, so guard here.
+    if (!isEnabled()) return;
     pressed = true;
     repaint();
     if (e.mods.isRightButtonDown()) {
@@ -119,6 +122,7 @@ void DeviceControl::mouseDoubleClick(const juce::MouseEvent&) {
 }
 
 bool DeviceControl::keyPressed(const juce::KeyPress& key) {
+    if (!isEnabled()) return false;
     if (key == juce::KeyPress::returnKey || key == juce::KeyPress::spaceKey) {
         if (onClick) onClick();
         return true;

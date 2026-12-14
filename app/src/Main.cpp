@@ -2080,7 +2080,7 @@ public:
         controller->syncScenesFrom(*main);
         restoreControllerBounds();
         // View exclusivity from the first frame: the controller opens on
-        // Rack, moving off only if Patches is shared (selectView bumps it).
+        // Rack, moving off only if Racks is shared (selectView bumps it).
         controller->selectView(AppView::Rack);
         secondWindow->toFront(true);
     }
