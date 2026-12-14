@@ -356,8 +356,14 @@ void RackView::setSelectedChannel(int channelId, bool isOutput) {
     // click on the already-selected channel still fires selection, and that
     // intent takes over. Mirrored picks never reach a pinned rack (the host
     // checks selectionPinned first), so this only ever sees local intent.
+    const bool wasPinned = selectionPinned_;
     selectionPinned_ = false;
-    if (channelId == selectedId && isOutput == selectedIsOutput && channelId >= 0) return;
+    if (channelId == selectedId && isOutput == selectedIsOutput && channelId >= 0) {
+        // Nothing else changes on this path, so the header keeps showing
+        // the stale "- pinned" suffix unless it is refreshed here.
+        if (wasPinned) refreshHeader();
+        return;
+    }
     closeEffectWindows();
     closeEqWindow();
     // The dynamics panel is bound to the strip it was opened on; leaving it up
