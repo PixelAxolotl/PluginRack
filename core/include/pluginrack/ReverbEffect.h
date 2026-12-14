@@ -35,6 +35,7 @@ class ReverbProcessor {
 public:
     static constexpr int kLines = 8;
     static constexpr int kDiffusers = 4;
+    static constexpr int kEarlyTaps = 12;
 
     // Allocates every delay line for this rate. Not real-time safe;
     // process() never allocates.
@@ -62,6 +63,7 @@ private:
     ReverbEffect effect_;
     Line lines_[kLines];
     Allpass diffusers_[kDiffusers];
+    Allpass loopAllpass_[kLines];
     float modDepth_ = 0.0f;
     std::vector<float> preDelay_;
     int preCapacity_ = 0;

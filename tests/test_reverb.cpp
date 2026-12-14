@@ -53,9 +53,9 @@ std::vector<float> impulseResponse(const pluginrack::ReverbEffect& effect, int f
 TEST_CASE("reverb impulse response has a decaying tail after the first reflection") {
     const auto ir = impulseResponse(wetReverb(), 96000);
     REQUIRE(fxtest::allFinite(ir));
-    // Nothing leaves before the shortest comb has wrapped.
-    for (int i = 0; i < 1000; ++i) REQUIRE(ir[static_cast<std::size_t>(i)] == 0.0f);
-    const double early = energy(ir, 1000, 12000);
+    // Nothing leaves before the first early reflection (3.1 ms).
+    for (int i = 0; i < 140; ++i) REQUIRE(ir[static_cast<std::size_t>(i)] == 0.0f);
+    const double early = energy(ir, 140, 12000);
     const double mid = energy(ir, 24000, 36000);
     const double late = energy(ir, 84000, 96000);
     REQUIRE(early > 0.0);
@@ -345,4 +345,26 @@ TEST_CASE("reverb wet level on noise stays near the dry level") {
     const double ratio = std::sqrt(energy(l, 48000, 144000) / energy(dry, 48000, 144000));
     REQUIRE(ratio > 0.5);
     REQUIRE(ratio < 1.5);
+}
+
+TEST_CASE("reverb at zero pre-delay builds echo density quickly (no gap then burst)") {
+    // Normalised echo density (share of samples beyond one standard
+    // deviation, 1.0 for Gaussian noise). A reverb that is silent for 30 ms
+    // and then dumps a dense burst sounds like falling metal sheets.
+    auto effect = wetReverb();
+    effect.preDelayMs = 0.0f;
+    const auto ir = impulseResponse(effect, 48000);
+    const auto density = [&](int from, int to) {
+        double e = 0.0;
+        for (int i = from; i < to; ++i) e += static_cast<double>(ir[static_cast<std::size_t>(i)]) * ir[static_cast<std::size_t>(i)];
+        const double sd = std::sqrt(e / (to - from));
+        int beyond = 0;
+        for (int i = from; i < to; ++i) {
+            if (std::fabs(ir[static_cast<std::size_t>(i)]) > sd) ++beyond;
+        }
+        return (static_cast<double>(beyond) / (to - from)) / 0.3173;
+    };
+    REQUIRE(density(960, 1920) > 0.45);   // 20..40 ms
+    REQUIRE(density(1920, 2880) > 0.75);  // 40..60 ms
+    REQUIRE(density(2880, 4800) > 0.85);  // 60..100 ms
 }

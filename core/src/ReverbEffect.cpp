@@ -9,13 +9,24 @@ namespace {
 
 // Line lengths at 44.1 kHz (about 30..73 ms), mutually near-prime so the
 // echoes never stack into a pitch. Scaled to the running rate in prepare().
-constexpr int kLineTuning[ReverbProcessor::kLines] = {1327, 1637, 1823, 1931, 2351, 2647, 2987, 3229};
+constexpr int kLineTuning[ReverbProcessor::kLines] = {617, 733, 887, 1051, 1259, 1453, 1699, 1951};
+// One allpass per line inside the loop multiplies the echo density on every
+// pass, so the tail turns into noise instead of a train of separate echoes.
+constexpr int kLoopAllpassTuning[ReverbProcessor::kLines] = {151, 197, 241, 283, 331, 389, 443, 499};
+constexpr float kLoopAllpassFeedback = 0.5f;
 constexpr int kDiffuserTuning[ReverbProcessor::kDiffusers] = {142, 107, 379, 277};
 constexpr float kDiffuserFeedback = 0.6f;
+// Early reflections: taps (ms after the pre-delayed input) with alternating
+// sign and side. They fill the first 50 ms so the reverb starts as a dense
+// wash at pre-delay 0 instead of a gap followed by a burst.
+constexpr float kEarlyTapMs[ReverbProcessor::kEarlyTaps] = {3.1f, 5.7f, 8.3f, 11.9f, 14.3f, 18.1f,
+                                                            22.7f, 26.9f, 31.3f, 36.7f, 41.9f, 47.3f};
+constexpr float kEarlyGain = 0.4f;
+constexpr float kEarlyMaxMs = 48.0f;
 // Injection into the lines and tap gain out are chosen so a full-scale noise
 // input gives a wet level close to the dry level at mix = 1.
 constexpr float kInject = 0.35f;
-constexpr float kTapScale = 2.3f;
+constexpr float kTapScale = 1.6f;
 constexpr float kInjectSign[ReverbProcessor::kLines] = {1, -1, 1, 1, -1, 1, -1, -1};
 constexpr float kTapSignL[ReverbProcessor::kLines] = {1, 0, -1, 0, 1, 0, -1, 0};
 constexpr float kTapSignR[ReverbProcessor::kLines] = {0, 1, 0, -1, 0, 1, 0, -1};
@@ -55,10 +66,13 @@ void ReverbProcessor::prepare(double sampleRate) {
         const double hz = 0.11 + 0.052 * static_cast<double>(i);
         line.phaseStep = static_cast<float>(kTwoPi * hz / sampleRate_);
     }
+    for (int i = 0; i < kLines; ++i) {
+        loopAllpass_[i].buffer.assign(static_cast<std::size_t>(scaled(kLoopAllpassTuning[i], sampleRate_)), 0.0f);
+    }
     for (int i = 0; i < kDiffusers; ++i) {
         diffusers_[i].buffer.assign(static_cast<std::size_t>(scaled(kDiffuserTuning[i], sampleRate_)), 0.0f);
     }
-    preCapacity_ = static_cast<int>(std::ceil(sampleRate_ * kReverbMaxPreDelayMs * 0.001)) + 4;
+    preCapacity_ = static_cast<int>(std::ceil(sampleRate_ * (kReverbMaxPreDelayMs + kEarlyMaxMs) * 0.001)) + 4;
     preDelay_.assign(static_cast<std::size_t>(preCapacity_), 0.0f);
     rt60_.setTime(sampleRate_, 40.0f);
     damping_.setTime(sampleRate_, 30.0f);
@@ -76,6 +90,9 @@ void ReverbProcessor::setEffect(const ReverbEffect& effect) {
             std::fill(lines_[i].buffer.begin(), lines_[i].buffer.end(), 0.0f);
             lines_[i].lowpass = 0.0f;
         }
+        for (int i = 0; i < kLines; ++i) {
+            std::fill(loopAllpass_[i].buffer.begin(), loopAllpass_[i].buffer.end(), 0.0f);
+        }
         for (int i = 0; i < kDiffusers; ++i) {
             std::fill(diffusers_[i].buffer.begin(), diffusers_[i].buffer.end(), 0.0f);
         }
@@ -90,6 +107,10 @@ void ReverbProcessor::reset() noexcept {
         lines_[i].write = 0;
         lines_[i].lowpass = 0.0f;
         lines_[i].phase = kTwoPi * static_cast<float>(i) / static_cast<float>(kLines);
+    }
+    for (int i = 0; i < kLines; ++i) {
+        std::fill(loopAllpass_[i].buffer.begin(), loopAllpass_[i].buffer.end(), 0.0f);
+        loopAllpass_[i].index = 0;
     }
     for (int i = 0; i < kDiffusers; ++i) {
         std::fill(diffusers_[i].buffer.begin(), diffusers_[i].buffer.end(), 0.0f);
@@ -140,6 +161,32 @@ void ReverbProcessor::process(float* left, float* right, int frames) noexcept {
                   + preDelay_[static_cast<std::size_t>(i1)] * frac;
         if (++preWrite_ >= preCapacity_) preWrite_ = 0;
 
+        // Early reflections tapped from the same mono ring, later than the
+        // pre-delayed input by their own offsets.
+        float earlyL = 0.0f;
+        float earlyR = 0.0f;
+        for (int t = 0; t < kEarlyTaps; ++t) {
+            float pos = static_cast<float>(preWrite_ - 1) - preSamples
+                        - kEarlyTapMs[t] * 0.001f * static_cast<float>(sampleRate_);
+            while (pos < 0.0f) pos += static_cast<float>(preCapacity_);
+            int a = static_cast<int>(pos);
+            if (a >= preCapacity_) a -= preCapacity_;
+            int b = a + 1;
+            if (b >= preCapacity_) b = 0;
+            const float f = pos - static_cast<float>(a);
+            const float v = preDelay_[static_cast<std::size_t>(a)] * (1.0f - f)
+                            + preDelay_[static_cast<std::size_t>(b)] * f;
+            const float amp = std::pow(0.88f, static_cast<float>(t)) * ((t & 1) ? -1.0f : 1.0f);
+            if ((t % 3) == 1) {
+                earlyL += v * amp * 0.5f;
+                earlyR += v * amp * 0.5f;
+            } else if ((t & 1) == 0) {
+                earlyL += v * amp;
+            } else {
+                earlyR += v * amp;
+            }
+        }
+
         // Input diffusion: smears each transient into a burst so the network
         // is fed a dense signal instead of single clicks.
         for (int i = 0; i < kDiffusers; ++i) {
@@ -169,8 +216,16 @@ void ReverbProcessor::process(float* left, float* right, int frames) noexcept {
             int c = a + 1;
             if (c >= size_) c = 0;
             const float f = pos - static_cast<float>(a);
-            const float y = line.buffer[static_cast<std::size_t>(a)] * (1.0f - f)
+            float y = line.buffer[static_cast<std::size_t>(a)] * (1.0f - f)
                             + line.buffer[static_cast<std::size_t>(c)] * f;
+            Allpass& lap = loopAllpass_[i];
+            {
+                const float bb = lap.buffer[static_cast<std::size_t>(lap.index)];
+                const float vv = y - kLoopAllpassFeedback * bb;
+                lap.buffer[static_cast<std::size_t>(lap.index)] = fx::flushDenormal(vv);
+                y = bb + kLoopAllpassFeedback * vv;
+                if (++lap.index >= static_cast<int>(lap.buffer.size())) lap.index = 0;
+            }
             // Per-line gain for the requested RT60 at this line's own length.
             const float gain = std::pow(10.0f, -3.0f * static_cast<float>(line.baseLength) * invRate / rt60);
             line.lowpass = fx::flushDenormal(y * (1.0f - damp) + line.lowpass * damp);
@@ -189,8 +244,8 @@ void ReverbProcessor::process(float* left, float* right, int frames) noexcept {
                 fx::flushDenormal(taps[i] - mixTerm + x * kInject * kInjectSign[i]);
             if (++line.write >= static_cast<int>(line.buffer.size())) line.write = 0;
         }
-        outL *= kTapScale;
-        outR *= kTapScale;
+        outL = outL * kTapScale + earlyL * kEarlyGain;
+        outR = outR * kTapScale + earlyR * kEarlyGain;
 
         const float wet1 = width * 0.5f + 0.5f;
         const float wet2 = (1.0f - width) * 0.5f;
