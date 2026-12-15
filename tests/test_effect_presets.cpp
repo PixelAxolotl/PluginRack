@@ -230,6 +230,7 @@ TEST_CASE("presets leave session-only fields alone") {
     denoiser.profileTrimDb.assign(kSpectralDenoiserTrimBandCount, 1.0f);
     denoiser.fftSize = 1024;
     denoiser.listen = true;
+    denoiser.mode = SpectralDenoiserMode::Learn;
     const SpectralDenoiserEffect before = denoiser;
     REQUIRE(applyFactoryPreset("Strong", denoiser));
     REQUIRE(denoiser.noiseProfile == before.noiseProfile);
@@ -237,6 +238,7 @@ TEST_CASE("presets leave session-only fields alone") {
     REQUIRE(denoiser.profileTrimDb == before.profileTrimDb);
     REQUIRE(denoiser.fftSize == 1024);
     REQUIRE(denoiser.listen);
+    REQUIRE(denoiser.mode == SpectralDenoiserMode::Learn);
     REQUIRE(denoiser.reductionDb != before.reductionDb);
 
     GeneratorEffect generator = makeDefaultGeneratorEffect(4);

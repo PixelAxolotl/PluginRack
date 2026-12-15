@@ -58,7 +58,7 @@ MultibandWindow::MultibandWindow(const juce::String& title,
     content.addAndMakeVisible(weightingC);
     content.addAndMakeVisible(curve);
     content.addAndMakeVisible(enableButton);
-    content.addAndMakeVisible(presetCombo);
+    content.addAndMakeVisible(presetSelector);
     content.addAndMakeVisible(bandLabel);
     content.addAndMakeVisible(freq);
     content.addAndMakeVisible(freqLabel);
@@ -105,7 +105,6 @@ MultibandWindow::MultibandWindow(const juce::String& title,
     theme::ui::styleButton(addBandButton);
     theme::ui::styleButton(removeBandButton);
     theme::ui::styleButton(autoMakeupButton);
-    theme::ui::styleCombo(presetCombo);
     enableButton.setClickingTogglesState(true);
     enableButton.onClick = [this] {
         effect.bypassed = !enableButton.getToggleState();
@@ -113,12 +112,16 @@ MultibandWindow::MultibandWindow(const juce::String& title,
         if (apply) apply(effect, true);
     };
 
-    presetCombo.addItem("Custom", 1);
-    presetCombo.addItem("Default", 2);
-    presetCombo.addItem("Gentle", 3);
-    presetCombo.addItem("Tight", 4);
-    presetCombo.setSelectedId(2, juce::dontSendNotification);
-    presetCombo.onChange = [this] { applyPreset(presetCombo.getSelectedId()); };
+    // A preset can change the band count, so the curve takes the whole effect
+    // back and the selected band is kept inside the new list.
+    presetSelector.bind(effect, [this] {
+        MultibandCurveComponent::normaliseEffect(effect);
+        selectedBand = juce::jlimit(0, static_cast<int>(effect.bands.size()) - 1, selectedBand);
+        curve.setEffect(effect);
+        curve.setSelectedBand(selectedBand);
+        syncControls();
+        if (apply) apply(effect, false);
+    });
 
     analyzerLabel.setJustificationType(juce::Justification::centredRight);
     analyzerLabel.setFont(juce::Font(juce::FontOptions(10.0f, juce::Font::bold)));
@@ -375,59 +378,10 @@ void MultibandWindow::syncControls() {
                       juce::dontSendNotification);
 }
 
-void MultibandWindow::applyPreset(int id) {
-    if (id == 1) return; // Custom: nothing to write
-    if (id == 2) {
-        effect = makeDefaultMultibandEffect(effect.id);
-    } else if (id == 3) {
-        for (auto& band : effect.bands) {
-            band.thresholdDb = -18.0f;
-            band.rangeDb = -6.0f;
-            band.attackMs = 20.0f;
-            band.releaseMs = 200.0f;
-        }
-    } else if (id == 4) {
-        for (auto& band : effect.bands) {
-            band.thresholdDb = -12.0f;
-            band.rangeDb = -18.0f;
-            band.attackMs = 3.0f;
-            band.releaseMs = 80.0f;
-        }
-    }
-    MultibandCurveComponent::normaliseEffect(effect);
-    curve.setEffect(effect);
-    syncControls();
-    syncPresetLabel();
-    if (apply) apply(effect, false);
-}
-
 void MultibandWindow::syncPresetLabel() {
-    // Default is the only exact match: the factory shape including band
-    // count, crossovers and every band field (id/bypassed excluded: the
-    // header preset describes the curve, not the enable state).
-    int match = 1;
-    auto def = makeDefaultMultibandEffect(effect.id);
-    def.bypassed = effect.bypassed;
-    if (effect == def) {
-        match = 2;
-    } else {
-        // Gentle/Tight only rewrite threshold/range/attack/release on every
-        // band, so the match checks just those four fields; knee, makeup,
-        // global input/output, slope, crossovers, band count and auto-makeup
-        // are ignored (inexact by construction — see report).
-        const auto allBands = [&](float thr, float rng, float atk, float rel) {
-            if (effect.bands.empty()) return false;
-            for (const auto& b : effect.bands)
-                if (b.thresholdDb != thr || b.rangeDb != rng || b.attackMs != atk
-                    || b.releaseMs != rel)
-                    return false;
-            return true;
-        };
-        if (allBands(-18.0f, -6.0f, 20.0f, 200.0f)) match = 3;
-        else if (allBands(-12.0f, -18.0f, 3.0f, 80.0f)) match = 4;
-    }
-    // Notification off: re-entrant onChange would re-apply a preset, as in EQWindow.
-    presetCombo.setSelectedId(match, juce::dontSendNotification);
+    // The selector compares the settings with every preset and shows "Custom"
+    // when none matches.
+    presetSelector.refresh();
 }
 
 void MultibandWindow::setBypassed(bool bypassed) {
@@ -541,7 +495,7 @@ void MultibandWindow::lookAndFeelChanged() {
     theme::ui::styleButton(addBandButton);
     theme::ui::styleButton(removeBandButton);
     theme::ui::styleButton(autoMakeupButton);
-    theme::ui::styleCombo(presetCombo);
+    theme::ui::styleButton(presetSelector);
     for (auto* label : { &analyzerLabel, &rtaOffsetLabel, &freqLabel, &qLabel, &thresholdLabel,
                          &rangeLabel, &attackLabel, &releaseLabel, &holdLabel, &inputGainLabel,
                          &outputGainLabel, &mixLabel, &lookaheadLabel }) {
@@ -577,7 +531,7 @@ void MultibandWindow::resized() {
 
     const auto header = theme::ui::layoutEffectHeader(area.removeFromTop(theme::ui::kEffectHeaderH));
     modeLabel.setBounds(header.title.reduced(12, 0));
-    presetCombo.setBounds(header.preset);
+    presetSelector.setBounds(header.preset);
     enableButton.setBounds(header.enable);
 
     // One knob size for the whole window: the global strip and the band row

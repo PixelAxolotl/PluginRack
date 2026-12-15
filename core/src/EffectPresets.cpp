@@ -155,9 +155,10 @@ void visit(V& v, MultibandEffect& e) {
     }
 }
 
+// Split/Wideband is a structural switch the user flips on its own, so a preset
+// leaves it alone.
 template <typename V>
 void visit(V& v, DeEsserEffect& e) {
-    v.e("mode", e.mode, 1);
     v.f("freqHz", e.freqHz);
     v.f("q", e.q);
     v.f("thresholdDb", e.thresholdDb);
@@ -188,11 +189,11 @@ void visit(V& v, FeedbackSuppressorEffect& e) {
     v.f("detectorLowPassHz", e.detectorLowPassHz);
 }
 
-// The learned noise profile, its trim, the FFT size (it sets latency and sizes
-// the profile) and the listen monitor are session data, not preset content.
+// The learned noise profile, its trim, the Learn/Adaptive mode, the FFT size
+// (it sets latency and sizes the profile) and the listen monitor belong to the
+// learned profile or the session, not to a preset.
 template <typename V>
 void visit(V& v, SpectralDenoiserEffect& e) {
-    v.e("mode", e.mode, 1);
     v.f("reductionDb", e.reductionDb);
     v.f("thresholdOffsetDb", e.thresholdOffsetDb);
     v.f("mixPercent", e.mixPercent);
@@ -600,7 +601,6 @@ std::vector<FactoryPreset> spectralDenoiserPresets() {
     const SpectralDenoiserEffect base = makeDefaultSpectralDenoiserEffect(1);
     const auto set = [](SpectralDenoiserEffect& e, float reduction, float threshold, float speed,
                         float learn) {
-        e.mode = SpectralDenoiserMode::Adaptive;
         e.reductionDb = reduction;
         e.thresholdOffsetDb = threshold;
         e.mixPercent = 100.0f;
