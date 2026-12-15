@@ -331,13 +331,10 @@ void ToolbarComponent::setRecordState(bool recording, const juce::String& text, 
     recordLabel.setTooltip(tooltip);
 }
 
-void ToolbarComponent::setPlaybackState(int linkedCount, bool anyPlaying) {
-    const bool show = linkedCount > 0;
-    playAllButton.setButtonText(anyPlaying ? "Pause all" : "Play all");
-    if (playAllButton.isVisible() == show) return;
-    playAllButton.setVisible(show);
-    stopAllButton.setVisible(show);
-    resized();
+void ToolbarComponent::setPlaybackState(int, bool) {
+    // The global transport lives on the Record tab; the top bar no longer
+    // shows Play all / Stop all. The members stay unshown so the host wiring
+    // is unchanged.
 }
 
 void ToolbarComponent::setHasError(bool hasError) {
