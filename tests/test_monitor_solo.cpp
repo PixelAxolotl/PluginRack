@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "pluginrack/MixerEngine.h"
+#include "pluginrack/SceneDocument.h"
 #include "pluginrack/SceneCodec.h"
 #include "pluginrack/SceneValidator.h"
 
@@ -154,4 +155,18 @@ TEST_CASE("validator allows at most one monitor output") {
         found = found || e.message.find("monitor outputs") != std::string::npos;
     }
     REQUIRE(found);
+}
+
+TEST_CASE("recalling a snapshot without a monitor keeps the live one") {
+    const Scene session = makeMonitorScene(SoloMode::Listen, false);
+    Scene older = session;
+    older.outputs[1].monitor = false;
+    const Scene kept = applySceneMix(session, older);
+    CHECK(kept.outputs[1].monitor);
+    Scene other = session;
+    other.outputs[0].monitor = true;
+    other.outputs[1].monitor = false;
+    const Scene moved = applySceneMix(session, other);
+    CHECK(moved.outputs[0].monitor);
+    CHECK_FALSE(moved.outputs[1].monitor);
 }

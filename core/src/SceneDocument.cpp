@@ -337,7 +337,17 @@ Scene applySceneMix(const Scene& session, const Scene& mix) {
         const Output& source = *found->second;
         copyStripMix(output, source);
         output.flipped = source.flipped;
-        output.monitor = source.monitor;
+    }
+
+    // A snapshot taken before a monitor was chosen names none. Recalling it
+    // keeps the live monitor, so Listen solo never falls back to muting the mix.
+    const bool mixNamesMonitor = std::any_of(pruned.outputs.begin(), pruned.outputs.end(),
+                                             [](const Output& o) { return o.monitor; });
+    if (mixNamesMonitor) {
+        for (Output& output : result.outputs) {
+            const auto found = mixOutputs.find(output.id);
+            output.monitor = found != mixOutputs.end() && found->second->monitor;
+        }
     }
 
     // A scene owns its bus set and the routing between the strips it contains.
