@@ -51,7 +51,6 @@ ChannelStrip::ChannelStrip(MeterTicker& ticker, AudioEngine::Channel& channelSta
     // source is a recording. It is read-only; play, pause, stop, loop and seek
     // are one global transport (Record tab and toolbar) so tracks never drift.
     playbackBar.setInterceptsMouseClicks(false, false);
-    playbackBar.setTooltip("Position of this recording. Use the global transport to play, pause or seek.");
     addChildComponent(playbackBar);
     playbackBar.setVisible(recordingMode_); // a strip rebuilt around a recording source
     inputChip.setVisible(!recordingMode_);

@@ -345,6 +345,8 @@ juce::String AudioEngine::applySceneValues(const pluginrack::Scene& scene,
             [&](const pluginrack::Channel& candidate) { return candidate.id == channel->id; });
 
         setChannelGain(channel->id, wanted->gainDb);
+        setRecordName(pluginrack::RecordSourceKind::Channel, channel->id,
+                      juce::String(wanted->recordName));
         setChannelTrim(channel->id, wanted->trimDb);
         setChannelPan(channel->id, wanted->pan);
         setChannelMuted(channel->id, wanted->muted);
@@ -422,6 +424,8 @@ juce::String AudioEngine::applySceneValues(const pluginrack::Scene& scene,
             [&](const pluginrack::Output& candidate) { return candidate.id == output->id; });
 
         setOutputGain(output->id, wanted->gainDb);
+        setRecordName(pluginrack::RecordSourceKind::Output, output->id,
+                      juce::String(wanted->recordName));
         setOutputMuted(output->id, wanted->muted);
         setOutputFlipped(output->id, wanted->flipped);
         setOutputMonitor(output->id, wanted->monitor);
@@ -501,6 +505,8 @@ juce::String AudioEngine::applySceneValues(const pluginrack::Scene& scene,
             [&](const pluginrack::Bus& candidate) { return candidate.id == bus->id; });
 
         setBusTrim(bus->id, wanted->trimDb);
+        setRecordName(pluginrack::RecordSourceKind::Bus, bus->id,
+                      juce::String(wanted->recordName));
         setOutputGain(bus->id, wanted->gainDb);
         setOutputMuted(bus->id, wanted->muted);
         setOutputLayout(bus->id, wanted->layout);

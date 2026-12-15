@@ -42,9 +42,11 @@ bool busBusEdgeClosesCycle(const std::vector<BusBusSend>& edges,
 namespace {
 
 // Everything a scene is allowed to change. Identity fields (id, name, colour)
-// and device fields stay with the session that owns the save. Layout is mix
-// data: a saved scene can widen a mono channel to stereo.
+// and device fields stay with the session that owns the save. Layout and the
+// record file name are mix data: a saved scene can widen a mono channel to
+// stereo and carry the name its strip records under.
 void copyStripMix(Strip& destination, const Strip& source) {
+    destination.recordName = source.recordName;
     destination.layout = source.layout;
     destination.gainDb = source.gainDb;
     destination.muted = source.muted;
@@ -209,7 +211,6 @@ void clearIdentity(Scene& scene) {
     scene.audio.reset();
     for (Channel& channel : scene.channels) {
         channel.name.clear();
-        channel.recordName.clear();
         channel.colourHue = 0.0f;
         channel.sourceKind = SourceKind::Hardware;
         channel.sourceDeviceId.clear();
@@ -219,7 +220,6 @@ void clearIdentity(Scene& scene) {
     }
     for (Output& output : scene.outputs) {
         output.name.clear();
-        output.recordName.clear();
         output.colourHue = 0.0f;
         output.kind = OutputKind::Physical;
         output.deviceId.clear();
@@ -227,7 +227,6 @@ void clearIdentity(Scene& scene) {
     }
     for (Bus& bus : scene.buses) {
         bus.name.clear();
-        bus.recordName.clear();
         bus.colourHue = 0.0f;
     }
 }

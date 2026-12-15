@@ -109,6 +109,8 @@ private:
     juce::String rightCaptionText;
     juce::String emptyText;
     juce::String signature;
+    juce::String takeSignature;
+    int takePollTicks = 0;
 
     bool dragging = false;
     int dragIndex = -1;

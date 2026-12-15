@@ -49,6 +49,7 @@ public:
     // slow timer while visible, so knob edits flip the label to "Custom"
     // without every control having to call it.
     void refresh();
+    void visibilityChanged() override;
     void lookAndFeelChanged() override;
 
     // The folder user presets of one kind live in.

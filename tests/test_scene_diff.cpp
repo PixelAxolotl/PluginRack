@@ -66,6 +66,19 @@ TEST_CASE("layout is mix data and stays value-only") {
     CHECK(diff.valuesChanged);
 }
 
+TEST_CASE("record names are mix values that stay value-only") {
+    const auto live = makeScene();
+    for (int field = 0; field < 3; ++field) {
+        auto target = live;
+        if (field == 0) target.channels[0].recordName = "Lead vocal";
+        else if (field == 1) target.outputs[0].recordName = "Main mix";
+        else target.buses[0].recordName = "Reverb bus";
+        const auto diff = pluginrack::diffSceneMix(live, target);
+        CHECK_FALSE(diff.structural);
+        CHECK(diff.valuesChanged);
+    }
+}
+
 TEST_CASE("plugin state changes are value-only") {
     auto live = makeScene();
     live.channels[0].inserts.push_back(makeInsert());

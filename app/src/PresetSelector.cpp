@@ -17,7 +17,6 @@ PresetSelector::PresetSelector() : juce::TextButton("Custom") {
     theme::ui::styleButton(*this);
     setTooltip("Presets: pick a built-in or saved preset, or save the current settings");
     onClick = [this] { showMenu(); };
-    startTimer(kRefreshMs);
 }
 
 juce::File PresetSelector::folderFor(pluginrack::PresetKind presetKind) {
@@ -33,6 +32,15 @@ void PresetSelector::setKind(pluginrack::PresetKind newKind) {
 void PresetSelector::lookAndFeelChanged() {
     juce::TextButton::lookAndFeelChanged();
     theme::ui::styleButton(*this);
+}
+
+void PresetSelector::visibilityChanged() {
+    if (isShowing()) {
+        refresh();
+        if (!isTimerRunning()) startTimer(kRefreshMs);
+    } else {
+        stopTimer();
+    }
 }
 
 void PresetSelector::timerCallback() {
@@ -158,7 +166,7 @@ void PresetSelector::saveAs(const juce::String& rawName) {
         juce::AlertWindow::showMessageBoxAsync(
             juce::MessageBoxIconType::WarningIcon, "PluginRack",
             "Preset names must be 1 to " + juce::String(static_cast<int>(pluginrack::kMaxPresetNameBytes))
-                + " characters.");
+                + " bytes.");
         return;
     }
     if (pluginrack::isFactoryPresetName(kind, *name)) {

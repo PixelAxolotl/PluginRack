@@ -107,7 +107,7 @@ juce::String AudioEngine::setChannelPlaybackFile(std::uint32_t channelId, const 
 
 void AudioEngine::clearChannelPlayback(std::uint32_t channelId, bool restoreLiveInput) {
     std::shared_ptr<pluginrack::FilePlayer> retired;
-    juce::String liveDevice;
+    bool restoreInput = false;
     {
         const juce::ScopedLock lock(stateLock);
         auto* channel = findChannel(channelId);
@@ -118,18 +118,23 @@ void AudioEngine::clearChannelPlayback(std::uint32_t channelId, bool restoreLive
         channel->playbackFile.clear();
         channel->playbackLoop = false;
         channel->playbackError.clear();
-        if (restoreLiveInput && !channel->sourceDeviceId.empty())
-            liveDevice = juce::String(channel->sourceDeviceId);
+        if (restoreLiveInput && !channel->sourceDeviceId.empty()) {
+            const auto liveDevice = juce::String(channel->sourceDeviceId);
+            if (!isSilentDeviceName(liveDevice)) {
+                channel->inputDeviceName = liveDevice;
+                channel->inputError.clear();
+                restoreInput = true;
+            }
+        }
     }
     retired.reset();
     bumpStructureRevision();
-    if (liveDevice.isNotEmpty()) {
+    if (restoreInput) {
         // Reopen the device the strip listened to before the recording was
-        // linked. The driver probe blocks, so it runs off the message thread.
-        juce::Thread::launch([this, channelId, liveDevice] {
-            reassignChannelInputDevice(channelId, liveDevice);
-            juce::MessageManager::callAsync([this] { bumpStructureRevision(); });
-        });
+        // linked, through the owned/joined device job instead of a detached
+        // thread that could outlive this engine.
+        resetLatencyMeasurement();
+        reopenInputsAsync();
     }
 }
 

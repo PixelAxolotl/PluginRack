@@ -52,8 +52,9 @@ Scene captureSceneMix(const Scene& session, std::string name);
 
 // Put a scene's mix onto the live session. Device fields, input mapping, strip
 // identity (name, colour), sample rate, buffer size and audio tuning come from
-// `session`; levels, layout, inserts, effects, chain, buses and routing come
-// from `mix`. Scene strips that no longer exist in the session are ignored.
+// `session`; levels, layout, record file names, inserts, effects, chain, buses
+// and routing come from `mix`. Scene strips that no longer exist in the session
+// are ignored.
 // Routing for a strip the scene never saw is kept from the session, so a strip
 // added after the scene was captured still reaches its outputs and buses.
 // A kept session bus-bus edge that would close a cycle against the scene's

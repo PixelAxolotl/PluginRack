@@ -41,21 +41,26 @@ std::vector<AudioEngine::RecordArmEntry> AudioEngine::getRecordArmEntries() cons
 
 void AudioEngine::setRecordName(pluginrack::RecordSourceKind kind, std::uint32_t id,
                                 const juce::String& name) {
-    const auto trimmed = name.trim();
+    auto trimmed = name.trim();
+    if (trimmed.endsWithIgnoreCase(".wav"))
+        trimmed = trimmed.dropLastCharacters(4).trimEnd();
+    const auto normalized = trimmed.isEmpty()
+        ? juce::String()
+        : juce::String(pluginrack::sanitizeTrackName(trimmed.toStdString()));
     {
         const juce::ScopedLock lock(stateLock);
         switch (kind) {
             case pluginrack::RecordSourceKind::Channel:
                 for (auto& channel : channels)
-                    if (channel->id == id) channel->recordName = trimmed;
+                    if (channel->id == id) channel->recordName = normalized;
                 break;
             case pluginrack::RecordSourceKind::Bus:
                 for (auto& bus : buses)
-                    if (bus->id == id) bus->recordName = trimmed;
+                    if (bus->id == id) bus->recordName = normalized;
                 break;
             case pluginrack::RecordSourceKind::Output:
                 for (auto& output : outputs)
-                    if (output->id == id) output->recordName = trimmed;
+                    if (output->id == id) output->recordName = normalized;
                 break;
         }
     }

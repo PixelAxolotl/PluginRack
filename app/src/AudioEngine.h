@@ -1883,7 +1883,8 @@ private:
     juce::String setChannelInputDeviceImpl(
         std::uint32_t channelId, const juce::String& deviceName,
         bool forceReopen = false, double engineRate = 0.0,
-        const std::shared_ptr<DeviceOpenDeadline>& deadline = {});
+        const std::shared_ptr<DeviceOpenDeadline>& deadline = {},
+        bool requireCurrentInput = false);
     // engineRate lets the startup opener open every output against one
     // snapshot of the clock rate instead of racing the clock's own open.
     // forceReopen skips the already-open fast path: an explicit Reload or a

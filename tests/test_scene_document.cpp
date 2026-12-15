@@ -78,6 +78,7 @@ TEST_CASE("capturing a scene keeps the mix and drops device settings") {
     REQUIRE(mix.channels.size() == 1);
     REQUIRE(mix.channels[0].gainDb == -6.0f);
     REQUIRE(mix.channels[0].pan == 0.25f);
+    REQUIRE(mix.channels[0].recordName.empty());
     REQUIRE(mix.channels[0].inserts.size() == 1);
     REQUIRE(mix.channels[0].inserts[0].pluginState == "AAECAwQ=");
     REQUIRE(mix.outputs[0].gainDb == -3.0f);
@@ -136,8 +137,12 @@ TEST_CASE("scene document survives a JSON round trip") {
 
 TEST_CASE("applying a scene mix keeps the live device fields") {
     auto session = makeSession();
+    session.channels[0].recordName = "Live Vox";
+    session.outputs[0].recordName = "Live Mains";
     auto mix = makeSession();
     mix.channels[0].name = "Renamed";
+    mix.channels[0].recordName = "Lead";
+    mix.outputs[0].recordName = "Main mix";
     mix.channels[0].sourceDeviceId = "dev-B";
     mix.channels[0].sourceKind = pluginrack::SourceKind::SystemLoopback;
     mix.channels[0].inputChannels = {5, 6};
@@ -162,6 +167,8 @@ TEST_CASE("applying a scene mix keeps the live device fields") {
     REQUIRE(merged.channels[0].inputChannels == std::vector<int>{2});
     REQUIRE(merged.channels[0].layout == pluginrack::ChannelLayout::Stereo);
     REQUIRE(merged.channels[0].colourHue == 10.0f);
+    REQUIRE(merged.channels[0].recordName == "Lead");
+    REQUIRE(merged.outputs[0].recordName == "Main mix");
     REQUIRE(merged.channels[0].gainDb == -9.0f);
     REQUIRE(merged.channels[0].trimDb == 4.0f);
     REQUIRE(merged.channels[0].pan == -0.5f);
@@ -174,6 +181,16 @@ TEST_CASE("applying a scene mix keeps the live device fields") {
     REQUIRE(merged.sampleRate == 96000);
     REQUIRE(merged.bufferFrames == 128);
     REQUIRE(merged.audio.has_value());
+}
+
+TEST_CASE("applying a scene mix carries record names onto a bus") {
+    auto session = makeSession();
+    session.buses[0].recordName = "Live Reverb";
+    auto mix = makeSession();
+    mix.buses[0].recordName = "Plate";
+    const auto merged = pluginrack::applySceneMix(session, mix);
+    REQUIRE(merged.buses.size() == 1);
+    REQUIRE(merged.buses[0].recordName == "Plate");
 }
 
 TEST_CASE("a scene keeps live bus routes to outputs it never saw") {

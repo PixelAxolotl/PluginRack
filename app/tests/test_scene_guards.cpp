@@ -38,6 +38,36 @@ TEST_CASE("value recall passes the EQ bypassed polarity") {
     CHECK(engine.makeScene().outputs[0].eqEnabled);
 }
 
+TEST_CASE("value recall carries strip record names") {
+    AudioEngine engine;
+    engine.addBus("Bus");
+    const auto live = engine.makeScene();
+    auto target = live;
+    target.channels[0].recordName = "Lead";
+    target.outputs[0].recordName = "Main mix";
+    target.buses[0].recordName = "Plate";
+    REQUIRE(engine.applySceneValues(target, live).isEmpty());
+    const auto recalled = engine.makeScene();
+    REQUIRE(recalled.channels[0].recordName == "Lead");
+    REQUIRE(recalled.outputs[0].recordName == "Main mix");
+    REQUIRE(recalled.buses[0].recordName == "Plate");
+}
+
+TEST_CASE("record names are sanitized and drop a wav suffix") {
+    AudioEngine engine;
+    const auto channelId = engine.getChannels().front()->id;
+
+    engine.setRecordName(pluginrack::RecordSourceKind::Channel, channelId,
+                         "  Lead: vocal?.wav  ");
+    CHECK(engine.makeScene().channels[0].recordName == "Lead_ vocal_");
+
+    engine.setRecordName(pluginrack::RecordSourceKind::Channel, channelId, "My Take.WAV");
+    CHECK(engine.makeScene().channels[0].recordName == "My Take");
+
+    engine.setRecordName(pluginrack::RecordSourceKind::Channel, channelId, " .wav ");
+    CHECK(engine.makeScene().channels[0].recordName.empty());
+}
+
 TEST_CASE("the engine snaps illegal EQ slopes to the legal set") {
     AudioEngine engine;
     const auto chId = engine.getChannels().front()->id;

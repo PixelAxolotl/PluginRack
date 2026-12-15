@@ -184,7 +184,8 @@ void AudioEngine::assignChannelInputDevice(std::uint32_t channelId, const juce::
 
 juce::String AudioEngine::setChannelInputDeviceImpl(std::uint32_t channelId, const juce::String& deviceName,
                                                      bool forceReopen, double engineRate,
-                                                     const std::shared_ptr<DeviceOpenDeadline>& deadline) {
+                                                     const std::shared_ptr<DeviceOpenDeadline>& deadline,
+                                                     bool requireCurrentInput) {
     const auto timedOut = "Timed out after " + juce::String(kDeviceOpenTimeoutMs / 1000)
                         + " s opening \"" + deviceName + "\".";
     auto* channel = findChannel(channelId);
@@ -233,15 +234,20 @@ juce::String AudioEngine::setChannelInputDeviceImpl(std::uint32_t channelId, con
                         available = o->output->getDuplexInputChannels();
                     }
                 }
+                const bool staleCurrentInput = requireCurrentInput
+                    && (channel->sourceKind == pluginrack::SourceKind::Recording
+                        || channel->inputDeviceName != deviceName);
                 for (auto& c : channels) {
                     if (c->inputDeviceName != deviceName) continue;
                     c->input.reset();
                     c->duplexInput = true;
                     c->duplexInputChannels = available;
                 }
-                channel->inputDeviceName = deviceName;
-                channel->sourceDeviceId = deviceName.toStdString();
-                channel->inputError.clear();
+                if (!staleCurrentInput) {
+                    channel->inputDeviceName = deviceName;
+                    channel->sourceDeviceId = deviceName.toStdString();
+                    channel->inputError.clear();
+                }
                 pruneUnusedCaptures(retiredCaptures);
                 if (deadline) deadline->finish();
                 duplexCommitted = true;
@@ -297,6 +303,12 @@ juce::String AudioEngine::setChannelInputDeviceImpl(std::uint32_t channelId, con
         {
             // One device stays open for every logical channel mapped into it.
             const juce::ScopedLock sl(stateLock);
+            if (requireCurrentInput
+                && (channel->sourceKind == pluginrack::SourceKind::Recording
+                    || channel->inputDeviceName != deviceName)) {
+                if (deadline) deadline->finish();
+                return {};
+            }
             // Gate immediately before the routing mutation, under the lock.
             if (deadline && !deadline->beginInstall()) return timedOut;
             channel->input = reuse;
@@ -516,7 +528,10 @@ juce::String AudioEngine::setChannelInputDeviceImpl(std::uint32_t channelId, con
         if (deadline) deadline->fail();
         if (!forceReopen) {
             const juce::ScopedLock sl(stateLock);
-            channel->inputError = openErr;
+            if (!requireCurrentInput
+                || (channel->sourceKind != pluginrack::SourceKind::Recording
+                    && channel->inputDeviceName == deviceName))
+                channel->inputError = openErr;
         }
         if (capture != nullptr) releaseOffProbeThread(std::move(capture));
         return openErr;
@@ -531,7 +546,18 @@ juce::String AudioEngine::setChannelInputDeviceImpl(std::uint32_t channelId, con
         const auto old = inputCaptures_.find(deviceName);
         if (old != inputCaptures_.end()) retired = old->second.capture;
         for (auto& c : channels) {
-            if (c.get() == channel || c->inputDeviceName == deviceName) {
+            if (c.get() == channel) {
+                if (requireCurrentInput
+                    && (c->sourceKind == pluginrack::SourceKind::Recording
+                        || c->inputDeviceName != deviceName))
+                    continue;
+                c->input = capture;
+                c->inputDeviceName = deviceName;
+                c->sourceDeviceId = deviceName.toStdString();
+                c->inputError = capture->getInputError();
+                c->duplexInput = false;
+                c->duplexInputChannels = 0;
+            } else if (c->inputDeviceName == deviceName) {
                 c->input = capture;
                 c->inputDeviceName = deviceName;
                 c->sourceDeviceId = deviceName.toStdString();
@@ -582,7 +608,7 @@ void AudioEngine::prepareInputs() {
     // setChannelInputDevice reuses an existing capture when the requested
     // width still covers the mappings and reopens wider when they grew.
     for (const auto& [id, name] : wanted) {
-        setChannelInputDeviceImpl(id, name);
+        setChannelInputDeviceImpl(id, name, false, 0.0, {}, true);
     }
 }
 

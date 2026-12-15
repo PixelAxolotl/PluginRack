@@ -58,6 +58,36 @@ float distanceToCable(juce::Point<float> from, juce::Point<float> to, juce::Poin
     return best;
 }
 
+juce::Array<juce::File> recordedTakesWithSelection(juce::Array<juce::File> list,
+                                                    const juce::File& selected) {
+    if (selected != juce::File() && selected.isDirectory() && !list.contains(selected))
+        list.insert(0, selected);
+    return list;
+}
+
+juce::Array<juce::File> takeWavFiles(const juce::File& folder) {
+    juce::Array<juce::File> files;
+    if (folder == juce::File() || !folder.isDirectory()) return files;
+    files = folder.findChildFiles(juce::File::findFiles, false, "*.wav");
+    std::sort(files.begin(), files.end(), [](const juce::File& a, const juce::File& b) {
+        return a.getFileName().compareIgnoreCase(b.getFileName()) < 0;
+    });
+    return files;
+}
+
+juce::String takeDiskSignature(const juce::Array<juce::File>& takes, const juce::File& selected,
+                               const juce::Array<juce::File>& files) {
+    juce::String s;
+    for (const auto& take : takes) s << take.getFullPathName() << "\n";
+    s << "selected:" << selected.getFullPathName() << "\n";
+    s << "files:" << files.size() << "\n";
+    for (const auto& file : files) {
+        s << file.getFullPathName() << "|" << file.getSize() << "|"
+          << file.getLastModificationTime().toMilliseconds() << "\n";
+    }
+    return s;
+}
+
 } // namespace
 
 PatchView::PatchView(AudioEngine& engine)
@@ -116,6 +146,8 @@ void PatchView::setPage(Page newPage) {
                           : "Drag a file's socket onto a channel. Right-click a cable to give the channel its live input back.",
                       juce::dontSendNotification);
     signature.clear();
+    takeSignature.clear();
+    takePollTicks = 0;
     rebuild();
     resized();
 }
@@ -123,6 +155,8 @@ void PatchView::setPage(Page newPage) {
 void PatchView::visibilityChanged() {
     if (isVisible()) {
         signature.clear();
+        takeSignature.clear();
+        takePollTicks = 0;
         rebuild();
         startTimerHz(4);
     } else {
@@ -163,13 +197,24 @@ juce::String PatchView::computeSignature() const {
         if (page == Page::Playback && e.kind == pluginrack::RecordSourceKind::Channel)
             s << audioEngine.getChannelPlaybackState(e.id).file << "\n";
     }
-    for (const auto& t : audioEngine.listRecordedTakes()) s << t.getFileName() << ";";
     return s;
 }
 
 void PatchView::timerCallback() {
     if (dragging) return;
-    if (computeSignature() != signature) rebuild();
+    if (computeSignature() != signature) {
+        rebuild();
+        return;
+    }
+    if (++takePollTicks >= 8) {
+        takePollTicks = 0;
+        if (page == Page::Playback) {
+            const auto list = recordedTakesWithSelection(audioEngine.listRecordedTakes(1000),
+                                                         selectedTake);
+            const auto files = takeWavFiles(selectedTake);
+            if (takeDiskSignature(list, selectedTake, files) != takeSignature) rebuild();
+        }
+    }
 }
 
 void PatchView::rebuild() {
@@ -194,7 +239,10 @@ void PatchView::rebuild() {
             leftCards.push_back(card);
             if (!e.armed) continue;
             Card row = card;
-            row.title = (e.recordName.isNotEmpty() ? e.recordName : e.name) + ".wav";
+            const auto stem = e.recordName.isNotEmpty()
+                ? e.recordName
+                : juce::String(pluginrack::sanitizeTrackName(e.name.toStdString()));
+            row.title = stem + ".wav";
             row.subtitle = "Click to rename";
             rightCards.push_back(row);
             Cable cable;
@@ -206,16 +254,20 @@ void PatchView::rebuild() {
     } else {
         leftCaptionText = "Files in take";
         rightCaptionText = "Channels";
-        takes = audioEngine.listRecordedTakes();
+        takes = recordedTakesWithSelection(audioEngine.listRecordedTakes(1000), selectedTake);
         takeCombo.clear(juce::dontSendNotification);
         int select = 0;
         for (int i = 0; i < takes.size(); ++i) {
             takeCombo.addItem(takes[i].getFileName(), i + 1);
             if (takes[i] == selectedTake) select = i + 1;
         }
-        if (select == 0 && takes.size() > 0 && selectedTake == juce::File()) {
-            select = 1;
-            selectedTake = takes[0];
+        if (select == 0) {
+            if (!takes.isEmpty()) {
+                select = 1;
+                selectedTake = takes[0];
+            } else {
+                selectedTake = juce::File();
+            }
         }
         takeCombo.setSelectedId(select, juce::dontSendNotification);
 
@@ -233,31 +285,31 @@ void PatchView::rebuild() {
             card.connected = state.isRecordingSource;
             rightCards.push_back(card);
         }
-        if (selectedTake != juce::File()) {
-            auto files = selectedTake.findChildFiles(juce::File::findFiles, false, "*.wav");
-            std::sort(files.begin(), files.end(), [](const juce::File& a, const juce::File& b) {
-                return a.getFileName().compareIgnoreCase(b.getFileName()) < 0;
-            });
-            for (const auto& file : files) {
-                Card card;
-                card.title = file.getFileNameWithoutExtension();
-                card.useHue = false;
-                card.file = file;
-                card.subtitle = "Not linked";
-                for (std::size_t j = 0; j < rightCards.size(); ++j) {
-                    if (rightCards[j].file != file) continue;
-                    card.connected = true;
-                    card.subtitle = "On " + rightCards[j].title;
-                    Cable cable;
-                    cable.from = static_cast<int>(leftCards.size());
-                    cable.to = static_cast<int>(j);
-                    cables.push_back(cable);
-                }
-                leftCards.push_back(card);
+        const auto files = takeWavFiles(selectedTake);
+        takeSignature = takeDiskSignature(takes, selectedTake, files);
+        for (const auto& file : files) {
+            Card card;
+            card.title = file.getFileNameWithoutExtension();
+            card.useHue = false;
+            card.file = file;
+            card.subtitle = "Not linked";
+            for (std::size_t j = 0; j < rightCards.size(); ++j) {
+                if (rightCards[j].file != file) continue;
+                card.connected = true;
+                card.subtitle = "On " + rightCards[j].title;
+                Cable cable;
+                cable.from = static_cast<int>(leftCards.size());
+                cable.to = static_cast<int>(j);
+                cables.push_back(cable);
             }
+            leftCards.push_back(card);
         }
         if (takes.isEmpty()) emptyText = "No recordings yet. Record a take, then patch it here.";
         else if (leftCards.empty()) emptyText = "This take has no WAV files.";
+    }
+    if (page == Page::Record) {
+        takeSignature.clear();
+        takePollTicks = 0;
     }
     signature = computeSignature();
     updateLayout();
