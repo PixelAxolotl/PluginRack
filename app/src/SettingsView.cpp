@@ -456,7 +456,7 @@ SettingsView::SettingsView(AudioEngine& engine)
     theme::ui::styleCombo(recordTapCombo);
     recordTapCombo.addItem("Pre-fader", 1);
     recordTapCombo.addItem("Post-fader", 2);
-    recordTapCombo.setTooltip("Where channel tracks are tapped. Buses and outputs always record post-fader.");
+    recordTapCombo.setTooltip("Where channel tracks are tapped. Outputs always record post-fader; buses cannot be recorded.");
     recordTapCombo.setScrollWheelEnabled(false);
     recordTapCombo.onChange = [this] {
         auto format = audioEngine.getRecordFormat();

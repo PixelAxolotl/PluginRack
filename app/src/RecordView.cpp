@@ -419,7 +419,7 @@ RecordView::RecordView(AudioEngine& engine)
     theme::ui::styleCombo(tapCombo);
     tapCombo.addItem("Pre-fader", 1);
     tapCombo.addItem("Post-fader", 2);
-    tapCombo.setTooltip("Where channel tracks are tapped. Buses and outputs always record post-fader.");
+    tapCombo.setTooltip("Where channel tracks are tapped. Outputs always record post-fader; buses cannot be recorded.");
     tapCombo.setScrollWheelEnabled(false);
     tapCombo.onChange = [this] {
         auto format = audioEngine.getRecordFormat();

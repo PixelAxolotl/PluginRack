@@ -19,9 +19,12 @@ void AudioEngine::setOutputRecordArmed(std::uint32_t outputId, bool armed) {
 }
 
 void AudioEngine::setBusRecordArmed(std::uint32_t busId, bool armed) {
+    // Buses cannot be recorded. The arm flag is forced off so nothing a bus
+    // might still carry (an old call, a stale control) ever starts a track.
+    juce::ignoreUnused(armed);
     const juce::ScopedLock lock(stateLock);
     for (auto& bus : buses)
-        if (bus->id == busId) bus->recordArmed.set(armed);
+        if (bus->id == busId) bus->recordArmed.set(false);
 }
 
 std::vector<AudioEngine::RecordArmEntry> AudioEngine::getRecordArmEntries() const {
@@ -30,9 +33,6 @@ std::vector<AudioEngine::RecordArmEntry> AudioEngine::getRecordArmEntries() cons
     for (const auto& channel : channels)
         entries.push_back({pluginrack::RecordSourceKind::Channel, channel->id, channel->name,
                            channel->recordArmed.get(), channel->recordName, channel->colourHue});
-    for (const auto& bus : buses)
-        entries.push_back({pluginrack::RecordSourceKind::Bus, bus->id, bus->name,
-                           bus->recordArmed.get(), bus->recordName, bus->colourHue});
     for (const auto& output : outputs)
         entries.push_back({pluginrack::RecordSourceKind::Output, output->id, output->name,
                            output->recordArmed.get(), output->recordName, output->colourHue});
@@ -95,11 +95,6 @@ std::vector<pluginrack::RecordTrackSpec> AudioEngine::getArmedTrackSpecs() const
         specs.push_back({pluginrack::RecordSourceKind::Channel, channel->id,
                          (channel->recordName.isNotEmpty() ? channel->recordName : channel->name).toStdString(),
                          channel->layout == pluginrack::ChannelLayout::Mono ? 1 : 2});
-    }
-    for (const auto& bus : buses) {
-        if (!bus->recordArmed.get()) continue;
-        specs.push_back({pluginrack::RecordSourceKind::Bus, bus->id,
-                         (bus->recordName.isNotEmpty() ? bus->recordName : bus->name).toStdString(), 2});
     }
     for (const auto& output : outputs) {
         if (!output->recordArmed.get()) continue;

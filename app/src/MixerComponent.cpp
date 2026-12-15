@@ -215,10 +215,11 @@ MixerComponent::OutputStrip::OutputStrip(MeterTicker& ticker,
     recButton.setColour(juce::TextButton::textColourOffId, theme::text());
     recButton.setColour(juce::TextButton::textColourOnId, theme::onAccent(theme::red()));
     recButton.onClick = [this] {
-        if (bus) audioEngine.setBusRecordArmed(output.id, recButton.getToggleState());
-        else audioEngine.setOutputRecordArmed(output.id, recButton.getToggleState());
+        audioEngine.setOutputRecordArmed(output.id, recButton.getToggleState());
     };
-    addAndMakeVisible(recButton);
+    // Buses cannot be recorded: no Rec button on a bus strip.
+    addChildComponent(recButton);
+    recButton.setVisible(!bus);
 
     refreshInserts();
 }
@@ -851,10 +852,14 @@ void MixerComponent::OutputStrip::resized() {
     // mute at very bottom, matching the input strip's mute/solo height
     auto muteRow = area.removeFromBottom(theme::metrics::kRowH);
     {
-        const int halfW = (muteRow.getWidth() - theme::ui::kSpace1) / 2;
-        muteButton.setBounds(muteRow.removeFromLeft(halfW));
-        muteRow.removeFromLeft(theme::ui::kSpace1);
-        recButton.setBounds(muteRow);
+        if (bus) {
+            muteButton.setBounds(muteRow);
+        } else {
+            const int halfW = (muteRow.getWidth() - theme::ui::kSpace1) / 2;
+            muteButton.setBounds(muteRow.removeFromLeft(halfW));
+            muteRow.removeFromLeft(theme::ui::kSpace1);
+            recButton.setBounds(muteRow);
+        }
     }
 
     // fader + meter (shorter, ~half of input height) above mute. The meter
