@@ -1,6 +1,7 @@
 #include "pluginrack/RecordingScanner.h"
 
 #include <algorithm>
+#include <exception>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -136,6 +137,15 @@ bool parseTakeFolderName(const std::string& name, std::tm& localTime) {
     return true;
 }
 
+namespace {
+// UTF-8 form of a path element. path::string() throws on Windows when the name
+// holds characters the ANSI code page cannot represent (e.g. Japanese file names).
+std::string utf8Name(const fs::path& p) {
+    const auto u = p.filename().u8string();
+    return std::string(reinterpret_cast<const char*>(u.data()), u.size());
+}
+}  // namespace
+
 std::vector<RecordedTake> scanRecordings(const fs::path& baseFolder,
                                          const std::atomic<bool>* cancel) {
     std::vector<RecordedTake> takes;
@@ -149,9 +159,10 @@ std::vector<RecordedTake> scanRecordings(const fs::path& baseFolder,
         std::error_code entryEc;
         if (!it->is_directory(entryEc) || entryEc) continue;
 
+        try {
         RecordedTake take;
         take.folder = it->path();
-        take.name = take.folder.filename().string();
+        take.name = utf8Name(take.folder);
 
         std::error_code innerEc;
         for (fs::directory_iterator f(take.folder, fs::directory_options::skip_permission_denied,
@@ -164,7 +175,7 @@ std::vector<RecordedTake> scanRecordings(const fs::path& baseFolder,
             const std::uint64_t size = f->file_size(fileEc);
             if (fileEc) continue;
             take.sizeBytes += size;
-            const std::string fileName = f->path().filename().string();
+            const std::string fileName = utf8Name(f->path());
             const std::string lowered = lowerAscii(fileName);
             const bool isWav = endsWith(lowered, ".wav");
             const bool isPart = endsWith(lowered, ".wav.part");
@@ -194,6 +205,9 @@ std::vector<RecordedTake> scanRecordings(const fs::path& baseFolder,
             take.startTime = timeEc ? 0 : fileTimeToTimeT(ft);
         }
         takes.push_back(std::move(take));
+        } catch (const std::exception&) {
+            // Skip a folder whose entries cannot be read; never abort the whole scan.
+        }
     }
 
     std::sort(takes.begin(), takes.end(), [](const RecordedTake& a, const RecordedTake& b) {

@@ -162,9 +162,9 @@ void RecordView::TrackRow::lookAndFeelChanged() {
 RecordView::TakeRow::TakeRow(const pluginrack::RecordedTake& take, bool expanded, bool playable,
                              bool busy) {
     const auto when = juce::Time(static_cast<juce::int64>(take.startTime) * 1000);
-    nameLabel.setText(take.startTime > 0 ? when.toString(true, true) : juce::String(take.name),
+    nameLabel.setText(take.startTime > 0 ? when.toString(true, true) : juce::String::fromUTF8(take.name.c_str()),
                       juce::dontSendNotification);
-    nameLabel.setTooltip(juce::String(take.name));
+    nameLabel.setTooltip(juce::String::fromUTF8(take.name.c_str()));
     nameLabel.setFont(theme::ui::itemFont());
     nameLabel.setColour(juce::Label::textColourId, theme::text());
     nameLabel.setJustificationType(juce::Justification::centredLeft);
@@ -251,7 +251,7 @@ void RecordView::TakeRow::lookAndFeelChanged() {
 // ---- FileRow -------------------------------------------------------------
 
 RecordView::FileRow::FileRow(const pluginrack::RecordedTrack& track, bool playable) {
-    nameLabel.setText(juce::String(track.name), juce::dontSendNotification);
+    nameLabel.setText(juce::String::fromUTF8(track.name.c_str()), juce::dontSendNotification);
     nameLabel.setTooltip(toJuceFile(track.file).getFullPathName());
     nameLabel.setFont(theme::ui::bodyFont());
     nameLabel.setColour(juce::Label::textColourId, theme::text());
@@ -312,7 +312,12 @@ RecordView::ScanThread::~ScanThread() {
 }
 
 void RecordView::ScanThread::run() {
-    auto result = pluginrack::scanRecordings(toFsPath(folder), &cancel);
+    std::vector<pluginrack::RecordedTake> result;
+    try {
+        result = pluginrack::scanRecordings(toFsPath(folder), &cancel);
+    } catch (...) {
+        // A bad entry must never leave the list stuck on "Scanning...".
+    }
     if (!threadShouldExit() && done) done(std::move(result));
 }
 
@@ -683,7 +688,7 @@ void RecordView::rebuildTakeRows() {
         const bool expanded = expandedTakes.contains(folder.getFullPathName());
         auto row = std::make_unique<TakeRow>(take, expanded, static_cast<bool>(onPlayTake),
                                              isTakeBusy(folder));
-        const auto summary = juce::String(take.name) + " ("
+        const auto summary = juce::String::fromUTF8(take.name.c_str()) + " ("
                              + juce::String(static_cast<int>(take.tracks.size())) + " tracks, "
                              + sizeText(take.sizeBytes) + ")";
         row->onToggleExpand = [this, folder] {

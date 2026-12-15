@@ -435,3 +435,22 @@ TEST_CASE("a take written by the recorder is listed by the recordings scanner") 
     REQUIRE(takes[0].seconds > 0.09);
     fs::remove_all(dir);
 }
+
+TEST_CASE("the recordings scanner survives non-ASCII file and folder names") {
+    const auto dir = tempDir("scanned_unicode");
+    const auto odd = dir / fs::path(u8"\u30c6\u30b9\u30c8");  // Japanese folder
+    fs::create_directories(odd);
+    {
+        std::ofstream(odd / fs::path(u8"\u6b4c.lrc")) << "lyrics";
+        std::ofstream(odd / fs::path(u8"\u66f2.wav")) << "not a wav";
+    }
+    const auto take = dir / "20261215_035830";
+    fs::create_directories(take);
+    std::ofstream(take / "Channel 4.wav") << "x";
+    const auto takes = pluginrack::scanRecordings(dir);
+    REQUIRE_NOTHROW(takes.size());
+    bool sawTake = false;
+    for (const auto& t : takes) sawTake = sawTake || t.name == "20261215_035830";
+    REQUIRE(sawTake);
+    fs::remove_all(dir);
+}
