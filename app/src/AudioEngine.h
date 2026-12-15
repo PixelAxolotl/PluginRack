@@ -804,6 +804,7 @@ public:
         juce::String name;
         bool armed = false;
         juce::String recordName; // "" = records under the strip name
+        float hue = 0.0f;        // strip identity colour
     };
     // Every channel, bus and output, in mixer order.
     std::vector<RecordArmEntry> getRecordArmEntries() const;

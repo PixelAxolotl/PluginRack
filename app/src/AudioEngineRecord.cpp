@@ -29,13 +29,13 @@ std::vector<AudioEngine::RecordArmEntry> AudioEngine::getRecordArmEntries() cons
     const juce::ScopedLock lock(stateLock);
     for (const auto& channel : channels)
         entries.push_back({pluginrack::RecordSourceKind::Channel, channel->id, channel->name,
-                           channel->recordArmed.get(), channel->recordName});
+                           channel->recordArmed.get(), channel->recordName, channel->colourHue});
     for (const auto& bus : buses)
         entries.push_back({pluginrack::RecordSourceKind::Bus, bus->id, bus->name,
-                           bus->recordArmed.get(), bus->recordName});
+                           bus->recordArmed.get(), bus->recordName, bus->colourHue});
     for (const auto& output : outputs)
         entries.push_back({pluginrack::RecordSourceKind::Output, output->id, output->name,
-                           output->recordArmed.get(), output->recordName});
+                           output->recordArmed.get(), output->recordName, output->colourHue});
     return entries;
 }
 

@@ -190,6 +190,9 @@ RecordView::TakeRow::TakeRow(const pluginrack::RecordedTake& take, bool expanded
 
     playButton.onClick = [this] { if (onPlay) onPlay(); };
     addAndMakeVisible(playButton);
+    patchButton.setTooltip("Open the patch bay to choose which channel plays each file of this take");
+    patchButton.onClick = [this] { if (onEditPatch) onEditPatch(); };
+    addAndMakeVisible(patchButton);
     renameButton.setTooltip("Rename this take's folder");
     renameButton.onClick = [this] { if (onRename) onRename(); };
     addAndMakeVisible(renameButton);
@@ -229,6 +232,8 @@ void RecordView::TakeRow::resized() {
     renameButton.setBounds(area.removeFromRight(64));
     area.removeFromRight(theme::ui::kRowGap);
     playButton.setBounds(area.removeFromRight(52));
+    area.removeFromRight(theme::ui::kRowGap);
+    patchButton.setBounds(area.removeFromRight(88));
     area.removeFromRight(theme::ui::kSpace3);
     nameLabel.setBounds(area.removeFromTop(area.getHeight() / 2));
     metaLabel.setBounds(area);
@@ -242,7 +247,7 @@ void RecordView::TakeRow::paint(juce::Graphics& g) {
 
 void RecordView::TakeRow::lookAndFeelChanged() {
     nameLabel.setColour(juce::Label::textColourId, theme::text());
-    for (auto* button : {&expandButton, &playButton, &renameButton, &openButton, &deleteButton})
+    for (auto* button : {&expandButton, &playButton, &patchButton, &renameButton, &openButton, &deleteButton})
         theme::ui::styleButton(*button);
     deleteButton.setColour(juce::TextButton::textColourOffId, theme::red());
     repaint();
@@ -342,6 +347,10 @@ RecordView::RecordView(AudioEngine& engine)
     patchButton.onClick = [this] {
         patchView.setVisible(patchButton.getToggleState());
         if (patchButton.getToggleState()) patchView.toFront(false);
+    };
+    patchView.onClose = [this] {
+        patchButton.setToggleState(false, juce::dontSendNotification);
+        patchView.setVisible(false);
     };
     addAndMakeVisible(patchButton);
     addChildComponent(patchView);
@@ -523,6 +532,13 @@ void RecordView::timerCallback() {
         slowTicks = 0;
         tickSlow();
     }
+}
+
+void RecordView::openPatchBay(const juce::File& takeFolder) {
+    patchButton.setToggleState(true, juce::dontSendNotification);
+    patchView.showPlayback(takeFolder);
+    patchView.setVisible(true);
+    patchView.toFront(false);
 }
 
 void RecordView::updateTransport() {
@@ -756,6 +772,7 @@ void RecordView::rebuildTakeRows() {
             });
         };
         row->onPlay = [this, folder] { if (onPlayTake) onPlayTake(folder); };
+        row->onEditPatch = [this, folder] { openPatchBay(folder); };
         row->onRename = [this, folder] { promptRenameTake(folder); };
         row->onOpenFolder = [this, folder] { folder.revealToUser(); };
         row->onDelete = [this, folder, summary] { confirmDeleteTake(folder, summary); };

@@ -98,6 +98,7 @@ private:
 
         std::function<void()> onToggleExpand;
         std::function<void()> onPlay;
+        std::function<void()> onEditPatch;
         std::function<void()> onRename;
         std::function<void()> onOpenFolder;
         std::function<void()> onDelete;
@@ -107,6 +108,7 @@ private:
         juce::Label metaLabel;
         juce::TextButton expandButton{"+"};
         juce::TextButton playButton{"Play"};
+        juce::TextButton patchButton{"Edit patch"};
         juce::TextButton renameButton{"Rename"};
         juce::TextButton openButton{"Open folder"};
         juce::TextButton deleteButton{"Delete"};
@@ -160,6 +162,7 @@ private:
     void updateStatus();
     void updateRecordButton();
     void updateTransport();
+    void openPatchBay(const juce::File& takeFolder);
     void startScan();
     void onScanFinished(std::vector<pluginrack::RecordedTake> takes);
     void applyPlayability();

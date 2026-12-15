@@ -1,28 +1,35 @@
 #pragma once
 
 // UNCOMPILED: app/ is Windows-only and this file was written without a
-// toolchain. It mirrors RecordView.
+// toolchain. It follows the Patches tab (PatchesView): cards with sockets,
+// dashed curved cables, drag from a socket onto a card, right-click a cable
+// to remove it.
 
 #include <JuceHeader.h>
 
 #include <cstdint>
 #include <functional>
-#include <memory>
 #include <vector>
 
 #include "AudioEngine.h"
 #include "Theme.h"
 
-// The Record tab's patch bay. Two sections drawn with cables:
-//   RECORD     strip -> file name   (arm it and choose the file it records to)
-//   PLAY BACK  file  -> channel     (choose which channel plays each file of a take)
-// Nothing is stored here: arm flags and record names live in the engine (the
-// record name is saved with the scene) and a file's channel is the channel's
-// own playback file.
+// The Record tab's patch bay. Two pages:
+//   Record     strips -> "Record into take": drag a strip onto the recorder to
+//              arm it; click its file row to rename the file it records to.
+//   Playback   the files of one take -> channels: drag a file onto a channel
+//              to play it there; removing the cable brings the live input back.
+// Nothing is stored here: arm flags, record names (saved with the scene) and a
+// channel's playback file all live in the engine.
 class PatchView final : public juce::Component, private juce::Timer {
 public:
     explicit PatchView(AudioEngine& engine);
     ~PatchView() override;
+
+    // Opens the Playback page on a take (the host shows this view first).
+    void showPlayback(const juce::File& takeFolder);
+    // Fired when the user closes the bay with its own Close button.
+    std::function<void()> onClose;
 
     void resized() override;
     void paint(juce::Graphics& g) override;
@@ -30,55 +37,82 @@ public:
     void lookAndFeelChanged() override;
 
 private:
-    class Content final : public juce::Component {
-    public:
-        std::function<void(juce::Graphics&)> onPaint;
-        void paint(juce::Graphics& g) override {
-            if (onPaint) onPaint(g);
-        }
+    enum class Page { Record, Playback };
+
+    struct Card {
+        juce::String title;
+        juce::String subtitle;
+        float hue = 0.0f;
+        bool useHue = true;
+        bool connected = false;
+        std::uint32_t id = 0;
+        pluginrack::RecordSourceKind kind = pluginrack::RecordSourceKind::Channel;
+        juce::String recordName; // Record page: the strip's current patch name
+        juce::File file;         // Playback page: the take file
+        juce::Rectangle<int> box;
+        juce::Point<int> port;    // right-edge socket (left column)
+        juce::Point<int> landing; // left-edge socket (right column)
+    };
+    struct Cable {
+        int from = 0; // index in leftCards
+        int to = 0;   // index in rightCards
     };
 
-    struct RecordRow {
-        AudioEngine::RecordArmEntry entry;
-        juce::ToggleButton arm;
-        juce::Label source;
-        juce::TextEditor fileName;
-    };
-    struct PlayRow {
-        juce::File file;
-        juce::Label label;
-        juce::ComboBox target;
-    };
-    struct ChannelNode {
-        std::uint32_t id = 0;
-        juce::String name;
-        juce::Label label;
-        juce::TextButton unplug{"Unplug"};
+    class Canvas final : public juce::Component {
+    public:
+        explicit Canvas(PatchView& ownerIn) : owner(ownerIn) {}
+        void paint(juce::Graphics& g) override { owner.paintCanvas(g); }
+        void mouseDown(const juce::MouseEvent& e) override { owner.canvasMouseDown(e); }
+        void mouseDrag(const juce::MouseEvent& e) override { owner.canvasMouseDrag(e); }
+        void mouseUp(const juce::MouseEvent& e) override { owner.canvasMouseUp(e); }
+
+    private:
+        PatchView& owner;
     };
 
     void timerCallback() override;
     void rebuild();
-    void layoutRows();
-    void paintCables(juce::Graphics& g);
+    void updateLayout();
+    void setPage(Page newPage);
     juce::String computeSignature() const;
-    void chooseTarget(PlayRow& row);
+    void paintCanvas(juce::Graphics& g);
+    void paintCard(juce::Graphics& g, const Card& card, bool leftColumn);
+    void canvasMouseDown(const juce::MouseEvent& e);
+    void canvasMouseDrag(const juce::MouseEvent& e);
+    void canvasMouseUp(const juce::MouseEvent& e);
+    void removeCable(const Cable& cable);
+    void commitDrop(int fromIndex, juce::Point<int> pos);
+    void promptRecordName(const Card& card);
+    juce::Point<float> cableStart(const Cable& cable) const;
+    juce::Point<float> cableEnd(const Cable& cable) const;
 
     AudioEngine& audioEngine;
 
-    juce::Viewport viewport;
-    Content content;
+    Page page = Page::Record;
+    juce::TextButton recordPageButton{"Record"};
+    juce::TextButton playbackPageButton{"Playback"};
+    juce::TextButton closeButton{"Close"};
     juce::ComboBox takeCombo;
+    juce::Label hintLabel;
+    juce::Viewport viewport;
+    Canvas canvas{*this};
+
     juce::Array<juce::File> takes;
     juce::File selectedTake;
-    std::vector<AudioEngine::RecordArmEntry> channelEntries;
-    std::vector<std::unique_ptr<RecordRow>> recordRows;
-    std::vector<std::unique_ptr<PlayRow>> playRows;
-    std::vector<std::unique_ptr<ChannelNode>> channelNodes;
-    juce::String signature;
-    juce::Rectangle<int> recordCaption;
-    juce::Rectangle<int> playCaption;
-    juce::Rectangle<int> emptyNote;
+    std::vector<Card> leftCards;
+    std::vector<Card> rightCards;
+    std::vector<Cable> cables;
+    juce::Rectangle<int> leftCaption;
+    juce::Rectangle<int> rightCaption;
+    juce::Rectangle<int> recorderPanel;
+    juce::String leftCaptionText;
+    juce::String rightCaptionText;
     juce::String emptyText;
+    juce::String signature;
+
+    bool dragging = false;
+    int dragIndex = -1;
+    juce::Point<int> dragPos;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(PatchView)
 };
