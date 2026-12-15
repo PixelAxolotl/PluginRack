@@ -412,6 +412,13 @@ SpectralDenoiserWindow::SpectralDenoiserWindow(const juce::String& title,
         if (apply) apply(effect, true);
     };
 
+    content.addAndMakeVisible(presetSelector);
+    presetSelector.bind(effect, [this] {
+        syncControls();
+        if (apply) apply(effect, false);
+        refreshStatus();
+    });
+
     theme::ui::styleCombo(modeCombo);
     modeCombo.addItem("Adaptive", 1);
     modeCombo.addItem("Learn", 2);
@@ -546,6 +553,15 @@ void SpectralDenoiserWindow::clearProfile() {
     refreshStatus();
 }
 
+void SpectralDenoiserWindow::syncControls() {
+    reduction.setValue(effect.reductionDb, juce::dontSendNotification);
+    thresholdOffset.setValue(effect.thresholdOffsetDb, juce::dontSendNotification);
+    mix.setValue(effect.mixPercent, juce::dontSendNotification);
+    speed.setValue(effect.speed, juce::dontSendNotification);
+    stereoLink.setValue(effect.stereoLinkPercent, juce::dontSendNotification);
+    learnLength.setValue(effect.learnSeconds, juce::dontSendNotification);
+}
+
 void SpectralDenoiserWindow::refreshStatus() {
     if (learning) return;
     const int trimmed = static_cast<int>(std::count_if(
@@ -648,6 +664,7 @@ void SpectralDenoiserWindow::lookAndFeelChanged() {
     setBackgroundColour(theme::bg());
     theme::ui::styleTitleLabel(modeLabel);
     theme::ui::styleButton(enableButton);
+    theme::ui::styleButton(presetSelector);
     theme::ui::styleCombo(modeCombo);
     theme::ui::styleCombo(fftCombo);
     theme::ui::styleButton(learnButton);
@@ -678,11 +695,8 @@ void SpectralDenoiserWindow::resized() {
     auto area = installedContent->getLocalBounds().reduced(theme::ui::kEffectPad);
     const auto header = theme::ui::layoutEffectHeader(area.removeFromTop(theme::ui::kEffectHeaderH));
     modeLabel.setBounds(header.title.reduced(12, 0));
-    // No preset box in this window, so Enable takes the bar's right end instead
-    // of leaving the preset slot as a gap.
-    enableButton.setBounds(header.enable.translated(theme::ui::kEffectPresetW
-                                                        + theme::ui::kEffectHeaderGap,
-                                                    0));
+    presetSelector.setBounds(header.preset);
+    enableButton.setBounds(header.enable);
 
     area.removeFromTop(10);
     auto topRow = area.removeFromTop(28);

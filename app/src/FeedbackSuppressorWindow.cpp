@@ -445,6 +445,12 @@ FeedbackSuppressorWindow::FeedbackSuppressorWindow(const juce::String& title,
         if (apply) apply(effect, true);
     };
     content.addAndMakeVisible(enableButton);
+    content.addAndMakeVisible(presetSelector);
+    presetSelector.bind(effect, [this] {
+        syncControls();
+        graph.setInputSensitivityDb(effect.inputSensitivityDb);
+        if (apply) apply(effect, false);
+    });
 
     styleKnob(strength, kFeedbackSuppressorMinCuts, kFeedbackSuppressorMaxCuts, 1.0,
               "", kFeedbackSuppressorDefaultCuts, theme::cyan());
@@ -765,6 +771,7 @@ void FeedbackSuppressorWindow::lookAndFeelChanged() {
     setBackgroundColour(theme::bg());
     theme::ui::styleTitleLabel(modeLabel);
     theme::ui::styleButton(enableButton);
+    theme::ui::styleButton(presetSelector);
     for (auto* label : { &analyzerLabel, &rtaOffsetLabel, &infoLabel, &strengthLabel,
                          &attenuationLabel, &gainReductionMultiplierLabel, &sensitivityLabel,
                          &highPassLabel, &lowPassLabel, &attackLabel, &holdLabel, &releaseLabel,
@@ -799,11 +806,8 @@ void FeedbackSuppressorWindow::resized() {
     // Title and Enable share the header bar, like the denoiser and EQ windows.
     const auto header = theme::ui::layoutEffectHeader(area.removeFromTop(theme::ui::kEffectHeaderH));
     modeLabel.setBounds(header.title.reduced(12, 0));
-    // No preset box in this window, so Enable takes the bar's right end instead
-    // of leaving the preset slot as a gap.
-    enableButton.setBounds(header.enable.translated(theme::ui::kEffectPresetW
-                                                        + theme::ui::kEffectHeaderGap,
-                                                    0));
+    presetSelector.setBounds(header.preset);
+    enableButton.setBounds(header.enable);
     area.removeFromTop(6);
 
     // The meters sit in a tall right-hand column and keep the channel-strip

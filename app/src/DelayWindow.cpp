@@ -64,6 +64,12 @@ DelayWindow::DelayWindow(const juce::String& title, const pluginrack::DelayEffec
         graph.showDelay(effect);
         if (apply) apply(effect, false);
     };
+    content.addAndMakeVisible(presetSelector);
+    presetSelector.bind(effect, [this] {
+        syncControls();
+        graph.showDelay(effect);
+        if (apply) apply(effect, false);
+    });
     setupKnob(time, timeLabel, "Time", 1.0, 2000.0, 1.0, effect.timeMs * 1.0, 350.0,
               &pluginrack::DelayEffect::timeMs, " ms", 1.0);
     setupKnob(feedback, feedbackLabel, "Feedback", 0.0, 95.0, 1.0, effect.feedback * 100.0, 35.0,
@@ -80,6 +86,15 @@ DelayWindow::DelayWindow(const juce::String& title, const pluginrack::DelayEffec
 
 void DelayWindow::closeButtonPressed() {
     if (onClose) onClose();
+}
+
+void DelayWindow::syncControls() {
+    time.setValue(effect.timeMs * 1.0, juce::dontSendNotification);
+    feedback.setValue(effect.feedback * 100.0, juce::dontSendNotification);
+    lowCut.setValue(effect.lowCutHz * 1.0, juce::dontSendNotification);
+    highCut.setValue(effect.highCutHz * 1.0, juce::dontSendNotification);
+    mix.setValue(effect.mix * 100.0, juce::dontSendNotification);
+    pingPongButton.setToggleState(effect.pingPong, juce::dontSendNotification);
 }
 
 void DelayWindow::setBypassed(bool b) {
@@ -100,6 +115,7 @@ void DelayWindow::lookAndFeelChanged() {
     setBackgroundColour(theme::bg());
     theme::ui::styleTitleLabel(modeLabel);
     theme::ui::styleButton(enableButton);
+    theme::ui::styleButton(presetSelector);
     theme::ui::styleButton(pingPongButton);
     for (auto* label : { &timeLabel, &feedbackLabel, &lowCutLabel, &highCutLabel, &mixLabel })
         label->setColour(juce::Label::textColourId, theme::dim());
@@ -123,10 +139,8 @@ void DelayWindow::resized() {
     auto area = installedContent->getLocalBounds().reduced(theme::ui::kEffectPad);
     const auto header = theme::ui::layoutEffectHeader(area.removeFromTop(theme::ui::kEffectHeaderH));
     modeLabel.setBounds(header.title.reduced(12, 0));
-    // No preset box in this window, so Enable takes the bar's right end.
-    enableButton.setBounds(header.enable.translated(theme::ui::kEffectPresetW
-                                                        + theme::ui::kEffectHeaderGap,
-                                                    0));
+    presetSelector.setBounds(header.preset);
+    enableButton.setBounds(header.enable);
 
     area.removeFromTop(10);
     auto topRow = area.removeFromTop(28);

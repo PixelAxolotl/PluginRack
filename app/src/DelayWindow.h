@@ -4,6 +4,7 @@
 #include <pluginrack/DelayEffect.h>
 #include "EffectGraphs.h"
 #include "Theme.h"
+#include "PresetSelector.h"
 #include "ValueEditSlider.h"
 
 #include <functional>
@@ -31,6 +32,7 @@ public:
     std::function<void()> onClose;
 
 private:
+    void syncControls();
     void setupKnob(ValueEditSlider& slider, juce::Label& label, const juce::String& name,
                    double min, double max, double step, double value, double defaultValue,
                    float pluginrack::DelayEffect::*field, const juce::String& suffix, double scale);
@@ -42,6 +44,7 @@ private:
     effectgraphs::EffectGraphComponent graph;
     juce::Label modeLabel{"", "DELAY"};
     juce::TextButton enableButton{"Enable"};
+    PresetSelector presetSelector;
     ValueEditSlider time;
     juce::Label timeLabel{"", "Time"};
     ValueEditSlider feedback;

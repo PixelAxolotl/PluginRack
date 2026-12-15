@@ -45,6 +45,12 @@ GeneratorWindow::GeneratorWindow(const juce::String& title, const GeneratorEffec
         push(true);
     };
 
+    content.addAndMakeVisible(presetSelector);
+    presetSelector.bind(effect, [this] {
+        syncControls();
+        updateVisibility();
+        push();
+    });
     content.addAndMakeVisible(waveformCombo);
     theme::ui::styleCombo(waveformCombo);
     waveformCombo.addItem("Sine", kIdSine);
@@ -159,6 +165,7 @@ void GeneratorWindow::lookAndFeelChanged() {
     setBackgroundColour(theme::bg());
     theme::ui::styleTitleLabel(modeLabel);
     theme::ui::styleButton(enableButton);
+    theme::ui::styleButton(presetSelector);
     theme::ui::styleButton(muteButton);
     theme::ui::styleButton(addButton);
     theme::ui::styleCombo(waveformCombo);
@@ -175,13 +182,15 @@ void GeneratorWindow::resized() {
     auto area = installedContent->getLocalBounds().reduced(theme::ui::kEffectPad);
     const auto header = theme::ui::layoutEffectHeader(area.removeFromTop(theme::ui::kEffectHeaderH));
     modeLabel.setBounds(header.title.reduced(12, 0));
-    waveformCombo.setBounds(header.preset);
+    presetSelector.setBounds(header.preset);
     enableButton.setBounds(header.enable);
     area.removeFromTop(8);
     auto toggles = area.removeFromTop(28);
     muteButton.setBounds(toggles.removeFromLeft(100));
     toggles.removeFromLeft(8);
     addButton.setBounds(toggles.removeFromLeft(130));
+    toggles.removeFromLeft(8);
+    waveformCombo.setBounds(toggles.removeFromLeft(140));
     area.removeFromTop(8);
     hintLabel.setBounds(area.removeFromBottom(22));
     auto controls = area;
