@@ -174,11 +174,11 @@ void PresetSelector::saveAs(const juce::String& rawName) {
     preset.values = getValues();
     const auto folder = folderFor(kind);
     const auto file = folder.getChildFile(juce::String(pluginrack::userPresetFileStem(*name)) + ".json");
-    const auto text = juce::String(pluginrack::serializeUserPreset(preset));
+    const auto json = juce::String(pluginrack::serializeUserPreset(preset));
 
-    const auto write = [safe = juce::Component::SafePointer<PresetSelector>(this), folder, file, text] {
+    const auto write = [safe = juce::Component::SafePointer<PresetSelector>(this), folder, file, json] {
         if (safe == nullptr) return;
-        if (!folder.createDirectory().wasOk() || !file.replaceWithText(text)) {
+        if (!folder.createDirectory().wasOk() || !file.replaceWithText(json)) {
             juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon, "PluginRack",
                                                    "The preset could not be saved to " + file.getFullPathName());
             return;
