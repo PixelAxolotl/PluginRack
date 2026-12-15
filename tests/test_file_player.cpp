@@ -712,3 +712,42 @@ TEST_CASE("a late member of a group start keeps its place on the timeline") {
     CHECK(pa.underrunCount() == 0);
     CHECK(std::all_of(l.begin(), l.end(), [](float v) { return v == 0.0f; }));
 }
+
+TEST_CASE("resuming a group follows the longest track, not the first") {
+    TempDir dir;
+    REQUIRE(writeStreaming(dir.file("short.wav"), makeSignal(4800, 1, rampSample), 1, 48000,
+                           WavSampleFormat::Float32));
+    REQUIRE(writeStreaming(dir.file("long.wav"), makeSignal(48000, 1, rampSample), 1, 48000,
+                           WavSampleFormat::Float32));
+    FilePlayer shortTrack;
+    FilePlayer longTrack;
+    REQUIRE(shortTrack.open(dir.file("short.wav"), 48000, 256));
+    REQUIRE(longTrack.open(dir.file("long.wav"), 48000, 256));
+    PlaybackGroup group;
+    group.add(shortTrack);
+    group.add(longTrack);
+    shortTrack.seek(30000);
+    longTrack.seek(30000);
+    CHECK(group.playAll(5.0));
+    CHECK(longTrack.positionFrames() == 30000);
+}
+
+TEST_CASE("turning loop on after the reader reached the end still loops") {
+    TempDir dir;
+    REQUIRE(writeStreaming(dir.file("a.wav"), makeSignal(512, 1, rampSample), 1, 48000,
+                           WavSampleFormat::Float32));
+    FilePlayer player;
+    REQUIRE(player.open(dir.file("a.wav"), 48000, 256));
+    player.play();
+    REQUIRE(waitFor([&] { return player.isReady(); }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(30)); // reader hits the end
+    player.setLoop(true);
+    REQUIRE(waitFor([&] { return player.isReady(); }));
+    std::vector<float> l(256);
+    std::vector<float> r(256);
+    for (int i = 0; i < 8; ++i) {
+        REQUIRE(waitFor([&] { return player.queuedSlots() > 0; }));
+        player.pull(l.data(), r.data(), 256);
+    }
+    CHECK(player.state() == FilePlayer::State::Playing);
+}

@@ -117,7 +117,7 @@ public:
     void pause();
     void stop(); // pause and rewind to 0
     void seek(std::uint64_t frame);
-    void setLoop(bool loop) noexcept { loop_.store(loop, std::memory_order_release); }
+    void setLoop(bool loop) noexcept;
     bool loop() const noexcept { return loop_.load(std::memory_order_acquire); }
 
     State state() const noexcept {
@@ -187,6 +187,7 @@ private:
     std::atomic<bool> loop_{false};
     std::atomic<bool> strict_{false};
     std::atomic<bool> quit_{false};
+    std::atomic<bool> readerAtEnd_{false}; // end marker queued
     std::atomic<bool> hold_{false};
     std::atomic<std::uint32_t> gen_{0};
     std::atomic<std::uint32_t> readyGen_{0xFFFFFFFFu};

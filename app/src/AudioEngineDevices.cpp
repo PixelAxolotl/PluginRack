@@ -160,6 +160,11 @@ juce::String AudioEngine::reassignChannelInputDevice(std::uint32_t channelId,
 juce::String AudioEngine::setChannelInputDevice(std::uint32_t channelId, const juce::String& deviceName) {
     const auto error = reassignChannelInputDevice(channelId, deviceName);
     // Picking a device (or "None") ends a recorded-track source; no-op otherwise.
+    if (error.isEmpty() && isSilentDeviceName(deviceName)) {
+        // "None" also forgets the microphone a recording strip would return to.
+        const juce::ScopedLock lock(stateLock);
+        if (auto* channel = findChannel(channelId)) channel->sourceDeviceId.clear();
+    }
     if (error.isEmpty()) clearChannelPlayback(channelId);
     if (error.isEmpty()) bumpStructureRevision();
     return error;
@@ -847,6 +852,7 @@ juce::String AudioEngine::setOutputDeviceImpl(std::uint32_t outputId, const juce
             out->output = std::move(prevOutput);
         } else {
             const double newRate = prevOutput->getSampleRate();
+            if (isClock) interruptRecordingIfRateChanges(newRate);
             const int newBuf = juce::jmax(1, prevOutput->getBufferSize());
             auto modeName = audioengine_detail::deviceModeName(prevOutput->getActiveDeviceType());
             const int numOut = juce::jmax(2, prevOutput->getNumDeviceOutputChannels());
@@ -1146,6 +1152,7 @@ juce::String AudioEngine::setOutputDeviceImpl(std::uint32_t outputId, const juce
 
     if (isClock) {
         const double newRate = newPlayback->getSampleRate();
+        interruptRecordingIfRateChanges(newRate);
         int newBuf = newPlayback->getBufferSize();
         if (newBuf <= 0) newBuf = 256;
         {
