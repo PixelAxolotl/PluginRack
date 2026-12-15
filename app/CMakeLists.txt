@@ -49,6 +49,8 @@ target_sources(pluginrack_app PRIVATE
     src/IoView.h
     src/LatencyBudgetView.h
     src/PageHeader.h
+    src/PresetSelector.cpp
+    src/PresetSelector.h
     src/PlaybackBar.h
     src/RealtimeThread.h
     src/DeviceMenu.h
