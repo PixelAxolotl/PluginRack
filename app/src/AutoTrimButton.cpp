@@ -29,7 +29,9 @@ void AutoTrimButton::syncToChannel() {
     if (id == 0) { setMode(Mode::Idle); return; }
     const auto status = audioEngine.getChannelAutoTrim(id);
     sawLearning = status.state == AudioEngine::AutoTrimState::Learning;
-    setMode(sawLearning ? Mode::Learning : Mode::Idle);
+    // Finished while another channel was shown: apply the result now.
+    if (status.state == AudioEngine::AutoTrimState::Done) finish(status);
+    else setMode(sawLearning ? Mode::Learning : Mode::Idle);
 }
 
 void AutoTrimButton::clicked() {
