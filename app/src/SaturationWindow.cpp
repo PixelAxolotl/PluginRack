@@ -113,7 +113,14 @@ SaturationWindow::SaturationWindow(const juce::String& title, const pluginrack::
     setupKnob(output, outputLabel, "Output", -24.0, 12.0, 0.5, effect.outputDb * 1.0, 0.0,
               &pluginrack::SaturationEffect::outputDb, " dB", 1.0);
 
+    startTimerHz(30);
     setVisible(true);
+}
+
+void SaturationWindow::timerCallback() {
+    // A hidden panel has nothing to draw (same guard as DynamicsWindow).
+    if (!isShowing() || !pullLevels) return;
+    graph.setLiveLevels(pullLevels());
 }
 
 void SaturationWindow::closeButtonPressed() {

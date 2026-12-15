@@ -14,6 +14,7 @@
 #include <pluginrack/DynamicsEffect.h>
 #include <pluginrack/EqEngine.h>
 #include <pluginrack/LimiterEffect.h>
+#include <pluginrack/SaturationMeter.h>
 #include <pluginrack/MultibandEffect.h>
 #include <pluginrack/ReverbEffect.h>
 #include <pluginrack/SaturationEffect.h>
@@ -79,7 +80,7 @@ public:
     void setReverb(const pluginrack::ReverbEffect& effect);
     void setDelay(const pluginrack::DelayEffect& effect);
     // Live dot on the transfer curve; pass <= -90 dB to hide it.
-    void setSaturation(const pluginrack::SaturationEffect& effect, float liveInputDb);
+    void setSaturation(const pluginrack::SaturationEffect& effect, const pluginrack::SaturationLevels& levels);
 
     void resized() override;
     void paint(juce::Graphics& g) override;
@@ -102,7 +103,7 @@ private:
     pluginrack::ReverbEffect reverb;
     pluginrack::DelayEffect delay;
     pluginrack::SaturationEffect saturation;
-    float saturationLiveDb = -100.0f;
+    pluginrack::SaturationTrail saturationTrail;
     bool hasGate = false;
     juce::Image vstSnapshot;
     float inputDb = -60.0f;

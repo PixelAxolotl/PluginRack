@@ -1241,8 +1241,15 @@ void AudioEngine::render(int frames) {
             if (step.index < channel->generatorProcessors.size())
                 channel->generatorProcessors[step.index].process(block.getWritePointer(0), block.getWritePointer(1), count);
         } else if (step.type == pluginrack::ChainItemType::Saturation) {
-            if (step.index < channel->saturationProcessors.size())
-                channel->saturationProcessors[step.index].process(block.getWritePointer(0), block.getWritePointer(1), count);
+            if (step.index < channel->saturationProcessors.size()) {
+                if (step.index < channel->saturationMeters.size())
+                    pluginrack::processSaturationMetered(channel->saturationProcessors[step.index],
+                                                         channel->saturationMeters[step.index],
+                                                         block.getWritePointer(0), block.getWritePointer(1), count,
+                                                         currentSampleRate);
+                else
+                    channel->saturationProcessors[step.index].process(block.getWritePointer(0), block.getWritePointer(1), count);
+            }
         } else if (step.type == pluginrack::ChainItemType::Reverb) {
             if (step.index < channel->reverbProcessors.size())
                 channel->reverbProcessors[step.index].process(block.getWritePointer(0), block.getWritePointer(1), count);
@@ -1672,8 +1679,15 @@ void AudioEngine::render(int frames) {
             if (step.index < strip->generatorProcessors.size())
                 strip->generatorProcessors[step.index].process(block.getWritePointer(0), block.getWritePointer(1), count);
         } else if (step.type == pluginrack::ChainItemType::Saturation) {
-            if (step.index < strip->saturationProcessors.size())
-                strip->saturationProcessors[step.index].process(block.getWritePointer(0), block.getWritePointer(1), count);
+            if (step.index < strip->saturationProcessors.size()) {
+                if (step.index < strip->saturationMeters.size())
+                    pluginrack::processSaturationMetered(strip->saturationProcessors[step.index],
+                                                         strip->saturationMeters[step.index],
+                                                         block.getWritePointer(0), block.getWritePointer(1), count,
+                                                         currentSampleRate);
+                else
+                    strip->saturationProcessors[step.index].process(block.getWritePointer(0), block.getWritePointer(1), count);
+            }
         } else if (step.type == pluginrack::ChainItemType::Reverb) {
             if (step.index < strip->reverbProcessors.size())
                 strip->reverbProcessors[step.index].process(block.getWritePointer(0), block.getWritePointer(1), count);

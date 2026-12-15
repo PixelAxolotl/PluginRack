@@ -11,7 +11,7 @@
 // Editor for the built-in saturation. Every control edits a copy of the
 // effect and hands the whole struct back through ApplyCallback, like the other
 // built-in windows. UNCOMPILED: written on Linux without JUCE.
-class SaturationWindow final : public juce::DocumentWindow {
+class SaturationWindow final : public juce::DocumentWindow, private juce::Timer {
 public:
     using ApplyCallback = std::function<void(const pluginrack::SaturationEffect&, bool bypassChanged)>;
 
@@ -29,8 +29,12 @@ public:
     void closeButtonPressed() override;
 
     std::function<void()> onClose;
+    // Owner-wired: the newest input/output peaks of this saturation, read from
+    // the engine's lock-free meter. Left empty, the graph shows no live dot.
+    std::function<pluginrack::SaturationLevels()> pullLevels;
 
 private:
+    void timerCallback() override;
     void setupKnob(ValueEditSlider& slider, juce::Label& label, const juce::String& name,
                    double min, double max, double step, double value, double defaultValue,
                    float pluginrack::SaturationEffect::*field, const juce::String& suffix, double scale);

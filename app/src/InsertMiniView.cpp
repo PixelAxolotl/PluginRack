@@ -150,7 +150,7 @@ void InsertMiniView::showDelay(const pluginrack::DelayEffect& effect) {
 void InsertMiniView::showSaturation(const pluginrack::SaturationEffect& effect) {
     kind = Kind::Saturation;
     saturation = effect;
-    saturationLiveDb = -100.0f;
+    saturationTrail.clear();
     resized();
     repaint();
 }
@@ -169,13 +169,14 @@ void InsertMiniView::setDelay(const pluginrack::DelayEffect& effect) {
     repaint();
 }
 
-void InsertMiniView::setSaturation(const pluginrack::SaturationEffect& effect, float liveInputDb) {
+void InsertMiniView::setSaturation(const pluginrack::SaturationEffect& effect,
+                                   const pluginrack::SaturationLevels& levels) {
     if (kind != Kind::Saturation) return;
-    // Quantise the dot to half a dB so a steady signal does not repaint every tick.
-    const float quantised = std::round(liveInputDb * 2.0f) * 0.5f;
-    if (saturation == effect && saturationLiveDb == quantised) return;
+    const auto point = pluginrack::saturationLivePoint(levels);
+    // A silent input with nothing left of the tail and no setting change needs no repaint.
+    if (saturation == effect && !point.valid && saturationTrail.size() == 0) return;
     saturation = effect;
-    saturationLiveDb = quantised;
+    saturationTrail.push(point);
     repaint();
 }
 
@@ -346,7 +347,7 @@ void InsertMiniView::paint(juce::Graphics& g) {
             effectgraphs::drawDelay(g, bounds.reduced(2.0f), delay, true);
             break;
         case Kind::Saturation:
-            effectgraphs::drawSaturation(g, bounds.reduced(2.0f), saturation, true, saturationLiveDb);
+            effectgraphs::drawSaturation(g, bounds.reduced(2.0f), saturation, true, &saturationTrail);
             break;
         case Kind::Eq: break; // the embedded curve paints itself
         case Kind::None: break;
