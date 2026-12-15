@@ -1148,6 +1148,74 @@ TEST_CASE("plugin state capture flags round-trip") {
     CHECK(insert.pluginStateCapturedAtMs == 1700000000000);
 }
 
+TEST_CASE("schema 20 routing taps and destinations round-trip") {
+    pluginrack::Scene scene;
+    scene.name = "routing";
+    pluginrack::Channel channel;
+    channel.id = 1;
+    scene.channels.push_back(channel);
+    pluginrack::Output output;
+    output.id = 1;
+    scene.outputs.push_back(output);
+    pluginrack::Bus busA;
+    busA.id = 10;
+    pluginrack::Bus busB;
+    busB.id = 20;
+    scene.buses.push_back(busA);
+    scene.buses.push_back(busB);
+
+    auto itemTap = [](std::uint32_t id, pluginrack::ChainItemType type) {
+        pluginrack::Tap tap;
+        tap.kind = pluginrack::Tap::Kind::Item;
+        tap.itemId = id;
+        tap.hasItemType = true;
+        tap.itemType = type;
+        return tap;
+    };
+
+    pluginrack::Route route;
+    route.channelId = 1;
+    route.outputId = 1;
+    route.sendGainDb = -3.0f;
+    route.sendGainDbR = -3.5f;
+    route.tap = itemTap(7, pluginrack::ChainItemType::Dynamics);
+    route.destTap = itemTap(8, pluginrack::ChainItemType::Reverb);
+    scene.routes.push_back(route);
+
+    pluginrack::BusSend send;
+    send.channelId = 1;
+    send.busId = 10;
+    send.sendGainDb = -6.0f;
+    send.sendGainDbR = -6.5f;
+    send.tap = itemTap(9, pluginrack::ChainItemType::Delay);
+    send.destTap = pluginrack::Tap{pluginrack::Tap::Kind::Output};
+    scene.busSends.push_back(send);
+
+    pluginrack::BusRoute busRoute;
+    busRoute.busId = 10;
+    busRoute.outputId = 1;
+    busRoute.sendGainDb = -5.0f;
+    busRoute.sendGainDbR = -5.5f;
+    busRoute.tap = pluginrack::Tap{pluginrack::Tap::Kind::Input};
+    busRoute.destTap = itemTap(11, pluginrack::ChainItemType::Limiter);
+    scene.busRoutes.push_back(busRoute);
+
+    pluginrack::BusBusSend busSend;
+    busSend.fromBusId = 10;
+    busSend.toBusId = 20;
+    busSend.sendGainDb = -7.0f;
+    busSend.sendGainDbR = -7.5f;
+    busSend.tap = itemTap(12, pluginrack::ChainItemType::Saturation);
+    busSend.destTap = itemTap(13, pluginrack::ChainItemType::Generator);
+    scene.busBusSends.push_back(busSend);
+
+    const std::string json = pluginrack::toJson(scene);
+    const pluginrack::SceneLoadResult loaded = pluginrack::fromJson(json);
+    REQUIRE(loaded.errors.empty());
+    REQUIRE(loaded.scene.has_value());
+    REQUIRE(*loaded.scene == scene);
+}
+
 TEST_CASE("old scenes default the capture flags off") {
     pluginrack::Scene scene;
     scene.sampleRate = 48000;
