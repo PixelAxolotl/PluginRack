@@ -112,7 +112,7 @@ void PatchView::setPage(Page newPage) {
     playbackPageButton.setToggleState(page == Page::Playback, juce::dontSendNotification);
     takeCombo.setVisible(page == Page::Playback);
     hintLabel.setText(page == Page::Record
-                          ? "Drag a strip's socket onto the recorder. Click a file to rename it. Right-click a cable to remove it."
+                          ? "Click a strip, or drag its socket onto the recorder, to record it. Click a file to rename it. Right-click a cable to remove it."
                           : "Drag a file's socket onto a channel. Right-click a cable to give the channel its live input back.",
                       juce::dontSendNotification);
     signature.clear();
@@ -427,6 +427,16 @@ void PatchView::canvasMouseDown(const juce::MouseEvent& e) {
         for (const auto& row : rightCards) {
             if (row.box.contains(pos)) {
                 promptRecordName(row);
+                return;
+            }
+        }
+        // Clicking a strip card arms or disarms it, so a strip can be picked
+        // without dragging a cable.
+        for (const auto& card : leftCards) {
+            if (card.box.contains(pos)) {
+                audioEngine.setRecordArmed(card.kind, card.id, !card.connected);
+                signature.clear();
+                rebuild();
                 return;
             }
         }
