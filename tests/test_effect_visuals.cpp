@@ -22,7 +22,7 @@ TEST_CASE("reverb profile: early bars follow the shared table and pre-delay") {
         }
     }
     CHECK(p.early[0].level == Approx(1.0f));
-    CHECK(p.tailStartMs == Approx(40.0f + kReverbEarlyTapMs[11]));
+    CHECK(p.tailStartMs == Approx(40.0f + kReverbEarlyTapMs[kReverbEarlyTapCount - 1]));
 }
 
 TEST_CASE("reverb profile: tail length follows size, decays monotonically") {
