@@ -459,7 +459,8 @@ void RecordView::timerCallback() {
 
     // A new take swaps the rows; the first fast tick after Record notices.
     const auto signature = audioEngine.getLastTakeFolder().getFullPathName() + "#"
-                           + juce::String(audioEngine.getRecordTrackCount());
+                           + juce::String(audioEngine.getRecordTrackCount()) + "#"
+                           + juce::String(recording ? 1 : 0);
     if (signature != takeSignature) rebuildTrackRows();
 
     if (recording || justStopped) {
@@ -568,10 +569,13 @@ void RecordView::rebuildArmChips() {
 
 void RecordView::rebuildTrackRows() {
     trackRows.clear();
-    takeSignature = audioEngine.getLastTakeFolder().getFullPathName() + "#"
-                    + juce::String(audioEngine.getRecordTrackCount());
-    const int count = audioEngine.getRecordTrackCount();
     const bool recording = audioEngine.isRecording();
+    takeSignature = audioEngine.getLastTakeFolder().getFullPathName() + "#"
+                    + juce::String(audioEngine.getRecordTrackCount()) + "#"
+                    + juce::String(recording ? 1 : 0);
+    // Rows exist only while a take is recording. A finished take lives in the
+    // Recordings list, so strips removed afterwards leave nothing stale here.
+    const int count = recording ? audioEngine.getRecordTrackCount() : 0;
     const double elapsed = audioEngine.getRecordElapsedSeconds();
     for (int i = 0; i < count; ++i) {
         const auto status = audioEngine.takeRecordTrackStatus(i);
@@ -799,7 +803,7 @@ void RecordView::confirmDeleteTake(const juce::File& takeFolder, const juce::Str
 void RecordView::paint(juce::Graphics& g) {
     g.fillAll(theme::bg());
     theme::ui::drawSectionCaption(g, tracksCaptionBounds,
-                                  audioEngine.isRecording() ? "Tracks - recording" : "Tracks - arm and last take");
+                                  audioEngine.isRecording() ? "Tracks - recording" : "Tracks - arm to record");
     theme::ui::drawSectionCaption(g, takesCaptionBounds, "Recordings");
     g.setColour(theme::dim());
     g.setFont(theme::ui::bodyFont());

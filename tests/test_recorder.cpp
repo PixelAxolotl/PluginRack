@@ -15,6 +15,7 @@
 
 #include "pluginrack/MixerEngine.h"
 #include "pluginrack/Recorder.h"
+#include "pluginrack/RecordingScanner.h"
 
 using namespace pluginrack;
 namespace fs = std::filesystem;
@@ -409,4 +410,28 @@ TEST_CASE("mixer engine taps channels pre/post fader and output") {
         REQUIRE(o.samples[600] == Catch::Approx(l[0]).margin(1e-6));
         fs::remove_all(dir);
     }
+}
+
+TEST_CASE("a take written by the recorder is listed by the recordings scanner") {
+    const auto dir = tempDir("scanned_take");
+    MultiTrackRecorder rec;
+    std::vector<RecordTrackSpec> specs = {
+        {RecordSourceKind::Channel, 1, "Channel 4", 1},
+        {RecordSourceKind::Bus, 2, "BUS Bus 14", 2},
+    };
+    const auto res = rec.start(dir.string(), specs, 48000, 128,
+                               {WavSampleFormat::Pcm24, RecordTapPoint::PreFader}, 1700000000);
+    REQUIRE(res.ok);
+    std::vector<float> a = ramp(4800, 0.5f);
+    for (int k = 0; k < 48; ++k) {
+        const std::size_t o = static_cast<std::size_t>(k * 100);
+        rec.pushBlock(RecordSourceKind::Channel, 1, a.data() + o, nullptr, 100);
+        rec.pushBlock(RecordSourceKind::Bus, 2, a.data() + o, a.data() + o, 100);
+    }
+    REQUIRE(rec.stop());
+    const auto takes = pluginrack::scanRecordings(dir);
+    REQUIRE(takes.size() == 1);
+    REQUIRE(takes[0].tracks.size() == 2);
+    REQUIRE(takes[0].seconds > 0.09);
+    fs::remove_all(dir);
 }

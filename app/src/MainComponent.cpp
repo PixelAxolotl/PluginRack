@@ -239,7 +239,9 @@ ToolbarComponent::ToolbarComponent() {
     theme::ui::styleButton(recordButton);
     recordButton.setTooltip("Start or stop recording every armed track into one timestamped folder");
     recordButton.onClick = [this] { if (onRecordToggle) onRecordToggle(); };
-    addAndMakeVisible(recordButton);
+    // The Record tab owns the record button; the top bar keeps only the status
+    // label. recordButton stays as an unshown member so setRecordState and
+    // onRecordToggle are unchanged.
     theme::ui::styleButton(playAllButton);
     playAllButton.setTooltip("Start every recorded-track channel together, sample-aligned");
     playAllButton.onClick = [this] { if (onPlayAll) onPlayAll(); };
@@ -536,8 +538,6 @@ void ToolbarComponent::resized() {
         playAllButton.setBounds(area.removeFromRight(76));
     }
     area.removeFromRight(8);
-    recordButton.setBounds(area.removeFromRight(76));
-    area.removeFromRight(4);
     recordLabel.setBounds(area.removeFromRight(150));
     clockBounds = area;
 }
