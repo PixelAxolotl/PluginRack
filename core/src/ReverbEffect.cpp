@@ -22,7 +22,7 @@ constexpr float kDiffuserFeedback = 0.6f;
 // The tap table and gain live in ReverbEffect.h so the editor draws the same
 // reflections the DSP reads.
 constexpr float kEarlyGain = kReverbEarlyGain;
-constexpr float kEarlyMaxMs = 48.0f;
+constexpr float kEarlyMaxMs = 68.0f;
 // Injection into the lines and tap gain out are chosen so a full-scale noise
 // input gives a wet level close to the dry level at mix = 1.
 constexpr float kInject = 0.35f;
@@ -33,8 +33,12 @@ constexpr float kTapSignR[ReverbProcessor::kLines] = {0, 1, 0, -1, 0, 1, 0, -1};
 // Damping coefficient at damping = 1 for a 32 ms line; shorter lines get
 // proportionally less, so the high-frequency decay per second does not depend
 // on how long a line is (a fixed value per pass made short lines hiss away).
-constexpr float kDampAt32ms = 0.28f;
-constexpr float kEarlyDamp = 0.45f;
+constexpr float kDampAt32ms = 0.5f;
+constexpr float kEarlyDamp = 0.6f;
+// Two one-pole low-passes (about 5 kHz each) on the diffused feed: walls and
+// air absorb highs, so a transient must not enter the network as broadband
+// noise (that was the hiss burst).
+constexpr float kInputDamp = 0.55f;
 constexpr float kTwoPi = 6.28318530717958647692f;
 constexpr int kMinLength = 8;
 
@@ -106,6 +110,8 @@ void ReverbProcessor::setEffect(const ReverbEffect& effect) {
             std::fill(diffusers_[i].buffer.begin(), diffusers_[i].buffer.end(), 0.0f);
         }
         std::fill(preDelay_.begin(), preDelay_.end(), 0.0f);
+        earlyLp_[0] = earlyLp_[1] = 0.0f;
+        inputLp_[0] = inputLp_[1] = 0.0f;
     }
     wasBypassed_ = effect_.bypassed;
 }
@@ -128,6 +134,7 @@ void ReverbProcessor::reset() noexcept {
     std::fill(preDelay_.begin(), preDelay_.end(), 0.0f);
     preWrite_ = 0;
     earlyLp_[0] = earlyLp_[1] = 0.0f;
+    inputLp_[0] = inputLp_[1] = 0.0f;
     rt60_.reset();
     damping_.reset();
     width_.reset();
@@ -194,8 +201,11 @@ void ReverbProcessor::process(float* left, float* right, int frames) noexcept {
             earlyR += v * amp * weightR;
         }
 
-        // Input diffusion: smears each transient into a burst so the network
+        // Wet input low-pass, then input diffusion: smears each transient into a burst so the network
         // is fed a dense signal instead of single clicks.
+        inputLp_[0] = fx::flushDenormal(x * (1.0f - kInputDamp) + inputLp_[0] * kInputDamp);
+        inputLp_[1] = fx::flushDenormal(inputLp_[0] * (1.0f - kInputDamp) + inputLp_[1] * kInputDamp);
+        x = inputLp_[1];
         for (int i = 0; i < kDiffusers; ++i) {
             Allpass& ap = diffusers_[i];
             const float b = ap.buffer[static_cast<std::size_t>(ap.index)];

@@ -383,3 +383,76 @@ TEST_CASE("reverb high frequencies do not vanish much faster than the body (no h
     const double relativeDb = 10.0 * std::log10(hfDecay / allDecay);
     REQUIRE(relativeDb > -14.0);
 }
+
+namespace {
+
+// Response of the reverb (zero pre-delay, mix 1) to a 5 ms noise burst
+// starting at sample 0 of the returned vector.
+std::vector<float> burstResponse(int frames) {
+    pluginrack::ReverbProcessor p;
+    p.prepare(48000.0);
+    p.setEffect(wetReverb());
+    std::vector<float> l(static_cast<std::size_t>(frames), 0.0f), r;
+    unsigned s = 777u;
+    for (int i = 0; i < 240; ++i) {
+        s = s * 1664525u + 1013904223u;
+        l[static_cast<std::size_t>(i)] = (static_cast<float>(s >> 8) / 8388608.0f - 1.0f) * 0.5f;
+    }
+    r = l;
+    runBlocks(p, l, r, 256);
+    return l;
+}
+
+// Energy of the second difference over the energy of the signal itself: a
+// brightness measure (about 2 for white noise, far lower when dark).
+double brightness(const std::vector<float>& x, int from, int to) {
+    double hf = 0.0;
+    for (int i = from; i < to; ++i) {
+        const double d = static_cast<double>(x[static_cast<std::size_t>(i)])
+                         - 2.0 * x[static_cast<std::size_t>(i) - 1] + x[static_cast<std::size_t>(i) - 2];
+        hf += d * d;
+    }
+    return hf / energy(x, from, to);
+}
+
+} // namespace
+
+TEST_CASE("reverb transient: the wash is not brighter after the onset than at it (no hiss burst)") {
+    // The v4 reverb answered a transient with a broadband burst that peaked
+    // at 25..100 ms and was 2.5x brighter there than at the onset or in the
+    // later tail ("pressure valve"). Walls and air absorb highs, so a natural
+    // wash only gets darker.
+    const auto y = burstResponse(48000);
+    REQUIRE(fxtest::allFinite(y));
+    const double onset = brightness(y, 2, 1200);       // 0..25 ms
+    const double body = brightness(y, 1200, 4800);     // 25..100 ms
+    const double late = brightness(y, 4800, 9600);     // 100..200 ms
+    REQUIRE(body < onset);
+    REQUIRE(late < body);
+    REQUIRE(body < 1.0);
+}
+
+TEST_CASE("reverb transient: wet energy does not swell after the onset") {
+    // Per-sample energy of 25..100 ms against 0..25 ms. A dense burst arriving
+    // after a thinner first 25 ms read as noise "opening up" (+3.7 dB in v4).
+    const auto y = burstResponse(48000);
+    const double onset = energy(y, 0, 1200) / 1200.0;
+    const double body = energy(y, 1200, 4800) / 3600.0;
+    REQUIRE(10.0 * std::log10(body / onset) < 1.5);
+    // And the 5 ms energy envelope has no big steps up between neighbours.
+    double previous = energy(y, 240, 480);
+    for (int start = 480; start + 240 <= 4800; start += 240) {
+        const double now = energy(y, start, start + 240);
+        REQUIRE(10.0 * std::log10(now / previous) < 6.0);
+        previous = now;
+    }
+}
+
+TEST_CASE("reverb impulse response gets darker with time from the first reflections on") {
+    const auto ir = impulseResponse(wetReverb(), 48000);
+    const double onset = brightness(ir, 2, 1200);
+    const double body = brightness(ir, 1200, 4800);
+    const double late = brightness(ir, 4800, 9600);
+    REQUIRE(body < onset);
+    REQUIRE(late < body);
+}
