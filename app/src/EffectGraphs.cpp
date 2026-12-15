@@ -168,7 +168,8 @@ void drawDelay(juce::Graphics& g, juce::Rectangle<float> area,
 }
 
 void drawSaturation(juce::Graphics& g, juce::Rectangle<float> area,
-                    const pluginrack::SaturationEffect& effect, bool compact, float liveInputDb) {
+                    const pluginrack::SaturationEffect& effect, bool compact,
+                    const pluginrack::SaturationTrail* trail) {
     drawFrame(g, area);
     auto plot = area.reduced(compact ? 3.0f : 10.0f, compact ? 3.0f : 10.0f);
     if (!compact) plot.removeFromBottom(14.0f);
@@ -212,12 +213,19 @@ void drawSaturation(juce::Graphics& g, juce::Rectangle<float> area,
     g.strokePath(path, juce::PathStrokeType(compact ? 1.5f : 2.5f, juce::PathStrokeType::curved,
                                             juce::PathStrokeType::rounded));
 
-    if (liveInputDb > -90.0f) {
-        const float x = std::min(1.0f, std::pow(10.0f, liveInputDb / 20.0f));
-        const float y = juce::jlimit(-yMax, yMax, pluginrack::saturationTransfer(effect, x));
-        g.setColour(theme::text());
+    const bool hasLive = trail != nullptr && trail->size() > 0 && !effect.bypassed;
+    if (hasLive) {
         const float r = compact ? 2.5f : 4.0f;
-        g.fillEllipse(toX(x) - r, toY(y) - r, r * 2.0f, r * 2.0f);
+        const int newest = trail->size() - 1;
+        for (int i = 0; i <= newest; ++i) {
+            const auto& point = trail->at(i);
+            const float y = juce::jlimit(-yMax, yMax, point.y);
+            const bool head = i == newest;
+            const float fade = head ? 1.0f : 0.5f * static_cast<float>(i + 1) / static_cast<float>(newest + 1);
+            const float rr = head ? r : r * (0.5f + 0.3f * fade);
+            g.setColour((head ? theme::text() : colour).withAlpha(fade));
+            g.fillEllipse(toX(point.x) - rr, toY(y) - rr, rr * 2.0f, rr * 2.0f);
+        }
     }
 
     if (!compact) {
@@ -228,7 +236,14 @@ void drawSaturation(juce::Graphics& g, juce::Rectangle<float> area,
         const auto labels = area.reduced(10.0f, 2.0f).removeFromBottom(14.0f);
         g.drawText(juce::String(kNames[ci]) + ", drive " + juce::String(effect.driveDb, 1) + " dB",
                    labels, juce::Justification::centredLeft, false);
-        g.drawText("input (x) vs output (y)", labels, juce::Justification::centred, false);
+        if (hasLive) {
+            const auto& live = trail->at(trail->size() - 1);
+            g.drawText("in " + juce::String(live.inputDb, 1) + " dB, out "
+                           + (live.outputDb > -99.0f ? juce::String(live.outputDb, 1) + " dB" : juce::String("-inf")),
+                       labels, juce::Justification::centred, false);
+        } else {
+            g.drawText("input (x) vs output (y)", labels, juce::Justification::centred, false);
+        }
         g.drawText("tone " + juce::String(juce::roundToInt(effect.tone * 100.0f)) + " %, mix "
                        + juce::String(juce::roundToInt(effect.mix * 100.0f)) + " %",
                    labels, juce::Justification::centredRight, false);
@@ -245,7 +260,7 @@ void EffectGraphComponent::paint(juce::Graphics& g) {
     switch (kind) {
         case Kind::Reverb: drawReverb(g, inner, reverb, false); break;
         case Kind::Delay: drawDelay(g, inner, delay, false); break;
-        case Kind::Saturation: drawSaturation(g, inner, saturation, false, liveDb); break;
+        case Kind::Saturation: drawSaturation(g, inner, saturation, false, &trail); break;
         case Kind::None: break;
     }
 }

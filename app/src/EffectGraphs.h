@@ -6,6 +6,7 @@
 #include <pluginrack/EffectVisuals.h>
 #include <pluginrack/ReverbEffect.h>
 #include <pluginrack/SaturationEffect.h>
+#include <pluginrack/SaturationMeter.h>
 
 // Pictures of the built-in Reverb, Delay and Saturation drawn purely from
 // their settings (the maths lives in core/EffectVisuals.h). The same draw
@@ -23,9 +24,11 @@ void drawReverb(juce::Graphics& g, juce::Rectangle<float> area,
 void drawDelay(juce::Graphics& g, juce::Rectangle<float> area,
                const pluginrack::DelayEffect& effect, bool compact);
 // Input (x) against output (y) of the drive curve, with the unity line behind.
-// liveInputDb <= -90 means "no live level": nothing is dotted.
+// A moving dot at (live input, live output) with a short fading tail, like the
+// compressor's. `trail` is null or empty when there is no live level.
 void drawSaturation(juce::Graphics& g, juce::Rectangle<float> area,
-                    const pluginrack::SaturationEffect& effect, bool compact, float liveInputDb);
+                    const pluginrack::SaturationEffect& effect, bool compact,
+                    const pluginrack::SaturationTrail* trail);
 
 // Large version for the editor windows; read-only.
 class EffectGraphComponent final : public juce::Component {
@@ -35,7 +38,13 @@ public:
     void showReverb(const pluginrack::ReverbEffect& e) { kind = Kind::Reverb; reverb = e; repaint(); }
     void showDelay(const pluginrack::DelayEffect& e) { kind = Kind::Delay; delay = e; repaint(); }
     void showSaturation(const pluginrack::SaturationEffect& e) { kind = Kind::Saturation; saturation = e; repaint(); }
-    void setLiveInputDb(float db) { if (liveDb != db) { liveDb = db; repaint(); } }
+    // Feed the newest input/output peaks (linear) at the repaint rate.
+    void setLiveLevels(const pluginrack::SaturationLevels& levels) {
+        const auto point = pluginrack::saturationLivePoint(levels);
+        if (!point.valid && trail.size() == 0) return;
+        trail.push(point);
+        repaint();
+    }
 
     void paint(juce::Graphics& g) override;
 
@@ -45,7 +54,7 @@ private:
     pluginrack::ReverbEffect reverb;
     pluginrack::DelayEffect delay;
     pluginrack::SaturationEffect saturation;
-    float liveDb = -100.0f;
+    pluginrack::SaturationTrail trail;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(EffectGraphComponent)
 };

@@ -35,6 +35,7 @@
 #include <pluginrack/GeneratorEffect.h>
 #include <pluginrack/LimiterEffect.h>
 #include <pluginrack/SaturationEffect.h>
+#include <pluginrack/SaturationMeter.h>
 #include <pluginrack/ReverbEffect.h>
 #include <pluginrack/DelayEffect.h>
 #include <pluginrack/FeedbackSuppressorEffect.h>
@@ -343,6 +344,9 @@ public:
         std::vector<pluginrack::GeneratorProcessor> generatorProcessors;
         std::vector<pluginrack::SaturationEffect> saturationEffects;
         std::vector<pluginrack::SaturationProcessor> saturationProcessors;
+        // Live input/output peaks per saturation (indexed like saturationProcessors),
+        // written by the render thread and read by the editor and rack card.
+        std::array<pluginrack::SaturationMeter, 8> saturationMeters;
         std::vector<pluginrack::ReverbEffect> reverbEffects;
         std::vector<pluginrack::ReverbProcessor> reverbProcessors;
         std::vector<pluginrack::DelayEffect> delayEffects;
@@ -508,6 +512,9 @@ public:
         std::vector<pluginrack::GeneratorProcessor> generatorProcessors;
         std::vector<pluginrack::SaturationEffect> saturationEffects;
         std::vector<pluginrack::SaturationProcessor> saturationProcessors;
+        // Live input/output peaks per saturation (indexed like saturationProcessors),
+        // written by the render thread and read by the editor and rack card.
+        std::array<pluginrack::SaturationMeter, 8> saturationMeters;
         std::vector<pluginrack::ReverbEffect> reverbEffects;
         std::vector<pluginrack::ReverbProcessor> reverbProcessors;
         std::vector<pluginrack::DelayEffect> delayEffects;

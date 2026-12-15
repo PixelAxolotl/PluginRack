@@ -131,6 +131,7 @@ private:
     // and reach the engine through its reference member, never mutate RackView.
     AudioEngine::Channel* currentChannel() const;
     AudioEngine::Output* currentOutput() const;
+    pluginrack::SaturationLevels saturationLevels(bool isOutput, std::uint32_t effectId) const;
     const std::vector<std::unique_ptr<AudioEngine::InsertSlot>>* currentInserts() const;
     const std::vector<pluginrack::ChainItem>* currentChain() const;
     const std::vector<pluginrack::DynamicsEffect>* currentEffects() const;

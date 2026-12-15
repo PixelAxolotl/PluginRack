@@ -1530,16 +1530,8 @@ void RackView::timerCallback() {
                 if (e.id == itemId) { found = &e; break; }
         }
         if (found != nullptr) {
-            float liveDb = -100.0f;
-            if (tap != nullptr) {
-                tap->snapshot(false, tapLeft.data(), tapRight.data(), kLevelFrames);
-                float peak = 0.0f;
-                for (int i = 0; i < kLevelFrames; ++i)
-                    peak = std::max(peak, std::max(std::abs(tapLeft[static_cast<std::size_t>(i)]),
-                                                   std::abs(tapRight[static_cast<std::size_t>(i)])));
-                if (peak > 1.0e-4f) liveDb = 20.0f * std::log10(peak);
-            }
-            if (auto* mini = saturationCard->miniView()) mini->setSaturation(*found, liveDb);
+            const auto levels = saturationLevels(selectedIsOutput, itemId);
+            if (auto* mini = saturationCard->miniView()) mini->setSaturation(*found, levels);
         }
     }
 
@@ -3745,6 +3737,23 @@ void RackView::focusGenerator() {
     resized();
 }
 
+pluginrack::SaturationLevels RackView::saturationLevels(bool isOutput, std::uint32_t effectId) const {
+    // Same UI-thread read of the engine's effect lists as the card refresh;
+    // the peaks themselves are lock-free atomics written by the render thread.
+    const auto lookup = [effectId](const auto& effects, const auto& meters) {
+        for (std::size_t i = 0; i < effects.size() && i < meters.size(); ++i)
+            if (effects[i].id == effectId) return meters[i].read();
+        return pluginrack::SaturationLevels{};
+    };
+    if (isOutput) {
+        if (const auto* output = currentOutput())
+            return lookup(output->saturationEffects, output->saturationMeters);
+    } else if (const auto* channel = currentChannel()) {
+        return lookup(channel->saturationEffects, channel->saturationMeters);
+    }
+    return pluginrack::SaturationLevels{};
+}
+
 void RackView::focusSaturation() {
     closeEffectWindows();
     closeEqWindow();
@@ -3802,6 +3811,10 @@ void RackView::focusSaturation() {
             }
         });
     window->onClose = [safe] { if (safe != nullptr) safe->closeEffectWindows(); };
+    window->pullLevels = [safe, isOutput, effectId = initial->id]() {
+        if (safe == nullptr) return pluginrack::SaturationLevels{};
+        return safe->saturationLevels(isOutput, effectId);
+    };
     saturationWindow = window;
     focusedEffectWindow = window;
     hideDockedEditor();
