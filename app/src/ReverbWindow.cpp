@@ -54,6 +54,12 @@ ReverbWindow::ReverbWindow(const juce::String& title, const pluginrack::ReverbEf
         graph.showReverb(effect);
         if (apply) apply(effect, true);
     };
+    content.addAndMakeVisible(presetSelector);
+    presetSelector.bind(effect, [this] {
+        syncControls();
+        graph.showReverb(effect);
+        if (apply) apply(effect, false);
+    });
     setupKnob(size, sizeLabel, "Size", 0.0, 100.0, 1.0, effect.size * 100.0, 50.0,
               &pluginrack::ReverbEffect::size, " %", 100.0);
     setupKnob(damping, dampingLabel, "Damping", 0.0, 100.0, 1.0, effect.damping * 100.0, 50.0,
@@ -70,6 +76,14 @@ ReverbWindow::ReverbWindow(const juce::String& title, const pluginrack::ReverbEf
 
 void ReverbWindow::closeButtonPressed() {
     if (onClose) onClose();
+}
+
+void ReverbWindow::syncControls() {
+    size.setValue(effect.size * 100.0, juce::dontSendNotification);
+    damping.setValue(effect.damping * 100.0, juce::dontSendNotification);
+    preDelay.setValue(effect.preDelayMs * 1.0, juce::dontSendNotification);
+    width.setValue(effect.width * 100.0, juce::dontSendNotification);
+    mix.setValue(effect.mix * 100.0, juce::dontSendNotification);
 }
 
 void ReverbWindow::setBypassed(bool b) {
@@ -90,6 +104,7 @@ void ReverbWindow::lookAndFeelChanged() {
     setBackgroundColour(theme::bg());
     theme::ui::styleTitleLabel(modeLabel);
     theme::ui::styleButton(enableButton);
+    theme::ui::styleButton(presetSelector);
     for (auto* label : { &sizeLabel, &dampingLabel, &preDelayLabel, &widthLabel, &mixLabel })
         label->setColour(juce::Label::textColourId, theme::dim());
     for (auto* slider : { &size, &damping, &preDelay, &width, &mix }) {
@@ -112,10 +127,8 @@ void ReverbWindow::resized() {
     auto area = installedContent->getLocalBounds().reduced(theme::ui::kEffectPad);
     const auto header = theme::ui::layoutEffectHeader(area.removeFromTop(theme::ui::kEffectHeaderH));
     modeLabel.setBounds(header.title.reduced(12, 0));
-    // No preset box in this window, so Enable takes the bar's right end.
-    enableButton.setBounds(header.enable.translated(theme::ui::kEffectPresetW
-                                                        + theme::ui::kEffectHeaderGap,
-                                                    0));
+    presetSelector.setBounds(header.preset);
+    enableButton.setBounds(header.enable);
 
     area.removeFromTop(10);
     graph.setBounds(area.removeFromTop(kGraphHeight));

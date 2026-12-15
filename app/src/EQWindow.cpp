@@ -42,14 +42,17 @@ EQWindow::EQWindow(const juce::String& title,
     titleLabel.setText("EQ", juce::dontSendNotification);
     // Same header slot as Preset in the other built-in windows, so every
     // editor reads Title | Preset | Enable in the same order.
-    presetCombo.addItem("Custom", 1);
-    presetCombo.addItem("Flat", 2);
-    presetCombo.addItem("Presence", 3);
-    presetCombo.addItem("Warm", 4);
-    presetCombo.setSelectedId(1, juce::dontSendNotification);
-    theme::ui::styleCombo(presetCombo);
-    presetCombo.onChange = [this] { applyPreset(presetCombo.getSelectedId()); };
-    Component::addAndMakeVisible(presetCombo);
+    // The bands live in the curve, so the selector reads and writes them
+    // there; a pick goes through commitBands() like any other band edit.
+    presetSelector.setKind(pluginrack::PresetKind::Eq);
+    presetSelector.getValues = [this] { return pluginrack::presetValues(curve.getBands()); };
+    presetSelector.applyValues = [this](const pluginrack::PresetValues& values) {
+        auto bands = curve.getBands();
+        if (!pluginrack::applyPresetValues(values, bands)) return false;
+        commitBands(std::move(bands));
+        return true;
+    };
+    Component::addAndMakeVisible(presetSelector);
     theme::ui::styleButton(enableButton);
     enableButton.setClickingTogglesState(true);
     enableButton.setToggleState(true, juce::dontSendNotification);
@@ -469,36 +472,9 @@ void EQWindow::commitBands(std::vector<pluginrack::EqBand> bands) {
 }
 
 void EQWindow::markPresetCustom() {
-    // Manual edits (knobs, node drags, band toggles) leave the preset shape,
-    // so the header combo falls back to Custom. Notification off: re-entrant
-    // onChange would re-apply a preset and undo the user's edit.
-    presetCombo.setSelectedId(1, juce::dontSendNotification);
-}
-
-void EQWindow::applyPreset(int presetId) {
-    if (presetId == 1) return; // Custom: nothing to write
-    auto bands = pluginrack::defaultEqBands();
-    if (presetId == 2) { // Flat: the factory points, high cut still bypassed
-        commitBands(std::move(bands));
-        return;
-    }
-    // The factory list is fixed: [0] HP 80, [1] low shelf 200, [2..4] peaks
-    // 500/1k/3k, [5] high shelf 8k, [6] LP 12k. Each preset rewrites its
-    // named slots and leaves the rest at default.
-    auto& peak3k = bands[static_cast<std::size_t>(4)];
-    auto& shelf8k = bands[static_cast<std::size_t>(5)];
-    if (presetId == 3) { // Presence: a touch of air above 3 k, brighter top
-        bands[static_cast<std::size_t>(0)] =
-            pluginrack::EqBand{pluginrack::EqType::HighPass, 80.0f, 0.0f, 0.707f, true, false};
-        peak3k = pluginrack::EqBand{pluginrack::EqType::Peak, 3000.0f, 2.5f, 1.0f, true, false};
-        shelf8k = pluginrack::EqBand{pluginrack::EqType::HighShelf, 8000.0f, 1.5f, 0.707f, true, false};
-    } else if (presetId == 4) { // Warm: low-shelf body, softened 3k and top
-        bands[static_cast<std::size_t>(1)] =
-            pluginrack::EqBand{pluginrack::EqType::LowShelf, 120.0f, 2.5f, 0.707f, true, false};
-        peak3k = pluginrack::EqBand{pluginrack::EqType::Peak, 3000.0f, -1.5f, 1.0f, true, false};
-        shelf8k = pluginrack::EqBand{pluginrack::EqType::HighShelf, 8000.0f, -1.0f, 0.707f, true, false};
-    }
-    commitBands(std::move(bands));
+    // Manual edits (knobs, node drags, band toggles) leave the preset shape;
+    // the selector compares the bands and falls back to Custom by itself.
+    presetSelector.refresh();
 }
 
 void EQWindow::toggleBandType() {
@@ -613,7 +589,7 @@ void EQWindow::lookAndFeelChanged() {
     juce::DocumentWindow::lookAndFeelChanged();
     setBackgroundColour(theme::bg());
     theme::ui::styleTitleLabel(titleLabel);
-    theme::ui::styleCombo(presetCombo);
+    theme::ui::styleButton(presetSelector);
     theme::ui::styleButton(enableButton);
     stereoTag.setColour(juce::Label::textColourId, theme::dim());
     for (auto* label : { &freqLabel, &gainLabel, &qLabel, &delayLabel, &slopeLabel,
@@ -639,7 +615,7 @@ void EQWindow::resized() {
     auto area = getLocalBounds().reduced(theme::ui::kEffectPad);
     const auto header = theme::ui::layoutEffectHeader(area.removeFromTop(theme::ui::kEffectHeaderH));
     titleLabel.setBounds(header.title.reduced(12, 0));
-    presetCombo.setBounds(header.preset);
+    presetSelector.setBounds(header.preset);
     enableButton.setBounds(header.enable);
     area.removeFromTop(6);
     // Tall enough for a label, the dial and its value box without clipping the

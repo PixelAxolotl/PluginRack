@@ -4,6 +4,7 @@
 #include <pluginrack/SaturationEffect.h>
 #include "EffectGraphs.h"
 #include "Theme.h"
+#include "PresetSelector.h"
 #include "ValueEditSlider.h"
 
 #include <functional>
@@ -35,6 +36,7 @@ public:
 
 private:
     void timerCallback() override;
+    void syncControls();
     void setupKnob(ValueEditSlider& slider, juce::Label& label, const juce::String& name,
                    double min, double max, double step, double value, double defaultValue,
                    float pluginrack::SaturationEffect::*field, const juce::String& suffix, double scale);
@@ -46,6 +48,7 @@ private:
     effectgraphs::EffectGraphComponent graph;
     juce::Label modeLabel{"", "SATURATION"};
     juce::TextButton enableButton{"Enable"};
+    PresetSelector presetSelector;
     ValueEditSlider drive;
     juce::Label driveLabel{"", "Drive"};
     ValueEditSlider tone;

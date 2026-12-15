@@ -1,6 +1,7 @@
 #pragma once
 #include <JuceHeader.h>
 #include <pluginrack/GeneratorEffect.h>
+#include "PresetSelector.h"
 #include "ValueEditSlider.h"
 #include "Theme.h"
 
@@ -31,6 +32,7 @@ private:
     juce::Component content;
     juce::Label modeLabel{"GENERATOR", "GENERATOR"};
     juce::TextButton enableButton{"Enable"};
+    PresetSelector presetSelector;
     juce::ComboBox waveformCombo;
     juce::TextButton muteButton{"Mute"};
     juce::TextButton addButton{"Add to signal"};

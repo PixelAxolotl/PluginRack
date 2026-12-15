@@ -7,6 +7,7 @@
 #include "ValueEditSlider.h"
 #include "MultibandCurveComponent.h"
 #include "MiniButton.h"
+#include "PresetSelector.h"
 #include "Theme.h"
 #include "TraceGraphComponent.h"
 
@@ -51,7 +52,7 @@ private:
     MultibandCurveComponent curve;
     juce::TextButton enableButton{"Enable"};
     juce::Label modeLabel{"MULTIBAND", "MULTIBAND"};
-    juce::ComboBox presetCombo;
+    PresetSelector presetSelector;
     juce::Label bandLabel{"", "Band"};
     ValueEditSlider freq, q, threshold, range, attack, release, hold;
     ValueEditSlider inputGain, outputGain, mix, lookahead;
@@ -93,7 +94,6 @@ private:
     std::vector<float> displayHoldMs;
     double lastTimerSeconds = 0.0;
     void selectBand(int i);
-    void applyPreset(int id);
     void syncPresetLabel();
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(MultibandWindow)

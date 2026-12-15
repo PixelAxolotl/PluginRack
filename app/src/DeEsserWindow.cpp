@@ -56,17 +56,14 @@ DeEsserWindow::DeEsserWindow(const juce::String& title, const DeEsserEffect& ini
     // Match the Multiband header-button treatment: themed face and text.
     theme::ui::styleButton(enableButton);
     theme::ui::styleButton(modeButton);
-    theme::ui::styleCombo(presetCombo);
     enableButton.onClick = [this] { effect.bypassed = !enableButton.getToggleState(); if (apply) apply(effect, true); };
     content.addAndMakeVisible(modeButton);
     modeButton.onClick = [this] {
         effect.mode = effect.mode == DeEsserMode::Split ? DeEsserMode::Wideband : DeEsserMode::Split;
         modeButton.setButtonText(effect.mode == DeEsserMode::Split ? "Split" : "Wideband"); apply(effect, false); syncPresetLabel();
     };
-    content.addAndMakeVisible(presetCombo);
-    presetCombo.addItem("Custom", 1); presetCombo.addItem("Default", 2); presetCombo.addItem("Gentle", 3); presetCombo.addItem("Harsh", 4);
-    presetCombo.setSelectedId(2, juce::dontSendNotification);
-    presetCombo.onChange = [this] { applyPreset(presetCombo.getSelectedId()); };
+    content.addAndMakeVisible(presetSelector);
+    presetSelector.bind(effect, [this] { syncControls(); if (apply) apply(effect, false); });
 
     analyzerLabel.setJustificationType(juce::Justification::centredRight);
     analyzerLabel.setFont(juce::Font(juce::FontOptions(10.0f, juce::Font::bold)));
@@ -178,33 +175,10 @@ void DeEsserWindow::syncControls() {
     modeButton.setButtonText(effect.mode == DeEsserMode::Split ? "Split" : "Wideband");
 }
 
-void DeEsserWindow::applyPreset(int id) {
-    if (id == 1) return; // Custom: nothing to write
-    if (id == 2) effect = makeDefaultDeEsserEffect();
-    if (id == 3) { effect.freqHz = 6500; effect.q = 2; effect.thresholdDb = -36; effect.rangeDb = 8; }
-    if (id == 4) { effect.freqHz = 5500; effect.q = 4; effect.thresholdDb = -24; effect.rangeDb = 18; }
-    syncControls(); syncPresetLabel(); apply(effect, false);
-}
-
 void DeEsserWindow::syncPresetLabel() {
-    // Default compares every DSP field (id/bypassed excluded: the header
-    // preset describes the curve, not the enable state). Gentle/Harsh only
-    // rewrite freq/q/threshold/range, so attack/release/mode are ignored for
-    // those two (inexact by construction — see report).
-    int match = 1;
-    auto def = makeDefaultDeEsserEffect(effect.id);
-    def.bypassed = effect.bypassed;
-    if (effect == def) {
-        match = 2;
-    } else if (effect.freqHz == 6500.0f && effect.q == 2.0f && effect.thresholdDb == -36.0f
-               && effect.rangeDb == 8.0f) {
-        match = 3;
-    } else if (effect.freqHz == 5500.0f && effect.q == 4.0f && effect.thresholdDb == -24.0f
-               && effect.rangeDb == 18.0f) {
-        match = 4;
-    }
-    // Notification off: re-entrant onChange would re-apply a preset, as in EQWindow.
-    presetCombo.setSelectedId(match, juce::dontSendNotification);
+    // The selector compares the settings with every preset and shows "Custom"
+    // when none matches.
+    presetSelector.refresh();
 }
 
 void DeEsserWindow::setBypassed(bool b) { effect.bypassed = b; enableButton.setToggleState(!b, juce::dontSendNotification); }
@@ -274,7 +248,7 @@ void DeEsserWindow::lookAndFeelChanged() {
     theme::ui::styleTitleLabel(modeLabel);
     theme::ui::styleButton(enableButton);
     theme::ui::styleButton(modeButton);
-    theme::ui::styleCombo(presetCombo);
+    theme::ui::styleButton(presetSelector);
     for (auto* label : { &analyzerLabel, &rtaOffsetLabel, &freqLabel, &qLabel, &thresholdLabel,
                          &rangeLabel, &attackLabel, &releaseLabel }) {
         label->setColour(juce::Label::textColourId, theme::dim());
@@ -303,7 +277,7 @@ void DeEsserWindow::resized() {
     auto area = installedContent->getLocalBounds().reduced(theme::ui::kEffectPad);
     const auto header = theme::ui::layoutEffectHeader(area.removeFromTop(theme::ui::kEffectHeaderH));
     modeLabel.setBounds(header.title.reduced(12, 0));
-    presetCombo.setBounds(header.preset);
+    presetSelector.setBounds(header.preset);
     enableButton.setBounds(header.enable);
     area.removeFromTop(6);
     auto analyzerRow = area.removeFromTop(28);

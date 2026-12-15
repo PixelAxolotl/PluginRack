@@ -10,6 +10,7 @@
 
 #include "DynamicsCurveComponent.h"
 #include "MiniButton.h"
+#include "PresetSelector.h"
 #include "Theme.h"
 #include "ValueEditSlider.h"
 
@@ -72,8 +73,6 @@ private:
         float reductionDb = 0.0f;
     };
 
-    void applyPreset(int itemId);
-    void applyGatePreset(int itemId);
     void syncControls();
     void syncGateControls();
 
@@ -126,8 +125,8 @@ private:
     // RMS detection is a switch, not a knob: the detector choice is binary.
     // Hidden on the gate page, which keeps the peak detector.
     juce::TextButton rmsButton{"RMS"};
-    juce::ComboBox presetCombo;
-    juce::ComboBox gatePresetCombo;
+    PresetSelector presetSelector;
+    PresetSelector gatePresetSelector;
     ValueEditSlider threshold;
     ValueEditSlider ratio;
     ValueEditSlider attack;

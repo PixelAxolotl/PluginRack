@@ -16,6 +16,7 @@
 #include "EQCurveComponent.h"
 #include "MiniButton.h"
 #include "Theme.h"
+#include "PresetSelector.h"
 #include "ValueEditSlider.h"
 
 // Task-4 shell button: stock TextButton face with a flag-driven DESIGN.md 1px
@@ -147,14 +148,13 @@ private:
     void timerCallback() override;
     void applyFromControls();
     void applyDelayFromControl();
-    void applyPreset(int presetId);
     void markPresetCustom();
     void syncControls();
 
     EQCurveComponent curve;
     juce::Label titleLabel{"EQ", "EQ"};
     juce::TextButton enableButton{"Enable"};
-    juce::ComboBox presetCombo; // Band shape presets; same header slot as other windows
+    PresetSelector presetSelector; // Factory and user presets; same header slot as other windows
     std::function<void(const std::vector<pluginrack::EqBand>&)> applyBands;
     bool embedded = false;
 

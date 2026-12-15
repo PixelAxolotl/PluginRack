@@ -5,60 +5,6 @@
 #include <vector>
 
 namespace {
-struct Preset {
-    const char* name;
-    float thresholdDb;
-    float ratio;
-    float attackMs;
-    float releaseMs;
-    float kneeDb;
-    float makeupDb;
-    float inputGainDb;
-};
-
-// "Default" is the factory setting for the effect type, so it stays in step
-// with defaultDynamicsEffects() instead of being a second copy of the numbers.
-Preset defaultPreset(pluginrack::DynamicsEffectType type) {
-    for (const auto& effect : pluginrack::defaultDynamicsEffects())
-        if (effect.type == type)
-            return Preset{ "Default", effect.thresholdDb, effect.ratio, effect.attackMs,
-                           effect.releaseMs, effect.kneeDb, effect.makeupDb, effect.inputGainDb };
-    return Preset{ "Default", 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
-}
-
-bool presetMatches(const Preset& preset, const pluginrack::DynamicsEffect& effect) {
-    const auto close = [](float a, float b) { return std::abs(a - b) < 0.05f; };
-    return close(preset.thresholdDb, effect.thresholdDb) &&
-           close(preset.ratio, effect.ratio) &&
-           close(preset.attackMs, effect.attackMs) &&
-           close(preset.releaseMs, effect.releaseMs) &&
-           close(preset.kneeDb, effect.kneeDb) &&
-           close(preset.makeupDb, effect.makeupDb) &&
-           close(preset.inputGainDb, effect.inputGainDb);
-}
-
-std::vector<Preset> presetsFor(pluginrack::DynamicsEffectType type) {
-    static const std::vector<Preset> compressor{
-        { "Vocal",    -20.0f,  3.0f,  8.0f, 120.0f, 6.0f, 4.0f, 0.0f },
-        { "Drum Bus", -14.0f,  4.0f, 25.0f, 150.0f, 3.0f, 5.0f, 0.0f },
-        { "Mix Bus",  -22.0f,  2.0f, 40.0f, 300.0f, 8.0f, 3.0f, 0.0f },
-        { "Squash",   -30.0f, 12.0f,  3.0f,  80.0f, 0.0f, 8.0f, 0.0f },
-    };
-    static const std::vector<Preset> gate{
-        { "Tight",  -30.0f, 60.0f, 0.5f,  60.0f, 0.0f, 0.0f, 0.0f },
-        { "Gentle", -45.0f, 20.0f, 5.0f, 250.0f, 0.0f, 0.0f, 0.0f },
-    };
-    const std::vector<Preset>* extras = &compressor;
-    switch (type) {
-        case pluginrack::DynamicsEffectType::Compressor: break;
-        case pluginrack::DynamicsEffectType::Gate: extras = &gate; break;
-    }
-    std::vector<Preset> presets{ defaultPreset(type) };
-    presets.insert(presets.end(), extras->begin(), extras->end());
-    return presets;
-}
-
-constexpr int kCustomPresetId = 1;
 // The dot's simulated attack/release run on this same tick.
 constexpr float kTimerHz = 60.0f;
 }
@@ -90,22 +36,12 @@ DynamicsWindow::DynamicsWindow(
     gauge.setVisible(true);
     content.addAndMakeVisible(gauge);
 
-    presetCombo.addItem("Custom", kCustomPresetId);
-    const auto presets = presetsFor(type);
-    int presetId = kCustomPresetId + 1;
-    int selectedPresetId = kCustomPresetId;
-    for (const auto& preset : presets) {
-        presetCombo.addItem(preset.name, presetId);
-        if (presetMatches(preset, effect)) selectedPresetId = presetId;
-        ++presetId;
-    }
-    presetCombo.setSelectedId(selectedPresetId, juce::dontSendNotification);
-    presetCombo.onChange = [this] { applyPreset(presetCombo.getSelectedId()); };
-    presetCombo.setColour(juce::ComboBox::backgroundColourId, theme::control());
-    presetCombo.setColour(juce::ComboBox::textColourId, theme::text());
-    presetCombo.setColour(juce::ComboBox::arrowColourId, theme::dim());
-    presetCombo.setColour(juce::ComboBox::outlineColourId, theme::border());
-    content.addAndMakeVisible(presetCombo);
+    content.addAndMakeVisible(presetSelector);
+    presetSelector.bind(effect, [this] {
+        syncControls();
+        curve.setEffect(effect);
+        if (apply) apply(effect, false);
+    });
 
     theme::ui::styleButton(enableButton);
     enableButton.setClickingTogglesState(true);
@@ -136,30 +72,20 @@ DynamicsWindow::DynamicsWindow(
     // The gate has its own preset list so the compressor's choice never
     // rewrites gate settings (and vice versa).
     if (hasGate) {
-        const auto gatePresets = presetsFor(pluginrack::DynamicsEffectType::Gate);
-        gatePresetCombo.addItem("Custom", kCustomPresetId);
-        int gatePresetId = kCustomPresetId + 1;
-        int gateSelectedId = kCustomPresetId;
-        for (const auto& preset : gatePresets) {
-            gatePresetCombo.addItem(preset.name, gatePresetId);
-            if (presetMatches(preset, gateEffect)) gateSelectedId = gatePresetId;
-            ++gatePresetId;
-        }
-        gatePresetCombo.setSelectedId(gateSelectedId, juce::dontSendNotification);
-        gatePresetCombo.onChange = [this] { applyGatePreset(gatePresetCombo.getSelectedId()); };
-        gatePresetCombo.setColour(juce::ComboBox::backgroundColourId, theme::control());
-        gatePresetCombo.setColour(juce::ComboBox::textColourId, theme::text());
-        gatePresetCombo.setColour(juce::ComboBox::arrowColourId, theme::dim());
-        gatePresetCombo.setColour(juce::ComboBox::outlineColourId, theme::border());
-        content.addAndMakeVisible(gatePresetCombo);
+        content.addAndMakeVisible(gatePresetSelector);
+        gatePresetSelector.bind(gateEffect, [this] {
+            syncGateControls();
+            curve.setGate(gateEffect, !gateEffect.bypassed);
+            if (apply) apply(gateEffect, false);
+        });
+        // Always the gate family, whatever type the strip's copy reports.
+        gatePresetSelector.setKind(pluginrack::PresetKind::Gate);
     }
 
-    const auto markCustom = [this] {
-        presetCombo.setSelectedId(kCustomPresetId, juce::dontSendNotification);
-    };
-    const auto markGateCustom = [this] {
-        gatePresetCombo.setSelectedId(kCustomPresetId, juce::dontSendNotification);
-    };
+    // Knob edits leave the preset shape; the selectors compare the settings
+    // and fall back to Custom by themselves.
+    const auto markCustom = [this] { presetSelector.refresh(); };
+    const auto markGateCustom = [this] { gatePresetSelector.refresh(); };
     const auto styleSlider = [this](juce::Slider& slider, double min, double max, double value,
                                     const juce::String& suffix, double resetValue, juce::Colour fill) {
         theme::ui::styleWindowKnob(slider, min, max, 0.1, suffix, resetValue, fill);
@@ -315,39 +241,6 @@ DynamicsWindow::DynamicsWindow(
     startTimerHz(static_cast<int>(kTimerHz));
 }
 
-void DynamicsWindow::applyPreset(int itemId) {
-    const auto presets = presetsFor(type);
-    const int index = itemId - kCustomPresetId - 1;
-    if (index < 0 || index >= static_cast<int>(presets.size())) return;
-    const auto& preset = presets[static_cast<std::size_t>(index)];
-    effect.thresholdDb = preset.thresholdDb;
-    effect.ratio = preset.ratio;
-    effect.attackMs = preset.attackMs;
-    effect.releaseMs = preset.releaseMs;
-    effect.kneeDb = preset.kneeDb;
-    effect.makeupDb = preset.makeupDb;
-    effect.inputGainDb = preset.inputGainDb;
-    syncControls();
-    curve.setEffect(effect);
-    if (apply) apply(effect, false);
-}
-
-void DynamicsWindow::applyGatePreset(int itemId) {
-    if (!hasGate) return;
-    const auto presets = presetsFor(pluginrack::DynamicsEffectType::Gate);
-    const int index = itemId - kCustomPresetId - 1;
-    if (index < 0 || index >= static_cast<int>(presets.size())) return;
-    const auto& preset = presets[static_cast<std::size_t>(index)];
-    gateEffect.thresholdDb = preset.thresholdDb;
-    gateEffect.ratio = preset.ratio;
-    gateEffect.attackMs = preset.attackMs;
-    gateEffect.releaseMs = preset.releaseMs;
-    gateEffect.kneeDb = preset.kneeDb;
-    syncGateControls();
-    curve.setGate(gateEffect, !gateEffect.bypassed);
-    if (apply) apply(gateEffect, false);
-}
-
 void DynamicsWindow::syncControls() {
     const std::array<std::pair<juce::Slider*, float>, 8> values{{
         { &inputGain, effect.inputGainDb },
@@ -376,7 +269,7 @@ void DynamicsWindow::lookAndFeelChanged() {
     juce::DocumentWindow::lookAndFeelChanged();
     setBackgroundColour(theme::bg());
     theme::ui::styleTitleLabel(modeLabel);
-    theme::ui::styleCombo(presetCombo);
+    theme::ui::styleButton(presetSelector);
     theme::ui::styleButton(enableButton);
     theme::ui::styleButton(rmsButton);
     for (auto* label : { &thresholdLabel, &ratioLabel, &attackLabel, &releaseLabel, &makeupLabel,
@@ -399,7 +292,7 @@ void DynamicsWindow::lookAndFeelChanged() {
     restyleKnob(knee, theme::violet());
     restyleKnob(mix, theme::amber());
     if (hasGate) {
-        theme::ui::styleCombo(gatePresetCombo);
+        theme::ui::styleButton(gatePresetSelector);
         gateCaption.setColour(juce::Label::textColourId, theme::dim());
         theme::ui::styleButton(gateEnableButton);
         for (auto* label : { &gateThresholdLabel, &gateRangeLabel, &gateAttackLabel,
@@ -425,7 +318,7 @@ void DynamicsWindow::resized() {
 
     const auto header = theme::ui::layoutEffectHeader(area.removeFromTop(theme::ui::kEffectHeaderH));
     modeLabel.setBounds(header.title.reduced(12, 0));
-    presetCombo.setBounds(header.preset);
+    presetSelector.setBounds(header.preset);
     enableButton.setBounds(header.enable);
     // The RMS switch shares the header bar's free middle, left of the preset
     // box, so it never competes with the knob row for space.
@@ -480,7 +373,7 @@ void DynamicsWindow::resized() {
             gateHeader.removeFromLeft(2);
             gateCaption.setBounds(gateHeader.removeFromLeft(58));
             gateHeader.removeFromLeft(6);
-            gatePresetCombo.setBounds(gateHeader.removeFromLeft(176));
+            gatePresetSelector.setBounds(gateHeader.removeFromLeft(176));
             gateHeader.removeFromLeft(10);
             gateEnableButton.setBounds(gateHeader.removeFromLeft(72).withSizeKeepingCentre(72, 22));
             area.removeFromBottom(8);

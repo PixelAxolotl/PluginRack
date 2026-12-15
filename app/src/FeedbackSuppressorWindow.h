@@ -7,6 +7,7 @@
 #include "MiniButton.h"
 #include "Theme.h"
 #include "TraceGraphComponent.h"
+#include "PresetSelector.h"
 #include "ValueEditSlider.h"
 
 // A single-bar meter that uses the same well, green-to-amber gradient, peak
@@ -81,6 +82,7 @@ private:
     juce::Component content;
     juce::Label modeLabel{"FEEDBACK SUPPRESSOR", "FEEDBACK SUPPRESSOR"};
     juce::TextButton enableButton{"Enable"};
+    PresetSelector presetSelector;
     ValueEditSlider strength;
     juce::Label strengthLabel{"", "Cuts"};
     ValueEditSlider attenuation;

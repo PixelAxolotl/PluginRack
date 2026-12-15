@@ -1,6 +1,7 @@
 #pragma once
 #include <JuceHeader.h>
 #include <pluginrack/LimiterEffect.h>
+#include "PresetSelector.h"
 #include "ValueEditSlider.h"
 #include "Theme.h"
 #include "TraceGraphComponent.h"
@@ -35,7 +36,7 @@ private:
     TraceGraphComponent graph;
     juce::TextButton enableButton{"Enable"};
     juce::Label modeLabel{"LIMITER", "LIMITER"};
-    juce::ComboBox presetCombo;
+    PresetSelector presetSelector;
     ValueEditSlider inputGain, ceiling, lookahead, release;
     juce::Label inputGainLabel{"", "Input Gain"}, ceilingLabel{"", "Ceiling"},
                lookaheadLabel{"", "Lookahead"}, releaseLabel{"", "Release"};
@@ -51,8 +52,6 @@ private:
     // a 30 Hz tick no longer builds a temporary TimeTraceData (three vectors).
     TimeTraceData timeTrace;
     void syncControls();
-    void applyPreset(int id);
-    void syncPresetLabel();
     float grDb = 0.0f, peakDb = -60.0f;
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(LimiterWindow)
 };

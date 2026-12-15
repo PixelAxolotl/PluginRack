@@ -55,6 +55,12 @@ SaturationWindow::SaturationWindow(const juce::String& title, const pluginrack::
         if (apply) apply(effect, true);
     };
 
+    content.addAndMakeVisible(presetSelector);
+    presetSelector.bind(effect, [this] {
+        syncControls();
+        graph.showSaturation(effect);
+        if (apply) apply(effect, false);
+    });
     theme::ui::styleCombo(curveCombo);
     curveCombo.addItem("Soft Clip", 1);
     curveCombo.addItem("Tube", 2);
@@ -127,6 +133,16 @@ void SaturationWindow::closeButtonPressed() {
     if (onClose) onClose();
 }
 
+void SaturationWindow::syncControls() {
+    drive.setValue(effect.driveDb * 1.0, juce::dontSendNotification);
+    tone.setValue(effect.tone * 100.0, juce::dontSendNotification);
+    mix.setValue(effect.mix * 100.0, juce::dontSendNotification);
+    output.setValue(effect.outputDb * 1.0, juce::dontSendNotification);
+    curveCombo.setSelectedId(static_cast<int>(effect.curve) + 1, juce::dontSendNotification);
+    oversamplingCombo.setSelectedId(effect.oversampling == 4 ? 3 : (effect.oversampling == 2 ? 2 : 1),
+                                    juce::dontSendNotification);
+}
+
 void SaturationWindow::setBypassed(bool b) {
     effect.bypassed = b;
     graph.showSaturation(effect);
@@ -145,6 +161,7 @@ void SaturationWindow::lookAndFeelChanged() {
     setBackgroundColour(theme::bg());
     theme::ui::styleTitleLabel(modeLabel);
     theme::ui::styleButton(enableButton);
+    theme::ui::styleButton(presetSelector);
     theme::ui::styleCombo(curveCombo);
     theme::ui::styleCombo(oversamplingCombo);
     for (auto* label : { &driveLabel, &toneLabel, &mixLabel, &outputLabel, &curveLabel, &oversamplingLabel })
@@ -169,10 +186,8 @@ void SaturationWindow::resized() {
     auto area = installedContent->getLocalBounds().reduced(theme::ui::kEffectPad);
     const auto header = theme::ui::layoutEffectHeader(area.removeFromTop(theme::ui::kEffectHeaderH));
     modeLabel.setBounds(header.title.reduced(12, 0));
-    // No preset box in this window, so Enable takes the bar's right end.
-    enableButton.setBounds(header.enable.translated(theme::ui::kEffectPresetW
-                                                        + theme::ui::kEffectHeaderGap,
-                                                    0));
+    presetSelector.setBounds(header.preset);
+    enableButton.setBounds(header.enable);
 
     area.removeFromTop(10);
     auto topRow = area.removeFromTop(28);

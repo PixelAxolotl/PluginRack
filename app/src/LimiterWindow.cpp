@@ -18,12 +18,9 @@ LimiterWindow::LimiterWindow(const juce::String& title, const LimiterEffect& ini
     enableButton.setClickingTogglesState(true); enableButton.setToggleState(!effect.bypassed, juce::dontSendNotification);
     // Match the Multiband header-button treatment: themed face and text.
     theme::ui::styleButton(enableButton);
-    theme::ui::styleCombo(presetCombo);
     enableButton.onClick = [this] { effect.bypassed = !enableButton.getToggleState(); if (apply) apply(effect, true); };
-    content.addAndMakeVisible(presetCombo);
-    presetCombo.addItem("Custom", 1); presetCombo.addItem("Default", 2); presetCombo.addItem("Safe", 3); presetCombo.addItem("Loud", 4);
-    presetCombo.setSelectedId(2, juce::dontSendNotification);
-    presetCombo.onChange = [this] { applyPreset(presetCombo.getSelectedId()); };
+    content.addAndMakeVisible(presetSelector);
+    presetSelector.bind(effect, [this] { syncControls(); if (apply) apply(effect, false); });
     content.addAndMakeVisible(inputGain); content.addAndMakeVisible(inputGainLabel);
     content.addAndMakeVisible(ceiling); content.addAndMakeVisible(ceilingLabel);
     content.addAndMakeVisible(lookahead); content.addAndMakeVisible(lookaheadLabel);
@@ -51,10 +48,10 @@ LimiterWindow::LimiterWindow(const juce::String& title, const LimiterEffect& ini
         label->setFont(juce::Font(juce::FontOptions(11.0f)));
         label->setColour(juce::Label::textColourId, theme::dim());
     }
-    inputGain.onValueChange = [this] { effect.inputGainDb = (float)inputGain.getValue(); apply(effect, false); syncPresetLabel(); };
-    ceiling.onValueChange = [this] { effect.ceilingDb = (float)ceiling.getValue(); apply(effect, false); syncPresetLabel(); };
-    lookahead.onValueChange = [this] { effect.lookaheadMs = (float)lookahead.getValue(); apply(effect, false); syncPresetLabel(); };
-    release.onValueChange = [this] { effect.releaseMs = (float)release.getValue(); apply(effect, false); syncPresetLabel(); };
+    inputGain.onValueChange = [this] { effect.inputGainDb = (float)inputGain.getValue(); apply(effect, false); };
+    ceiling.onValueChange = [this] { effect.ceilingDb = (float)ceiling.getValue(); apply(effect, false); };
+    lookahead.onValueChange = [this] { effect.lookaheadMs = (float)lookahead.getValue(); apply(effect, false); };
+    release.onValueChange = [this] { effect.releaseMs = (float)release.getValue(); apply(effect, false); };
     graph.setMode(TraceGraphMode::Time);
     graph.setTimeWindow(kHistorySamples, kHistoryTickMs / 1000.0);
     graph.setOverlayPainter([this](juce::Graphics& g, juce::Rectangle<float> graphBounds) {
@@ -65,7 +62,6 @@ LimiterWindow::LimiterWindow(const juce::String& title, const LimiterEffect& ini
         g.drawHorizontalLine(juce::roundToInt(ceilingY), graphBounds.getX(), graphBounds.getRight());
     });
     syncControls();
-    syncPresetLabel();
     setVisible(true);
     startTimer(kHistoryTickMs);
 }
@@ -75,35 +71,6 @@ void LimiterWindow::syncControls() {
     ceiling.setValue(effect.ceilingDb, juce::dontSendNotification);
     lookahead.setValue(effect.lookaheadMs, juce::dontSendNotification);
     release.setValue(effect.releaseMs, juce::dontSendNotification);
-}
-
-void LimiterWindow::applyPreset(int id) {
-    if (id == 1) return; // Custom: nothing to write
-    if (id == 2) effect = makeDefaultLimiterEffect();
-    if (id == 3) { effect.ceilingDb = -1.0f; effect.inputGainDb = 0; effect.lookaheadMs = 3.0f; }
-    if (id == 4) { effect.ceilingDb = -0.1f; effect.inputGainDb = 6.0f; }
-    syncControls(); syncPresetLabel(); apply(effect, false);
-}
-
-void LimiterWindow::syncPresetLabel() {
-    // Default compares every DSP field (id/bypassed excluded: the header
-    // preset describes the curve, not the enable state). Safe only rewrites
-    // ceiling/input/lookahead and Loud only ceiling/input, so release (and
-    // lookahead for Loud) are ignored for those two (inexact by
-    // construction — see report).
-    int match = 1;
-    auto def = makeDefaultLimiterEffect(effect.id);
-    def.bypassed = effect.bypassed;
-    if (effect == def) {
-        match = 2;
-    } else if (effect.ceilingDb == -1.0f && effect.inputGainDb == 0.0f
-               && effect.lookaheadMs == 3.0f) {
-        match = 3;
-    } else if (effect.ceilingDb == -0.1f && effect.inputGainDb == 6.0f) {
-        match = 4;
-    }
-    // Notification off: re-entrant onChange would re-apply a preset, as in EQWindow.
-    presetCombo.setSelectedId(match, juce::dontSendNotification);
 }
 
 void LimiterWindow::setBypassed(bool b) { effect.bypassed = b; enableButton.setToggleState(!b, juce::dontSendNotification); }
@@ -157,7 +124,6 @@ void LimiterWindow::lookAndFeelChanged() {
     setBackgroundColour(theme::bg());
     theme::ui::styleTitleLabel(modeLabel);
     theme::ui::styleButton(enableButton);
-    theme::ui::styleCombo(presetCombo);
     for (auto* label : { &inputGainLabel, &ceilingLabel, &lookaheadLabel, &releaseLabel }) {
         label->setColour(juce::Label::textColourId, theme::dim());
     }
@@ -183,7 +149,7 @@ void LimiterWindow::resized() {
     auto area = installedContent->getLocalBounds().reduced(theme::ui::kEffectPad);
     const auto header = theme::ui::layoutEffectHeader(area.removeFromTop(theme::ui::kEffectHeaderH));
     modeLabel.setBounds(header.title.reduced(12, 0));
-    presetCombo.setBounds(header.preset);
+    presetSelector.setBounds(header.preset);
     enableButton.setBounds(header.enable);
     area.removeFromTop(6);
     auto controls = area.removeFromBottom(132);
