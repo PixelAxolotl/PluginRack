@@ -1,4 +1,5 @@
 #include "pluginrack/WavReader.h"
+#include "pluginrack/Utf8Path.h"
 
 #include <algorithm>
 #include <cstring>
@@ -45,11 +46,11 @@ void WavReader::close() {
 bool WavReader::open(const std::string& path, std::string* error) {
     close();
     std::error_code ec;
-    const std::uintmax_t fileSize = std::filesystem::file_size(path, ec);
+    const std::uintmax_t fileSize = std::filesystem::file_size(utf8Path(path), ec);
     if (ec) {
         return fail(error, "cannot open file");
     }
-    in_.open(path, std::ios::binary);
+    in_.open(utf8Path(path), std::ios::binary);
     if (!in_) {
         close();
         return fail(error, "cannot open file");

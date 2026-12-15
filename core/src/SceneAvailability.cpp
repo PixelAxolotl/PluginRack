@@ -1,4 +1,5 @@
 #include "pluginrack/SceneAvailability.h"
+#include "pluginrack/Utf8Path.h"
 
 #include <filesystem>
 #include <system_error>
@@ -15,7 +16,7 @@ SceneAvailability resolveAvailability(const Scene& scene, const DeviceRegistry& 
             // is silence plus a warning; it never blocks the scene.
             const std::string& file = scene.channels[i].playbackFile;
             std::error_code ec;
-            if (file.empty() || !std::filesystem::is_regular_file(file, ec)) {
+            if (file.empty() || !std::filesystem::is_regular_file(utf8Path(file), ec)) {
                 availability.stoppedChannels.push_back(i);
                 if (!file.empty() && seenInputs.insert("recording:" + file).second) {
                     availability.warnings.push_back("recording '" + file + "' not found");

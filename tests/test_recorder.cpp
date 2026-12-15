@@ -454,3 +454,25 @@ TEST_CASE("the recordings scanner survives non-ASCII file and folder names") {
     REQUIRE(sawTake);
     fs::remove_all(dir);
 }
+
+TEST_CASE("a take records into a folder and file with non-ASCII names") {
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const fs::path base = fs::temp_directory_path() /
+                          fs::path(u8"pluginrack_録音_José_") += std::to_string(stamp);
+    const auto u8 = base.u8string();
+    const std::string baseUtf8(reinterpret_cast<const char*>(u8.data()), u8.size());
+    MultiTrackRecorder recorder;
+    const auto started = recorder.start(baseUtf8,
+                                        {{RecordSourceKind::Channel, 1,
+                                          "\xE5\xA3\xB0 Jos\xC3\xA9", 1}},
+                                        48000, 256, RecordFormat{}, std::time(nullptr));
+    INFO(started.error);
+    REQUIRE(started.ok);
+    REQUIRE(recorder.stop());
+    const auto takes = scanRecordings(base, nullptr);
+    REQUIRE(takes.size() == 1);
+    CHECK(takes[0].tracks.size() == 1);
+    CHECK(takes[0].tracks[0].name == "\xE5\xA3\xB0 Jos\xC3\xA9");
+    std::error_code ec;
+    fs::remove_all(base, ec);
+}
