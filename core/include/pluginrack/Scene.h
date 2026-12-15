@@ -257,6 +257,11 @@ struct Bus : Strip {
     // Input trim applied to the summed sends before the strip chain, like a
     // channel's trim on its incoming signal.
     float trimDb = 0.0f;
+    // A recorded WAV played through the bus in place of what is sent to it.
+    // Empty = the live sends. Like a channel's, it belongs to the session:
+    // snapshots neither store nor change it.
+    std::string playbackFile;
+    bool playbackLoop = false;
 
     bool operator==(const Bus&) const = default;
 };

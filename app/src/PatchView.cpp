@@ -113,7 +113,7 @@ void PatchView::setPage(Page newPage) {
     takeCombo.setVisible(page == Page::Playback);
     hintLabel.setText(page == Page::Record
                           ? "Drag a strip's socket onto the recorder. Click a file to rename it. Right-click a cable to remove it."
-                          : "Drag a file's socket onto a channel. Right-click a cable to give the channel its live input back.",
+                          : "Drag a file's socket onto a channel or bus. Right-click a cable to go back to live.",
                       juce::dontSendNotification);
     signature.clear();
     rebuild();
@@ -161,8 +161,12 @@ juce::String PatchView::computeSignature() const {
         s << static_cast<int>(e.kind) << ":" << static_cast<int>(e.id) << ":" << e.name << ":"
           << (e.armed ? 1 : 0) << ":" << e.recordName << "\n";
         if (page == Page::Playback && e.kind == pluginrack::RecordSourceKind::Channel)
-            s << audioEngine.getChannelPlaybackState(e.id).file << "\n";
+            s << playbackState(e.kind, e.id).file << "\n";
     }
+    if (page == Page::Playback)
+        for (const auto& bus : audioEngine.getBuses())
+            s << "bus" << static_cast<int>(bus->id) << ":" << bus->name << ":"
+              << audioEngine.getBusPlaybackState(bus->id).file << "\n";
     for (const auto& t : audioEngine.listRecordedTakes()) s << t.getFileName() << ";";
     return s;
 }
@@ -205,7 +209,7 @@ void PatchView::rebuild() {
         if (leftCards.empty()) emptyText = "No strips yet.";
     } else {
         leftCaptionText = "Files in take";
-        rightCaptionText = "Channels";
+        rightCaptionText = "Channels and buses";
         takes = audioEngine.listRecordedTakes();
         takeCombo.clear(juce::dontSendNotification);
         int select = 0;
@@ -219,20 +223,27 @@ void PatchView::rebuild() {
         }
         takeCombo.setSelectedId(select, juce::dontSendNotification);
 
-        for (const auto& e : entries) {
-            if (e.kind != pluginrack::RecordSourceKind::Channel) continue;
+        // Channels first, then buses: both can play a file.
+        const auto addTarget = [this](pluginrack::RecordSourceKind kind, std::uint32_t id,
+                                      const juce::String& name, float hue) {
             Card card;
-            card.title = e.name;
-            card.hue = e.hue;
-            card.id = e.id;
-            const auto state = audioEngine.getChannelPlaybackState(e.id);
+            card.title = name;
+            card.hue = hue;
+            card.id = id;
+            card.kind = kind;
+            const auto state = playbackState(kind, id);
             card.subtitle = state.isRecordingSource
                                 ? juce::String("Plays ") + juce::File(state.file).getFileNameWithoutExtension()
-                                : juce::String("Live input");
+                                : juce::String(kind == pluginrack::RecordSourceKind::Bus ? "Bus - live sends"
+                                                                                         : "Live input");
             card.file = juce::File(state.file);
             card.connected = state.isRecordingSource;
             rightCards.push_back(card);
-        }
+        };
+        for (const auto& e : entries)
+            if (e.kind == pluginrack::RecordSourceKind::Channel) addTarget(e.kind, e.id, e.name, e.hue);
+        for (const auto& bus : audioEngine.getBuses())
+            addTarget(pluginrack::RecordSourceKind::Bus, bus->id, bus->name, bus->colourHue);
         if (selectedTake != juce::File()) {
             auto files = selectedTake.findChildFiles(juce::File::findFiles, false, "*.wav");
             std::sort(files.begin(), files.end(), [](const juce::File& a, const juce::File& b) {
@@ -391,13 +402,25 @@ void PatchView::paintCanvas(juce::Graphics& g) {
     }
 }
 
+AudioEngine::PlaybackState PatchView::playbackState(pluginrack::RecordSourceKind kind,
+                                                    std::uint32_t id) const {
+    return kind == pluginrack::RecordSourceKind::Bus ? audioEngine.getBusPlaybackState(id)
+                                                     : audioEngine.getChannelPlaybackState(id);
+}
+
+void PatchView::clearPlayback(const Card& target) {
+    if (target.kind == pluginrack::RecordSourceKind::Bus)
+        audioEngine.clearBusPlayback(target.id);
+    else
+        audioEngine.clearChannelPlayback(target.id, true);
+}
+
 void PatchView::removeCable(const Cable& cable) {
     if (page == Page::Record) {
         const auto& src = leftCards[static_cast<std::size_t>(cable.from)];
         audioEngine.setRecordArmed(src.kind, src.id, false);
     } else {
-        const auto& channel = rightCards[static_cast<std::size_t>(cable.to)];
-        audioEngine.clearChannelPlayback(channel.id, true);
+        clearPlayback(rightCards[static_cast<std::size_t>(cable.to)]);
     }
     signature.clear();
     rebuild();
@@ -459,14 +482,16 @@ void PatchView::commitDrop(int fromIndex, juce::Point<int> pos) {
         rebuild();
         return;
     }
-    for (const auto& channel : rightCards) {
-        if (!channel.box.expanded(8).contains(pos)) continue;
-        // The channel that played this file until now gets its live input
-        // back; the new channel is switched straight to the file.
+    for (const auto& target : rightCards) {
+        if (!target.box.expanded(8).contains(pos)) continue;
+        // The strip that played this file until now goes back to live; the new
+        // one is switched straight to the file.
         for (const auto& other : rightCards)
-            if (other.id != channel.id && other.file == source.file)
-                audioEngine.clearChannelPlayback(other.id, true);
-        const auto error = audioEngine.setChannelPlaybackFile(channel.id, source.file);
+            if ((other.id != target.id || other.kind != target.kind) && other.file == source.file)
+                clearPlayback(other);
+        const auto error = target.kind == pluginrack::RecordSourceKind::Bus
+                               ? audioEngine.setBusPlaybackFile(target.id, source.file)
+                               : audioEngine.setChannelPlaybackFile(target.id, source.file);
         if (error.isNotEmpty())
             juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon, "PluginRack", error);
         signature.clear();

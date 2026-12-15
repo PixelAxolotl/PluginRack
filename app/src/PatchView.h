@@ -17,8 +17,8 @@
 // The Record tab's patch bay. Two pages:
 //   Record     strips -> "Record into take": drag a strip onto the recorder to
 //              arm it; click its file row to rename the file it records to.
-//   Playback   the files of one take -> channels: drag a file onto a channel
-//              to play it there; removing the cable brings the live input back.
+//   Playback   the files of one take -> channels and buses: drag a file onto
+//              one to play it there; removing the cable brings the live signal back.
 // Nothing is stored here: arm flags, record names (saved with the scene) and a
 // channel's playback file all live in the engine.
 class PatchView final : public juce::Component, private juce::Timer {
@@ -81,6 +81,8 @@ private:
     void canvasMouseDrag(const juce::MouseEvent& e);
     void canvasMouseUp(const juce::MouseEvent& e);
     void removeCable(const Cable& cable);
+    AudioEngine::PlaybackState playbackState(pluginrack::RecordSourceKind kind, std::uint32_t id) const;
+    void clearPlayback(const Card& target); // a channel or bus card
     void commitDrop(int fromIndex, juce::Point<int> pos);
     void promptRecordName(const Card& card);
     juce::Point<float> cableStart(const Cable& cable) const;

@@ -155,6 +155,30 @@ TEST_CASE("recording source round-trips through the scene codec") {
     CHECK(validate(*loaded.scene).empty());
 }
 
+TEST_CASE("a bus's recording stays with the session, not with snapshots") {
+    Scene scene = makeScene("", false);
+    Bus bus;
+    bus.id = 7;
+    bus.name = "group";
+    bus.playbackFile = "C:/takes/20261215_082600/group.wav";
+    bus.playbackLoop = true;
+    scene.buses.push_back(bus);
+
+    const SceneLoadResult loaded = fromJson(toJson(scene));
+    REQUIRE(loaded.scene.has_value());
+    REQUIRE(loaded.scene->buses.size() == 1);
+    CHECK(loaded.scene->buses[0] == bus);
+
+    // Recalling a snapshot taken without the file leaves the file linked.
+    Scene snapshot = captureSceneMix(scene, "dry");
+    snapshot.buses[0].playbackFile.clear();
+    snapshot.buses[0].playbackLoop = false;
+    const Scene applied = applySceneMix(scene, snapshot);
+    REQUIRE(applied.buses.size() == 1);
+    CHECK(applied.buses[0].playbackFile == bus.playbackFile);
+    CHECK(applied.buses[0].playbackLoop);
+}
+
 TEST_CASE("scenes without playback fields are unchanged and the schema is not bumped") {
     Scene scene = makeScene("", false);
     scene.channels[0].sourceKind = SourceKind::Hardware;

@@ -169,6 +169,12 @@ nlohmann::json sceneMixJson(const Scene& scene, nlohmann::json& table) {
             channel.erase("inputChannels");
         }
     }
+    if (json.contains("buses")) {
+        for (auto& bus : json["buses"]) {
+            bus.erase("playbackFile");
+            bus.erase("playbackLoop");
+        }
+    }
     if (json.contains("outputs")) {
         for (auto& output : json["outputs"]) {
             output.erase("kind");
@@ -187,6 +193,13 @@ std::string findSceneDeviceKey(const nlohmann::json& sceneJson) {
             if (!channel.is_object()) continue;
             for (const char* key : {"sourceKind", "sourceDeviceId", "playbackFile", "playbackLoop", "inputChannels"})
                 if (channel.contains(key)) return key;
+        }
+    }
+    if (sceneJson.contains("buses") && sceneJson["buses"].is_array()) {
+        for (const auto& bus : sceneJson["buses"]) {
+            if (!bus.is_object()) continue;
+            for (const char* key : {"playbackFile", "playbackLoop"})
+                if (bus.contains(key)) return key;
         }
     }
     if (sceneJson.contains("outputs") && sceneJson["outputs"].is_array()) {
@@ -229,6 +242,8 @@ void clearIdentity(Scene& scene) {
         bus.name.clear();
         bus.recordName.clear();
         bus.colourHue = 0.0f;
+        bus.playbackFile.clear();
+        bus.playbackLoop = false;
     }
 }
 
@@ -344,6 +359,14 @@ Scene applySceneMix(const Scene& session, const Scene& mix) {
     // A strip the scene never saw keeps the live routing instead of going
     // silent: this is the common case after adding a channel to an older save.
     result.buses = pruned.buses;
+    // What a bus is playing is the session's, not the scene's.
+    for (Bus& bus : result.buses) {
+        for (const Bus& live : session.buses) {
+            if (live.id != bus.id) continue;
+            bus.playbackFile = live.playbackFile;
+            bus.playbackLoop = live.playbackLoop;
+        }
+    }
     result.routes = pruned.routes;
     result.busSends = pruned.busSends;
     result.busRoutes = pruned.busRoutes;

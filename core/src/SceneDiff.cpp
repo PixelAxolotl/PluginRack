@@ -90,8 +90,12 @@ bool sameValueFields(Output live, const Output& target) {
 bool sameValueFields(Bus live, const Bus& target) {
     const bool statesDiffer = insertStatesDiffer(live.inserts, target.inserts);
     clearIdentity(live);
+    live.playbackFile.clear();
+    live.playbackLoop = false;
     Bus wanted = target;
     clearIdentity(wanted);
+    wanted.playbackFile.clear();
+    wanted.playbackLoop = false;
     for (auto& insert : live.inserts) insert.pluginState.clear();
     for (auto& insert : wanted.inserts) insert.pluginState.clear();
     return !statesDiffer && live == wanted;

@@ -815,12 +815,16 @@ void from_json(const nlohmann::json& j, Output& output) {
 void to_json(nlohmann::json& j, const Bus& bus) {
     to_json(j, static_cast<const Strip&>(bus));
     j["trimDb"] = bus.trimDb;
+    if (!bus.playbackFile.empty()) j["playbackFile"] = bus.playbackFile;
+    if (bus.playbackLoop) j["playbackLoop"] = true;
 }
 
 void from_json(const nlohmann::json& j, Bus& bus) {
     bus = Bus{};
     from_json(j, static_cast<Strip&>(bus));
     bus.trimDb = j.value("trimDb", 0.0f);
+    bus.playbackFile = j.value("playbackFile", std::string{});
+    bus.playbackLoop = j.value("playbackLoop", false);
 }
 
 void to_json(nlohmann::json& j, const Tap& tap) {

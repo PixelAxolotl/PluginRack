@@ -12,6 +12,9 @@
 #include "support/EngineHarness.h"
 
 #include <pluginrack/Scene.h>
+#include <pluginrack/StreamingWav.h>
+
+#include <vector>
 
 TEST_CASE("harness renders silence for an empty scene") {
     pluginrack::Scene scene;
@@ -97,4 +100,48 @@ TEST_CASE("restored routes reach strips past index 0") {
     const auto& busBuffer = engine.getBuses()[0]->buffer;
     for (int ch = 0; ch < 2; ++ch)
         CHECK(busBuffer.getMagnitude(ch, 0, 256) > 0.1f);
+}
+
+TEST_CASE("a bus plays a linked recording until it is cleared") {
+    const juce::TemporaryFile wav(".wav");
+    {
+        const std::vector<float> samples(48000 * 2, 0.5f);
+        pluginrack::StreamingWavWriter writer;
+        REQUIRE(writer.open(wav.getFile().getFullPathName().toStdString(), 2, 48000,
+                            pluginrack::WavSampleFormat::Float32));
+        REQUIRE(writer.append(samples));
+        REQUIRE(writer.finalize());
+    }
+    pluginrack::Scene scene;
+    pluginrack::Output output;
+    output.id = 1;
+    output.name = "A1";
+    scene.outputs.push_back(output);
+    pluginrack::Bus bus;
+    bus.id = 3;
+    bus.name = "Bus";
+    scene.buses.push_back(bus);
+    pluginrack::BusRoute route;
+    route.busId = 3;
+    route.outputId = 1;
+    scene.busRoutes.push_back(route);
+
+    EngineHarness harness(scene, 256);
+    AudioEngine& engine = harness.engine();
+    REQUIRE(engine.setBusPlaybackFile(3, wav.getFile()).isEmpty());
+    CHECK(engine.getBusPlaybackState(3).hasPlayer);
+    CHECK(engine.getTransportState().linked == 1);
+    CHECK(engine.makeScene().buses[0].playbackFile
+          == wav.getFile().getFullPathName().toStdString());
+
+    engine.playAllLinked();
+    harness.renderBlock({});
+    harness.renderBlock({});
+    CHECK(harness.bus(0).getMagnitude(0, 256) > 0.1f);
+    CHECK(harness.output(0).getMagnitude(0, 256) > 0.1f);
+
+    engine.clearBusPlayback(3);
+    harness.renderBlock({});
+    CHECK(harness.bus(0).getMagnitude(0, 256) == 0.0f);
+    CHECK(engine.getTransportState().linked == 0);
 }

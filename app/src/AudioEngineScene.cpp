@@ -209,6 +209,8 @@ pluginrack::Scene AudioEngine::makeScene(bool includePluginState) const {
         pluginrack::Bus savedBus;
         copyStripFields(*bus, savedBus);
         savedBus.trimDb = bus->trimDb.get();
+        savedBus.playbackFile = bus->playbackFile;
+        savedBus.playbackLoop = bus->playbackLoop;
         busHosts.push_back(
             copyInserts(bus->inserts, savedBus.inserts, includePluginState));
         scene.buses.push_back(std::move(savedBus));

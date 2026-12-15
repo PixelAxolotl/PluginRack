@@ -1076,6 +1076,12 @@ void AudioEngine::render(int frames) {
             channel->input->pull(channel->buffer, frames, channel->inputChannels, epoch);
         }
     }
+    // A bus playing a recording pops it here, once per pass, like a channel.
+    for (auto& bus : buses) {
+        if (bus->player == nullptr || bus->playbackBuffer.getNumSamples() < frames) continue;
+        bus->player->pull(bus->playbackBuffer.getWritePointer(0),
+                          bus->playbackBuffer.getWritePointer(1), frames);
+    }
     const auto stageDspStart = std::chrono::steady_clock::now();
     // Side-chain pre-insert keys are captured for every channel before any
     // chain runs, so an insert's key never depends on strip order. The trim
@@ -1628,8 +1634,11 @@ void AudioEngine::render(int frames) {
     // sends twice.
     for (auto& bus : buses) {
         if (bus->preInsertTap.getNumSamples() >= frames) {
-            bus->preInsertTap.copyFrom(0, 0, bus->buffer, 0, 0, frames);
-            bus->preInsertTap.copyFrom(1, 0, bus->buffer, 1, 0, frames);
+            const auto& source = bus->player != nullptr && bus->playbackBuffer.getNumSamples() >= frames
+                                     ? bus->playbackBuffer
+                                     : bus->buffer;
+            bus->preInsertTap.copyFrom(0, 0, source, 0, 0, frames);
+            bus->preInsertTap.copyFrom(1, 0, source, 1, 0, frames);
             const float busTrim = decibelsToGain(bus->trimDb.get());
             if (busTrim != 1.0f) {
                 bus->preInsertTap.applyGain(0, 0, frames, busTrim);
@@ -1996,6 +2005,12 @@ void AudioEngine::render(int frames) {
             }
             if (gainL != 0.0f) sumBuffer->addFrom(sumLeft, 0, *read.buffer, 0, 0, frames, gainL);
             if (gainR != 0.0f) sumBuffer->addFrom(sumRight, 0, *read.buffer, rightTap, 0, frames, gainR);
+        }
+        // A recording replaces everything sent to the bus.
+        if (bus.player != nullptr && bus.playbackBuffer.getNumSamples() >= frames) {
+            bus.buffer.copyFrom(0, 0, bus.playbackBuffer, 0, 0, frames);
+            bus.buffer.copyFrom(1, 0, bus.playbackBuffer, 1, 0, frames);
+            bus.destFeedBuffer.clear();
         }
         const float busTrim = decibelsToGain(bus.trimDb.get());
         if (busTrim != 1.0f) {
@@ -5817,6 +5832,9 @@ juce::String AudioEngine::prepareSceneRestore(const pluginrack::Scene& scene, bo
         bus->id = savedBus.id;
         bus->name = savedBus.name;
         bus->recordName = juce::String(savedBus.recordName);
+        // Opened after the commit, by refreshPlaybackSources.
+        bus->playbackFile = savedBus.playbackFile;
+        bus->playbackLoop = savedBus.playbackLoop;
         bus->layout = savedBus.layout;
         bus->gainDb = savedBus.gainDb;
         bus->trimDb = savedBus.trimDb;

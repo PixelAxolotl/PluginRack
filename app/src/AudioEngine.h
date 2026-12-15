@@ -403,6 +403,13 @@ public:
         std::uint32_t id = 0;
         juce::String name;
         juce::String recordName; // patch: file name to record under ("" = name); stateLock
+        // Buses only: a recorded WAV played in place of what is sent to the
+        // bus. Same ownership rules as Channel::player; guarded by stateLock.
+        std::string playbackFile;
+        bool playbackLoop = false;
+        juce::String playbackError;
+        std::shared_ptr<pluginrack::FilePlayer> player;
+        juce::AudioBuffer<float> playbackBuffer; // this block's pull
         juce::Atomic<float> peak{0.0f};
         // Per-side peaks for the stereo meter; same writer/reader rule as the
         // channel strip's pair.
@@ -866,6 +873,11 @@ public:
     void stopChannelPlayback(std::uint32_t channelId);
     void seekChannelPlayback(std::uint32_t channelId, double seconds);
     PlaybackState getChannelPlaybackState(std::uint32_t channelId) const;
+    // The same for a bus: the file replaces the live sends until it is cleared.
+    // isRecordingSource says the bus has a file linked.
+    juce::String setBusPlaybackFile(std::uint32_t busId, const juce::File& file);
+    void clearBusPlayback(std::uint32_t busId);
+    PlaybackState getBusPlaybackState(std::uint32_t busId) const;
     // Every channel whose source is a recording with an open player. Play
     // resumes from the first member's position and starts all of them on the
     // same render block.

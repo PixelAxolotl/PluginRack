@@ -242,14 +242,6 @@ ToolbarComponent::ToolbarComponent() {
     // The Record tab owns the record button; the top bar keeps only the status
     // label. recordButton stays as an unshown member so setRecordState and
     // onRecordToggle are unchanged.
-    theme::ui::styleButton(playAllButton);
-    playAllButton.setTooltip("Start every recorded-track channel together, sample-aligned");
-    playAllButton.onClick = [this] { if (onPlayAll) onPlayAll(); };
-    addChildComponent(playAllButton);
-    theme::ui::styleButton(stopAllButton);
-    stopAllButton.setTooltip("Stop and rewind every recorded-track channel");
-    stopAllButton.onClick = [this] { if (onStopAll) onStopAll(); };
-    addChildComponent(stopAllButton);
     recordLabel.setJustificationType(juce::Justification::centredRight);
     recordLabel.setFont(theme::ui::captionFont());
     recordLabel.setColour(juce::Label::textColourId, theme::dim());
@@ -329,12 +321,6 @@ void ToolbarComponent::setRecordState(bool recording, const juce::String& text, 
     recordLabel.setColour(juce::Label::textColourId,
                           warning ? theme::amber() : (recording ? theme::red() : theme::dim()));
     recordLabel.setTooltip(tooltip);
-}
-
-void ToolbarComponent::setPlaybackState(int, bool) {
-    // The global transport lives on the Record tab; the top bar no longer
-    // shows Play all / Stop all. The members stay unshown so the host wiring
-    // is unchanged.
 }
 
 void ToolbarComponent::setHasError(bool hasError) {
@@ -528,12 +514,6 @@ void ToolbarComponent::resized() {
     }
     area.removeFromRight(8);
     latencyLabel.setBounds(area.removeFromRight(128));
-    if (playAllButton.isVisible()) {
-        area.removeFromRight(8);
-        stopAllButton.setBounds(area.removeFromRight(72));
-        area.removeFromRight(4);
-        playAllButton.setBounds(area.removeFromRight(76));
-    }
     area.removeFromRight(8);
     recordLabel.setBounds(area.removeFromRight(150));
     clockBounds = area;
@@ -1004,26 +984,26 @@ MainComponent::MainComponent(AudioEngine* shared, bool controller)
                 return error.isEmpty();
             }
         }
+        for (const auto& bus : audioEngine.getBuses()) {
+            if (matches(bus->recordName) || matches(bus->name)) {
+                const auto error = audioEngine.setBusPlaybackFile(bus->id, wav);
+                if (error.isNotEmpty()) showError(error);
+                return error.isEmpty();
+            }
+        }
         return false;
     };
     router.getRecordView().onPlayTake = [this, linkTrack](const juce::File& folder) {
         int linked = 0;
         for (const auto& wav : folder.findChildFiles(juce::File::findFiles, false, "*.wav"))
             if (linkTrack(wav)) ++linked;
-        if (linked == 0) showError("No channel in this scene matches the tracks in that take.");
+        if (linked == 0) showError("No channel or bus in this scene matches the tracks in that take.");
         else audioEngine.playAllLinked();
     };
     router.getRecordView().onPlayTrack = [this, linkTrack](const juce::File& wav) {
         if (linkTrack(wav)) audioEngine.playAllLinked();
-        else showError("No channel in this scene matches that track.");
+        else showError("No channel or bus in this scene matches that track.");
     };
-    toolbar.onPlayAll = [this] {
-        // The button reads "Pause all" while anything plays; both go through
-        // the engine's group so every channel changes on the same block.
-        if (audioEngine.isAnyLinkedPlaying()) audioEngine.pauseAllLinked();
-        else audioEngine.playAllLinked();
-    };
-    toolbar.onStopAll = [this] { audioEngine.stopAllLinked(); };
     toolbar.onSnapshot = [this] { captureSnapshot(); };
     toolbar.onControllerWindow = [this] {
         if (onOpenSecondWindow) onOpenSecondWindow();
@@ -1177,8 +1157,6 @@ void MainComponent::timerCallback() {
         queueDeferredStartup();
     if (recallProbePending_) startRecallProbeIfRequested();
     updateRecordReadout();
-    toolbar.setPlaybackState(audioEngine.getLinkedPlaybackCount(),
-                             audioEngine.isAnyLinkedPlaying());
     // The controller shares the main window's engine: it reads levels and
     // status but never drives measurement, clock failover, device probing,
     // autosave or scene bookkeeping. Those have a single owner.
@@ -2402,6 +2380,15 @@ void carryLiveDevices(pluginrack::Scene& target, const pluginrack::Scene& live) 
         channel.playbackFile = match->playbackFile;
         channel.playbackLoop = match->playbackLoop;
         channel.inputChannels = match->inputChannels;
+    }
+    for (auto& bus : target.buses) {
+        const auto match = std::find_if(live.buses.begin(), live.buses.end(),
+                                        [&bus](const pluginrack::Bus& candidate) {
+                                            return candidate.id == bus.id;
+                                        });
+        if (match == live.buses.end()) continue;
+        bus.playbackFile = match->playbackFile;
+        bus.playbackLoop = match->playbackLoop;
     }
     for (auto& output : target.outputs) {
         const auto match = std::find_if(live.outputs.begin(), live.outputs.end(),

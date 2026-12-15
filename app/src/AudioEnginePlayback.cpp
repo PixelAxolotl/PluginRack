@@ -47,6 +47,88 @@ std::shared_ptr<pluginrack::FilePlayer> AudioEngine::findPlayer(std::uint32_t ch
     return nullptr;
 }
 
+juce::String AudioEngine::setBusPlaybackFile(std::uint32_t busId, const juce::File& file) {
+    if (file == juce::File()) {
+        clearBusPlayback(busId);
+        return {};
+    }
+    if (isOpeningDevices()) return "Audio devices are still starting up. Try again in a moment.";
+    double rate = 48000.0;
+    {
+        const juce::ScopedLock lock(stateLock);
+        if (currentSampleRate > 0.0) rate = currentSampleRate;
+    }
+
+    juce::String error;
+    std::shared_ptr<pluginrack::FilePlayer> player;
+    if (!file.existsAsFile()) error = "File not found: " + file.getFullPathName();
+    else player = openPlaybackPlayer(file, rate, error);
+
+    std::shared_ptr<pluginrack::FilePlayer> retired;
+    {
+        const juce::ScopedLock lock(stateLock);
+        const auto bus = std::find_if(buses.begin(), buses.end(),
+                                      [busId](const auto& b) { return b->id == busId; });
+        if (bus == buses.end()) return "The bus no longer exists.";
+        retired = std::move((*bus)->player);
+        if (retired != nullptr) playbackGroup_.remove(*retired);
+        if (player != nullptr) {
+            player->setLoop((*bus)->playbackLoop);
+            playbackGroup_.add(*player);
+            (*bus)->playbackBuffer.setSize(2, kPlaybackMaxBlockFrames, false, true, true);
+        }
+        (*bus)->player = std::move(player);
+        (*bus)->playbackFile = file.getFullPathName().toStdString();
+        (*bus)->playbackError = error;
+    }
+    retired.reset(); // joins the old reader thread, off the lock
+    resetLatencyMeasurement();
+    bumpStructureRevision();
+    return error;
+}
+
+void AudioEngine::clearBusPlayback(std::uint32_t busId) {
+    std::shared_ptr<pluginrack::FilePlayer> retired;
+    {
+        const juce::ScopedLock lock(stateLock);
+        const auto bus = std::find_if(buses.begin(), buses.end(),
+                                      [busId](const auto& b) { return b->id == busId; });
+        if (bus == buses.end() || (*bus)->playbackFile.empty()) return;
+        retired = std::move((*bus)->player);
+        if (retired != nullptr) playbackGroup_.remove(*retired);
+        (*bus)->playbackFile.clear();
+        (*bus)->playbackLoop = false;
+        (*bus)->playbackError.clear();
+    }
+    retired.reset();
+    bumpStructureRevision();
+}
+
+AudioEngine::PlaybackState AudioEngine::getBusPlaybackState(std::uint32_t busId) const {
+    PlaybackState state;
+    std::shared_ptr<pluginrack::FilePlayer> player;
+    {
+        const juce::ScopedLock lock(stateLock);
+        for (const auto& bus : buses) {
+            if (bus->id != busId) continue;
+            state.isRecordingSource = !bus->playbackFile.empty();
+            state.file = juce::String(bus->playbackFile);
+            state.error = bus->playbackError;
+            state.loop = bus->playbackLoop;
+            player = bus->player;
+            break;
+        }
+    }
+    if (player != nullptr) {
+        state.hasPlayer = true;
+        state.state = player->state();
+        state.positionSeconds = player->positionSeconds();
+        state.lengthSeconds = player->lengthSeconds();
+        state.underruns = player->underrunCount();
+    }
+    return state;
+}
+
 juce::String AudioEngine::setChannelPlaybackFile(std::uint32_t channelId, const juce::File& file) {
     if (file == juce::File()) {
         clearChannelPlayback(channelId);
@@ -136,18 +218,19 @@ void AudioEngine::clearChannelPlayback(std::uint32_t channelId, bool restoreLive
 AudioEngine::TransportState AudioEngine::getTransportState() const {
     TransportState t;
     const juce::ScopedLock lock(stateLock);
-    for (const auto& channel : channels) {
-        if (channel->player == nullptr) continue;
+    const auto add = [&t](const auto& strip) {
+        if (strip.player == nullptr) return;
         ++t.linked;
-        const auto state = channel->player->state();
-        if (state == pluginrack::FilePlayer::State::Playing) t.playing = true;
+        if (strip.player->state() == pluginrack::FilePlayer::State::Playing) t.playing = true;
         if (t.linked == 1) {
-            t.positionSeconds = channel->player->positionSeconds();
-            t.loop = channel->playbackLoop;
+            t.positionSeconds = strip.player->positionSeconds();
+            t.loop = strip.playbackLoop;
         }
-        t.lengthSeconds = juce::jmax(t.lengthSeconds, channel->player->lengthSeconds());
-        t.underruns += channel->player->underrunCount();
-    }
+        t.lengthSeconds = juce::jmax(t.lengthSeconds, strip.player->lengthSeconds());
+        t.underruns += strip.player->underrunCount();
+    };
+    for (const auto& channel : channels) add(*channel);
+    for (const auto& bus : buses) add(*bus);
     return t;
 }
 
@@ -159,9 +242,12 @@ void AudioEngine::seekAllLinked(double seconds) {
     {
         const juce::ScopedLock lock(stateLock);
         const double clamped = juce::jmax(0.0, seconds);
-        for (const auto& channel : channels)
-            if (channel->player != nullptr)
-                channel->player->seek(static_cast<std::uint64_t>(clamped * channel->player->engineRate()));
+        const auto seek = [clamped](const auto& strip) {
+            if (strip.player != nullptr)
+                strip.player->seek(static_cast<std::uint64_t>(clamped * strip.player->engineRate()));
+        };
+        for (const auto& channel : channels) seek(*channel);
+        for (const auto& bus : buses) seek(*bus);
     }
     if (wasPlaying) playbackGroup_.playAll(2.0);
 }
@@ -169,10 +255,12 @@ void AudioEngine::seekAllLinked(double seconds) {
 void AudioEngine::setAllLinkedLoop(bool loop) {
     {
         const juce::ScopedLock lock(stateLock);
-        for (const auto& channel : channels) {
-            channel->playbackLoop = loop;
-            if (channel->player != nullptr) channel->player->setLoop(loop);
-        }
+        const auto apply = [loop](auto& strip) {
+            strip.playbackLoop = loop;
+            if (strip.player != nullptr) strip.player->setLoop(loop);
+        };
+        for (auto& channel : channels) apply(*channel);
+        for (auto& bus : buses) apply(*bus);
     }
     bumpStructureRevision(); // saved with the scene
 }
@@ -253,6 +341,8 @@ bool AudioEngine::isAnyLinkedPlaying() const {
     const juce::ScopedLock lock(stateLock);
     for (const auto& channel : channels)
         if (channel->player != nullptr && channel->player->isPlaying()) return true;
+    for (const auto& bus : buses)
+        if (bus->player != nullptr && bus->player->isPlaying()) return true;
     return false;
 }
 
@@ -279,6 +369,7 @@ void AudioEngine::refreshPlaybackSources() {
     struct Job {
         std::uint32_t id = 0;
         juce::File file;
+        bool bus = false;
     };
     std::vector<Job> jobs;
     double rate = 0.0;
@@ -287,17 +378,17 @@ void AudioEngine::refreshPlaybackSources() {
         rate = currentSampleRate;
         if (rate <= 0.0) return;
         const int want = static_cast<int>(std::lround(rate));
-        for (const auto& channel : channels) {
-            if (channel->sourceKind != pluginrack::SourceKind::Recording
-                || channel->playbackFile.empty())
-                continue;
-            // No player yet (a scene restore) and no recorded failure, or one
-            // opened for another engine rate (a device reload changed it).
-            const bool needs = channel->player != nullptr
-                                   ? channel->player->engineRate() != want
-                                   : channel->playbackError.isEmpty();
-            if (needs) jobs.push_back({channel->id, juce::File(juce::String(channel->playbackFile))});
-        }
+        // No player yet (a scene restore) and no recorded failure, or one
+        // opened for another engine rate (a device reload changed it).
+        const auto collect = [&jobs, want](const auto& strip, bool bus) {
+            if (strip.playbackFile.empty()) return;
+            const bool needs = strip.player != nullptr ? strip.player->engineRate() != want
+                                                       : strip.playbackError.isEmpty();
+            if (needs) jobs.push_back({strip.id, juce::File(juce::String(strip.playbackFile)), bus});
+        };
+        for (const auto& channel : channels)
+            if (channel->sourceKind == pluginrack::SourceKind::Recording) collect(*channel, false);
+        for (const auto& bus : buses) collect(*bus, true);
     }
     for (const auto& job : jobs) {
         juce::String error;
@@ -310,25 +401,35 @@ void AudioEngine::refreshPlaybackSources() {
         std::shared_ptr<pluginrack::FilePlayer> retired;
         {
             const juce::ScopedLock lock(stateLock);
-            auto* channel = findChannel(job.id);
-            if (channel == nullptr || channel->sourceKind != pluginrack::SourceKind::Recording
-                || juce::File(juce::String(channel->playbackFile)) != job.file)
-                continue; // the user chose something else meanwhile
-            retired = std::move(channel->player);
-            if (fresh != nullptr) {
-                fresh->setLoop(channel->playbackLoop);
-                if (retired != nullptr) {
-                    // Carry the position and play state across a rate change.
-                    const double seconds = retired->positionSeconds();
-                    const bool wasPlaying = retired->isPlaying();
-                    fresh->seek(static_cast<std::uint64_t>(seconds * fresh->engineRate()));
-                    if (wasPlaying) fresh->play();
+            const auto install = [&](auto& strip) {
+                if (juce::File(juce::String(strip.playbackFile)) != job.file)
+                    return; // the user chose something else meanwhile
+                retired = std::move(strip.player);
+                if (fresh != nullptr) {
+                    fresh->setLoop(strip.playbackLoop);
+                    if (retired != nullptr) {
+                        // Carry the position and play state across a rate change.
+                        const double seconds = retired->positionSeconds();
+                        const bool wasPlaying = retired->isPlaying();
+                        fresh->seek(static_cast<std::uint64_t>(seconds * fresh->engineRate()));
+                        if (wasPlaying) fresh->play();
+                    }
+                    playbackGroup_.add(*fresh);
                 }
-                playbackGroup_.add(*fresh);
+                if (retired != nullptr) playbackGroup_.remove(*retired);
+                strip.player = std::move(fresh);
+                strip.playbackError = error;
+            };
+            if (job.bus) {
+                for (auto& bus : buses)
+                    if (bus->id == job.id) {
+                        bus->playbackBuffer.setSize(2, kPlaybackMaxBlockFrames, false, true, true);
+                        install(*bus);
+                    }
+            } else if (auto* channel = findChannel(job.id);
+                       channel != nullptr && channel->sourceKind == pluginrack::SourceKind::Recording) {
+                install(*channel);
             }
-            if (retired != nullptr) playbackGroup_.remove(*retired);
-            channel->player = std::move(fresh);
-            channel->playbackError = error;
         }
         retired.reset();
     }
