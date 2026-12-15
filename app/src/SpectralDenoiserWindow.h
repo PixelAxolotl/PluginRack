@@ -3,6 +3,7 @@
 #include <JuceHeader.h>
 #include <pluginrack/SpectralDenoiserEffect.h>
 #include "Theme.h"
+#include "PresetSelector.h"
 #include "ValueEditSlider.h"
 
 #include <array>
@@ -76,6 +77,7 @@ private:
     void startLearning();
     void clearProfile();
     void refreshStatus();
+    void syncControls();
     void setupKnob(ValueEditSlider& slider, juce::Label& label, const juce::String& name,
                    double min, double max, double step, double value, double defaultValue,
                    float pluginrack::SpectralDenoiserEffect::*field,
@@ -90,6 +92,7 @@ private:
     juce::Component content;
     juce::Label modeLabel{"", "SPECTRAL DENOISER"};
     juce::TextButton enableButton{"Enable"};
+    PresetSelector presetSelector;
     juce::ComboBox modeCombo;
     juce::ComboBox fftCombo;
     juce::Label fftLabel{"", "FFT"};

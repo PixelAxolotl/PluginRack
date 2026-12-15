@@ -15,9 +15,11 @@
 #include "pluginrack/DeEsserEffect.h"
 #include "pluginrack/LimiterEffect.h"
 #include "pluginrack/FeedbackSuppressorEffect.h"
+#include "pluginrack/GeneratorEffect.h"
 #include "pluginrack/InsertChain.h"
 #include "pluginrack/Meters.h"
 #include "pluginrack/PluginHost.h"
+#include "pluginrack/Recorder.h"
 #include "pluginrack/Scene.h"
 #include "pluginrack/SceneAvailability.h"
 #include "pluginrack/TapDelay.h"
@@ -45,6 +47,11 @@ public:
     // including those scrubbed by the per-strip insert chains.
     std::uint64_t scrubbedSamples() const;
     const MeterBank& meters() const noexcept;
+    // Live recording tap. The recorder must outlive rendering; set it while
+    // the engine is not rendering. render() offers each armed strip's block to
+    // it (channels pre- or post-fader per the recorder's tap point, buses and
+    // outputs post-fader); strips without a track are ignored.
+    void setRecorder(MultiTrackRecorder* recorder) noexcept { recorder_ = recorder; }
     // EQ mutation API, indexed by scene-order position; out-of-range indexes
     // are ignored. setChannelEq/setOutputEq swap bands (bypass state kept);
     // setChannelEqBypassed/setOutputEqBypassed gate processing live without
@@ -163,6 +170,10 @@ private:
         std::vector<LimiterProcessor> limiters;
         std::vector<FeedbackSuppressorProcessor> feedbackSuppressors;
         std::vector<SpectralDenoiserProcessor> spectralDenoisers;
+        std::vector<GeneratorProcessor> generators;
+        std::vector<DelayProcessor> delays;
+        std::vector<ReverbProcessor> reverbs;
+        std::vector<SaturationProcessor> saturations;
         std::vector<Step> steps;
     };
 
@@ -248,6 +259,7 @@ private:
     std::vector<std::unique_ptr<InsertChain>> busInsertChains_;
     std::unique_ptr<DspState> dsp_;
     IPluginFactory* pluginFactory_ = nullptr;
+    MultiTrackRecorder* recorder_ = nullptr;
     std::vector<char> stoppedChannels_;
     std::vector<char> disabledOutputs_;
     std::vector<std::uint32_t> channelIds_;
@@ -260,6 +272,12 @@ private:
     std::size_t outputCount_ = 0;
     int maxBlockFrames_ = 0;
     bool anySolo_ = false;
+    // Listen solo: active only when the scene asks for it and has a monitor
+    // output. The soloed sum is built in monitorScratch_ (prepare-sized).
+    bool listenActive_ = false;
+    bool listenAfterFader_ = false;
+    int monitorIndex_ = -1;
+    std::vector<float> monitorScratch_;
 };
 
 } // namespace pluginrack

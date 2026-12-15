@@ -8,8 +8,8 @@ Anything here that disagrees with those two is stale.
 
 ## What the app is today
 
-A Windows x64 JUCE/VST3 mixer with six views: **Rack**, **Mixer**, **I/O**,
-**Saves**, **Settings**, **Patches** (`AppView` in `app/src/MainComponent.h`).
+A Windows x64 JUCE/VST3 mixer with seven views: **Rack**, **Mixer**, **I/O**,
+**Saves**, **Settings**, **Patches**, **Record** (uncompiled, see DOCS.md) (`AppView` in `app/src/MainComponent.h`).
 Insert racks host up to 64 VST3 slots per strip in-process, with built-in EQ,
 Dynamics, Multiband, De-esser and Limiter in the same chain. Scenes are JSON and
 carry device, buffer, latency and plugin state.

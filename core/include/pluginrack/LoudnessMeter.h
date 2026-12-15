@@ -29,6 +29,7 @@ public:
             }
         }
         power_ = 0.0;
+        lastBlockPower_ = 0.0;
         prepared_ = false;
     }
 
@@ -47,14 +48,21 @@ public:
         weighted /= static_cast<double>(frames) * 2.0;
         if (!std::isfinite(weighted)) {
             reset();
+            lastBlockPower_ = 0.0;
             return currentLufs();
         }
+        lastBlockPower_ = weighted;
 
         const double blend = 1.0 - std::exp(-static_cast<double>(frames)
                                             / (kWindowSeconds * sampleRate));
+        lastBlockPower_ = weighted;
         power_ += (weighted - power_) * blend;
         return currentLufs();
     }
+
+    // Mean K-weighted power of the block most recently passed to process(),
+    // for gated loudness statistics built on top of this meter.
+    double lastBlockPower() const noexcept { return lastBlockPower_; }
 
     float currentLufs() const noexcept {
         if (!(power_ > 1.0e-10)) {
@@ -140,6 +148,7 @@ private:
     float state_[2][2][2]{};
     double rate_ = 0.0;
     double power_ = 0.0;
+    double lastBlockPower_ = 0.0;
     bool prepared_ = false;
 };
 

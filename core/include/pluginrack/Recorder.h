@@ -1,0 +1,174 @@
+#pragma once
+
+#include <atomic>
+#include <cstdint>
+#include <ctime>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "pluginrack/StreamingWav.h"
+
+namespace pluginrack {
+
+enum class RecordTapPoint { PreFader, PostFader };
+enum class RecordSourceKind { Channel, Bus, Output };
+
+struct RecordFormat {
+    WavSampleFormat sample = WavSampleFormat::Pcm24;
+    RecordTapPoint tap = RecordTapPoint::PreFader;
+};
+
+// One armed track. `id` is the strip id from the scene; the list is copied
+// when recording starts and never changes during the take.
+struct RecordTrackSpec {
+    RecordSourceKind kind = RecordSourceKind::Channel;
+    std::uint32_t id = 0;
+    std::string name;
+    int numChannels = 1; // 1 records (L+R)/2, 2 records L/R
+};
+
+// Replaces characters Windows and POSIX refuse in a file name, avoids the
+// reserved device names and caps the length. Never returns an empty string.
+std::string sanitizeTrackName(const std::string& name);
+// Sanitizes every name and makes them unique (case-insensitively) by
+// appending _2, _3, ... in order.
+std::vector<std::string> uniqueTrackNames(const std::vector<std::string>& names);
+// "yyyymmdd_hhmmss" for the take folder.
+std::string takeFolderName(const std::tm& localTime);
+// WAV bytes written per hour for one track.
+std::uint64_t estimateBytesPerHour(int sampleRate, WavSampleFormat format, int numChannels);
+std::uint64_t estimateBytesPerHour(int sampleRate, WavSampleFormat format,
+                                   const std::vector<RecordTrackSpec>& tracks);
+
+// Lock-free single-producer / single-consumer ring of fixed-size block slots.
+// The audio thread is the producer, the writer thread the consumer. A block
+// that finds no free slot is dropped and its frame count rides on the next
+// accepted slot as `gapBefore`, so the writer fills the hole with silence and
+// every track of a take stays sample-aligned.
+class BlockRing {
+public:
+    void allocate(int slotCount, int maxFrames, int numChannels);
+    // Producer. `interleaved` holds frames * numChannels samples.
+    // Returns false when the block was dropped.
+    bool push(const float* interleaved, int frames) noexcept;
+    struct Block {
+        const float* samples = nullptr;
+        int frames = 0;
+        std::uint64_t gapBefore = 0;
+    };
+    // Consumer. The pointer stays valid until release().
+    bool peek(Block& out) const noexcept;
+    void release() noexcept;
+    std::uint64_t droppedFrames() const noexcept {
+        return dropped_.load(std::memory_order_relaxed);
+    }
+    // Only after the producer has stopped.
+    std::uint64_t takePendingGap() noexcept { auto g = pendingGap_; pendingGap_ = 0; return g; }
+    int slotCount() const noexcept { return slots_; }
+    int numChannels() const noexcept { return channels_; }
+
+private:
+    struct Slot {
+        int frames = 0;
+        std::uint64_t gapBefore = 0;
+    };
+    std::vector<float> data_;
+    std::vector<Slot> meta_;
+    int slots_ = 0;
+    int maxFrames_ = 0;
+    int channels_ = 1;
+    std::atomic<std::uint64_t> head_{0}; // next slot to write
+    std::atomic<std::uint64_t> tail_{0}; // next slot to read
+    std::atomic<std::uint64_t> dropped_{0};
+    std::uint64_t pendingGap_ = 0; // producer-only
+};
+
+class MultiTrackRecorder {
+public:
+    MultiTrackRecorder() = default;
+    MultiTrackRecorder(const MultiTrackRecorder&) = delete;
+    MultiTrackRecorder& operator=(const MultiTrackRecorder&) = delete;
+    ~MultiTrackRecorder() { stop(); }
+
+    struct StartResult {
+        bool ok = false;
+        std::string error;
+        std::string folder;
+    };
+    // Message thread. Creates `<baseFolder>/<yyyymmdd_hhmmss>/`, opens one WAV
+    // per track and starts the writer thread. Not callable while recording.
+    // Ring memory is allocated here, never on the audio thread.
+    StartResult start(const std::string& baseFolder, const std::vector<RecordTrackSpec>& tracks,
+                      int sampleRate, int maxBlockFrames, const RecordFormat& format,
+                      std::time_t now, double ringSeconds = 4.0);
+    // Message thread. Drains the rings, finalizes and renames every file.
+    // Returns false if any file failed to finalize. Safe to call when idle.
+    bool stop();
+
+    bool isRecording() const noexcept {
+        return state_.load(std::memory_order_acquire) == State::Recording;
+    }
+    // Audio thread. Wait-free, allocation-free. Routes one stereo block to the
+    // track for (kind, id); ignores strips that are not armed. `right` may be
+    // null for a mono source.
+    void pushBlock(RecordSourceKind kind, std::uint32_t id, const float* left,
+                   const float* right, int frames) noexcept;
+    // Index into the take's track list, or -1. Read-only during a take.
+    int trackIndexFor(RecordSourceKind kind, std::uint32_t id) const noexcept;
+    RecordTapPoint tapPoint() const noexcept { return tap_.load(std::memory_order_relaxed); }
+
+    std::uint64_t droppedFrames() const noexcept;
+    std::uint64_t droppedFrames(int track) const noexcept;
+    bool hadDiskError() const noexcept { return diskError_.load(std::memory_order_relaxed); }
+    std::uint64_t elapsedFrames() const noexcept {
+        return elapsed_.load(std::memory_order_relaxed);
+    }
+    int sampleRate() const noexcept { return sampleRate_; }
+    std::string takeFolder() const { return takeFolder_; }
+    // The take's resolved file names (without extension), in track order.
+    const std::vector<std::string>& trackFileNames() const noexcept { return fileNames_; }
+    std::size_t trackCount() const noexcept { return tracks_.size(); }
+    // Message thread only (the track list is replaced by start()). The take's
+    // tracks stay readable after stop() until the next start().
+    const RecordTrackSpec& trackSpec(int track) const noexcept {
+        return tracks_[static_cast<std::size_t>(track)]->spec;
+    }
+    // Peak (0..1) of the audio pushed to the track since the last call; the
+    // call resets it, so a UI timer reads one decaying-peak value per tick.
+    float takeTrackPeak(int track) noexcept;
+    // WAV bytes the writer thread has flushed to the track's file so far,
+    // headers excluded. Zero for an out-of-range index.
+    std::uint64_t trackBytesWritten(int track) const noexcept;
+
+private:
+    enum class State { Idle, Recording, Stopping };
+    struct Track {
+        RecordTrackSpec spec;
+        BlockRing ring;
+        StreamingWavWriter writer;
+        std::vector<float> scratch; // audio-thread interleave buffer
+        std::vector<float> drain;   // writer-thread gap buffer
+        std::atomic<bool> failed{false};
+        std::atomic<float> peak{0.0f};              // audio thread max, UI reset
+        std::atomic<std::uint64_t> framesWritten{0}; // writer thread, UI read
+    };
+    void writerLoop();
+    bool drainOnce();
+
+    std::atomic<State> state_{State::Idle};
+    std::atomic<int> inPush_{0};
+    std::atomic<RecordTapPoint> tap_{RecordTapPoint::PreFader};
+    std::atomic<bool> diskError_{false};
+    std::atomic<std::uint64_t> elapsed_{0};
+    std::vector<std::unique_ptr<Track>> tracks_;
+    std::vector<std::string> fileNames_;
+    std::thread thread_;
+    std::string takeFolder_;
+    int sampleRate_ = 48000;
+    WavSampleFormat sampleFormat_ = WavSampleFormat::Pcm24;
+    int maxFrames_ = 0;
+};
+
+} // namespace pluginrack

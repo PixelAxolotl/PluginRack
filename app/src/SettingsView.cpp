@@ -421,6 +421,53 @@ SettingsView::SettingsView(AudioEngine& engine)
     };
     add(meterReadoutButton);
 
+    theme::ui::styleButton(recordFolderButton);
+    recordFolderButton.setTooltip("Choose the folder that receives one timestamped folder per take.");
+    recordFolderButton.onClick = [this] {
+        recordFolderChooser = std::make_unique<juce::FileChooser>(
+            "Choose record folder", juce::File(audioEngine.getRecordFolder()));
+        recordFolderChooser->launchAsync(
+            juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories,
+            [this](const juce::FileChooser& chooser) {
+                const auto result = chooser.getResult();
+                if (result == juce::File()) return;
+                audioEngine.setRecordFolder(result.getFullPathName());
+                refreshRecordSettings();
+                if (onRecordSettingsChanged) onRecordSettingsChanged();
+            });
+    };
+    add(recordFolderButton);
+    recordFolderLabel.setFont(theme::ui::bodyFont());
+    recordFolderLabel.setColour(juce::Label::textColourId, theme::dim());
+    add(recordFolderLabel);
+    theme::ui::styleCombo(recordFormatCombo);
+    recordFormatCombo.addItem("24-bit WAV", 1);
+    recordFormatCombo.addItem("32-bit float WAV", 2);
+    recordFormatCombo.setTooltip("Sample format for recorded tracks (24-bit is about 518 MB per hour per 48 kHz mono track).");
+    recordFormatCombo.setScrollWheelEnabled(false);
+    recordFormatCombo.onChange = [this] {
+        auto format = audioEngine.getRecordFormat();
+        format.sample = recordFormatCombo.getSelectedId() == 2 ? pluginrack::WavSampleFormat::Float32
+                                                              : pluginrack::WavSampleFormat::Pcm24;
+        audioEngine.setRecordFormat(format);
+        if (onRecordSettingsChanged) onRecordSettingsChanged();
+    };
+    add(recordFormatCombo);
+    theme::ui::styleCombo(recordTapCombo);
+    recordTapCombo.addItem("Pre-fader", 1);
+    recordTapCombo.addItem("Post-fader", 2);
+    recordTapCombo.setTooltip("Where channel tracks are tapped. Outputs always record post-fader; buses cannot be recorded.");
+    recordTapCombo.setScrollWheelEnabled(false);
+    recordTapCombo.onChange = [this] {
+        auto format = audioEngine.getRecordFormat();
+        format.tap = recordTapCombo.getSelectedId() == 2 ? pluginrack::RecordTapPoint::PostFader
+                                                         : pluginrack::RecordTapPoint::PreFader;
+        audioEngine.setRecordFormat(format);
+        if (onRecordSettingsChanged) onRecordSettingsChanged();
+    };
+    add(recordTapCombo);
+    refreshRecordSettings();
+
     theme::ui::styleToggle(closeToTrayToggle);
     closeToTrayToggle.setTooltip("Keep PluginRack running in the system tray when the window is closed.");
     closeToTrayToggle.onClick = [this] {
@@ -564,6 +611,17 @@ void SettingsView::setCloseToTrayEnabled(bool enabled) {
     closeToTrayToggle.setToggleState(enabled, juce::dontSendNotification);
 }
 
+void SettingsView::refreshRecordSettings() {
+    const auto folder = audioEngine.getRecordFolder();
+    recordFolderLabel.setText(folder.isEmpty() ? juce::String("No folder chosen") : folder,
+                              juce::dontSendNotification);
+    const auto format = audioEngine.getRecordFormat();
+    recordFormatCombo.setSelectedId(format.sample == pluginrack::WavSampleFormat::Float32 ? 2 : 1,
+                                    juce::dontSendNotification);
+    recordTapCombo.setSelectedId(format.tap == pluginrack::RecordTapPoint::PostFader ? 2 : 1,
+                                 juce::dontSendNotification);
+}
+
 void SettingsView::setLiveWarmEditorsEnabled(bool enabled) {
     liveWarmEditorsToggle.setToggleState(enabled, juce::dontSendNotification);
 }
@@ -620,7 +678,7 @@ void SettingsView::lookAndFeelChanged() {
 
     for (auto* lbl : { &inputBufferSizeLabel, &outputBufferSizeLabel, &listenLabel,
                        &probeCapLabel, &healthSensitivityLabel, &rackThumbnailsLabel,
-                       &peakHoldLabel, &faultsLabel, &themeLabel, &measuredDetailLabel,
+                       &peakHoldLabel, &recordFolderLabel, &faultsLabel, &themeLabel, &measuredDetailLabel,
                        &renderLoadLabel }) {
         lbl->setColour(juce::Label::textColourId, theme::dim());
     }
@@ -634,13 +692,13 @@ void SettingsView::lookAndFeelChanged() {
 
     for (auto* combo : { &inputBufferSizeCombo, &outputBufferSizeCombo, &listenCombo,
                          &healthSensitivityCombo, &rackThumbnailFpsCombo, &peakHoldCombo,
-                         &themeCombo }) {
+                         &themeCombo, &recordFormatCombo, &recordTapCombo }) {
         theme::ui::styleCombo(*combo);
     }
     for (auto* btn : { &applyButton, &revertButton, &measureButton, &profileButton,
                        &forceAsioButton, &meterReadoutButton, &clearFaultsButton,
                        &openThemesFolderButton, &reloadThemesButton, &exportThemeButton,
-                       &reloadAllButton }) {
+                       &reloadAllButton, &recordFolderButton }) {
         theme::ui::styleButton(*btn);
     }
     for (auto* toggle : { &lowLatencyInputToggle, &exclusiveToggle, &lowLatencyOutputsToggle,
@@ -1447,7 +1505,7 @@ int SettingsView::layoutBody(int width) {
                                      ? 0
                                      : WrappedLabel::heightFor(themeStatusLabel.getText(), innerW,
                                                                themeStatusLabel.getFont());
-        const int panelH = pad + 4 * theme::ui::kControlH + 3 * kRowGap
+        const int panelH = pad + 5 * theme::ui::kControlH + 4 * kRowGap
                            + (themeStatusH > 0 ? kRowGap + themeStatusH : 0) + pad;
         const auto panel = juce::Rectangle<int>(0, panelTop, width, panelH);
         auto inner = panel.reduced(pad);
@@ -1477,6 +1535,16 @@ int SettingsView::layoutBody(int width) {
         inner.removeFromTop(kRowGap);
         auto row3 = inner.removeFromTop(theme::ui::kControlH);
         liveWarmEditorsToggle.setBounds(row3.removeFromLeft(360));
+
+        inner.removeFromTop(kRowGap);
+        auto rowRec = inner.removeFromTop(theme::ui::kControlH);
+        recordFolderButton.setBounds(rowRec.removeFromLeft(140));
+        rowRec.removeFromLeft(kRowGap);
+        recordTapCombo.setBounds(rowRec.removeFromRight(110));
+        rowRec.removeFromRight(kRowGap);
+        recordFormatCombo.setBounds(rowRec.removeFromRight(150));
+        rowRec.removeFromRight(kRowGap);
+        recordFolderLabel.setBounds(rowRec);
 
         inner.removeFromTop(kRowGap);
         auto row4 = inner.removeFromTop(theme::ui::kControlH);

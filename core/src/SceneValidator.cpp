@@ -1,7 +1,10 @@
 #include "pluginrack/SceneValidator.h"
 #include "pluginrack/MultibandEffect.h"
 #include "pluginrack/DeEsserEffect.h"
+#include "pluginrack/DelayEffect.h"
 #include "pluginrack/LimiterEffect.h"
+#include "pluginrack/ReverbEffect.h"
+#include "pluginrack/SaturationEffect.h"
 #include "pluginrack/SceneLimits.h"
 
 #include <cmath>
@@ -18,6 +21,7 @@ namespace pluginrack {
 
 namespace {
 
+constexpr std::size_t kMaxPlaybackPathChars = 4096;
 constexpr float kMinGainDb = -60.0f;
 constexpr float kMaxGainDb = 12.0f;
 constexpr float kMinTrimDb = -12.0f;
@@ -199,6 +203,50 @@ void validateLimiters(const char* kind, std::uint32_t id, const std::vector<Limi
     if (effects.size() > 3) errors.push_back({SceneErrorCode::ValueOutOfRange, id, std::string(kind) + " limiterEffects too many"});
     for (const auto& e : effects) {
         if (!std::isfinite(e.inputGainDb) || e.inputGainDb < -48.0f || e.inputGainDb > 48.0f || !std::isfinite(e.ceilingDb) || e.ceilingDb < -12.0f || e.ceilingDb > 0.0f || !std::isfinite(e.lookaheadMs) || e.lookaheadMs < 0.0f || e.lookaheadMs > 10.0f || !std::isfinite(e.releaseMs) || e.releaseMs < 1.0f || e.releaseMs > 2000.0f) errors.push_back({SceneErrorCode::ValueOutOfRange, id, std::string(kind) + " invalid limiter parameters"});
+    }
+}
+void validateGenerators(const char* kind, std::uint32_t id, const std::vector<GeneratorEffect>& effects, std::vector<SceneError>& errors) {
+    if (effects.size() > 3) errors.push_back({SceneErrorCode::ValueOutOfRange, id, std::string(kind) + " generatorEffects too many"});
+    for (const auto& e : effects) {
+        if (!isGeneratorEffectValid(e)) errors.push_back({SceneErrorCode::ValueOutOfRange, id, std::string(kind) + " invalid generator parameters"});
+    }
+}
+void validateDelays(const char* kind, std::uint32_t id, const std::vector<DelayEffect>& effects, std::vector<SceneError>& errors) {
+    if (effects.size() > 3) errors.push_back({SceneErrorCode::ValueOutOfRange, id, std::string(kind) + " delayEffects too many"});
+    for (const auto& e : effects) {
+        if (!std::isfinite(e.timeMs) || e.timeMs < kDelayMinTimeMs || e.timeMs > kDelayMaxTimeMs
+            || !std::isfinite(e.feedback) || e.feedback < 0.0f || e.feedback > kDelayMaxFeedback
+            || !std::isfinite(e.lowCutHz) || e.lowCutHz < kDelayMinLowCutHz || e.lowCutHz > kDelayMaxLowCutHz
+            || !std::isfinite(e.highCutHz) || e.highCutHz < kDelayMinHighCutHz || e.highCutHz > kDelayMaxHighCutHz
+            || !std::isfinite(e.mix) || e.mix < 0.0f || e.mix > 1.0f) {
+            errors.push_back({SceneErrorCode::ValueOutOfRange, id, std::string(kind) + " invalid delay parameters"});
+        }
+    }
+}
+void validateReverbs(const char* kind, std::uint32_t id, const std::vector<ReverbEffect>& effects, std::vector<SceneError>& errors) {
+    if (effects.size() > 3) errors.push_back({SceneErrorCode::ValueOutOfRange, id, std::string(kind) + " reverbEffects too many"});
+    for (const auto& e : effects) {
+        if (!std::isfinite(e.size) || e.size < 0.0f || e.size > 1.0f
+            || !std::isfinite(e.damping) || e.damping < 0.0f || e.damping > 1.0f
+            || !std::isfinite(e.preDelayMs) || e.preDelayMs < 0.0f || e.preDelayMs > kReverbMaxPreDelayMs
+            || !std::isfinite(e.width) || e.width < 0.0f || e.width > 1.0f
+            || !std::isfinite(e.mix) || e.mix < 0.0f || e.mix > 1.0f) {
+            errors.push_back({SceneErrorCode::ValueOutOfRange, id, std::string(kind) + " invalid reverb parameters"});
+        }
+    }
+}
+void validateSaturations(const char* kind, std::uint32_t id, const std::vector<SaturationEffect>& effects, std::vector<SceneError>& errors) {
+    if (effects.size() > 3) errors.push_back({SceneErrorCode::ValueOutOfRange, id, std::string(kind) + " saturationEffects too many"});
+    for (const auto& e : effects) {
+        const bool curveOk = e.curve == SaturationCurve::SoftClip || e.curve == SaturationCurve::Tube || e.curve == SaturationCurve::Tape;
+        if (!curveOk
+            || !std::isfinite(e.driveDb) || e.driveDb < kSaturationMinDriveDb || e.driveDb > kSaturationMaxDriveDb
+            || !std::isfinite(e.tone) || e.tone < -1.0f || e.tone > 1.0f
+            || !std::isfinite(e.mix) || e.mix < 0.0f || e.mix > 1.0f
+            || !std::isfinite(e.outputDb) || e.outputDb < kSaturationMinOutputDb || e.outputDb > kSaturationMaxOutputDb
+            || (e.oversampling != 1 && e.oversampling != 2 && e.oversampling != 4)) {
+            errors.push_back({SceneErrorCode::ValueOutOfRange, id, std::string(kind) + " invalid saturation parameters"});
+        }
     }
 }
 void validateFeedbackSuppressors(const char* kind, std::uint32_t id, const std::vector<FeedbackSuppressorEffect>& effects, std::vector<SceneError>& errors) {
@@ -417,6 +465,10 @@ void validateChain(const char* kind, std::uint32_t id, const std::vector<ChainIt
             case ChainItemType::Limiter:
             case ChainItemType::FeedbackSuppressor:
             case ChainItemType::SpectralDenoiser:
+            case ChainItemType::Generator:
+            case ChainItemType::Delay:
+            case ChainItemType::Reverb:
+            case ChainItemType::Saturation:
                 // Deliberately not checked against the strip's effects: scenes
                 // written by earlier builds carry rows such as a stale
                 // `Dynamics 2` next to effects 1 and 3, and the mixer tolerates
@@ -543,6 +595,10 @@ void validateStrip(const char* kind, const Strip& strip, std::vector<SceneError>
     validateLimiters(kind, strip.id, strip.limiterEffects, errors);
     validateFeedbackSuppressors(kind, strip.id, strip.feedbackSuppressorEffects, errors);
     validateSpectralDenoisers(kind, strip.id, strip.spectralDenoiserEffects, errors);
+    validateGenerators(kind, strip.id, strip.generatorEffects, errors);
+    validateDelays(kind, strip.id, strip.delayEffects, errors);
+    validateReverbs(kind, strip.id, strip.reverbEffects, errors);
+    validateSaturations(kind, strip.id, strip.saturationEffects, errors);
     validateChain(kind, strip.id, strip.chain, strip.inserts, errors);
     validateRtaSettings(kind, strip.id, strip.eqRtaOffsetDb, strip.eqRtaWeighting,
                         errors);
@@ -634,6 +690,12 @@ std::vector<SceneError> validate(const Scene& scene) {
                                   " uses a virtual input; virtual endpoints are "
                                   "planned but not implemented yet"});
         }
+        if (channel.playbackFile.size() > kMaxPlaybackPathChars ||
+            channel.playbackFile.find('\0') != std::string::npos) {
+            errors.push_back({SceneErrorCode::ValueOutOfRange, channel.id,
+                              "channel " + std::to_string(channel.id) +
+                                  " playbackFile is not a usable path"});
+        }
         if (!std::isfinite(channel.trimDb) || channel.trimDb < kMinTrimDb ||
             channel.trimDb > kMaxTrimDb) {
             errors.push_back({SceneErrorCode::ValueOutOfRange, channel.id,
@@ -691,6 +753,15 @@ std::vector<SceneError> validate(const Scene& scene) {
                                   std::to_string(kMaxOutputFirstChannel)});
         }
         validateStrip("output", output, errors);
+    }
+    {
+        int monitors = 0;
+        for (const Output& output : scene.outputs) monitors += output.monitor ? 1 : 0;
+        if (monitors > 1) {
+            errors.push_back({SceneErrorCode::ValueOutOfRange, 0,
+                              "scene has " + std::to_string(monitors) +
+                                  " monitor outputs, expected at most 1"});
+        }
     }
 
     // Buses (schema 9). The strip body is validated like a channel/output; the

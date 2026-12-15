@@ -64,6 +64,21 @@ const TextArrangement& rmsNameLabel() {
     return label;
 }
 
+const TextArrangement& truePeakNameLabel() {
+    static const TextArrangement label = makeLabel("TP");
+    return label;
+}
+
+const TextArrangement& integratedNameLabel() {
+    static const TextArrangement label = makeLabel("INT");
+    return label;
+}
+
+const TextArrangement& rangeNameLabel() {
+    static const TextArrangement label = makeLabel("LRA");
+    return label;
+}
+
 const TextArrangement& lufsNameLabel() {
     static const TextArrangement label = makeLabel("LUFS");
     return label;
@@ -120,14 +135,18 @@ juce::Rectangle<int> LevelMeter::faderValueBounds(juce::Slider& fader) {
 LevelMeter::LevelMeter(MeterTicker& meterTicker, juce::Slider& faderToFollow,
                        juce::Atomic<float>& leftPeak, juce::Atomic<float>& rightPeak,
                        juce::Atomic<float>& leftRms, juce::Atomic<float>& rightRms,
-                       juce::Atomic<float>* loudness)
+                       juce::Atomic<float>* loudness,
+                       pluginrack::StripMetering* extras,
+                       pluginrack::ProgramLoudness* program)
     : fader(faderToFollow),
       ticker(meterTicker),
       leftPeakSource(leftPeak),
       rightPeakSource(rightPeak),
       leftRmsSource(leftRms),
       rightRmsSource(rightRms),
-      loudnessSource(loudness) {
+      loudnessSource(loudness),
+      extraMeters(extras),
+      programLoudness(program) {
     setOpaque(true);
     // The strip may be built while audio is already running; start from the
     // live values instead of an empty bar.
@@ -136,8 +155,16 @@ LevelMeter::LevelMeter(MeterTicker& meterTicker, juce::Slider& faderToFollow,
     displayedRmsL = leftRmsSource.get();
     displayedRmsR = rightRmsSource.get();
     if (loudnessSource != nullptr) displayedLoudness = loudnessSource->get();
+    else if (programLoudness != nullptr) displayedLoudness = programLoudness->momentaryLufs();
+    if (extraMeters != nullptr) {
+        displayedTruePeak = extraMeters->truePeak();
+        clipShown = extraMeters->clipLatched();
+    }
     setTooltip("Peak, RMS, momentary loudness (LUFS) and the held peak "
-               "(interval is set in Settings)");
+               "(interval is set in Settings). Click the peak readout for true "
+               "peak, the clip marker to clear it (it also clears itself after a few seconds). "
+               "The thin bar under the readouts is stereo phase correlation: right of "
+               "centre is in phase, left of centre (red) is out of phase. Right-click for more.");
     ticker.add(*this);
 }
 
@@ -208,12 +235,35 @@ void LevelMeter::paint(juce::Graphics& g) {
     }
     const int barHeight = barBottom - barTop;
 
+    peakRowBounds = {};
+    loudnessRowBounds = {};
     const int readoutHeight = juce::jmin(33, barTop - well.getY() - 1);
     if (readoutHeight >= 16) {
         auto readouts = juce::Rectangle<int>(well.getX() + 2, barTop - readoutHeight - 1,
                                              well.getWidth() - 4, readoutHeight);
-        const bool loudnessMode =
-            loudnessSource != nullptr && readoutMode() == Readout::Lufs;
+        // Phase correlation gauge: a thin strip under the two text rows, only
+        // on stereo strips that carry the extra feeds and have the height.
+        if (extraMeters != nullptr && stereo && readoutHeight >= 24) {
+            const auto gauge = readouts.removeFromBottom(3);
+            // Span exactly the bars' own width (not the scale column) so the
+            // centre tick sits between the left and right bar.
+            const auto track = juce::Rectangle<float>((float)content.getX(), (float)gauge.getY(),
+                                                      (float)content.getWidth(),
+                                                      (float)gauge.getHeight());
+            g.setColour(theme::bg());
+            g.fillRect(track);
+            const float centreX = track.getCentreX();
+            const float halfWidth = track.getWidth() * 0.5f;
+            const float x = centreX + displayedCorrelation * halfWidth;
+            g.setColour(displayedCorrelation < 0.0f ? theme::red() : theme::green());
+            g.fillRect(juce::Rectangle<float>(juce::jmin(centreX, x), track.getY(),
+                                              juce::jmax(1.0f, std::abs(x - centreX)),
+                                              track.getHeight()));
+            g.setColour(theme::dim());
+            g.fillRect(centreX - 0.5f, track.getY(), 1.0f, track.getHeight());
+        }
+        const bool loudnessMode = (loudnessSource != nullptr || programLoudness != nullptr)
+                                  && readoutMode() == Readout::Lufs;
         // Two rows in both modes: peak on top, then RMS or momentary loudness.
         // Allocating three rows left a blank gap in LUFS mode.
         const int rowHeight = readoutHeight / 2;
@@ -242,11 +292,26 @@ void LevelMeter::paint(juce::Graphics& g) {
         const float loudestRms = stereo ? juce::jmax(displayedRmsL, displayedRmsR) : displayedRmsL;
         refreshValueGlyphs(peakGlyphs, dbText(loudestPeak));
         refreshValueGlyphs(rmsGlyphs, dbText(loudestRms));
-        drawReadout(peakRow, peakGlyphs, peakNameLabel());
+        peakRowBounds = peakRow;
+        if (extraMeters != nullptr && showTruePeak()) {
+            refreshValueGlyphs(truePeakGlyphs, dbText(displayedTruePeak));
+            drawReadout(peakRow, truePeakGlyphs, truePeakNameLabel());
+        } else {
+            drawReadout(peakRow, peakGlyphs, peakNameLabel());
+        }
         auto rmsRow = readouts.removeFromTop(rowHeight);
+        loudnessRowBounds = rmsRow;
         if (loudnessMode) {
-            refreshValueGlyphs(lufsGlyphs, loudnessText(displayedLoudness));
-            drawReadout(rmsRow, lufsGlyphs, lufsNameLabel());
+            if (programLoudness != nullptr && loudnessView == LoudnessView::Integrated) {
+                refreshValueGlyphs(lufsGlyphs, loudnessText(displayedIntegrated));
+                drawReadout(rmsRow, lufsGlyphs, integratedNameLabel());
+            } else if (programLoudness != nullptr && loudnessView == LoudnessView::Range) {
+                refreshValueGlyphs(lufsGlyphs, juce::String(displayedRange, 1));
+                drawReadout(rmsRow, lufsGlyphs, rangeNameLabel());
+            } else {
+                refreshValueGlyphs(lufsGlyphs, loudnessText(displayedLoudness));
+                drawReadout(rmsRow, lufsGlyphs, lufsNameLabel());
+            }
         } else {
             drawReadout(rmsRow, rmsGlyphs, rmsNameLabel());
         }
@@ -295,6 +360,15 @@ void LevelMeter::paint(juce::Graphics& g) {
         drawSide(rightBar, proportionOf(displayedRmsR), proportionOf(displayedPeakR),
                  proportionOf(heldPeakR));
 
+    // Latched clip marker: a red cap across the top of the bars. It stays lit
+    // until the user clicks the meter, even after the peak line has fallen.
+    if (clipShown) {
+        const auto cap = juce::Rectangle<int>(content.getX(), barTop, content.getWidth(),
+                                              juce::jmin(4, barHeight));
+        g.setColour(theme::red());
+        g.fillRect(cap);
+    }
+
     // dB scale, thinned so the marks never collide on a short meter. The
     // topmost mark is pushed below the bar's top edge so it cannot run into the
     // readouts above. Glyphs are cached once for the process.
@@ -338,6 +412,43 @@ void LevelMeter::paint(juce::Graphics& g) {
     g.drawRoundedRectangle(getLocalBounds().toFloat().reduced(0.5f), 2.0f, 1.0f);
 }
 
+void LevelMeter::mouseDown(const juce::MouseEvent& e) {
+    const auto pos = e.getPosition();
+    if (e.mods.isPopupMenu()) {
+        juce::PopupMenu menu;
+        menu.addItem(1, "Clear clip indicator", extraMeters != nullptr && clipShown);
+        menu.addItem(2, "Reset integrated loudness and LRA", programLoudness != nullptr);
+        menu.addItem(3, "Show true peak", extraMeters != nullptr, showTruePeak());
+        menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(this),
+                           [safe = juce::Component::SafePointer<LevelMeter>(this)](int result) {
+                               if (safe == nullptr) return;
+                               if (result == 1 && safe->extraMeters != nullptr) {
+                                   safe->extraMeters->clearClip();
+                                   safe->tick();
+                               } else if (result == 2 && safe->programLoudness != nullptr) {
+                                   safe->programLoudness->requestReset();
+                               } else if (result == 3) {
+                                   setShowTruePeak(!showTruePeak());
+                                   safe->repaint();
+                               }
+                           });
+        return;
+    }
+    if (extraMeters != nullptr && peakRowBounds.contains(pos)) {
+        setShowTruePeak(!showTruePeak());
+        repaint();
+    } else if (programLoudness != nullptr && loudnessRowBounds.contains(pos)
+               && readoutMode() == Readout::Lufs) {
+        loudnessView = static_cast<LoudnessView>((static_cast<int>(loudnessView) + 1) % 3);
+        lufsGlyphs.text.clear();
+        repaint();
+    } else if (extraMeters != nullptr) {
+        // Anywhere else, including the red marker itself, clears the latch.
+        extraMeters->clearClip();
+        tick();
+    }
+}
+
 void LevelMeter::tick() {
     const auto now = juce::Time::getMillisecondCounter();
     const int holdMs = peakHoldMs();
@@ -369,6 +480,36 @@ void LevelMeter::tick() {
     // the published value as it is.
     if (loudnessSource != nullptr)
         displayedLoudness = juce::jlimit(-70.0f, 6.0f, loudnessSource->get());
+    else if (programLoudness != nullptr)
+        displayedLoudness = juce::jlimit(-70.0f, 6.0f, programLoudness->momentaryLufs());
+
+    float previousTruePeak = displayedTruePeak;
+    float previousCorrelation = displayedCorrelation;
+    float previousIntegrated = displayedIntegrated;
+    float previousRange = displayedRange;
+    const bool previousClip = clipShown;
+    if (extraMeters != nullptr) {
+        displayedTruePeak = snapSilent(juce::jmax(juce::jmax(0.0f, extraMeters->truePeak()),
+                                                  displayedTruePeak * 0.85f));
+        displayedCorrelation = extraMeters->correlation();
+        clipShown = extraMeters->clipLatched();
+        // The marker clears itself a few seconds after the last clip (a
+        // click clears it sooner); if the signal is still clipping it simply
+        // relights on the next block.
+        if (!clipShown) {
+            clipSince = 0;
+        } else if (clipSince == 0) {
+            clipSince = now;
+        } else if (now - clipSince >= kClipHoldMs) {
+            extraMeters->clearClip();
+            clipShown = extraMeters->clipLatched();
+            clipSince = 0;
+        }
+    }
+    if (programLoudness != nullptr) {
+        displayedIntegrated = juce::jlimit(-70.0f, 10.0f, programLoudness->integratedLufs());
+        displayedRange = juce::jlimit(0.0f, 60.0f, programLoudness->loudnessRange());
+    }
 
     // The held peak tracks the loudest value and, once its interval is up,
     // drops back to whatever the live peak is now and holds that for the next
@@ -392,6 +533,11 @@ void LevelMeter::tick() {
     if (moved(displayedPeakL, previousPeakL) || moved(displayedPeakR, previousPeakR)
         || moved(displayedRmsL, previousRmsL) || moved(displayedRmsR, previousRmsR)
         || moved(heldPeakL, previousHeldL) || moved(heldPeakR, previousHeldR)
-        || std::abs(displayedLoudness - previousLoudness) >= 0.05f)
+        || std::abs(displayedLoudness - previousLoudness) >= 0.05f
+        || moved(displayedTruePeak, previousTruePeak)
+        || std::abs(displayedCorrelation - previousCorrelation) >= 0.01f
+        || std::abs(displayedIntegrated - previousIntegrated) >= 0.05f
+        || std::abs(displayedRange - previousRange) >= 0.05f
+        || clipShown != previousClip)
         repaint();
 }

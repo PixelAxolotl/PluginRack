@@ -27,6 +27,8 @@ target_sources(pluginrack_app PRIVATE
     src/AudioEngineScene.cpp
     src/AudioEngineDevices.cpp
     src/AudioEngineLatency.cpp
+    src/AudioEngineRecord.cpp
+    src/AudioEnginePlayback.cpp
     src/ChannelStrip.cpp
     src/ChannelStrip.h
     src/ConsoleLookAndFeel.cpp
@@ -39,12 +41,19 @@ target_sources(pluginrack_app PRIVATE
     src/DeviceOpenGate.h
     src/EffectEdits.h
     src/InsertHost.h
+    src/EffectGraphs.cpp
+    src/EffectGraphs.h
     src/InsertMiniView.cpp
     src/InsertMiniView.h
     src/IoView.cpp
     src/IoView.h
     src/LatencyBudgetView.h
     src/PageHeader.h
+    src/PresetSelector.cpp
+    src/PresetSelector.h
+    src/PatchView.cpp
+    src/PatchView.h
+    src/PlaybackBar.h
     src/RealtimeThread.h
     src/DeviceMenu.h
     src/DynamicsWindow.cpp
@@ -61,6 +70,8 @@ target_sources(pluginrack_app PRIVATE
     src/LevelMeter.h
     src/MeterTicker.cpp
     src/MeterTicker.h
+    src/SpectrumWindow.cpp
+    src/SpectrumWindow.h
     src/Main.cpp
     src/MainComponent.cpp
     src/MainComponent.h
@@ -98,6 +109,8 @@ target_sources(pluginrack_app PRIVATE
     src/StripDialog.h
     src/SavesView.cpp
     src/SavesView.h
+    src/RecordView.cpp
+    src/RecordView.h
     src/SceneBridge.cpp
     src/SceneBridge.h
     src/SideChainBar.cpp
@@ -119,8 +132,18 @@ target_sources(pluginrack_app PRIVATE
     src/LimiterWindow.cpp
     src/FeedbackSuppressorWindow.cpp
     src/LimiterWindow.h
+    src/AutoTrimButton.cpp
+    src/AutoTrimButton.h
+    src/GeneratorWindow.cpp
+    src/GeneratorWindow.h
     src/SpectralDenoiserWindow.cpp
     src/SpectralDenoiserWindow.h
+    src/SaturationWindow.cpp
+    src/SaturationWindow.h
+    src/ReverbWindow.cpp
+    src/ReverbWindow.h
+    src/DelayWindow.cpp
+    src/DelayWindow.h
     src/Theme.cpp
     src/Theme.h
     src/ValueEditSlider.cpp
@@ -221,6 +244,8 @@ if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
         src/AudioEngineScene.cpp
         src/AudioEngineDevices.cpp
         src/AudioEngineLatency.cpp
+        src/AudioEngineRecord.cpp
+        src/AudioEnginePlayback.cpp
         src/DeviceStream.cpp
         src/SceneBridge.cpp
         src/PluginHost.cpp

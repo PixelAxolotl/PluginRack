@@ -2,6 +2,9 @@
 
 #include <JuceHeader.h>
 
+#include <pluginrack/LoudnessStats.h>
+#include <pluginrack/StripMetering.h>
+
 #include <array>
 #include <atomic>
 
@@ -24,13 +27,16 @@ public:
                juce::Atomic<float>& rightPeakSource,
                juce::Atomic<float>& leftRmsSource,
                juce::Atomic<float>& rightRmsSource,
-               juce::Atomic<float>* loudnessSource = nullptr);
+               juce::Atomic<float>* loudnessSource = nullptr,
+               pluginrack::StripMetering* extraMeters = nullptr,
+               pluginrack::ProgramLoudness* programLoudness = nullptr);
     ~LevelMeter() override;
 
     // Called by MeterTicker on the message thread.
     void tick();
 
     void paint(juce::Graphics& g) override;
+    void mouseDown(const juce::MouseEvent& e) override;
     void visibilityChanged() override;
     void setStereo(bool stereo);
 
@@ -51,10 +57,20 @@ public:
     static juce::String peakHoldLabel(int ms);
 
     // Which level the second readout row shows. Loudness falls back to RMS on
-    // meters without a loudness source (output and bus strips).
+    // meters with neither a loudness source nor programme loudness.
     enum class Readout { Rms = 0, Lufs = 1 };
     static Readout readoutMode() { return static_cast<Readout>(readoutModeValue.load()); }
     static void setReadoutMode(Readout mode) { readoutModeValue.store(static_cast<int>(mode)); }
+
+    // Peak row shows the sample peak or the 4x-oversampled true peak. Click the
+    // peak readout to flip it; shared by every meter for the session.
+    static bool showTruePeak() { return showTruePeakValue.load(); }
+    static void setShowTruePeak(bool on) { showTruePeakValue.store(on); }
+
+    // What the loudness row shows on meters that carry programme loudness
+    // (outputs and buses): momentary, integrated or loudness range. Click the
+    // row to step through them.
+    enum class LoudnessView { Momentary = 0, Integrated = 1, Range = 2 };
 
 private:
     // Readouts print one decimal place, so a meter bounces through a handful
@@ -82,6 +98,10 @@ private:
     juce::Atomic<float>& rightRmsSource;
     // Null on strips without a loudness feed: the LUFS row is then not drawn.
     juce::Atomic<float>* loudnessSource = nullptr;
+    // Null on meters without the extra feeds: they then draw no clip marker,
+    // correlation gauge or true-peak readout, exactly as before.
+    pluginrack::StripMetering* extraMeters = nullptr;
+    pluginrack::ProgramLoudness* programLoudness = nullptr;
 
     float displayedPeakL = 0.0f;
     float displayedPeakR = 0.0f;
@@ -93,14 +113,27 @@ private:
     juce::uint32 holdStartL = 0;
     juce::uint32 holdStartR = 0;
     bool stereo = true;
+    float displayedTruePeak = 0.0f;
+    float displayedCorrelation = 0.0f;
+    float displayedIntegrated = -70.0f;
+    float displayedRange = 0.0f;
+    bool clipShown = false;
+    juce::uint32 clipSince = 0;
+    // How long the clip marker stays lit before clearing itself.
+    static constexpr juce::uint32 kClipHoldMs = 4000;
+    LoudnessView loudnessView = LoudnessView::Momentary;
+    juce::Rectangle<int> peakRowBounds;
+    juce::Rectangle<int> loudnessRowBounds;
 
     // Paint cache for the numeric readouts (see ValueGlyphs above).
     ValueGlyphs peakGlyphs;
     ValueGlyphs rmsGlyphs;
     ValueGlyphs lufsGlyphs;
+    ValueGlyphs truePeakGlyphs;
 
     inline static std::atomic<int> peakHoldMsValue{500};
     inline static std::atomic<int> readoutModeValue{0};
+    inline static std::atomic<bool> showTruePeakValue{false};
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(LevelMeter)
 };

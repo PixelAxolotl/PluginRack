@@ -690,6 +690,22 @@ int stripLimiterLatencySamples(const Strip& strip, double sampleRate) {
     }
     return samples;
 }
+// The saturation's oversampling filters bill like the limiter's look-ahead:
+// only while the effect is not bypassed, and only for a row in the chain.
+template <typename Strip>
+int stripSaturationLatencySamples(const Strip& strip, double sampleRate) {
+    int samples = 0;
+    for (const auto& item : strip.chain) {
+        if (item.type != pluginrack::ChainItemType::Saturation) continue;
+        for (const auto& effect : strip.saturationEffects) {
+            if (effect.id == item.id) {
+                samples += pluginrack::saturationLatencySamples(effect, sampleRate);
+                break;
+            }
+        }
+    }
+    return samples;
+}
 template <typename Strip>
 int stripEqLatencySamples(const Strip& strip, double sampleRate) {
     // The EQ delay line runs from the Eq chain row, or - without one - from
@@ -781,6 +797,7 @@ AudioEngine::LatencyReport AudioEngine::getLatencyReport() const {
             maxInsertName = "Spectral Denoiser";
         }
         pluginSamples += stripLimiterLatencySamples(*inputChannel, sampleRate)
+                       + stripSaturationLatencySamples(*inputChannel, sampleRate)
                        + stripEqLatencySamples(*inputChannel, sampleRate)
                        + stripMultibandLatencySamples(*inputChannel, sampleRate);
     }
@@ -816,6 +833,7 @@ AudioEngine::LatencyReport AudioEngine::getLatencyReport() const {
                     maxInsertName = "Spectral Denoiser";
                 }
                 pluginSamples += stripLimiterLatencySamples(*output, sampleRate)
+                       + stripSaturationLatencySamples(*output, sampleRate)
                                + stripEqLatencySamples(*output, sampleRate)
                                + stripMultibandLatencySamples(*output, sampleRate);
                 valid = true;

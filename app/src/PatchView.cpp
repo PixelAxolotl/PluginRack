@@ -1,0 +1,507 @@
+// UNCOMPILED: app/ is Windows-only and this file was written without a
+// toolchain. It follows PatchesView.
+
+#include "PatchView.h"
+
+#include <algorithm>
+
+namespace {
+
+constexpr int kPad = 16;
+constexpr int kCardH = 52;
+constexpr int kCardGap = 10;
+constexpr int kCaptionH = 28;
+constexpr int kPanelHeaderH = 34;
+constexpr int kRowH = 44;
+constexpr int kSocketHitR = 11;
+constexpr float kSocketR = 5.0f;
+
+juce::String kindName(pluginrack::RecordSourceKind kind) {
+    switch (kind) {
+        case pluginrack::RecordSourceKind::Channel: return "Channel";
+        case pluginrack::RecordSourceKind::Bus: return "Bus";
+        case pluginrack::RecordSourceKind::Output: return "Output";
+    }
+    return {};
+}
+
+juce::Path cablePath(juce::Point<float> from, juce::Point<float> to) {
+    juce::Path curve;
+    curve.startNewSubPath(from);
+    const float dx = juce::jmax(40.0f, (to.x - from.x) * 0.5f);
+    curve.cubicTo(from.x + dx, from.y, to.x - dx, to.y, to.x, to.y);
+    return curve;
+}
+
+// Dashed bezier, the Patches tab's cable look.
+void drawDashed(juce::Graphics& g, juce::Point<float> from, juce::Point<float> to, juce::Colour colour) {
+    static constexpr float kDashes[] = {9.0f, 6.0f};
+    juce::Path dashed;
+    juce::PathStrokeType(2.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded)
+        .createDashedStroke(dashed, cablePath(from, to), kDashes, 2);
+    g.setColour(colour.withAlpha(0.85f));
+    g.fillPath(dashed);
+}
+
+float distanceToCable(juce::Point<float> from, juce::Point<float> to, juce::Point<float> point) {
+    const float dx = juce::jmax(40.0f, (to.x - from.x) * 0.5f);
+    float best = 1.0e9f;
+    for (int i = 0; i <= 48; ++i) {
+        const float t = static_cast<float>(i) / 48.0f;
+        const float u = 1.0f - t;
+        const float x = u * u * u * from.x + 3.0f * u * u * t * (from.x + dx)
+                        + 3.0f * u * t * t * (to.x - dx) + t * t * t * to.x;
+        const float y = u * u * u * from.y + 3.0f * u * u * t * from.y + 3.0f * u * t * t * to.y
+                        + t * t * t * to.y;
+        best = juce::jmin(best, juce::Point<float>(x, y).getDistanceFrom(point));
+    }
+    return best;
+}
+
+} // namespace
+
+PatchView::PatchView(AudioEngine& engine)
+    : audioEngine(engine) {
+    for (auto* b : {&recordPageButton, &playbackPageButton}) {
+        theme::ui::styleButton(*b);
+        b->setClickingTogglesState(false);
+        addAndMakeVisible(*b);
+    }
+    recordPageButton.setTooltip("Which strips record, and the file each one records to");
+    playbackPageButton.setTooltip("Which channel plays each file of a take");
+    recordPageButton.onClick = [this] { setPage(Page::Record); };
+    playbackPageButton.onClick = [this] { setPage(Page::Playback); };
+
+    theme::ui::styleButton(closeButton);
+    closeButton.onClick = [this] {
+        if (onClose) onClose();
+    };
+    addAndMakeVisible(closeButton);
+
+    theme::ui::styleCombo(takeCombo);
+    takeCombo.setTooltip("The take whose files you are patching to channels");
+    takeCombo.onChange = [this] {
+        const int index = takeCombo.getSelectedId() - 1;
+        selectedTake = (index >= 0 && index < takes.size()) ? takes[index] : juce::File();
+        signature.clear();
+        rebuild();
+    };
+    addChildComponent(takeCombo);
+
+    hintLabel.setFont(theme::ui::captionFont());
+    hintLabel.setColour(juce::Label::textColourId, theme::dim());
+    hintLabel.setJustificationType(juce::Justification::centredRight);
+    addAndMakeVisible(hintLabel);
+
+    viewport.setViewedComponent(&canvas, false);
+    viewport.setScrollBarsShown(true, false);
+    addAndMakeVisible(viewport);
+    setPage(Page::Record);
+}
+
+PatchView::~PatchView() { stopTimer(); }
+
+void PatchView::showPlayback(const juce::File& takeFolder) {
+    selectedTake = takeFolder;
+    setPage(Page::Playback);
+}
+
+void PatchView::setPage(Page newPage) {
+    page = newPage;
+    recordPageButton.setToggleState(page == Page::Record, juce::dontSendNotification);
+    playbackPageButton.setToggleState(page == Page::Playback, juce::dontSendNotification);
+    takeCombo.setVisible(page == Page::Playback);
+    hintLabel.setText(page == Page::Record
+                          ? "Click a strip, or drag its socket onto the recorder, to record it. Click a file to rename it. Right-click a cable to remove it."
+                          : "Drag a file's socket onto a channel. Right-click a cable to give the channel its live input back.",
+                      juce::dontSendNotification);
+    signature.clear();
+    rebuild();
+    resized();
+}
+
+void PatchView::visibilityChanged() {
+    if (isVisible()) {
+        signature.clear();
+        rebuild();
+        startTimerHz(4);
+    } else {
+        stopTimer();
+    }
+}
+
+void PatchView::lookAndFeelChanged() { repaint(); }
+
+void PatchView::resized() {
+    auto area = getLocalBounds().reduced(theme::ui::kPagePad, theme::ui::kSpace2);
+    auto top = area.removeFromTop(theme::ui::kControlH);
+    recordPageButton.setBounds(top.removeFromLeft(90));
+    top.removeFromLeft(theme::ui::kRowGap);
+    playbackPageButton.setBounds(top.removeFromLeft(90));
+    top.removeFromLeft(theme::ui::kRowGap);
+    closeButton.setBounds(top.removeFromRight(80));
+    top.removeFromRight(theme::ui::kRowGap);
+    if (page == Page::Playback) {
+        takeCombo.setBounds(top.removeFromLeft(juce::jmin(240, top.getWidth() / 2)));
+        top.removeFromLeft(theme::ui::kRowGap);
+    }
+    hintLabel.setBounds(top);
+    area.removeFromTop(theme::ui::kSpace2);
+    viewport.setBounds(area);
+    updateLayout();
+}
+
+void PatchView::paint(juce::Graphics& g) { g.fillAll(theme::bg()); }
+
+juce::String PatchView::computeSignature() const {
+    juce::String s;
+    s << static_cast<int>(page) << "|" << selectedTake.getFullPathName() << "\n";
+    const auto entries = audioEngine.getRecordArmEntries();
+    for (const auto& e : entries) {
+        s << static_cast<int>(e.kind) << ":" << static_cast<int>(e.id) << ":" << e.name << ":"
+          << (e.armed ? 1 : 0) << ":" << e.recordName << "\n";
+        if (page == Page::Playback && e.kind == pluginrack::RecordSourceKind::Channel)
+            s << audioEngine.getChannelPlaybackState(e.id).file << "\n";
+    }
+    for (const auto& t : audioEngine.listRecordedTakes()) s << t.getFileName() << ";";
+    return s;
+}
+
+void PatchView::timerCallback() {
+    if (dragging) return;
+    if (computeSignature() != signature) rebuild();
+}
+
+void PatchView::rebuild() {
+    leftCards.clear();
+    rightCards.clear();
+    cables.clear();
+    emptyText = {};
+    const auto entries = audioEngine.getRecordArmEntries();
+
+    if (page == Page::Record) {
+        leftCaptionText = "Strips";
+        rightCaptionText = "Record into take";
+        for (const auto& e : entries) {
+            Card card;
+            card.title = e.name;
+            card.subtitle = kindName(e.kind);
+            card.hue = e.hue;
+            card.id = e.id;
+            card.kind = e.kind;
+            card.recordName = e.recordName;
+            card.connected = e.armed;
+            leftCards.push_back(card);
+            if (!e.armed) continue;
+            Card row = card;
+            row.title = (e.recordName.isNotEmpty() ? e.recordName : e.name) + ".wav";
+            row.subtitle = "Click to rename";
+            rightCards.push_back(row);
+            Cable cable;
+            cable.from = static_cast<int>(leftCards.size()) - 1;
+            cable.to = static_cast<int>(rightCards.size()) - 1;
+            cables.push_back(cable);
+        }
+        if (leftCards.empty()) emptyText = "No strips yet.";
+    } else {
+        leftCaptionText = "Files in take";
+        rightCaptionText = "Channels";
+        takes = audioEngine.listRecordedTakes();
+        takeCombo.clear(juce::dontSendNotification);
+        int select = 0;
+        for (int i = 0; i < takes.size(); ++i) {
+            takeCombo.addItem(takes[i].getFileName(), i + 1);
+            if (takes[i] == selectedTake) select = i + 1;
+        }
+        if (select == 0 && takes.size() > 0 && selectedTake == juce::File()) {
+            select = 1;
+            selectedTake = takes[0];
+        }
+        takeCombo.setSelectedId(select, juce::dontSendNotification);
+
+        for (const auto& e : entries) {
+            if (e.kind != pluginrack::RecordSourceKind::Channel) continue;
+            Card card;
+            card.title = e.name;
+            card.hue = e.hue;
+            card.id = e.id;
+            const auto state = audioEngine.getChannelPlaybackState(e.id);
+            card.subtitle = state.isRecordingSource
+                                ? juce::String("Plays ") + juce::File(state.file).getFileNameWithoutExtension()
+                                : juce::String("Live input");
+            card.file = juce::File(state.file);
+            card.connected = state.isRecordingSource;
+            rightCards.push_back(card);
+        }
+        if (selectedTake != juce::File()) {
+            auto files = selectedTake.findChildFiles(juce::File::findFiles, false, "*.wav");
+            std::sort(files.begin(), files.end(), [](const juce::File& a, const juce::File& b) {
+                return a.getFileName().compareIgnoreCase(b.getFileName()) < 0;
+            });
+            for (const auto& file : files) {
+                Card card;
+                card.title = file.getFileNameWithoutExtension();
+                card.useHue = false;
+                card.file = file;
+                card.subtitle = "Not linked";
+                for (std::size_t j = 0; j < rightCards.size(); ++j) {
+                    if (rightCards[j].file != file) continue;
+                    card.connected = true;
+                    card.subtitle = "On " + rightCards[j].title;
+                    Cable cable;
+                    cable.from = static_cast<int>(leftCards.size());
+                    cable.to = static_cast<int>(j);
+                    cables.push_back(cable);
+                }
+                leftCards.push_back(card);
+            }
+        }
+        if (takes.isEmpty()) emptyText = "No recordings yet. Record a take, then patch it here.";
+        else if (leftCards.empty()) emptyText = "This take has no WAV files.";
+    }
+    signature = computeSignature();
+    updateLayout();
+    repaint();
+    canvas.repaint();
+}
+
+void PatchView::updateLayout() {
+    const int width = juce::jmax(360, viewport.getWidth() - viewport.getScrollBarThickness() - 2);
+    const int colW = juce::jmax(150, (width - 3 * kPad) * 40 / 100);
+    const int leftX = kPad;
+    const int rightX = width - kPad - colW;
+    int y = kPad;
+    leftCaption = {leftX, y, colW, kCaptionH};
+    rightCaption = {rightX, y, colW, kCaptionH};
+    y += kCaptionH + 4;
+    const int firstY = y;
+
+    int leftBottom = firstY;
+    for (auto& card : leftCards) {
+        card.box = {leftX, leftBottom, colW, kCardH};
+        card.port = {card.box.getRight(), card.box.getCentreY()};
+        leftBottom += kCardH + kCardGap;
+    }
+
+    int rightBottom = firstY;
+    if (page == Page::Record) {
+        const int rows = static_cast<int>(rightCards.size());
+        const int panelH = kPanelHeaderH + juce::jmax(1, rows) * kRowH + 12;
+        recorderPanel = {rightX, firstY, colW, panelH};
+        int ry = firstY + kPanelHeaderH;
+        for (auto& card : rightCards) {
+            card.box = {rightX + 8, ry, colW - 16, kRowH - 4};
+            card.landing = {rightX, card.box.getCentreY()};
+            ry += kRowH;
+        }
+        rightBottom = firstY + panelH + kCardGap;
+    } else {
+        recorderPanel = {};
+        for (auto& card : rightCards) {
+            card.box = {rightX, rightBottom, colW, kCardH};
+            card.landing = {card.box.getX(), card.box.getCentreY()};
+            rightBottom += kCardH + kCardGap;
+        }
+    }
+    canvas.setSize(width, juce::jmax(leftBottom, rightBottom) + kPad);
+}
+
+juce::Point<float> PatchView::cableStart(const Cable& cable) const {
+    return leftCards[static_cast<std::size_t>(cable.from)].port.toFloat();
+}
+
+juce::Point<float> PatchView::cableEnd(const Cable& cable) const {
+    return rightCards[static_cast<std::size_t>(cable.to)].landing.toFloat();
+}
+
+void PatchView::paintCard(juce::Graphics& g, const Card& card, bool leftColumn) {
+    const auto full = card.useHue ? theme::stripColour(card.hue) : theme::cyan();
+    const auto accent = card.connected ? full : full.withAlpha(0.55f);
+    g.setColour(theme::panel());
+    g.fillRoundedRectangle(card.box.toFloat(), 10.0f);
+    g.setColour(accent);
+    g.drawRoundedRectangle(card.box.toFloat().reduced(0.5f), 10.0f, 2.0f);
+
+    auto text = card.box.reduced(12, 6);
+    g.setFont(theme::ui::bodyBoldFont());
+    g.setColour(accent);
+    g.drawText(card.title.toUpperCase(), text.removeFromTop(text.getHeight() / 2 + 2),
+               juce::Justification::centredLeft, true);
+    g.setFont(theme::ui::captionFont());
+    g.setColour(theme::dim());
+    g.drawText(card.subtitle, text, juce::Justification::centredLeft, true);
+
+    const auto socket = leftColumn ? card.port : card.landing;
+    if (card.connected)
+        g.fillEllipse(socket.x - kSocketR, socket.y - kSocketR, kSocketR * 2, kSocketR * 2);
+    else
+        g.drawEllipse(socket.x - kSocketR, socket.y - kSocketR, kSocketR * 2, kSocketR * 2, 1.5f);
+}
+
+void PatchView::paintCanvas(juce::Graphics& g) {
+    g.fillAll(theme::bg());
+    theme::ui::drawSectionCaption(g, leftCaption, leftCaptionText);
+    theme::ui::drawSectionCaption(g, rightCaption, rightCaptionText);
+
+    if (page == Page::Record) {
+        g.setColour(theme::panel());
+        g.fillRoundedRectangle(recorderPanel.toFloat(), 10.0f);
+        g.setColour(dragging ? theme::cyan() : theme::border());
+        g.drawRoundedRectangle(recorderPanel.toFloat().reduced(0.5f), 10.0f, dragging ? 2.0f : 1.5f);
+        g.setFont(theme::ui::bodyBoldFont());
+        g.setColour(theme::text());
+        g.drawText("TAKE FILES", recorderPanel.withHeight(kPanelHeaderH).withTrimmedLeft(12),
+                   juce::Justification::centredLeft, true);
+        if (rightCards.empty()) {
+            g.setFont(theme::ui::captionFont());
+            g.setColour(theme::dim());
+            g.drawText("Drag a strip here to record it", recorderPanel.withTrimmedTop(kPanelHeaderH),
+                       juce::Justification::centred, true);
+        }
+    }
+
+    for (const auto& cable : cables)
+        drawDashed(g, cableStart(cable), cableEnd(cable),
+                   leftCards[static_cast<std::size_t>(cable.from)].useHue
+                       ? theme::stripColour(leftCards[static_cast<std::size_t>(cable.from)].hue)
+                       : theme::cyan());
+
+    for (const auto& card : leftCards) paintCard(g, card, true);
+    for (const auto& card : rightCards) paintCard(g, card, false);
+
+    if (emptyText.isNotEmpty()) {
+        g.setColour(theme::dim());
+        g.setFont(theme::ui::bodyFont());
+        g.drawText(emptyText, canvas.getLocalBounds().withTrimmedTop(kCaptionH + 2 * kPad),
+                   juce::Justification::centredTop, true);
+    }
+
+    if (dragging && dragIndex >= 0 && dragIndex < static_cast<int>(leftCards.size())) {
+        const auto& from = leftCards[static_cast<std::size_t>(dragIndex)];
+        const auto colour = from.useHue ? theme::stripColour(from.hue) : theme::cyan();
+        drawDashed(g, from.port.toFloat(), dragPos.toFloat(), colour);
+        // Valid drop targets get a ring, like the Patches tab.
+        g.setColour(theme::text().withAlpha(0.7f));
+        if (page == Page::Record) {
+            g.drawRoundedRectangle(recorderPanel.toFloat().expanded(4.0f), 12.0f, 1.5f);
+        } else {
+            for (const auto& card : rightCards)
+                g.drawEllipse(card.landing.x - 7.5f, card.landing.y - 7.5f, 15.0f, 15.0f, 1.5f);
+        }
+    }
+}
+
+void PatchView::removeCable(const Cable& cable) {
+    if (page == Page::Record) {
+        const auto& src = leftCards[static_cast<std::size_t>(cable.from)];
+        audioEngine.setRecordArmed(src.kind, src.id, false);
+    } else {
+        const auto& channel = rightCards[static_cast<std::size_t>(cable.to)];
+        audioEngine.clearChannelPlayback(channel.id, true);
+    }
+    signature.clear();
+    rebuild();
+}
+
+void PatchView::canvasMouseDown(const juce::MouseEvent& e) {
+    const auto pos = e.getPosition();
+    if (e.mods.isPopupMenu()) {
+        for (const auto& cable : cables) {
+            if (distanceToCable(cableStart(cable), cableEnd(cable), pos.toFloat()) < 7.0f) {
+                removeCable(cable);
+                return;
+            }
+        }
+        return;
+    }
+    for (int i = 0; i < static_cast<int>(leftCards.size()); ++i) {
+        if (leftCards[static_cast<std::size_t>(i)].port.getDistanceFrom(pos) <= kSocketHitR) {
+            dragging = true;
+            dragIndex = i;
+            dragPos = pos;
+            canvas.repaint();
+            return;
+        }
+    }
+    if (page == Page::Record) {
+        for (const auto& row : rightCards) {
+            if (row.box.contains(pos)) {
+                promptRecordName(row);
+                return;
+            }
+        }
+        // Clicking a strip card arms or disarms it, so a strip can be picked
+        // without dragging a cable.
+        for (const auto& card : leftCards) {
+            if (card.box.contains(pos)) {
+                audioEngine.setRecordArmed(card.kind, card.id, !card.connected);
+                signature.clear();
+                rebuild();
+                return;
+            }
+        }
+    }
+}
+
+void PatchView::canvasMouseDrag(const juce::MouseEvent& e) {
+    if (!dragging) return;
+    dragPos = e.getPosition();
+    canvas.repaint();
+}
+
+void PatchView::canvasMouseUp(const juce::MouseEvent& e) {
+    if (!dragging) return;
+    const int from = dragIndex;
+    const auto pos = e.getPosition();
+    dragging = false;
+    dragIndex = -1;
+    commitDrop(from, pos);
+    canvas.repaint();
+}
+
+void PatchView::commitDrop(int fromIndex, juce::Point<int> pos) {
+    if (fromIndex < 0 || fromIndex >= static_cast<int>(leftCards.size())) return;
+    const auto source = leftCards[static_cast<std::size_t>(fromIndex)];
+    if (page == Page::Record) {
+        if (!recorderPanel.expanded(10).contains(pos)) return;
+        audioEngine.setRecordArmed(source.kind, source.id, true);
+        signature.clear();
+        rebuild();
+        return;
+    }
+    for (const auto& channel : rightCards) {
+        if (!channel.box.expanded(8).contains(pos)) continue;
+        // The channel that played this file until now gets its live input
+        // back; the new channel is switched straight to the file.
+        for (const auto& other : rightCards)
+            if (other.id != channel.id && other.file == source.file)
+                audioEngine.clearChannelPlayback(other.id, true);
+        const auto error = audioEngine.setChannelPlaybackFile(channel.id, source.file);
+        if (error.isNotEmpty())
+            juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon, "PluginRack", error);
+        signature.clear();
+        rebuild();
+        return;
+    }
+}
+
+void PatchView::promptRecordName(const Card& card) {
+    auto* w = new juce::AlertWindow("File name",
+                                    "The file '" + card.title.upToLastOccurrenceOf(".wav", false, true)
+                                        + "' records under. Leave it empty to use the strip name.",
+                                    juce::MessageBoxIconType::QuestionIcon);
+    w->addTextEditor("name", card.recordName, "File name");
+    w->addButton("OK", 1, juce::KeyPress(juce::KeyPress::returnKey));
+    w->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
+    juce::Component::SafePointer<PatchView> safe(this);
+    const auto kind = card.kind;
+    const auto id = card.id;
+    w->enterModalState(true, juce::ModalCallbackFunction::create([safe, w, kind, id](int result) {
+        if (result == 1 && safe != nullptr) {
+            safe->audioEngine.setRecordName(kind, id, w->getTextEditorContents("name"));
+            safe->signature.clear();
+            safe->rebuild();
+        }
+        delete w;
+    }), true);
+}

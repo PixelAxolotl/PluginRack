@@ -12,6 +12,7 @@ void to_json(nlohmann::json& j, SourceKind kind) {
         case SourceKind::Hardware: j = "Hardware"; break;
         case SourceKind::SystemLoopback: j = "SystemLoopback"; break;
         case SourceKind::VirtualInput: j = "VirtualInput"; break;
+        case SourceKind::Recording: j = "Recording"; break;
     }
 }
 
@@ -23,6 +24,8 @@ void from_json(const nlohmann::json& j, SourceKind& kind) {
         kind = SourceKind::SystemLoopback;
     } else if (name == "VirtualInput") {
         kind = SourceKind::VirtualInput;
+    } else if (name == "Recording") {
+        kind = SourceKind::Recording;
     } else {
         throw nlohmann::json::other_error::create(502, "unknown SourceKind '" + name + "'", &j);
     }
@@ -272,6 +275,47 @@ void from_json(const nlohmann::json& j, DeEsserEffect& effect) {
     effect.releaseMs = j.value("releaseMs", effect.releaseMs);
 }
 
+void to_json(nlohmann::json& j, GeneratorWaveform waveform) {
+    switch (waveform) {
+        case GeneratorWaveform::Sine: j = "Sine"; break;
+        case GeneratorWaveform::PinkNoise: j = "PinkNoise"; break;
+        case GeneratorWaveform::WhiteNoise: j = "WhiteNoise"; break;
+        case GeneratorWaveform::LogSweep: j = "LogSweep"; break;
+    }
+}
+
+void from_json(const nlohmann::json& j, GeneratorWaveform& waveform) {
+    const auto name = j.get<std::string>();
+    if (name == "Sine") waveform = GeneratorWaveform::Sine;
+    else if (name == "PinkNoise") waveform = GeneratorWaveform::PinkNoise;
+    else if (name == "WhiteNoise") waveform = GeneratorWaveform::WhiteNoise;
+    else if (name == "LogSweep") waveform = GeneratorWaveform::LogSweep;
+    else throw nlohmann::json::other_error::create(502, "unknown GeneratorWaveform '" + name + "'", &j);
+}
+
+void to_json(nlohmann::json& j, const GeneratorEffect& effect) {
+    j = nlohmann::json{{"id", effect.id}, {"bypassed", effect.bypassed}, {"muted", effect.muted},
+                       {"waveform", effect.waveform}, {"levelDb", effect.levelDb},
+                       {"frequencyHz", effect.frequencyHz}, {"sweepStartHz", effect.sweepStartHz},
+                       {"sweepEndHz", effect.sweepEndHz}, {"sweepSeconds", effect.sweepSeconds},
+                       {"addToSignal", effect.addToSignal}, {"seed", effect.seed}};
+}
+
+void from_json(const nlohmann::json& j, GeneratorEffect& effect) {
+    effect = GeneratorEffect{};
+    effect.id = j.value("id", 1u);
+    effect.bypassed = j.value("bypassed", false);
+    effect.muted = j.value("muted", false);
+    if (j.contains("waveform")) j.at("waveform").get_to(effect.waveform);
+    effect.levelDb = j.value("levelDb", effect.levelDb);
+    effect.frequencyHz = j.value("frequencyHz", effect.frequencyHz);
+    effect.sweepStartHz = j.value("sweepStartHz", effect.sweepStartHz);
+    effect.sweepEndHz = j.value("sweepEndHz", effect.sweepEndHz);
+    effect.sweepSeconds = j.value("sweepSeconds", effect.sweepSeconds);
+    effect.addToSignal = j.value("addToSignal", false);
+    effect.seed = j.value("seed", effect.seed);
+}
+
 void to_json(nlohmann::json& j, const LimiterEffect& effect) {
     j = nlohmann::json{{"id", effect.id}, {"bypassed", effect.bypassed},
                        {"inputGainDb", effect.inputGainDb}, {"ceilingDb", effect.ceilingDb},
@@ -286,6 +330,79 @@ void from_json(const nlohmann::json& j, LimiterEffect& effect) {
     effect.ceilingDb = j.value("ceilingDb", effect.ceilingDb);
     effect.lookaheadMs = j.value("lookaheadMs", effect.lookaheadMs);
     effect.releaseMs = j.value("releaseMs", effect.releaseMs);
+}
+
+void to_json(nlohmann::json& j, const DelayEffect& effect) {
+    j = nlohmann::json{{"id", effect.id}, {"bypassed", effect.bypassed},
+                       {"timeMs", effect.timeMs}, {"feedback", effect.feedback},
+                       {"lowCutHz", effect.lowCutHz}, {"highCutHz", effect.highCutHz},
+                       {"pingPong", effect.pingPong}, {"mix", effect.mix}};
+}
+
+void from_json(const nlohmann::json& j, DelayEffect& effect) {
+    effect = DelayEffect{};
+    effect.id = j.value("id", 1u);
+    effect.bypassed = j.value("bypassed", false);
+    effect.timeMs = j.value("timeMs", effect.timeMs);
+    effect.feedback = j.value("feedback", effect.feedback);
+    effect.lowCutHz = j.value("lowCutHz", effect.lowCutHz);
+    effect.highCutHz = j.value("highCutHz", effect.highCutHz);
+    effect.pingPong = j.value("pingPong", effect.pingPong);
+    effect.mix = j.value("mix", effect.mix);
+}
+
+void to_json(nlohmann::json& j, const ReverbEffect& effect) {
+    j = nlohmann::json{{"id", effect.id}, {"bypassed", effect.bypassed},
+                       {"size", effect.size}, {"damping", effect.damping},
+                       {"preDelayMs", effect.preDelayMs}, {"width", effect.width},
+                       {"mix", effect.mix}};
+}
+
+void from_json(const nlohmann::json& j, ReverbEffect& effect) {
+    effect = ReverbEffect{};
+    effect.id = j.value("id", 1u);
+    effect.bypassed = j.value("bypassed", false);
+    effect.size = j.value("size", effect.size);
+    effect.damping = j.value("damping", effect.damping);
+    effect.preDelayMs = j.value("preDelayMs", effect.preDelayMs);
+    effect.width = j.value("width", effect.width);
+    effect.mix = j.value("mix", effect.mix);
+}
+
+void to_json(nlohmann::json& j, SaturationCurve curve) {
+    switch (curve) {
+        case SaturationCurve::SoftClip: j = "SoftClip"; break;
+        case SaturationCurve::Tube: j = "Tube"; break;
+        case SaturationCurve::Tape: j = "Tape"; break;
+    }
+}
+
+void from_json(const nlohmann::json& j, SaturationCurve& curve) {
+    const auto name = j.get<std::string>();
+    if (name == "SoftClip") curve = SaturationCurve::SoftClip;
+    else if (name == "Tube") curve = SaturationCurve::Tube;
+    else if (name == "Tape") curve = SaturationCurve::Tape;
+    else throw nlohmann::json::other_error::create(504, "unknown SaturationCurve '" + name + "'", &j);
+}
+
+void to_json(nlohmann::json& j, const SaturationEffect& effect) {
+    j = nlohmann::json{{"id", effect.id}, {"bypassed", effect.bypassed},
+                       {"driveDb", effect.driveDb}, {"curve", effect.curve},
+                       {"tone", effect.tone}, {"mix", effect.mix},
+                       {"outputDb", effect.outputDb},
+                       {"oversampling", effect.oversampling}};
+}
+
+void from_json(const nlohmann::json& j, SaturationEffect& effect) {
+    effect = SaturationEffect{};
+    effect.id = j.value("id", 1u);
+    effect.bypassed = j.value("bypassed", false);
+    effect.driveDb = j.value("driveDb", effect.driveDb);
+    if (j.contains("curve")) j.at("curve").get_to(effect.curve);
+    effect.tone = j.value("tone", effect.tone);
+    effect.mix = j.value("mix", effect.mix);
+    effect.outputDb = j.value("outputDb", effect.outputDb);
+    effect.oversampling = j.value("oversampling", effect.oversampling);
 }
 
 void to_json(nlohmann::json& j, const FeedbackSuppressorEffect& effect) {
@@ -504,6 +621,10 @@ void to_json(nlohmann::json& j, ChainItemType type) {
         case ChainItemType::Limiter: j = "Limiter"; break;
         case ChainItemType::FeedbackSuppressor: j = "FeedbackSuppressor"; break;
         case ChainItemType::SpectralDenoiser: j = "SpectralDenoiser"; break;
+        case ChainItemType::Generator: j = "Generator"; break;
+        case ChainItemType::Delay: j = "Delay"; break;
+        case ChainItemType::Reverb: j = "Reverb"; break;
+        case ChainItemType::Saturation: j = "Saturation"; break;
     }
 }
 
@@ -517,6 +638,10 @@ void from_json(const nlohmann::json& j, ChainItemType& type) {
     else if (name == "Limiter") type = ChainItemType::Limiter;
     else if (name == "FeedbackSuppressor") type = ChainItemType::FeedbackSuppressor;
     else if (name == "SpectralDenoiser") type = ChainItemType::SpectralDenoiser;
+    else if (name == "Generator") type = ChainItemType::Generator;
+    else if (name == "Delay") type = ChainItemType::Delay;
+    else if (name == "Reverb") type = ChainItemType::Reverb;
+    else if (name == "Saturation") type = ChainItemType::Saturation;
     else throw nlohmann::json::other_error::create(503, "unknown ChainItemType '" + name + "'", &j);
 }
 
@@ -560,6 +685,10 @@ void to_json(nlohmann::json& j, const Strip& strip) {
         {"limiterEffects", strip.limiterEffects},
         {"feedbackSuppressorEffects", strip.feedbackSuppressorEffects},
         {"spectralDenoiserEffects", strip.spectralDenoiserEffects},
+        {"generatorEffects", strip.generatorEffects},
+        {"delayEffects", strip.delayEffects},
+        {"reverbEffects", strip.reverbEffects},
+        {"saturationEffects", strip.saturationEffects},
         {"multibandRtaOffsetDb", strip.multibandRtaOffsetDb},
         {"multibandRtaWeighting", strip.multibandRtaWeighting},
         {"deEsserRtaOffsetDb", strip.deEsserRtaOffsetDb},
@@ -575,6 +704,7 @@ void to_json(nlohmann::json& j, const Strip& strip) {
         {"eqRtaOffsetDb", strip.eqRtaOffsetDb},
         {"eqRtaWeighting", strip.eqRtaWeighting},
     };
+    if (!strip.recordName.empty()) j["recordName"] = strip.recordName;
 }
 
 void from_json(const nlohmann::json& j, Strip& strip) {
@@ -603,6 +733,10 @@ void from_json(const nlohmann::json& j, Strip& strip) {
     if (j.contains("limiterEffects")) j.at("limiterEffects").get_to(strip.limiterEffects);
     if (j.contains("feedbackSuppressorEffects")) j.at("feedbackSuppressorEffects").get_to(strip.feedbackSuppressorEffects);
     if (j.contains("spectralDenoiserEffects")) j.at("spectralDenoiserEffects").get_to(strip.spectralDenoiserEffects);
+    if (j.contains("generatorEffects")) j.at("generatorEffects").get_to(strip.generatorEffects);
+    if (j.contains("delayEffects")) j.at("delayEffects").get_to(strip.delayEffects);
+    if (j.contains("reverbEffects")) j.at("reverbEffects").get_to(strip.reverbEffects);
+    if (j.contains("saturationEffects")) j.at("saturationEffects").get_to(strip.saturationEffects);
     strip.multibandRtaOffsetDb = j.value("multibandRtaOffsetDb", 0.0f);
     strip.multibandRtaWeighting = j.value("multibandRtaWeighting", 0);
     strip.deEsserRtaOffsetDb = j.value("deEsserRtaOffsetDb", 0.0f);
@@ -613,6 +747,7 @@ void from_json(const nlohmann::json& j, Strip& strip) {
     strip.eqDelayMs = j.value("eqDelayMs", 0.0f);
     strip.eqPhaseFlip = j.value("eqPhaseFlip", false);
     strip.colourHue = j.value("colourHue", 0.0f);
+    strip.recordName = j.value("recordName", std::string{});
     // Absent before the offset was saved: 0 is the default view.
     strip.eqRtaOffsetDb = j.value("eqRtaOffsetDb", 0.0f);
     strip.eqRtaWeighting = j.value("eqRtaWeighting", 0);
@@ -625,6 +760,8 @@ void to_json(nlohmann::json& j, const Channel& channel) {
     to_json(j, static_cast<const Strip&>(channel));
     j["sourceKind"] = channel.sourceKind;
     j["sourceDeviceId"] = channel.sourceDeviceId;
+    if (!channel.playbackFile.empty()) j["playbackFile"] = channel.playbackFile;
+    if (channel.playbackLoop) j["playbackLoop"] = true;
     j["inputChannels"] = channel.inputChannels;
     j["trimDb"] = channel.trimDb;
     j["pan"] = channel.pan;
@@ -638,6 +775,8 @@ void from_json(const nlohmann::json& j, Channel& channel) {
         j.at("sourceKind").get_to(channel.sourceKind);
     }
     channel.sourceDeviceId = j.value("sourceDeviceId", std::string{});
+    channel.playbackFile = j.value("playbackFile", std::string{});
+    channel.playbackLoop = j.value("playbackLoop", false);
     if (j.contains("inputChannels")) {
         j.at("inputChannels").get_to(channel.inputChannels);
     } else if (channel.layout == ChannelLayout::Stereo) {
@@ -654,6 +793,7 @@ void to_json(nlohmann::json& j, const Output& output) {
     j["deviceId"] = output.deviceId;
     j["flipped"] = output.flipped;
     j["firstChannel"] = output.firstChannel;
+    if (output.monitor) j["monitor"] = true;
 }
 
 void from_json(const nlohmann::json& j, Output& output) {
@@ -669,6 +809,7 @@ void from_json(const nlohmann::json& j, Output& output) {
     // on 1/2, which is what they always played.
     output.flipped = j.value("flipped", false);
     output.firstChannel = j.value("firstChannel", 0);
+    output.monitor = j.value("monitor", false);
 }
 
 void to_json(nlohmann::json& j, const Bus& bus) {
@@ -947,6 +1088,8 @@ std::string toJson(const Scene& scene) {
     if (!scene.busRoutes.empty()) j["busRoutes"] = scene.busRoutes;
     if (!scene.busBusSends.empty()) j["busBusSends"] = scene.busBusSends;
     if (scene.audio.has_value()) j["audio"] = *scene.audio;
+    if (scene.soloMode == SoloMode::Listen) j["soloMode"] = "listen";
+    if (scene.listenAfterFader) j["listenAfterFader"] = true;
     return j.dump();
 }
 
@@ -1067,6 +1210,9 @@ SceneLoadResult fromJson(std::string_view text) {
             }
             scene.audio = std::move(settings);
         }
+        scene.soloMode = j.value("soloMode", std::string{}) == "listen" ? SoloMode::Listen
+                                                                        : SoloMode::SoloInPlace;
+        scene.listenAfterFader = j.value("listenAfterFader", false);
         result.scene = scene;
     } catch (const std::exception& e) {
         result.errors.push_back(e.what());

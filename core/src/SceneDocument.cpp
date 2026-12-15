@@ -55,6 +55,10 @@ void copyStripMix(Strip& destination, const Strip& source) {
     destination.limiterEffects = source.limiterEffects;
     destination.feedbackSuppressorEffects = source.feedbackSuppressorEffects;
     destination.spectralDenoiserEffects = source.spectralDenoiserEffects;
+    destination.generatorEffects = source.generatorEffects;
+    destination.delayEffects = source.delayEffects;
+    destination.reverbEffects = source.reverbEffects;
+    destination.saturationEffects = source.saturationEffects;
     destination.multibandRtaOffsetDb = source.multibandRtaOffsetDb;
     destination.multibandRtaWeighting = source.multibandRtaWeighting;
     destination.deEsserRtaOffsetDb = source.deEsserRtaOffsetDb;
@@ -160,6 +164,8 @@ nlohmann::json sceneMixJson(const Scene& scene, nlohmann::json& table) {
         for (auto& channel : json["channels"]) {
             channel.erase("sourceKind");
             channel.erase("sourceDeviceId");
+            channel.erase("playbackFile");
+            channel.erase("playbackLoop");
             channel.erase("inputChannels");
         }
     }
@@ -179,7 +185,7 @@ std::string findSceneDeviceKey(const nlohmann::json& sceneJson) {
     if (sceneJson.contains("channels") && sceneJson["channels"].is_array()) {
         for (const auto& channel : sceneJson["channels"]) {
             if (!channel.is_object()) continue;
-            for (const char* key : {"sourceKind", "sourceDeviceId", "inputChannels"})
+            for (const char* key : {"sourceKind", "sourceDeviceId", "playbackFile", "playbackLoop", "inputChannels"})
                 if (channel.contains(key)) return key;
         }
     }
@@ -203,13 +209,17 @@ void clearIdentity(Scene& scene) {
     scene.audio.reset();
     for (Channel& channel : scene.channels) {
         channel.name.clear();
+        channel.recordName.clear();
         channel.colourHue = 0.0f;
         channel.sourceKind = SourceKind::Hardware;
         channel.sourceDeviceId.clear();
+        channel.playbackFile.clear();
+        channel.playbackLoop = false;
         channel.inputChannels.clear();
     }
     for (Output& output : scene.outputs) {
         output.name.clear();
+        output.recordName.clear();
         output.colourHue = 0.0f;
         output.kind = OutputKind::Physical;
         output.deviceId.clear();
@@ -217,6 +227,7 @@ void clearIdentity(Scene& scene) {
     }
     for (Bus& bus : scene.buses) {
         bus.name.clear();
+        bus.recordName.clear();
         bus.colourHue = 0.0f;
     }
 }
@@ -326,6 +337,7 @@ Scene applySceneMix(const Scene& session, const Scene& mix) {
         const Output& source = *found->second;
         copyStripMix(output, source);
         output.flipped = source.flipped;
+        output.monitor = source.monitor;
     }
 
     // A scene owns its bus set and the routing between the strips it contains.

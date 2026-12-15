@@ -10,8 +10,12 @@
 #include "pluginrack/DynamicsEffect.h"
 #include "pluginrack/MultibandEffect.h"
 #include "pluginrack/DeEsserEffect.h"
+#include "pluginrack/DelayEffect.h"
 #include "pluginrack/LimiterEffect.h"
+#include "pluginrack/ReverbEffect.h"
+#include "pluginrack/SaturationEffect.h"
 #include "pluginrack/FeedbackSuppressorEffect.h"
+#include "pluginrack/GeneratorEffect.h"
 #include "pluginrack/SpectralDenoiserEffect.h"
 #include "pluginrack/Types.h"
 
@@ -78,7 +82,7 @@ struct AuxBus {
     bool operator==(const AuxBus&) const = default;
 };
 
-enum class ChainItemType { Eq, Dynamics, Insert, Multiband, DeEsser, Limiter, FeedbackSuppressor, SpectralDenoiser };
+enum class ChainItemType { Eq, Dynamics, Insert, Multiband, DeEsser, Limiter, FeedbackSuppressor, SpectralDenoiser, Generator, Delay, Reverb, Saturation };
 
 struct ChainItem {
     ChainItemType type = ChainItemType::Insert;
@@ -165,6 +169,9 @@ inline Tap resolveItemTap(const std::vector<ChainItem>& chain, Tap tap) {
 struct Strip {
     std::uint32_t id = 0;
     std::string name;
+    // File name this strip records under (patch). Empty means "use the strip
+    // name". Additive: absent in older scenes.
+    std::string recordName;
     ChannelLayout layout = ChannelLayout::Stereo;
     float gainDb = 0.0f;
     bool muted = false;
@@ -175,6 +182,11 @@ struct Strip {
     std::vector<LimiterEffect> limiterEffects;
     std::vector<FeedbackSuppressorEffect> feedbackSuppressorEffects;
     std::vector<SpectralDenoiserEffect> spectralDenoiserEffects;
+    // Test-tone generators (additive; absent in older scenes).
+    std::vector<GeneratorEffect> generatorEffects;
+    std::vector<DelayEffect> delayEffects;
+    std::vector<ReverbEffect> reverbEffects;
+    std::vector<SaturationEffect> saturationEffects;
     float multibandRtaOffsetDb = 0.0f;
     int multibandRtaWeighting = 0;
     float deEsserRtaOffsetDb = 0.0f;
@@ -208,6 +220,12 @@ struct Channel : Strip {
 
     SourceKind sourceKind = SourceKind::Hardware;
     std::string sourceDeviceId;
+    // SourceKind::Recording only (additive optional fields; absent in older
+    // scenes, which therefore load unchanged). The WAV to play through the
+    // strip and whether it loops. An empty or missing file is silence, never a
+    // load error; the transport position is session state and is not saved.
+    std::string playbackFile;
+    bool playbackLoop = false;
     std::vector<int> inputChannels{0};
     float trimDb = 0.0f;
     float pan = 0.0f;
@@ -224,6 +242,10 @@ struct Output : Strip {
     // channels 1/2, 2 plays 3/4, and so on. Absent in scenes written before
     // schema 12, where every output played 1/2.
     int firstChannel = 0;
+    // Monitor output: in Listen solo mode it carries the soloed channels
+    // instead of its normal mix. At most one output may be the monitor.
+    // Absent in older scenes (false).
+    bool monitor = false;
 
     bool operator==(const Output&) const = default;
 };
@@ -353,6 +375,11 @@ struct AudioSettings {
     bool operator==(const AudioSettings&) const = default;
 };
 
+// How soloing behaves. SoloInPlace (default) silences every non-soloed channel
+// on all outputs. Listen leaves the main mix alone and sends the soloed
+// channels to the monitor output only (PFL, or AFL when listenAfterFader).
+enum class SoloMode { SoloInPlace, Listen };
+
 struct Scene {
     int schemaVersion = kSchemaVersion;
     std::string name;
@@ -368,6 +395,9 @@ struct Scene {
     // Absent in scenes written before schema 4; loading one then leaves the
     // live tuning alone instead of resetting it to the defaults.
     std::optional<AudioSettings> audio;
+    // Additive optional fields; defaults match scenes written without them.
+    SoloMode soloMode = SoloMode::SoloInPlace;
+    bool listenAfterFader = false;
 
     bool operator==(const Scene&) const = default;
 };

@@ -590,6 +590,7 @@ public:
                 else if (tok == "rack" || tok == "racks") shotView = AppView::Rack;
                 else if (tok == "io" || tok == "i/o") shotView = AppView::IO;
                 else if (tok == "saves") shotView = AppView::Saves;
+                else if (tok == "record") shotView = AppView::Record;
                 else if (tok == "settings") shotView = AppView::Settings;
                 else if (tok == "patches" || tok == "patch") shotView = AppView::Patches;
                 else if (tok == "multiband" || tok == "deesser" || tok == "limiter"
@@ -723,8 +724,37 @@ public:
                         applyThemeLive(theme::kSystemId, false);
                 });
 
-            if (auto* main = dynamic_cast<MainComponent*>(mainWindow->getContentComponent()))
+            if (auto* main = dynamic_cast<MainComponent*>(mainWindow->getContentComponent())) {
                 main->onOpenSecondWindow = [this] { openSecondWindow(); };
+                // Live recording: only folder, sample format and tap point
+                // persist; armed tracks are session state.
+                auto* user = properties.getUserSettings();
+                auto& engine = main->engine();
+                engine.setRecordFolder(user->getValue("recordFolder", {}));
+                pluginrack::RecordFormat format;
+                format.sample = user->getIntValue("recordFloat32", 0) != 0
+                                    ? pluginrack::WavSampleFormat::Float32
+                                    : pluginrack::WavSampleFormat::Pcm24;
+                format.tap = user->getIntValue("recordPostFader", 0) != 0
+                                 ? pluginrack::RecordTapPoint::PostFader
+                                 : pluginrack::RecordTapPoint::PreFader;
+                engine.setRecordFormat(format);
+                main->settings().refreshRecordSettings();
+                main->recordTab().refreshSettings();
+                // Shared by Settings and the Record tab: one persistence path.
+                const auto persistRecordSettings = [this, main] {
+                    auto* settings = properties.getUserSettings();
+                    const auto current = main->engine().getRecordFormat();
+                    settings->setValue("recordFolder", main->engine().getRecordFolder());
+                    settings->setValue("recordFloat32",
+                                       current.sample == pluginrack::WavSampleFormat::Float32 ? 1 : 0);
+                    settings->setValue("recordPostFader",
+                                       current.tap == pluginrack::RecordTapPoint::PostFader ? 1 : 0);
+                    settings->saveIfNeeded();
+                };
+                main->settings().onRecordSettingsChanged = persistRecordSettings;
+                main->recordTab().onRecordSettingsChanged = persistRecordSettings;
+            }
         }
 
         // Diagnostic: drives the real Add-VST path (the same call the rack's
@@ -2131,6 +2161,8 @@ public:
         juce::Logger::writeToLog("shutdown");
         saveControllerBounds();
         if (mainWindow != nullptr) {
+            if (auto* mainComponent = dynamic_cast<MainComponent*>(mainWindow->getContentComponent()))
+                mainComponent->engine().stopRecording(); // finalize take files on clean quit
             if (auto* mainComponent = dynamic_cast<MainComponent*>(mainWindow->getContentComponent()))
                 mainComponent->saveSceneOnExit();
         }

@@ -4,6 +4,7 @@
 #include <JuceHeader.h>
 #include <pluginrack/DeEsserEffect.h>
 #include "MiniButton.h"
+#include "PresetSelector.h"
 #include "ValueEditSlider.h"
 #include "Theme.h"
 #include "TraceGraphComponent.h"
@@ -46,7 +47,7 @@ private:
     juce::TextButton enableButton{"Enable"};
     juce::Label modeLabel{"DE-ESSER", "DE-ESSER"};
     juce::TextButton modeButton{"Split"};
-    juce::ComboBox presetCombo;
+    PresetSelector presetSelector;
     ValueEditSlider freq, q, threshold, range, attack, release;
     juce::Label freqLabel{"", "Freq"}, qLabel{"", "Q"}, thresholdLabel{"", "Threshold"},
                rangeLabel{"", "Range"}, attackLabel{"", "Attack"}, releaseLabel{"", "Release"};
@@ -77,7 +78,6 @@ private:
     float gainReductionDb = 0.0f;
     float detS1L = 0.0f, detS2L = 0.0f, detS1R = 0.0f, detS2R = 0.0f;
     void syncControls();
-    void applyPreset(int id);
     void syncPresetLabel();
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(DeEsserWindow)
 };

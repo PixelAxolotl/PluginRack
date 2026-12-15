@@ -31,7 +31,8 @@ ChannelStrip::ChannelStrip(MeterTicker& ticker, AudioEngine::Channel& channelSta
       audioEngine(engine),
       channelId_(channelState.id),
       levelMeter(ticker, faderSlider, channelState.peakL, channelState.peakR,
-                 channelState.rmsL, channelState.rmsR, &channelState.lufs) {
+                 channelState.rmsL, channelState.rmsR, &channelState.lufs,
+                 &channelState.extraMeters) {
     deviceControl.setTitle(channel.name);
     refreshInput();
 
@@ -45,6 +46,15 @@ ChannelStrip::ChannelStrip(MeterTicker& ticker, AudioEngine::Channel& channelSta
         refreshInput();
     };
     addAndMakeVisible(inputChip);
+
+    // Recorded-track position: shown in place of the input chip while the
+    // source is a recording. It is read-only; play, pause, stop, loop and seek
+    // are one global transport (Record tab and toolbar) so tracks never drift.
+    playbackBar.setInterceptsMouseClicks(false, false);
+    playbackBar.setTooltip("Position of this recording. Use the global transport to play, pause or seek.");
+    addChildComponent(playbackBar);
+    playbackBar.setVisible(recordingMode_); // a strip rebuilt around a recording source
+    inputChip.setVisible(!recordingMode_);
 
     removeChannelButton.setFontSize(13.0f);
     removeChannelButton.setClickAction([this] {
@@ -73,6 +83,14 @@ ChannelStrip::ChannelStrip(MeterTicker& ticker, AudioEngine::Channel& channelSta
         // strips) and a safe pointer for the UI half.
         auto* engine = &audioEngine;
         juce::Component::SafePointer<ChannelStrip> safe(this);
+        // Recorded-track source entries (a file chooser or a recorded take).
+        DeviceMenu::RecordingChoices recording;
+        recording.takes = audioEngine.listRecordedTakes();
+        recording.currentFile = juce::String(audioEngine.getChannelPlaybackState(channelId).file);
+        recording.onBrowse = [safe] { if (safe != nullptr) safe->browseForRecording(); };
+        recording.onChooseFile = [safe](juce::File file) {
+            if (safe != nullptr) safe->chooseRecording(file);
+        };
         DeviceMenu::showDeviceMenu(true, deviceControl, current.deviceName,
                                   audioEngine.getAvailableInputDevices(),
                                   [engine, channelId, safe](juce::String chosen) {
@@ -86,7 +104,7 @@ ChannelStrip::ChannelStrip(MeterTicker& ticker, AudioEngine::Channel& channelSta
                     }
                 });
             });
-        });
+        }, &recording);
     });
     deviceControl.setOnRename([this] {
         juce::Component::SafePointer<ChannelStrip> safe(this);
@@ -142,6 +160,16 @@ ChannelStrip::ChannelStrip(MeterTicker& ticker, AudioEngine::Channel& channelSta
     addAndMakeVisible(levelKnob);
     levelKnob.setName("Trim");
 
+    // The strip's channel is fixed, so the id never changes (cached: the
+    // channel object may be freed while the board removes the strip).
+    learnTrimButton = std::make_unique<AutoTrimButton>(
+        audioEngine, [id = channelId_]() -> std::uint32_t { return id; });
+    learnTrimButton->onTrimApplied = [this](float v) {
+        levelKnob.setValue(v, juce::dontSendNotification);
+    };
+    learnTrimButton->syncToChannel();
+    addAndMakeVisible(*learnTrimButton);
+
     panLabel.setText("PAN", juce::dontSendNotification);
     panLabel.setJustificationType(juce::Justification::centred);
     panLabel.setFont(juce::Font(juce::FontOptions(11.0f)));
@@ -172,7 +200,7 @@ ChannelStrip::ChannelStrip(MeterTicker& ticker, AudioEngine::Channel& channelSta
 
     addAndMakeVisible(levelMeter);
 
-    for (auto* b : {&muteButton, &soloButton}) {
+    for (auto* b : {&muteButton, &soloButton, &recButton}) {
         b->setClickingTogglesState(true);
         addAndMakeVisible(*b);
     }
@@ -183,6 +211,14 @@ ChannelStrip::ChannelStrip(MeterTicker& ticker, AudioEngine::Channel& channelSta
     soloButton.setToggleState(channel.soloed.get(), juce::dontSendNotification);
     soloButton.onClick = [this] {
         audioEngine.setChannelSoloed(channel.id, soloButton.getToggleState());
+    };
+    recButton.setToggleState(channel.recordArmed.get(), juce::dontSendNotification);
+    recButton.setTooltip("Arm this channel for recording. A take records every armed track together.");
+    recButton.onClick = [this] {
+        // The track list is fixed when a take starts; arming mid-take only
+        // affects the next one.
+        audioEngine.setChannelRecordArmed(channel.id, recButton.getToggleState());
+        refreshControlValues();
     };
 
     refreshThemeColours();
@@ -232,10 +268,25 @@ void ChannelStrip::refreshThemeColours() {
     muteButton.setColour(juce::TextButton::textColourOffId, theme::text());
     muteButton.setColour(juce::TextButton::textColourOnId, theme::onAccent(theme::red()));
 
+    recButton.setColour(juce::TextButton::buttonColourId, theme::control());
+    recButton.setColour(juce::TextButton::buttonOnColourId, theme::red());
+    recButton.setColour(juce::TextButton::textColourOffId, theme::text());
+    recButton.setColour(juce::TextButton::textColourOnId, theme::onAccent(theme::red()));
     soloButton.setColour(juce::TextButton::buttonColourId, theme::control());
-    soloButton.setColour(juce::TextButton::buttonOnColourId, theme::amber());
+    // Listen (PFL/AFL) solo uses violet so it never reads as solo-in-place.
+    const auto soloOn = audioEngine.isListenSolo() ? theme::violet() : theme::amber();
+    soloButton.setColour(juce::TextButton::buttonOnColourId, soloOn);
     soloButton.setColour(juce::TextButton::textColourOffId, theme::text());
-    soloButton.setColour(juce::TextButton::textColourOnId, theme::onAccent(theme::amber()));
+    soloButton.setColour(juce::TextButton::textColourOnId, theme::onAccent(soloOn));
+    soloButton.setTooltip(
+        !audioEngine.isListenSolo()
+            ? "Solo in place: silences every other channel on all outputs. "
+              "Menu > Solo mode switches to headphone listening."
+        : audioEngine.hasMonitorOutput()
+            ? "Listen solo: plays soloed channels on the monitor output only. "
+              "Your other outputs keep the normal mix."
+            : "Listen solo is on, but no monitor output is set (Menu > Monitor output), "
+              "so solo is acting as solo in place.");
 
     repaint();
 }
@@ -436,6 +487,138 @@ void ChannelStrip::openSpectralDenoiserWindow() {
     };
 }
 
+void ChannelStrip::openGeneratorWindow() {
+    if (generatorWindow != nullptr) { generatorWindow->toFront(true); return; }
+    if (channel.generatorEffects.empty()) {
+        auto effects = channel.generatorEffects;
+        effects.push_back(pluginrack::makeDefaultGeneratorEffect(1));
+        audioEngine.setChannelGenerators(channel.id, effects);
+        audioEngine.ensureChannelChainItem(channel.id, {pluginrack::ChainItemType::Generator, 1});
+    }
+    juce::Component::SafePointer<ChannelStrip> safe(this);
+    generatorWindow = new GeneratorWindow(
+        "Generator - " + channel.name, channel.generatorEffects.front(),
+        [safe](const pluginrack::GeneratorEffect& effect, bool bypassChanged) {
+            if (safe == nullptr) return;
+            auto effects = safe->channel.generatorEffects;
+            const auto found = std::find_if(effects.begin(), effects.end(),
+                [&effect](const auto& candidate) { return candidate.id == effect.id; });
+            if (found == effects.end()) {
+                effects.push_back(effect);
+            } else {
+                effectedit::applyEdit(effects, effect, bypassChanged);
+            }
+            safe->audioEngine.setChannelGenerators(safe->channel.id, effects);
+            safe->refreshInserts();
+        });
+    generatorWindow->onClose = [safe] {
+        if (safe != nullptr && safe->generatorWindow) {
+            auto* w = safe->generatorWindow;
+            safe->generatorWindow = nullptr;
+            delete w;
+        }
+    };
+}
+
+void ChannelStrip::openSaturationWindow() {
+    if (saturationWindow != nullptr) { saturationWindow->toFront(true); return; }
+    if (channel.saturationEffects.empty()) {
+        auto effects = channel.saturationEffects;
+        effects.push_back(pluginrack::makeDefaultSaturationEffect(1));
+        audioEngine.setChannelSaturations(channel.id, effects);
+        audioEngine.ensureChannelChainItem(channel.id, {pluginrack::ChainItemType::Saturation, 1});
+    }
+    juce::Component::SafePointer<ChannelStrip> safe(this);
+    saturationWindow = new SaturationWindow(
+        "Saturation - " + channel.name, channel.saturationEffects.front(),
+        [safe](const pluginrack::SaturationEffect& effect, bool bypassChanged) {
+            if (safe == nullptr) return;
+            auto effects = safe->channel.saturationEffects;
+            const auto found = std::find_if(effects.begin(), effects.end(),
+                [&effect](const auto& candidate) { return candidate.id == effect.id; });
+            if (found == effects.end()) {
+                effects.push_back(effect);
+            } else {
+                effectedit::applyEdit(effects, effect, bypassChanged);
+            }
+            safe->audioEngine.setChannelSaturations(safe->channel.id, effects);
+            safe->refreshInserts();
+        });
+    saturationWindow->onClose = [safe] {
+        if (safe != nullptr && safe->saturationWindow) {
+            auto* w = safe->saturationWindow;
+            safe->saturationWindow = nullptr;
+            delete w;
+        }
+    };
+}
+
+void ChannelStrip::openReverbWindow() {
+    if (reverbWindow != nullptr) { reverbWindow->toFront(true); return; }
+    if (channel.reverbEffects.empty()) {
+        auto effects = channel.reverbEffects;
+        effects.push_back(pluginrack::makeDefaultReverbEffect(1));
+        audioEngine.setChannelReverbs(channel.id, effects);
+        audioEngine.ensureChannelChainItem(channel.id, {pluginrack::ChainItemType::Reverb, 1});
+    }
+    juce::Component::SafePointer<ChannelStrip> safe(this);
+    reverbWindow = new ReverbWindow(
+        "Reverb - " + channel.name, channel.reverbEffects.front(),
+        [safe](const pluginrack::ReverbEffect& effect, bool bypassChanged) {
+            if (safe == nullptr) return;
+            auto effects = safe->channel.reverbEffects;
+            const auto found = std::find_if(effects.begin(), effects.end(),
+                [&effect](const auto& candidate) { return candidate.id == effect.id; });
+            if (found == effects.end()) {
+                effects.push_back(effect);
+            } else {
+                effectedit::applyEdit(effects, effect, bypassChanged);
+            }
+            safe->audioEngine.setChannelReverbs(safe->channel.id, effects);
+            safe->refreshInserts();
+        });
+    reverbWindow->onClose = [safe] {
+        if (safe != nullptr && safe->reverbWindow) {
+            auto* w = safe->reverbWindow;
+            safe->reverbWindow = nullptr;
+            delete w;
+        }
+    };
+}
+
+void ChannelStrip::openDelayWindow() {
+    if (delayWindow != nullptr) { delayWindow->toFront(true); return; }
+    if (channel.delayEffects.empty()) {
+        auto effects = channel.delayEffects;
+        effects.push_back(pluginrack::makeDefaultDelayEffect(1));
+        audioEngine.setChannelDelays(channel.id, effects);
+        audioEngine.ensureChannelChainItem(channel.id, {pluginrack::ChainItemType::Delay, 1});
+    }
+    juce::Component::SafePointer<ChannelStrip> safe(this);
+    delayWindow = new DelayWindow(
+        "Delay - " + channel.name, channel.delayEffects.front(),
+        [safe](const pluginrack::DelayEffect& effect, bool bypassChanged) {
+            if (safe == nullptr) return;
+            auto effects = safe->channel.delayEffects;
+            const auto found = std::find_if(effects.begin(), effects.end(),
+                [&effect](const auto& candidate) { return candidate.id == effect.id; });
+            if (found == effects.end()) {
+                effects.push_back(effect);
+            } else {
+                effectedit::applyEdit(effects, effect, bypassChanged);
+            }
+            safe->audioEngine.setChannelDelays(safe->channel.id, effects);
+            safe->refreshInserts();
+        });
+    delayWindow->onClose = [safe] {
+        if (safe != nullptr && safe->delayWindow) {
+            auto* w = safe->delayWindow;
+            safe->delayWindow = nullptr;
+            delete w;
+        }
+    };
+}
+
 void ChannelStrip::openDynamicsWindow(pluginrack::DynamicsEffectType type) {
     if (dynamicsWindow != nullptr) {
         dynamicsWindow->toFront(true);
@@ -608,6 +791,26 @@ void ChannelStrip::closeAllEffectWindows() {
         spectralDenoiserWindow = nullptr;
         delete doomed;
     }
+    if (generatorWindow != nullptr) {
+        auto* doomed = generatorWindow;
+        generatorWindow = nullptr;
+        delete doomed;
+    }
+    if (saturationWindow != nullptr) {
+        auto* doomed = saturationWindow;
+        saturationWindow = nullptr;
+        delete doomed;
+    }
+    if (reverbWindow != nullptr) {
+        auto* doomed = reverbWindow;
+        reverbWindow = nullptr;
+        delete doomed;
+    }
+    if (delayWindow != nullptr) {
+        auto* doomed = delayWindow;
+        delayWindow = nullptr;
+        delete doomed;
+    }
 }
 
 
@@ -649,10 +852,11 @@ void ChannelStrip::resized() {
     deviceControl.setBounds(area.removeFromTop(theme::metrics::kDeviceH));
     area.removeFromTop(theme::ui::kSpace1);
 
-    // Input chip, or the mapping controls it swaps into when clicked.
-    // While editing the combos get their own row and the chip keeps a
-    // full-width row below, so the stereo pair never squeezes it to ~18 px.
-    if (inputEditing) {
+    // A recorded-track source has no input mapping: the chip row becomes the
+    // read-only position bar (the transport is global).
+    if (recordingMode_) {
+        playbackBar.setBounds(area.removeFromTop(theme::metrics::kFieldH));
+    } else if (inputEditing) {
         auto editRow = area.removeFromTop(theme::metrics::kFieldH);
         modeCombo.setBounds(editRow.removeFromLeft(44));
         editRow.removeFromLeft(theme::ui::kTightGap);
@@ -673,12 +877,18 @@ void ChannelStrip::resized() {
 
     // Trim and Pan share one row, above the chain: the first two things a
     // channel is reached for sit where the eye lands, not below eight slots.
-    auto gainRow = area.removeFromTop(74);
+    auto gainRow = area.removeFromTop(88);
     const int knobCellW = (gainRow.getWidth() - theme::ui::kSpace1) / 2;
     auto trimCell = gainRow.removeFromLeft(knobCellW);
     gainRow.removeFromLeft(theme::ui::kSpace1);
     auto panCell = gainRow.removeFromLeft(knobCellW);
-    levelLabel.setBounds(trimCell.removeFromTop(14));
+    auto trimCaptionRow = trimCell.removeFromTop(14);
+    // Learn sits on its own thin row under the knob: beside the caption it left
+    // the "Trim" label only a few pixels on a narrow strip.
+    // resized() can run during construction, before the button exists.
+    auto learnRow = trimCell.removeFromBottom(16).reduced(2, 0);
+    if (learnTrimButton != nullptr) learnTrimButton->setBounds(learnRow);
+    levelLabel.setBounds(trimCaptionRow);
     levelKnob.setBounds(trimCell.reduced(theme::ui::kTightGap));
     panLabel.setBounds(panCell.removeFromTop(14));
     panKnob.setBounds(panCell.reduced(theme::ui::kTightGap));
@@ -701,16 +911,18 @@ void ChannelStrip::resized() {
     // fader's travel itself and keeps the readouts in the strip above the
     // travel, so it takes the fader's full height.
     auto footer = area.removeFromBottom(theme::metrics::kRowH); // M / S
-    const int half = (footer.getWidth() - theme::ui::kSpace1) / 2;
+    const int third = (footer.getWidth() - 2 * theme::ui::kSpace1) / 3;
     auto fm = area;
     auto meterColumn = fm.removeFromRight(LevelMeter::kPreferredWidth);
     fm.removeFromRight(theme::ui::kSpace1);
     faderSlider.setBounds(fm);
     levelMeter.setBounds(meterColumn);
 
-    muteButton.setBounds(footer.removeFromLeft(half));
+    muteButton.setBounds(footer.removeFromLeft(third));
     footer.removeFromLeft(theme::ui::kSpace1);
-    soloButton.setBounds(footer);
+    soloButton.setBounds(footer.removeFromLeft(third));
+    footer.removeFromLeft(theme::ui::kSpace1);
+    recButton.setBounds(footer);
 }
 
 void ChannelStrip::refreshInserts() {
@@ -781,6 +993,18 @@ void ChannelStrip::refreshInserts() {
         } else if (item.type == pluginrack::ChainItemType::SpectralDenoiser) {
             const auto it = std::find_if(channel.spectralDenoiserEffects.begin(), channel.spectralDenoiserEffects.end(), [id=item.id](const auto& e){return e.id==id;});
             slots[r]->setBuiltIn(item, "Spectral Denoiser", it!=channel.spectralDenoiserEffects.end() && it->bypassed);
+        } else if (item.type == pluginrack::ChainItemType::Generator) {
+            const auto it = std::find_if(channel.generatorEffects.begin(), channel.generatorEffects.end(), [id=item.id](const auto& e){return e.id==id;});
+            slots[r]->setBuiltIn(item, "Generator", it!=channel.generatorEffects.end() && it->bypassed);
+        } else if (item.type == pluginrack::ChainItemType::Saturation) {
+            const auto it = std::find_if(channel.saturationEffects.begin(), channel.saturationEffects.end(), [id=item.id](const auto& e){return e.id==id;});
+            slots[r]->setBuiltIn(item, "Saturation", it!=channel.saturationEffects.end() && it->bypassed);
+        } else if (item.type == pluginrack::ChainItemType::Reverb) {
+            const auto it = std::find_if(channel.reverbEffects.begin(), channel.reverbEffects.end(), [id=item.id](const auto& e){return e.id==id;});
+            slots[r]->setBuiltIn(item, "Reverb", it!=channel.reverbEffects.end() && it->bypassed);
+        } else if (item.type == pluginrack::ChainItemType::Delay) {
+            const auto it = std::find_if(channel.delayEffects.begin(), channel.delayEffects.end(), [id=item.id](const auto& e){return e.id==id;});
+            slots[r]->setBuiltIn(item, "Delay", it!=channel.delayEffects.end() && it->bypassed);
         } else {
             const auto it = std::find_if(channel.effects.begin(), channel.effects.end(),
                                          [id = item.id](const auto& effect) { return effect.id == id; });
@@ -832,8 +1056,11 @@ void ChannelStrip::refreshInput() {
     // Device name/error are written by the device-opener worker: take a locked
     // snapshot instead of reading the strip fields directly.
     const auto deviceState = audioEngine.getChannelDeviceState(channel.id);
+    const auto playback = audioEngine.getChannelPlaybackState(channel.id);
+    recordingMode_ = playback.isRecordingSource;
     const bool mono = channel.layout == pluginrack::ChannelLayout::Mono;
-    const bool hasInputDevice = deviceState.deviceName.isNotEmpty();
+    // A recorded track has no physical input to map or split.
+    const bool hasInputDevice = deviceState.deviceName.isNotEmpty() && !recordingMode_;
     // Splitting is only possible with two or more physical inputs, and a
     // channel already running mono has nothing left to split; hide the button
     // instead of offering a click that can only explain it cannot run.
@@ -858,12 +1085,55 @@ void ChannelStrip::refreshInput() {
     modeCombo.setVisible(hasInputDevice && inputEditing);
     inputComboA.setVisible(hasInputDevice && inputEditing);
     inputComboB.setVisible(hasInputDevice && inputEditing && !mono);
-    deviceControl.setDeviceName(deviceState.deviceName);
-    deviceControl.setBackendType(deviceState.deviceType);
-    // The device control already shows the error in red (and its tooltip), so
-    // it is not repeated a second time under the input chip.
-    deviceControl.setError(deviceState.error);
+    inputChip.setVisible(!recordingMode_);
+    playbackBar.setVisible(recordingMode_);
+    if (recordingMode_) {
+        deviceControl.setDeviceName("Recording: "
+                                    + juce::File(playback.file).getFileNameWithoutExtension());
+        deviceControl.setBackendType("REC");
+        deviceControl.setError(playback.error);
+        refreshPlaybackControls();
+    } else {
+        deviceControl.setDeviceName(deviceState.deviceName);
+        deviceControl.setBackendType(deviceState.deviceType);
+        // The device control already shows the error in red (and its tooltip), so
+        // it is not repeated a second time under the input chip.
+        deviceControl.setError(deviceState.error);
+    }
     resized();
+}
+
+void ChannelStrip::refreshPlaybackControls() {
+    if (!recordingMode_) return;
+    const auto state = audioEngine.getChannelPlaybackState(channel.id);
+    playbackBar.setActive(state.hasPlayer);
+    playbackBar.setPosition(state.lengthSeconds > 0.0 ? state.positionSeconds / state.lengthSeconds : 0.0,
+                            state.positionSeconds, state.lengthSeconds);
+    if (state.underruns > 0)
+        playbackBar.setTooltip("Playback position - click or drag to seek\nDisk underruns: "
+                               + juce::String(static_cast<juce::int64>(state.underruns)));
+}
+
+void ChannelStrip::browseForRecording() {
+    const juce::File start = audioEngine.getRecordFolder().isNotEmpty()
+                                 ? juce::File(audioEngine.getRecordFolder())
+                                 : juce::File::getSpecialLocation(juce::File::userMusicDirectory);
+    recordingChooser = std::make_unique<juce::FileChooser>("Choose a recording to play", start, "*.wav");
+    juce::Component::SafePointer<ChannelStrip> safe(this);
+    recordingChooser->launchAsync(
+        juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
+        [safe](const juce::FileChooser& chooser) {
+            const auto file = chooser.getResult();
+            if (safe == nullptr || file == juce::File()) return;
+            safe->chooseRecording(file);
+        });
+}
+
+void ChannelStrip::chooseRecording(const juce::File& file) {
+    const auto error = audioEngine.setChannelPlaybackFile(channel.id, file);
+    refreshInput();
+    if (error.isNotEmpty())
+        juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon, "PluginRack", error);
 }
 
 void ChannelStrip::refreshControlValues() {
@@ -888,6 +1158,16 @@ void ChannelStrip::refreshControlValues() {
     follow(levelKnob, channel.trimDb.get());
     muteButton.setToggleState(channel.muted.get(), juce::dontSendNotification);
     soloButton.setToggleState(channel.soloed.get(), juce::dontSendNotification);
+    // The source can change under the strip (a scene recall, another view's
+    // menu): rebuild the row when it does, otherwise follow the transport.
+    if (audioEngine.getChannelPlaybackState(channel.id).isRecordingSource != recordingMode_)
+        refreshInput();
+    else
+        refreshPlaybackControls();
+    recButton.setToggleState(channel.recordArmed.get(), juce::dontSendNotification);
+    // Record dot: only armed strips that are in the running take.
+    recButton.setButtonText(channel.recordArmed.get() && audioEngine.isRecording()
+                                ? juce::String::fromUTF8("\xe2\x97\x8f Rec") : "Rec");
 }
 
 void ChannelStrip::applyInputMapping() {
@@ -1104,6 +1384,34 @@ void ChannelStrip::setBuiltInBypass(pluginrack::ChainItem item, bool bypassed) {
         if (spectralDenoiserWindow != nullptr) spectralDenoiserWindow->setBypassed(bypassed);
         return;
     }
+    if (item.type == pluginrack::ChainItemType::Generator) {
+        auto effects = channel.generatorEffects;
+        effectedit::setBypass(effects, item.id, bypassed);
+        audioEngine.setChannelGenerators(channel.id, effects);
+        if (generatorWindow != nullptr) generatorWindow->setBypassed(bypassed);
+        return;
+    }
+    if (item.type == pluginrack::ChainItemType::Saturation) {
+        auto effects = channel.saturationEffects;
+        effectedit::setBypass(effects, item.id, bypassed);
+        audioEngine.setChannelSaturations(channel.id, effects);
+        if (saturationWindow != nullptr) saturationWindow->setBypassed(bypassed);
+        return;
+    }
+    if (item.type == pluginrack::ChainItemType::Reverb) {
+        auto effects = channel.reverbEffects;
+        effectedit::setBypass(effects, item.id, bypassed);
+        audioEngine.setChannelReverbs(channel.id, effects);
+        if (reverbWindow != nullptr) reverbWindow->setBypassed(bypassed);
+        return;
+    }
+    if (item.type == pluginrack::ChainItemType::Delay) {
+        auto effects = channel.delayEffects;
+        effectedit::setBypass(effects, item.id, bypassed);
+        audioEngine.setChannelDelays(channel.id, effects);
+        if (delayWindow != nullptr) delayWindow->setBypassed(bypassed);
+        return;
+    }
     auto effects = channel.effects;
     effectedit::setBypass(effects, item.id, bypassed);
     audioEngine.setChannelEffects(channel.id, effects);
@@ -1125,6 +1433,14 @@ void ChannelStrip::activateBuiltIn(pluginrack::ChainItem item) {
         openFeedbackSuppressorWindow();
     else if (item.type == pluginrack::ChainItemType::SpectralDenoiser)
         openSpectralDenoiserWindow();
+    else if (item.type == pluginrack::ChainItemType::Generator)
+        openGeneratorWindow();
+    else if (item.type == pluginrack::ChainItemType::Saturation)
+        openSaturationWindow();
+    else if (item.type == pluginrack::ChainItemType::Reverb)
+        openReverbWindow();
+    else if (item.type == pluginrack::ChainItemType::Delay)
+        openDelayWindow();
     // Gate and Compressor share one panel; it is where the gate row lives.
     else
         openDynamicsWindow(pluginrack::DynamicsEffectType::Compressor);
@@ -1150,6 +1466,18 @@ void ChannelStrip::insertBuiltIn(pluginrack::ChainItem item, int chainIndex) {
     }
     if (item.type == pluginrack::ChainItemType::SpectralDenoiser && std::none_of(channel.spectralDenoiserEffects.begin(), channel.spectralDenoiserEffects.end(), [&item](const auto& e){return e.id==item.id;})) {
         auto effects = channel.spectralDenoiserEffects; effects.push_back(pluginrack::makeDefaultSpectralDenoiserEffect(item.id)); audioEngine.setChannelSpectralDenoisers(channel.id, effects);
+    }
+    if (item.type == pluginrack::ChainItemType::Generator && std::none_of(channel.generatorEffects.begin(), channel.generatorEffects.end(), [&item](const auto& e){return e.id==item.id;})) {
+        auto effects = channel.generatorEffects; effects.push_back(pluginrack::makeDefaultGeneratorEffect(item.id)); audioEngine.setChannelGenerators(channel.id, effects);
+    }
+    if (item.type == pluginrack::ChainItemType::Saturation && std::none_of(channel.saturationEffects.begin(), channel.saturationEffects.end(), [&item](const auto& e){return e.id==item.id;})) {
+        auto effects = channel.saturationEffects; effects.push_back(pluginrack::makeDefaultSaturationEffect(item.id)); audioEngine.setChannelSaturations(channel.id, effects);
+    }
+    if (item.type == pluginrack::ChainItemType::Reverb && std::none_of(channel.reverbEffects.begin(), channel.reverbEffects.end(), [&item](const auto& e){return e.id==item.id;})) {
+        auto effects = channel.reverbEffects; effects.push_back(pluginrack::makeDefaultReverbEffect(item.id)); audioEngine.setChannelReverbs(channel.id, effects);
+    }
+    if (item.type == pluginrack::ChainItemType::Delay && std::none_of(channel.delayEffects.begin(), channel.delayEffects.end(), [&item](const auto& e){return e.id==item.id;})) {
+        auto effects = channel.delayEffects; effects.push_back(pluginrack::makeDefaultDelayEffect(item.id)); audioEngine.setChannelDelays(channel.id, effects);
     }
     // Comp/Gate is one object: picking it restores the partner row too, so
     // the card comes back whole instead of one effect at a time.
@@ -1223,6 +1551,18 @@ void ChannelStrip::eraseBuiltIn(pluginrack::ChainItem item) {
     } else if (item.type == pluginrack::ChainItemType::SpectralDenoiser
                && spectralDenoiserWindow != nullptr) {
         spectralDenoiserWindow->onClose();
+    } else if (item.type == pluginrack::ChainItemType::Generator
+               && generatorWindow != nullptr) {
+        generatorWindow->onClose();
+    } else if (item.type == pluginrack::ChainItemType::Saturation
+               && saturationWindow != nullptr) {
+        saturationWindow->onClose();
+    } else if (item.type == pluginrack::ChainItemType::Reverb
+               && reverbWindow != nullptr) {
+        reverbWindow->onClose();
+    } else if (item.type == pluginrack::ChainItemType::Delay
+               && delayWindow != nullptr) {
+        delayWindow->onClose();
     }
     refreshAfterInsertChange();
 }

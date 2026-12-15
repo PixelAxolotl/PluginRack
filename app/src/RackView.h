@@ -17,6 +17,10 @@
 #include "LimiterWindow.h"
 #include "FeedbackSuppressorWindow.h"
 #include "SpectralDenoiserWindow.h"
+#include "GeneratorWindow.h"
+#include "SaturationWindow.h"
+#include "ReverbWindow.h"
+#include "DelayWindow.h"
 #include "MultibandWindow.h"
 #include "InsertHost.h"
 #include "InsertMiniView.h"
@@ -25,6 +29,7 @@
 #include "NativeThumbnail.h"
 #include "PluginKnobWatcher.h"
 #include "SideChainBar.h"
+#include "AutoTrimButton.h"
 #include "StripDialog.h"
 #include "Theme.h"
 #include "TouchSlideBar.h"
@@ -126,6 +131,7 @@ private:
     // and reach the engine through its reference member, never mutate RackView.
     AudioEngine::Channel* currentChannel() const;
     AudioEngine::Output* currentOutput() const;
+    pluginrack::SaturationLevels saturationLevels(bool isOutput, std::uint32_t effectId) const;
     const std::vector<std::unique_ptr<AudioEngine::InsertSlot>>* currentInserts() const;
     const std::vector<pluginrack::ChainItem>* currentChain() const;
     const std::vector<pluginrack::DynamicsEffect>* currentEffects() const;
@@ -207,7 +213,7 @@ private:
     void closeEffectWindows();
     void focusDeEsser();
     void focusLimiter();
-    void focusFeedbackSuppressor();    void focusSpectralDenoiser();    void focusDynamics(pluginrack::DynamicsEffectType type);
+    void focusFeedbackSuppressor();    void focusSpectralDenoiser();    void focusGenerator();    void focusSaturation();    void focusReverb();    void focusDelay();    void focusDynamics(pluginrack::DynamicsEffectType type);
     void closeDynamicsWindow();
     void refreshDynamicsButtons();
     void renameSelectedChain();
@@ -285,6 +291,7 @@ private:
     ValueEditSlider gainSlider;   // vertical
     juce::Label trimCaption;
     ValueEditSlider trimKnob;     // gain/trim rotary
+    std::unique_ptr<AutoTrimButton> learnTrimButton;  // auto mic trim
     std::unique_ptr<LevelMeter> meter;
     // One beat for the single meter this view shows; the meter follows the
     // selected strip and is rebuilt on every header refresh.
@@ -303,7 +310,7 @@ private:
     MultibandWindow* multibandWindow = nullptr;
     DeEsserWindow* deEsserWindow = nullptr;
     LimiterWindow* limiterWindow = nullptr;
-    FeedbackSuppressorWindow* feedbackSuppressorWindow = nullptr;    SpectralDenoiserWindow* spectralDenoiserWindow = nullptr;    juce::Component* focusedEffectWindow = nullptr;
+    FeedbackSuppressorWindow* feedbackSuppressorWindow = nullptr;    SpectralDenoiserWindow* spectralDenoiserWindow = nullptr;    GeneratorWindow* generatorWindow = nullptr;    DelayWindow* delayWindow = nullptr;    ReverbWindow* reverbWindow = nullptr;    SaturationWindow* saturationWindow = nullptr;    juce::Component* focusedEffectWindow = nullptr;
     bool eqFocused = false;
     bool dynamicsFocused = false;
     juce::Viewport slotViewport;
@@ -316,6 +323,10 @@ private:
     InsertSlotComponent* deEsserCard = nullptr;
     InsertSlotComponent* limiterCard = nullptr;
     InsertSlotComponent* spectralDenoiserCard = nullptr;
+    InsertSlotComponent* generatorCard = nullptr;
+    InsertSlotComponent* saturationCard = nullptr;
+    InsertSlotComponent* reverbCard = nullptr;
+    InsertSlotComponent* delayCard = nullptr;
     MiniSpectrum multibandSpectrum;
     MiniSpectrum deEsserSpectrum;
     float multibandMeterLevelDb = -60.0f;

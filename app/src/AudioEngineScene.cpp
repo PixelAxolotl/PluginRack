@@ -62,6 +62,7 @@ template <typename LiveStrip, typename SavedStrip>
 void copyStripFields(const LiveStrip& from, SavedStrip& to) {
     to.id = from.id;
     to.name = from.name.toStdString();
+    to.recordName = from.recordName.toStdString();
     to.layout = from.layout;
     to.gainDb = from.gainDb.get();
     to.muted = from.muted.get();
@@ -84,6 +85,10 @@ void copyStripFields(const LiveStrip& from, SavedStrip& to) {
     to.limiterEffects = from.limiterEffects;
     to.feedbackSuppressorEffects = from.feedbackSuppressorEffects;
     to.spectralDenoiserEffects = from.spectralDenoiserEffects;
+    to.generatorEffects = from.generatorEffects;
+    to.saturationEffects = from.saturationEffects;
+    to.reverbEffects = from.reverbEffects;
+    to.delayEffects = from.delayEffects;
     to.chain = from.chain;
 }
 
@@ -161,6 +166,10 @@ pluginrack::Scene AudioEngine::makeScene(bool includePluginState) const {
         copyStripFields(*channel, savedChannel);
         savedChannel.sourceKind = channel->sourceKind;
         savedChannel.sourceDeviceId = channel->sourceDeviceId;
+        // Recorded-track source: the path and loop flag are scene state, the
+        // transport position is not.
+        savedChannel.playbackFile = channel->playbackFile;
+        savedChannel.playbackLoop = channel->playbackLoop;
         savedChannel.inputChannels = channel->inputChannels;
         savedChannel.trimDb = channel->trimDb.get();
         savedChannel.pan = channel->pan.get();
@@ -176,6 +185,7 @@ pluginrack::Scene AudioEngine::makeScene(bool includePluginState) const {
         // therefore stays OutputKind::Physical.
         savedOutput.deviceId = output->outputDeviceName.toStdString();
         savedOutput.flipped = output->flipped.get();
+        savedOutput.monitor = output->monitor.get();
         savedOutput.firstChannel = output->firstChannel;
         outputHosts.push_back(
             copyInserts(output->inserts, savedOutput.inserts, includePluginState));
@@ -243,6 +253,9 @@ pluginrack::Scene AudioEngine::makeScene(bool includePluginState) const {
     // The tuning the session runs with travels with the save, so loading it
     // restores the same buffers, stream modes and device watchdog.
     scene.audio = getDeviceSettings();
+    scene.soloMode = listenSolo_.load() ? pluginrack::SoloMode::Listen
+                                        : pluginrack::SoloMode::SoloInPlace;
+    scene.listenAfterFader = listenAfterFader_.load();
 
     if (!includePluginState) return scene;
 
@@ -319,6 +332,8 @@ juce::String AudioEngine::applySceneValues(const pluginrack::Scene& scene,
                                            const pluginrack::Scene& live) {
     if (isSceneRestoreActive()) return "The scene is still loading.";
     juce::StringArray errors;
+    listenSolo_.store(scene.soloMode == pluginrack::SoloMode::Listen);
+    listenAfterFader_.store(scene.listenAfterFader);
 
     for (const auto& channel : channels) {
         const auto wanted = std::find_if(
@@ -355,6 +370,10 @@ juce::String AudioEngine::applySceneValues(const pluginrack::Scene& scene,
         setChannelLimiters(channel->id, wanted->limiterEffects);
         setChannelFeedbackSuppressors(channel->id, wanted->feedbackSuppressorEffects);
         setChannelSpectralDenoisers(channel->id, wanted->spectralDenoiserEffects);
+        setChannelGenerators(channel->id, wanted->generatorEffects);
+        setChannelSaturations(channel->id, wanted->saturationEffects);
+        setChannelReverbs(channel->id, wanted->reverbEffects);
+        setChannelDelays(channel->id, wanted->delayEffects);
 
         for (const auto& insert : channel->inserts) {
             const auto targetInsert = std::find_if(
@@ -405,6 +424,7 @@ juce::String AudioEngine::applySceneValues(const pluginrack::Scene& scene,
         setOutputGain(output->id, wanted->gainDb);
         setOutputMuted(output->id, wanted->muted);
         setOutputFlipped(output->id, wanted->flipped);
+        setOutputMonitor(output->id, wanted->monitor);
         setOutputEq(output->id, wanted->eqBands);
         setOutputEqBypassed(output->id, !wanted->eqEnabled);
         setOutputEqDelay(output->id, wanted->eqDelayMs);
@@ -425,6 +445,10 @@ juce::String AudioEngine::applySceneValues(const pluginrack::Scene& scene,
         setOutputLimiters(output->id, wanted->limiterEffects);
         setOutputFeedbackSuppressors(output->id, wanted->feedbackSuppressorEffects);
         setOutputSpectralDenoisers(output->id, wanted->spectralDenoiserEffects);
+        setOutputGenerators(output->id, wanted->generatorEffects);
+        setOutputSaturations(output->id, wanted->saturationEffects);
+        setOutputReverbs(output->id, wanted->reverbEffects);
+        setOutputDelays(output->id, wanted->delayEffects);
 
         for (const auto& insert : output->inserts) {
             const auto targetInsert = std::find_if(
@@ -500,6 +524,10 @@ juce::String AudioEngine::applySceneValues(const pluginrack::Scene& scene,
         setOutputLimiters(bus->id, wanted->limiterEffects);
         setOutputFeedbackSuppressors(bus->id, wanted->feedbackSuppressorEffects);
         setOutputSpectralDenoisers(bus->id, wanted->spectralDenoiserEffects);
+        setOutputGenerators(bus->id, wanted->generatorEffects);
+        setOutputSaturations(bus->id, wanted->saturationEffects);
+        setOutputReverbs(bus->id, wanted->reverbEffects);
+        setOutputDelays(bus->id, wanted->delayEffects);
 
         for (const auto& insert : bus->inserts) {
             const auto targetInsert = std::find_if(
@@ -1169,8 +1197,9 @@ juce::String AudioEngine::commitSceneRestoreWholeRig() {
         for (const auto& [id, name] : job.desiredInputDevices) {
             if (auto* channel = findChannel(id)) {
                 channel->inputDeviceName = name;
-                channel->sourceDeviceId = isSilentDeviceName(name) ? std::string{}
-                                                                 : name.toStdString();
+                if (channel->sourceKind != pluginrack::SourceKind::Recording) // keeps its live device
+                    channel->sourceDeviceId = isSilentDeviceName(name) ? std::string{}
+                                                                     : name.toStdString();
                 channel->inputError.clear();
             }
         }
@@ -1185,6 +1214,9 @@ juce::String AudioEngine::commitSceneRestoreWholeRig() {
 
     if (job.openDevicesNow)
         openStripsDevicesAsync();
+    // Recorded-track channels open their files now, after the strips are live:
+    // a missing file leaves silence and a message on the strip, never a failed load.
+    refreshPlaybackSources();
 
     const juce::String errors = job.errors;
     restoreJob_.reset();
@@ -1350,8 +1382,9 @@ juce::String AudioEngine::commitSceneRestorePerStrip() {
         for (const auto& [id, name] : job.desiredInputDevices) {
             if (auto* channel = findChannel(id)) {
                 channel->inputDeviceName = name;
-                channel->sourceDeviceId = isSilentDeviceName(name) ? std::string{}
-                                                                   : name.toStdString();
+                if (channel->sourceKind != pluginrack::SourceKind::Recording) // keeps its live device
+                    channel->sourceDeviceId = isSilentDeviceName(name) ? std::string{}
+                                                                       : name.toStdString();
                 channel->inputError.clear();
             }
         }
@@ -1365,6 +1398,9 @@ juce::String AudioEngine::commitSceneRestorePerStrip() {
 
     if (job.openDevicesNow)
         openStripsDevicesAsync();
+    // Recorded-track channels open their files now, after the strips are live:
+    // a missing file leaves silence and a message on the strip, never a failed load.
+    refreshPlaybackSources();
 
     const juce::String errors = job.errors;
     restoreJob_.reset();

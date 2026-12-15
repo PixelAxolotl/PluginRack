@@ -12,11 +12,16 @@
 #include "InsertHost.h"
 #include "DeviceMenu.h"
 #include "LevelMeter.h"
+#include "SpectrumWindow.h"
 #include "MeterTicker.h"
 #include "MiniButton.h"
 #include "StripDialog.h"
 #include "Theme.h"
 #include "SpectralDenoiserWindow.h"
+#include "GeneratorWindow.h"
+#include "SaturationWindow.h"
+#include "ReverbWindow.h"
+#include "DelayWindow.h"
 #include "ValueEditSlider.h"
 
 class MixerComponent final : public juce::Component {
@@ -123,6 +128,10 @@ private:
         void openLimiterWindow();
         void openFeedbackSuppressorWindow();
         void openSpectralDenoiserWindow();
+        void openGeneratorWindow();
+        void openSaturationWindow();
+        void openReverbWindow();
+        void openDelayWindow();
         void refreshDynamicsButtons();
     
         // IInsertHost
@@ -185,6 +194,8 @@ private:
         MiniButton removeOutputButton{juce::String::fromUTF8("\xc3\x97")};
         juce::ComboBox modeCombo;
         MiniButton flipButton{"Flip"};
+        MiniButton spectrumButton{"Spec"};
+        std::unique_ptr<SpectrumWindow> spectrumWindow;
         juce::OwnedArray<InsertSlotComponent> slots;
         int chainDropTarget = -1;
         int chainRowCount = 0;
@@ -194,13 +205,18 @@ private:
         juce::Label trimLabel{"", "TRIM"};
         LevelMeter meter;
         juce::TextButton muteButton{"Mute"};
+        juce::TextButton recButton{"Rec"};
         EQWindow* eqWindow = nullptr;
         DynamicsWindow* dynamicsWindow = nullptr;
         MultibandWindow* multibandWindow = nullptr;
         DeEsserWindow* deEsserWindow = nullptr;
         LimiterWindow* limiterWindow = nullptr;
         FeedbackSuppressorWindow* feedbackSuppressorWindow = nullptr;
-        SpectralDenoiserWindow* spectralDenoiserWindow = nullptr;    };
+        DelayWindow* delayWindow = nullptr;
+        ReverbWindow* reverbWindow = nullptr;
+        SaturationWindow* saturationWindow = nullptr;
+        SpectralDenoiserWindow* spectralDenoiserWindow = nullptr;
+        GeneratorWindow* generatorWindow = nullptr;    };
 
     ChannelStrip* createChannelStrip(AudioEngine::Channel& ch);
     OutputStrip* createOutputStrip(AudioEngine::Output& out);

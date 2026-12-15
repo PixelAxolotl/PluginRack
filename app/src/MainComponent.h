@@ -14,12 +14,13 @@
 #include "IoView.h"
 #include "MixerComponent.h"
 #include "PatchesView.h"
+#include "RecordView.h"
 #include "RackView.h"
 #include "SavesView.h"
 #include "SettingsView.h"
 #include "Theme.h"
 
-enum class AppView { Rack = 0, Mixer, IO, Saves, Settings, Patches };
+enum class AppView { Rack = 0, Mixer, IO, Saves, Settings, Patches, Record };
 
 // Persistent 56 px header: wordmark, view navigation, snapshot actions,
 // audio status, error affordance, scene buttons. Paints the same bar the
@@ -63,6 +64,17 @@ public:
     // Shows Cancel while a staged recall is loading and locks the recall
     // controls so a second selection cannot queue behind it.
     void setRestoreActive(bool active);
+    // Record button + readout. `text` is the elapsed time while recording or
+    // the pre-arm disk estimate while idle; `warning` paints it amber.
+    void setRecordState(bool recording, const juce::String& text, bool warning,
+                        const juce::String& tooltip);
+    std::function<void()> onRecordToggle;
+    // Recorded-track playback (UNCOMPILED): "Play all" starts every recording
+    // channel on the same block, "Stop all" stops and rewinds them. The pair is
+    // shown only while at least one channel plays a recording.
+    void setPlaybackState(int linkedCount, bool anyPlaying);
+    std::function<void()> onPlayAll;
+    std::function<void()> onStopAll;
 
     std::function<void(AppView)> onViewSelected;
     std::function<void()> onSave;
@@ -92,8 +104,13 @@ private:
     juce::TextButton errorButton{"!"};
     juce::TextButton saveButton{"Save"};
     juce::TextButton savesButton{"Saves"};
+    juce::TextButton recordViewButton{"Record"};
     juce::TextButton menuButton{"Menu"};
     juce::TextButton controllerButton{"Controller"};
+    juce::TextButton recordButton{"Record"};
+    juce::TextButton playAllButton{"Play all"};
+    juce::TextButton stopAllButton{"Stop all"};
+    juce::Label recordLabel;
     juce::Image logoImage;
     juce::String clockText;
     juce::Colour clockColour = theme::dim();
@@ -148,6 +165,7 @@ public:
     RackView& getRackView() { return rackView; }
     PatchesView& getPatchesView() { return patchesView; }
     SavesView& getSavesView() { return savesView; }
+    RecordView& getRecordView() { return recordView; }
     void resized() override;
 
     // Fired when this router changes view, with the previous view: the host
@@ -242,6 +260,7 @@ private:
     IoView ioView;
     SavesView savesView;
     SettingsView settingsView;
+    RecordView recordView;
     AppView currentView = AppView::Rack;
     std::uint32_t dirtyViews_ = 0x3Fu;
 
@@ -273,6 +292,7 @@ public:
     void saveSceneOnExit();
     void initialiseAudio();
     SettingsView& settings() { return router.getSettingsView(); }
+    RecordView& recordTab() { return router.getRecordView(); }
     RackView& rack() { return router.getRackView(); }
     AudioEngine& engine() { return audioEngine; }
     bool isController() const { return isController_; }
@@ -428,6 +448,7 @@ private:
     void refreshDeviceStripsBoth();
     void showError(const juce::String& message);
     void timerCallback() override;
+    void updateRecordReadout();
 
     std::unique_ptr<juce::FileChooser> fileChooser;
     std::unique_ptr<AudioEngine> ownedEngine;
@@ -503,6 +524,11 @@ private:
     bool haveObservedBaseline_ = false;
     // Startup: the audio restore is queued from the first paint, never from
     // the constructor, so the window is on screen before any device work.
+    // Starts the deferred audio start-up and plugin scan once. Called from the
+    // first paint, or from the timer if the window never paints (started
+    // minimised, behind another window or in the tray).
+    void queueDeferredStartup();
+    const juce::uint32 constructedAtMs_ = juce::Time::getMillisecondCounter();
     bool audioInitQueued_ = false;
     // Same rule for the plugin scan: it spawns a child process per bundle.
     bool pluginScanQueued_ = false;

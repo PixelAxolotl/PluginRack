@@ -21,12 +21,23 @@
 #include <pluginrack/EqEngine.h>
 #include <pluginrack/LatencyProfile.h>
 #include <pluginrack/LoudnessMeter.h>
+#include <pluginrack/LoudnessStats.h>
+#include <pluginrack/SpectrumTap.h>
+#include <pluginrack/StripMetering.h>
 #include <pluginrack/Meters.h>
+#include <pluginrack/FilePlayer.h>
+#include <pluginrack/Recorder.h>
 #include <pluginrack/Scene.h>
 #include <pluginrack/TapDelay.h>
 #include <pluginrack/MultibandEffect.h>
 #include <pluginrack/DeEsserEffect.h>
+#include <pluginrack/AutoTrim.h>
+#include <pluginrack/GeneratorEffect.h>
 #include <pluginrack/LimiterEffect.h>
+#include <pluginrack/SaturationEffect.h>
+#include <pluginrack/SaturationMeter.h>
+#include <pluginrack/ReverbEffect.h>
+#include <pluginrack/DelayEffect.h>
 #include <pluginrack/FeedbackSuppressorEffect.h>
 
 #include "PluginHost.h"
@@ -216,10 +227,28 @@ public:
     struct Channel {
         std::uint32_t id = 0;
         juce::String name;
+        juce::String recordName; // patch: file name to record under ("" = name); stateLock
         juce::Atomic<float> gainDb{0.0f};
         juce::Atomic<float> trimDb{0.0f};
+        // Auto mic trim: the message thread posts a command and polls state;
+        // the audio thread owns the learner and publishes the result.
+        struct AutoTrimLink {
+            pluginrack::AutoTrimLearner learner;  // audio thread only
+            std::atomic<int> command{0};           // 1 start, 2 cancel
+            std::atomic<int> state{0};             // see AutoTrimState
+            std::atomic<float> progress{0.0f};
+            std::atomic<float> startTrimDb{0.0f};
+            std::atomic<float> measuredLufs{0.0f};
+            std::atomic<float> peakDbfs{0.0f};
+            std::atomic<float> idealTrimDb{0.0f};
+            std::atomic<float> trimDb{0.0f};
+            std::atomic<float> shortfallDb{0.0f};
+            std::atomic<int> flags{0};             // bit0 valid, 1 limitedByPeak, 2 outOfRange, 3 peakAboveCeiling
+        } autoTrim;
         juce::Atomic<float> pan{0.0f};
         juce::Atomic<bool> muted{false};
+        // Session-only record arm (never saved in a scene).
+        juce::Atomic<bool> recordArmed{false};
         juce::Atomic<bool> soloed{false};
         juce::Atomic<float> peak{0.0f};
         // Per-side peaks for the stereo meter, written by render()
@@ -235,6 +264,9 @@ public:
         // meter belongs to the audio thread; lufs is the published value.
         juce::Atomic<float> lufs{-70.0f};
         pluginrack::LoudnessMeter loudnessMeter;
+        // True peak, sticky clip latch and phase correlation. Written by
+        // render(), read (and the latch cleared) by the UI; session-only.
+        pluginrack::StripMetering extraMeters;
         std::vector<std::unique_ptr<InsertSlot>> inserts;
         std::vector<pluginrack::ChainItem> chain;
         juce::AudioBuffer<float> buffer;
@@ -309,6 +341,17 @@ public:
         std::vector<pluginrack::FeedbackSuppressorProcessor> feedbackSuppressorProcessors;
         std::vector<pluginrack::SpectralDenoiserEffect> spectralDenoiserEffects;
         std::vector<pluginrack::SpectralDenoiserProcessor> spectralDenoiserProcessors;
+        std::vector<pluginrack::GeneratorEffect> generatorEffects;
+        std::vector<pluginrack::GeneratorProcessor> generatorProcessors;
+        std::vector<pluginrack::SaturationEffect> saturationEffects;
+        std::vector<pluginrack::SaturationProcessor> saturationProcessors;
+        // Live input/output peaks per saturation (indexed like saturationProcessors),
+        // written by the render thread and read by the editor and rack card.
+        std::array<pluginrack::SaturationMeter, 8> saturationMeters;
+        std::vector<pluginrack::ReverbEffect> reverbEffects;
+        std::vector<pluginrack::ReverbProcessor> reverbProcessors;
+        std::vector<pluginrack::DelayEffect> delayEffects;
+        std::vector<pluginrack::DelayProcessor> delayProcessors;
         juce::Atomic<bool> eqBypassed{true};
         // One tap per built-in, each written at its own point in the chain:
         // eqTap after the EQ, dynamicsTap after Comp/Gate, multibandTap
@@ -335,6 +378,16 @@ public:
         juce::String inputError;
         pluginrack::SourceKind sourceKind = pluginrack::SourceKind::Hardware;
         std::string sourceDeviceId;
+        // SourceKind::Recording (UNCOMPILED): a recorded WAV plays in place of
+        // a device and the strip keeps the silent device name, so no device
+        // pass ever opens anything for it. Guarded by stateLock. The player is
+        // pulled by render() under that lock and replaced only on the message
+        // thread; a missing or unreadable file leaves it null (silence) with
+        // the reason in playbackError.
+        std::string playbackFile;
+        bool playbackLoop = false;
+        juce::String playbackError;
+        std::shared_ptr<pluginrack::FilePlayer> player;
         pluginrack::ChannelLayout layout = pluginrack::ChannelLayout::Stereo;
         std::vector<int> inputChannels{0, 1};
         // Shared per-device capture; several logical channels may map into it.
@@ -349,6 +402,7 @@ public:
     struct Output {
         std::uint32_t id = 0;
         juce::String name;
+        juce::String recordName; // patch: file name to record under ("" = name); stateLock
         juce::Atomic<float> peak{0.0f};
         // Per-side peaks for the stereo meter; same writer/reader rule as the
         // channel strip's pair.
@@ -356,13 +410,25 @@ public:
         juce::Atomic<float> peakR{0.0f};
         juce::Atomic<float> rmsL{0.0f};
         juce::Atomic<float> rmsR{0.0f};
+        // True peak, clip latch and phase correlation, as on Channel.
+        pluginrack::StripMetering extraMeters;
+        // Momentary / integrated loudness and LRA for the output's meter. The
+        // UI resets the integrated figures with requestReset().
+        pluginrack::ProgramLoudness programLoudness;
+        // Mono sum of the post-fader signal for the spectrum display; only
+        // written while a UI has enabled it.
+        pluginrack::SpectrumTap spectrumTap;
         juce::Atomic<float> gainDb{0.0f};
         // Bus input trim: scales the summed sends before the chain. Outputs
         // never show or use it.
         juce::Atomic<float> trimDb{0.0f};
         juce::Atomic<bool> muted{false};
+        // Session-only record arm (never saved in a scene).
+        juce::Atomic<bool> recordArmed{false};
         pluginrack::ChannelLayout layout = pluginrack::ChannelLayout::Stereo;
         juce::Atomic<bool> flipped{false};
+        // Monitor output for Listen solo (at most one; see setOutputMonitor).
+        juce::Atomic<bool> monitor{false};
         // Device channel pair this output plays on, as a zero-based even
         // offset: 0 = device channels 1/2, 2 = 3/4. Guarded by stateLock:
         // setOutputFirstChannel writes it, the device opener reads it, and
@@ -444,6 +510,17 @@ public:
         std::vector<pluginrack::FeedbackSuppressorProcessor> feedbackSuppressorProcessors;
         std::vector<pluginrack::SpectralDenoiserEffect> spectralDenoiserEffects;
         std::vector<pluginrack::SpectralDenoiserProcessor> spectralDenoiserProcessors;
+        std::vector<pluginrack::GeneratorEffect> generatorEffects;
+        std::vector<pluginrack::GeneratorProcessor> generatorProcessors;
+        std::vector<pluginrack::SaturationEffect> saturationEffects;
+        std::vector<pluginrack::SaturationProcessor> saturationProcessors;
+        // Live input/output peaks per saturation (indexed like saturationProcessors),
+        // written by the render thread and read by the editor and rack card.
+        std::array<pluginrack::SaturationMeter, 8> saturationMeters;
+        std::vector<pluginrack::ReverbEffect> reverbEffects;
+        std::vector<pluginrack::ReverbProcessor> reverbProcessors;
+        std::vector<pluginrack::DelayEffect> delayEffects;
+        std::vector<pluginrack::DelayProcessor> delayProcessors;
         juce::Atomic<bool> eqBypassed{true};
         // One tap per built-in, same rule as Channel.
         AnalyzerTap eqTap;
@@ -685,6 +762,136 @@ public:
     void applyDeviceSettings(const DeviceSettings& settings);
     // Reopens every device with the current settings (no setting change).
     void reloadAllDevicesAsync();
+
+    // ---- Live multitrack recording (UNCOMPILED: app/ is Windows-only) ----
+    // Arm switches live on the strips (channels, outputs, buses) and are
+    // session state. startRecording() freezes the track list of armed strips;
+    // strips added or removed afterwards do not change the take.
+    struct RecordStartResult {
+        bool ok = false;
+        juce::String error;
+        juce::String folder;
+    };
+    void setChannelRecordArmed(std::uint32_t channelId, bool armed);
+    void setOutputRecordArmed(std::uint32_t outputId, bool armed);
+    void setBusRecordArmed(std::uint32_t busId, bool armed);
+    RecordStartResult startRecording();
+    // Finalizes every file. Returns false if one failed to finalize.
+    bool stopRecording();
+    // Message thread: ends a take before a device reload changes rate/streams.
+    void interruptRecordingForReload();
+    bool isRecording() const { return recorder_.isRecording(); }
+    // Frames recorded so far / frames lost to full rings, for the UI.
+    double getRecordElapsedSeconds() const;
+    std::uint64_t getRecordDroppedFrames() const { return recorder_.droppedFrames(); }
+    bool getRecordDiskError() const { return recorder_.hadDiskError(); }
+    // Set when a device reload or rate change ended the take; cleared by read.
+    bool takeRecordInterruptedFlag() { return recordInterrupted_.exchange(false); }
+    // Armed strips for the disk-usage estimate shown before recording.
+    std::vector<pluginrack::RecordTrackSpec> getArmedTrackSpecs() const;
+    // Persisted by Main.cpp through the user settings, not by scenes.
+    void setRecordFolder(const juce::String& folder) { recordFolder_ = folder; }
+    juce::String getRecordFolder() const { return recordFolder_; }
+    void setRecordFormat(const pluginrack::RecordFormat& format) { recordFormat_ = format; }
+    pluginrack::RecordFormat getRecordFormat() const { return recordFormat_; }
+    double getRecordSampleRate() const { return getCurrentSampleRate(); }
+
+    // Record tab (message thread). The same session arm flags the strips
+    // toggle; there is no second copy of the state.
+    struct RecordArmEntry {
+        pluginrack::RecordSourceKind kind = pluginrack::RecordSourceKind::Channel;
+        std::uint32_t id = 0;
+        juce::String name;
+        bool armed = false;
+        juce::String recordName; // "" = records under the strip name
+        float hue = 0.0f;        // strip identity colour
+    };
+    // Every channel, bus and output, in mixer order.
+    std::vector<RecordArmEntry> getRecordArmEntries() const;
+    void setRecordArmed(pluginrack::RecordSourceKind kind, std::uint32_t id, bool armed);
+    // Patch: the file name a source records under ("" = its strip name).
+    // Saved with the scene.
+    void setRecordName(pluginrack::RecordSourceKind kind, std::uint32_t id, const juce::String& name);
+    // The current (or, once stopped, the last) take. Counts stay valid until
+    // the next startRecording().
+    int getRecordTrackCount() const { return static_cast<int>(recorder_.trackCount()); }
+    struct RecordTrackStatus {
+        pluginrack::RecordSourceKind kind = pluginrack::RecordSourceKind::Channel;
+        std::uint32_t id = 0;
+        int numChannels = 1;
+        juce::String fileName;       // resolved name without extension
+        float peak = 0.0f;           // 0..1 since the previous call
+        std::uint64_t bytesWritten = 0;
+        std::uint64_t droppedFrames = 0;
+    };
+    // Reading the status resets the track's peak, so one view should poll it.
+    RecordTrackStatus takeRecordTrackStatus(int track);
+    juce::File getLastTakeFolder() const { return juce::File(juce::String(recorder_.takeFolder())); }
+    // ---- Recorded-track playback (UNCOMPILED: app/ is Windows-only) ----
+    // A channel can take a recorded WAV as its input source instead of a
+    // device. The track runs through the strip's EQ, effects and sends like
+    // live audio. The file path and loop flag are saved with the scene
+    // (Channel::playbackFile / playbackLoop); transport state is session only.
+    //
+    // Stable entry points for other code:
+    //   setChannelPlaybackFile(channelId, file)  - choose the track ({} clears it)
+    //   playAllLinked() / stopAllLinked()        - start or stop every
+    //                                              recording channel on the same
+    //                                              render block (sample-aligned)
+    // All of these run on the message thread and return at once (a file that
+    // cannot be opened is reported in the returned string / PlaybackState).
+    struct PlaybackState {
+        bool isRecordingSource = false;
+        bool hasPlayer = false;
+        juce::String file;      // full path as saved in the scene
+        juce::String error;     // why there is no player ("File not found...")
+        pluginrack::FilePlayer::State state = pluginrack::FilePlayer::State::Stopped;
+        bool loop = false;
+        double positionSeconds = 0.0;
+        double lengthSeconds = 0.0;
+        std::uint64_t underruns = 0;
+    };
+    // Returns an error message, or an empty string. When the file cannot be
+    // opened the channel still becomes a Recording source that remembers the
+    // path (so the scene saves it and a later rescan can find it) and plays
+    // silence.
+    juce::String setChannelPlaybackFile(std::uint32_t channelId, const juce::File& file);
+    // Back to the silent input: drops the player and the saved path.
+    // restoreLiveInput brings back the device the strip listened to before the
+    // recording was linked (reopened off the message thread).
+    void clearChannelPlayback(std::uint32_t channelId, bool restoreLiveInput = false);
+    void setChannelPlaybackLoop(std::uint32_t channelId, bool loop);
+    void playChannelPlayback(std::uint32_t channelId);
+    void pauseChannelPlayback(std::uint32_t channelId);
+    void stopChannelPlayback(std::uint32_t channelId);
+    void seekChannelPlayback(std::uint32_t channelId, double seconds);
+    PlaybackState getChannelPlaybackState(std::uint32_t channelId) const;
+    // Every channel whose source is a recording with an open player. Play
+    // resumes from the first member's position and starts all of them on the
+    // same render block.
+    // One transport for every linked recording. Position and length are the
+    // first member's position and the longest file; loop applies to all.
+    struct TransportState {
+        int linked = 0;
+        bool playing = false;
+        bool loop = false;
+        double positionSeconds = 0.0;
+        double lengthSeconds = 0.0;
+        std::uint64_t underruns = 0;
+    };
+    TransportState getTransportState() const;
+    void seekAllLinked(double seconds);
+    void setAllLinkedLoop(bool loop);
+    bool playAllLinked();
+    void pauseAllLinked();
+    void stopAllLinked();
+    int getLinkedPlaybackCount() const;
+    bool isAnyLinkedPlaying() const;
+    // Take folders under the record folder (<yyyymmdd_hhmmss>), newest first.
+    juce::Array<juce::File> listRecordedTakes(int maxTakes = 20) const;
+    // Message thread, ~250 ms: opens players that a scene restore or an engine
+    // rate change left missing. Cheap when nothing needs doing.
+    void refreshPlaybackSources();
 
     // Auto-reload: the watcher lives in Settings, but the flag and the watched
     // strips are session state, so they belong to the engine that saves them.
@@ -949,6 +1156,22 @@ public:
 
     void setChannelGain(std::uint32_t channelId, float gainDb);
     void setChannelTrim(std::uint32_t channelId, float trimDb);
+
+    // Auto mic trim. start posts a ~10 s listen on the channel's post-trim
+    // signal; poll getChannelAutoTrim from the message thread. A manual trim
+    // change while listening interrupts it (the measurement would be mixed).
+    enum class AutoTrimState { Idle = 0, Learning = 1, Done = 2, Interrupted = 3 };
+    struct AutoTrimStatus {
+        AutoTrimState state = AutoTrimState::Idle;
+        float progress = 0.0f;
+        pluginrack::AutoTrimResult result;  // meaningful once state == Done
+        float startTrimDb = 0.0f;
+    };
+    void startChannelAutoTrim(std::uint32_t channelId);
+    void cancelChannelAutoTrim(std::uint32_t channelId);
+    AutoTrimStatus getChannelAutoTrim(std::uint32_t channelId);
+    // Returns a Done/Interrupted status to Idle once the UI has consumed it.
+    void clearChannelAutoTrim(std::uint32_t channelId);
     void setChannelPan(std::uint32_t channelId, float pan);
     // Rename with a reason: empty string means the name was applied, anything
     // else is the message the rename dialog shows while it stays open.
@@ -976,6 +1199,15 @@ public:
     void setOutputName(std::uint32_t outputId, const juce::String& name);
     void setOutputLayout(std::uint32_t outputId, pluginrack::ChannelLayout layout);
     void setOutputFlipped(std::uint32_t outputId, bool flipped);
+    // Marks one output as the monitor (clears the flag on every other output).
+    void setOutputMonitor(std::uint32_t outputId, bool monitor);
+    // Listen solo (PFL/AFL to the monitor output) instead of solo-in-place.
+    // Session-wide; saved in the scene. Listen needs a monitor output.
+    void setListenSolo(bool listen);
+    bool isListenSolo() const noexcept { return listenSolo_.load(); }
+    void setListenAfterFader(bool afterFader);
+    bool isListenAfterFader() const noexcept { return listenAfterFader_.load(); }
+    bool hasMonitorOutput() const;
     // Picks which device channel pair this output plays on (0 = 1/2, 2 = 3/4).
     // Odd or negative values snap to the pair below. The pair only takes
     // effect on a live stream, so a device-carrying output reopens alone on
@@ -1042,6 +1274,23 @@ public:
                                      const std::vector<pluginrack::SpectralDenoiserEffect>& effects);
     void setOutputSpectralDenoisers(std::uint32_t outputId,
                                     const std::vector<pluginrack::SpectralDenoiserEffect>& effects);
+    // Test-tone generator chain items.
+    void setChannelGenerators(std::uint32_t channelId,
+                              const std::vector<pluginrack::GeneratorEffect>& effects);
+    void setOutputGenerators(std::uint32_t outputId,
+                             const std::vector<pluginrack::GeneratorEffect>& effects);
+    void setChannelSaturations(std::uint32_t channelId,
+                         const std::vector<pluginrack::SaturationEffect>& effects);
+    void setOutputSaturations(std::uint32_t outputId,
+                        const std::vector<pluginrack::SaturationEffect>& effects);
+    void setChannelReverbs(std::uint32_t channelId,
+                         const std::vector<pluginrack::ReverbEffect>& effects);
+    void setOutputReverbs(std::uint32_t outputId,
+                        const std::vector<pluginrack::ReverbEffect>& effects);
+    void setChannelDelays(std::uint32_t channelId,
+                         const std::vector<pluginrack::DelayEffect>& effects);
+    void setOutputDelays(std::uint32_t outputId,
+                        const std::vector<pluginrack::DelayEffect>& effects);
 
     // Noise-profile learning runs on the audio thread; these only flip a flag
     // or read the processor's atomic progress. The profile is handed back to
@@ -1379,12 +1628,17 @@ private:
     // recall job; plugin latency changes need a steady poll.
     struct LatencyPollTimer final : juce::Timer {
         explicit LatencyPollTimer(AudioEngine& ownerIn) : owner(ownerIn) {}
-        void timerCallback() override { owner.pollPluginLatencyChanges(); }
+        void timerCallback() override {
+            owner.pollPluginLatencyChanges();
+            owner.refreshPlaybackSources();
+        }
         AudioEngine& owner;
     };
     LatencyPollTimer latencyPollTimer{*this};
 
     Channel* findChannel(std::uint32_t channelId);
+    // Locked copy of a recording channel's player (null when it has none).
+    std::shared_ptr<pluginrack::FilePlayer> findPlayer(std::uint32_t channelId) const;
     InsertSlot* findInsert(std::uint32_t channelId, std::uint32_t insertId);
     Output* findOutput(std::uint32_t outputId);
     InsertSlot* findOutputInsert(std::uint32_t outputId, std::uint32_t insertId);
@@ -1490,6 +1744,15 @@ private:
             for (const auto& effect : strip.spectralDenoiserEffects) {
                 if (effect.id == item.id)
                     return pluginrack::spectralDenoiserLatencySamples(effect);
+            }
+            return 0;
+        }
+        if (item.type == pluginrack::ChainItemType::Saturation) {
+            for (const auto& effect : strip.saturationEffects) {
+                if (effect.id == item.id)
+                    return effect.bypassed
+                               ? 0
+                               : pluginrack::saturationLatencySamples(effect, sampleRate);
             }
             return 0;
         }
@@ -1756,6 +2019,11 @@ private:
     // Scratch for reading a tap at a compensation delay. 2 x maxBlockFrames,
     // allocated in prepareToPlayImpl.
     juce::AudioBuffer<float> tapScratch;
+    // Sum of soloed channels for Listen solo. 2 x maxBlockFrames, allocated
+    // in prepareToPlayImpl.
+    juce::AudioBuffer<float> monitorScratch;
+    std::atomic<bool> listenSolo_{false};
+    std::atomic<bool> listenAfterFader_{false};
     // Guards the tap compensation maths; toggled from Settings.
     // Written by the Settings switch and by a scene load (which may run
     // outside stateLock), read by render under it, so it is atomic.
@@ -1767,6 +2035,15 @@ private:
     // that lands mid-reprepare can never hand a plugin more frames than it
     // allocated for. Guarded by stateLock.
     int renderBlockFrames_ = 256;
+    // Live recorder: audio thread pushes through pushRecordTap, the recorder's
+    // own writer thread drains. Format/folder are message-thread state.
+    pluginrack::MultiTrackRecorder recorder_;
+    // Starts every recording channel on one render block; beginBlock() runs at
+    // the top of each render pass. Members are the Channel::player objects.
+    pluginrack::PlaybackGroup playbackGroup_;
+    pluginrack::RecordFormat recordFormat_;
+    juce::String recordFolder_;
+    std::atomic<bool> recordInterrupted_{false};
     std::atomic<std::uint64_t> renderMisses_{0};
     // Stage timings of the latest render sample, ns, plus the steady-clock
     // millisecond when it was taken. The audio thread writes the five values

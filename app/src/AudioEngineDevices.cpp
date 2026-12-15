@@ -159,6 +159,8 @@ juce::String AudioEngine::reassignChannelInputDevice(std::uint32_t channelId,
 
 juce::String AudioEngine::setChannelInputDevice(std::uint32_t channelId, const juce::String& deviceName) {
     const auto error = reassignChannelInputDevice(channelId, deviceName);
+    // Picking a device (or "None") ends a recorded-track source; no-op otherwise.
+    if (error.isEmpty()) clearChannelPlayback(channelId);
     if (error.isEmpty()) bumpStructureRevision();
     return error;
 }
@@ -197,7 +199,9 @@ juce::String AudioEngine::setChannelInputDeviceImpl(std::uint32_t channelId, con
             channel->duplexInput = false;
             channel->duplexInputChannels = 0;
             channel->inputDeviceName = silentDeviceName();
-            channel->sourceDeviceId.clear();
+            // A recording strip keeps the device it will return to.
+            if (channel->sourceKind != pluginrack::SourceKind::Recording)
+                channel->sourceDeviceId.clear();
             channel->inputError.clear();
             pruneUnusedCaptures(retiredCaptures);
             if (deadline) deadline->finish();
@@ -1925,6 +1929,7 @@ void AudioEngine::reopenInputsAsync() {
 }
 
 void AudioEngine::openStripsDevicesAsync() {
+    interruptRecordingForReload();
     startDeviceJob([this](const std::function<bool()>& shouldExit) {
         openStripsDevicesNow(shouldExit, /*forceInputs=*/false);
     });
@@ -2247,6 +2252,7 @@ void AudioEngine::applySettingsValues(const DeviceSettings& settings) {
 
 void AudioEngine::applyDeviceSettings(const DeviceSettings& settings) {
     if (isOpeningDevices()) return;
+    interruptRecordingForReload();
     applySettingsValues(settings);
     setWatchedDevices(settings.watchedDevices);
     // A user-initiated apply must re-probe the mode: the cached answer is only

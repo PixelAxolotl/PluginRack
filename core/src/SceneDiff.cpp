@@ -10,6 +10,7 @@ namespace {
 template <typename Strip>
 void clearIdentity(Strip& strip) {
     strip.name.clear();
+    strip.recordName.clear();
     strip.colourHue = 0.0f;
 }
 
@@ -17,6 +18,8 @@ void clearChannelIdentity(Channel& channel) {
     clearIdentity(channel);
     channel.sourceKind = SourceKind::Hardware;
     channel.sourceDeviceId.clear();
+    channel.playbackFile.clear();
+    channel.playbackLoop = false;
     channel.inputChannels.clear();
 }
 

@@ -161,7 +161,7 @@ ToolbarComponent::ToolbarComponent() {
     setOpaque(true);
     logoImage = appLogoImage();
     for (auto* b : { &racksButton, &mixerButton, &patchesButton, &ioButton,
-                     &savesButton, &settingsButton }) {
+                     &savesButton, &recordViewButton, &settingsButton }) {
         b->setClickingTogglesState(true);
         theme::ui::styleButton(*b);
     }
@@ -175,6 +175,7 @@ ToolbarComponent::ToolbarComponent() {
     patchesButton.onClick = [this] { selectView(AppView::Patches); };
     ioButton.onClick = [this] { selectView(AppView::IO); };
     savesButton.onClick = [this] { selectView(AppView::Saves); };
+    recordViewButton.onClick = [this] { selectView(AppView::Record); };
     settingsButton.onClick = [this] { selectView(AppView::Settings); };
 
     racksButton.setTooltip("Rack view: plugin chains");
@@ -182,6 +183,7 @@ ToolbarComponent::ToolbarComponent() {
     patchesButton.setTooltip("Patches view: inputs to outputs map");
     ioButton.setTooltip("I/O view: input and output devices");
     savesButton.setTooltip("Saves view: saved scenes");
+    recordViewButton.setTooltip("Record view: armed tracks, live levels and past takes");
     settingsButton.setTooltip("Settings view: buffer, latency tuning, diagnostics");
 
     snapshotButton.setTooltip("Capture the current mix as a scene in this save");
@@ -227,11 +229,31 @@ ToolbarComponent::ToolbarComponent() {
     addAndMakeVisible(patchesButton);
     addAndMakeVisible(ioButton);
     addAndMakeVisible(savesButton);
+    addAndMakeVisible(recordViewButton);
     addAndMakeVisible(settingsButton);
     addAndMakeVisible(snapshotButton);
     addAndMakeVisible(sceneSelector);
     addAndMakeVisible(cancelRestoreButton);
     addAndMakeVisible(latencyLabel);
+    recordButton.setClickingTogglesState(false);
+    theme::ui::styleButton(recordButton);
+    recordButton.setTooltip("Start or stop recording every armed track into one timestamped folder");
+    recordButton.onClick = [this] { if (onRecordToggle) onRecordToggle(); };
+    // The Record tab owns the record button; the top bar keeps only the status
+    // label. recordButton stays as an unshown member so setRecordState and
+    // onRecordToggle are unchanged.
+    theme::ui::styleButton(playAllButton);
+    playAllButton.setTooltip("Start every recorded-track channel together, sample-aligned");
+    playAllButton.onClick = [this] { if (onPlayAll) onPlayAll(); };
+    addChildComponent(playAllButton);
+    theme::ui::styleButton(stopAllButton);
+    stopAllButton.setTooltip("Stop and rewind every recorded-track channel");
+    stopAllButton.onClick = [this] { if (onStopAll) onStopAll(); };
+    addChildComponent(stopAllButton);
+    recordLabel.setJustificationType(juce::Justification::centredRight);
+    recordLabel.setFont(theme::ui::captionFont());
+    recordLabel.setColour(juce::Label::textColourId, theme::dim());
+    addAndMakeVisible(recordLabel);
     addAndMakeVisible(errorButton);
     addAndMakeVisible(saveButton);
     addAndMakeVisible(menuButton);
@@ -264,6 +286,7 @@ void ToolbarComponent::updateNavToggles() {
     patchesButton.setToggleState(currentView == AppView::Patches, juce::dontSendNotification);
     ioButton.setToggleState(currentView == AppView::IO, juce::dontSendNotification);
     savesButton.setToggleState(currentView == AppView::Saves, juce::dontSendNotification);
+    recordViewButton.setToggleState(currentView == AppView::Record, juce::dontSendNotification);
     settingsButton.setToggleState(currentView == AppView::Settings, juce::dontSendNotification);
     // A locked tab cannot be picked: Racks is exclusive, so its tab locks
     // while the main window shows it. Mixer, IO and Patches stay pickable.
@@ -296,6 +319,24 @@ void ToolbarComponent::setLatencyText(const juce::String& text, juce::Colour col
     latencyLabel.setTooltip(tooltip);
 }
 
+void ToolbarComponent::setRecordState(bool recording, const juce::String& text, bool warning,
+                                      const juce::String& tooltip) {
+    // Record dot on the button while a take runs.
+    recordButton.setButtonText(recording ? juce::String::fromUTF8("\xe2\x97\x8f Stop") : "Record");
+    recordButton.setColour(juce::TextButton::textColourOffId,
+                           recording ? theme::red() : theme::text());
+    recordLabel.setText(text, juce::dontSendNotification);
+    recordLabel.setColour(juce::Label::textColourId,
+                          warning ? theme::amber() : (recording ? theme::red() : theme::dim()));
+    recordLabel.setTooltip(tooltip);
+}
+
+void ToolbarComponent::setPlaybackState(int, bool) {
+    // The global transport lives on the Record tab; the top bar no longer
+    // shows Play all / Stop all. The members stay unshown so the host wiring
+    // is unchanged.
+}
+
 void ToolbarComponent::setHasError(bool hasError) {
     if (errorButton.isVisible() == hasError) return;
     errorButton.setVisible(hasError);
@@ -320,7 +361,7 @@ void ToolbarComponent::setSaveState(const juce::String& saveName, bool dirty) {
 void ToolbarComponent::lookAndFeelChanged() {
     logoImage = appLogoImage();
     for (auto* b : { &racksButton, &mixerButton, &patchesButton, &ioButton,
-                     &savesButton, &settingsButton, &cancelRestoreButton,
+                     &savesButton, &recordViewButton, &settingsButton, &cancelRestoreButton,
                      &saveButton, &snapshotButton, &menuButton, &controllerButton,
                      &errorButton }) {
         theme::ui::styleButton(*b);
@@ -355,6 +396,7 @@ void ToolbarComponent::setControllerMode(bool isController) {
     snapshotButton.setEnabled(!isController);
     controllerButton.setVisible(!isController);
     savesButton.setVisible(!isController);
+    recordViewButton.setVisible(!isController);
     settingsButton.setVisible(!isController);
     if (isController) {
         saveButton.setTooltip("Scenes save on the main window");
@@ -460,6 +502,7 @@ void ToolbarComponent::resized() {
     placeNav(patchesButton, 76);
     placeNav(ioButton, 48);
     placeNav(savesButton, 64);
+    placeNav(recordViewButton, 64);
     placeNav(settingsButton, 64);
 
     menuButton.setBounds(area.removeFromRight(60));
@@ -485,6 +528,14 @@ void ToolbarComponent::resized() {
     }
     area.removeFromRight(8);
     latencyLabel.setBounds(area.removeFromRight(128));
+    if (playAllButton.isVisible()) {
+        area.removeFromRight(8);
+        stopAllButton.setBounds(area.removeFromRight(72));
+        area.removeFromRight(4);
+        playAllButton.setBounds(area.removeFromRight(76));
+    }
+    area.removeFromRight(8);
+    recordLabel.setBounds(area.removeFromRight(150));
     clockBounds = area;
 }
 
@@ -538,7 +589,8 @@ ViewRouter::ViewRouter(AudioEngine& engine, MixerComponent& mixerViewIn)
                                ? onMoveSceneRequested(saveName, sceneIndex, delta)
                                : juce::String("Snapshot move is unavailable.");
                 })
-    , settingsView(audioEngine) {
+    , settingsView(audioEngine)
+    , recordView(audioEngine) {
     rackView.onJumpToMixer = [this] { setView(AppView::Mixer); };
     rackView.onStructureChanged = [this] {
         if (onStructureChanged) onStructureChanged();
@@ -608,6 +660,7 @@ ViewRouter::ViewRouter(AudioEngine& engine, MixerComponent& mixerViewIn)
     addAndMakeVisible(ioView);
     addAndMakeVisible(savesView);
     addAndMakeVisible(settingsView);
+    addAndMakeVisible(recordView);
     setView(AppView::Rack);
 }
 
@@ -658,6 +711,7 @@ void ViewRouter::setView(AppView view) {
     ioView.setVisible(view == AppView::IO);
     savesView.setVisible(view == AppView::Saves);
     settingsView.setVisible(view == AppView::Settings);
+    recordView.setVisible(view == AppView::Record);
 
     // Every path that changes view must reach the toolbar, not just toolbar
     // clicks: double-clicking a strip jumps to the rack from inside a view,
@@ -708,6 +762,7 @@ void ViewRouter::refreshViews() {
             break;
         case AppView::Mixer:
         case AppView::Saves:
+        case AppView::Record:
             break;
     }
 }
@@ -748,6 +803,7 @@ void ViewRouter::resized() {
     ioView.setBounds(getLocalBounds());
     savesView.setBounds(getLocalBounds());
     settingsView.setBounds(getLocalBounds());
+    recordView.setBounds(getLocalBounds());
 }
 
 MainComponent::MainComponent() : MainComponent(nullptr, false) {}
@@ -912,6 +968,62 @@ MainComponent::MainComponent(AudioEngine* shared, bool controller)
             }));
     };
     toolbar.onMenu = [this] { showMenu(); };
+    toolbar.onRecordToggle = [this] {
+        if (audioEngine.isRecording()) {
+            if (!audioEngine.stopRecording())
+                showError("A recording file could not be finalized. Check free disk space.");
+            return;
+        }
+        const auto started = audioEngine.startRecording();
+        if (!started.ok) showError(started.error);
+    };
+    // The Record tab starts and stops takes through the same handler as the
+    // toolbar button, so there is one code path for a take.
+    router.getRecordView().onRecordToggle = [this] {
+        if (toolbar.onRecordToggle) toolbar.onRecordToggle();
+    };
+    // Record tab Play buttons: link a recorded track to the channel it was
+    // recorded from (matched by the sanitised channel name, ignoring the _2,
+    // _3 suffix added to duplicates), then start every linked channel together.
+    // Linking replaces that channel's input source until it is changed in the
+    // channel's device menu.
+    const auto linkTrack = [this](const juce::File& wav) {
+        const auto stem = wav.getFileNameWithoutExtension().toLowerCase();
+        // A channel matches by the file name it records under (its patch name,
+        // or the strip name) and by its strip name, for takes made before the
+        // patch name was set. The patch bay (Record tab) links files explicitly.
+        const auto matches = [&stem](const juce::String& text) {
+            if (text.isEmpty()) return false;
+            const auto base = juce::String(pluginrack::sanitizeTrackName(text.toStdString())).toLowerCase();
+            return stem == base || (stem.startsWith(base + "_") && stem.substring(base.length() + 1).containsOnly("0123456789"));
+        };
+        for (const auto& channel : audioEngine.getChannels()) {
+            if (matches(channel->recordName) || matches(channel->name)) {
+                const auto error = audioEngine.setChannelPlaybackFile(channel->id, wav);
+                if (error.isNotEmpty()) showError(error);
+                return error.isEmpty();
+            }
+        }
+        return false;
+    };
+    router.getRecordView().onPlayTake = [this, linkTrack](const juce::File& folder) {
+        int linked = 0;
+        for (const auto& wav : folder.findChildFiles(juce::File::findFiles, false, "*.wav"))
+            if (linkTrack(wav)) ++linked;
+        if (linked == 0) showError("No channel in this scene matches the tracks in that take.");
+        else audioEngine.playAllLinked();
+    };
+    router.getRecordView().onPlayTrack = [this, linkTrack](const juce::File& wav) {
+        if (linkTrack(wav)) audioEngine.playAllLinked();
+        else showError("No channel in this scene matches that track.");
+    };
+    toolbar.onPlayAll = [this] {
+        // The button reads "Pause all" while anything plays; both go through
+        // the engine's group so every channel changes on the same block.
+        if (audioEngine.isAnyLinkedPlaying()) audioEngine.pauseAllLinked();
+        else audioEngine.playAllLinked();
+    };
+    toolbar.onStopAll = [this] { audioEngine.stopAllLinked(); };
     toolbar.onSnapshot = [this] { captureSnapshot(); };
     toolbar.onControllerWindow = [this] {
         if (onOpenSecondWindow) onOpenSecondWindow();
@@ -1023,8 +1135,50 @@ MainComponent::MainComponent(AudioEngine* shared, bool controller)
     setSize(1600, 900);
 }
 
+void MainComponent::updateRecordReadout() {
+    if (audioEngine.takeRecordInterruptedFlag())
+        showError("Recording stopped because audio devices were reloaded. Files up to that point were saved.");
+    if (audioEngine.isRecording()) {
+        const auto secs = static_cast<int>(audioEngine.getRecordElapsedSeconds());
+        juce::String text = juce::String::formatted("REC %02d:%02d:%02d", secs / 3600,
+                                                    (secs / 60) % 60, secs % 60);
+        const auto dropped = audioEngine.getRecordDroppedFrames();
+        const bool diskError = audioEngine.getRecordDiskError();
+        juce::String tip = "Recording to " + audioEngine.getRecordFolder();
+        if (diskError) text = "DISK ERROR " + text;
+        else if (dropped > 0) text = "DROPS " + juce::String((juce::int64) dropped) + " " + text;
+        if (diskError || dropped > 0)
+            tip = "Warning: the disk could not keep up. Dropped frames were written as silence.";
+        toolbar.setRecordState(true, text, diskError || dropped > 0, tip);
+        return;
+    }
+    // Disk estimate shown before arming/starting.
+    const auto armed = audioEngine.getArmedTrackSpecs();
+    if (armed.empty()) {
+        toolbar.setRecordState(false, {}, false, {});
+        return;
+    }
+    const auto perHour = pluginrack::estimateBytesPerHour(
+        static_cast<int>(audioEngine.getRecordSampleRate()),
+        audioEngine.getRecordFormat().sample, armed);
+    const double gbPerHour = static_cast<double>(perHour) / 1.0e9;
+    toolbar.setRecordState(false,
+                           juce::String(static_cast<int>(armed.size())) + " armed, ~"
+                               + juce::String(gbPerHour, 2) + " GB/h",
+                           false,
+                           "Estimated disk use per hour for the armed tracks at the current format");
+}
+
 void MainComponent::timerCallback() {
+    // A window that never paints (minimised, hidden or in the tray) would never
+    // start audio from paint(): fall back to the timer after a short grace.
+    if (!audioInitQueued_ && !isController_
+        && juce::Time::getMillisecondCounter() - constructedAtMs_ > 1500)
+        queueDeferredStartup();
     if (recallProbePending_) startRecallProbeIfRequested();
+    updateRecordReadout();
+    toolbar.setPlaybackState(audioEngine.getLinkedPlaybackCount(),
+                             audioEngine.isAnyLinkedPlaying());
     // The controller shares the main window's engine: it reads levels and
     // status but never drives measurement, clock failover, device probing,
     // autosave or scene bookkeeping. Those have a single owner.
@@ -1313,6 +1467,10 @@ void MainComponent::paint(juce::Graphics& g) {
     g.fillAll(theme::bg());
     // Queue the audio startup only once the first frame has been drawn: a
     // restore running from the constructor paints nothing until it finishes.
+    queueDeferredStartup();
+}
+
+void MainComponent::queueDeferredStartup() {
     // The controller shares the main window's engine and never starts audio.
     if (!audioInitQueued_ && !isController_) {
         audioInitQueued_ = true;
@@ -1427,6 +1585,10 @@ void MainComponent::showMenu() {
                                                     audioEngine.setChannelLimiters(c->id, pluginrack::defaultLimiterEffects());
 audioEngine.setChannelFeedbackSuppressors(c->id, pluginrack::defaultFeedbackSuppressorEffects());
                                                     audioEngine.setChannelSpectralDenoisers(c->id, {});
+                                                    audioEngine.setChannelGenerators(c->id, {});
+                                                    audioEngine.setChannelSaturations(c->id, {});
+                                                    audioEngine.setChannelReverbs(c->id, {});
+                                                    audioEngine.setChannelDelays(c->id, {});
                                                     audioEngine.setChannelChain(c->id, AudioEngine::defaultChain());
                                                     audioEngine.setChannelGain(c->id, 0.0f);
                                                     audioEngine.setChannelTrim(c->id, 0.0f);
@@ -1459,6 +1621,10 @@ audioEngine.setChannelFeedbackSuppressors(c->id, pluginrack::defaultFeedbackSupp
                                                     audioEngine.setOutputLimiters(outputId, pluginrack::defaultLimiterEffects());
 audioEngine.setOutputFeedbackSuppressors(outputId, pluginrack::defaultFeedbackSuppressorEffects());
                                                     audioEngine.setOutputSpectralDenoisers(outputId, {});
+                                                    audioEngine.setOutputGenerators(outputId, {});
+                                                    audioEngine.setOutputSaturations(outputId, {});
+                                                    audioEngine.setOutputReverbs(outputId, {});
+                                                    audioEngine.setOutputDelays(outputId, {});
                                                     audioEngine.setOutputChain(outputId, AudioEngine::defaultChain());
                                                     audioEngine.setOutputGain(outputId, 0.0f);
                                                     audioEngine.setOutputMuted(outputId, false);
@@ -1518,6 +1684,43 @@ audioEngine.setOutputFeedbackSuppressors(outputId, pluginrack::defaultFeedbackSu
                              + " underruns",
                          false, false, [] {});
         }
+    }
+
+    // Solo behaviour: solo-in-place, or Listen (PFL/AFL) on the monitor output.
+    {
+        menu.addSeparator();
+        const bool listen = audioEngine.isListenSolo();
+        const bool after = audioEngine.isListenAfterFader();
+        const auto setSolo = [this](bool listenOn, bool afterOn) {
+            audioEngine.setListenSolo(listenOn);
+            audioEngine.setListenAfterFader(afterOn);
+            sendLookAndFeelChange();
+        };
+        juce::PopupMenu soloMenu;
+        soloMenu.addItem("Solo in place (mutes others on all outputs)", true, !listen, [setSolo] { setSolo(false, false); });
+        soloMenu.addItem(juce::String("Listen (PFL, before fader) on monitor output")
+                         + (audioEngine.hasMonitorOutput() ? "" : "  - set a monitor output first"), true, listen && !after,
+                         [setSolo] { setSolo(true, false); });
+        soloMenu.addItem(juce::String("Listen (AFL, after fader) on monitor output")
+                         + (audioEngine.hasMonitorOutput() ? "" : "  - set a monitor output first"), true, listen && after,
+                         [setSolo] { setSolo(true, true); });
+        menu.addSubMenu("Solo mode", soloMenu);
+
+        juce::PopupMenu monitorMenu;
+        monitorMenu.addItem("None", true, !audioEngine.hasMonitorOutput(), [this] {
+            for (const auto& output : audioEngine.getOutputs())
+                audioEngine.setOutputMonitor(output->id, false);
+            sendLookAndFeelChange();
+        });
+        for (const auto& output : audioEngine.getOutputs()) {
+            const auto id = output->id;
+            monitorMenu.addItem(output->name, true, output->monitor.get(),
+                                [this, id] {
+                                    audioEngine.setOutputMonitor(id, true);
+                                    sendLookAndFeelChange();
+                                });
+        }
+        menu.addSubMenu("Monitor output", monitorMenu);
     }
 
     menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(toolbar.getMenuTarget()));
@@ -1877,6 +2080,10 @@ void MainComponent::captureSnapshotWithLive(pluginrack::Scene liveScene) {
                 baseStrip.limiterEffects = liveStrip.limiterEffects;
                 baseStrip.feedbackSuppressorEffects = liveStrip.feedbackSuppressorEffects;
                 baseStrip.spectralDenoiserEffects = liveStrip.spectralDenoiserEffects;
+                baseStrip.generatorEffects = liveStrip.generatorEffects;
+                baseStrip.saturationEffects = liveStrip.saturationEffects;
+                baseStrip.reverbEffects = liveStrip.reverbEffects;
+                baseStrip.delayEffects = liveStrip.delayEffects;
             };
             // A row the live rig deleted can strand a saved cable that names
             // it. Retarget those taps to the live delete-path fallbacks so
@@ -2192,6 +2399,8 @@ void carryLiveDevices(pluginrack::Scene& target, const pluginrack::Scene& live) 
         if (match == live.channels.end()) continue;
         channel.sourceKind = match->sourceKind;
         channel.sourceDeviceId = match->sourceDeviceId;
+        channel.playbackFile = match->playbackFile;
+        channel.playbackLoop = match->playbackLoop;
         channel.inputChannels = match->inputChannels;
     }
     for (auto& output : target.outputs) {

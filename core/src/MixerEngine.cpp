@@ -181,11 +181,21 @@ bool MixerEngine::prepare(const Scene& scene, int maxBlockFrames, std::string* e
     maxBlockFrames_ = maxFrames;
     outputCount_ = scene.outputs.size();
     anySolo_ = anySolo;
+    monitorIndex_ = -1;
+    for (std::size_t i = 0; i < scene.outputs.size(); ++i) {
+        if (scene.outputs[i].monitor) {
+            monitorIndex_ = static_cast<int>(i);
+            break;
+        }
+    }
+    listenActive_ = scene.soloMode == SoloMode::Listen && monitorIndex_ >= 0;
+    listenAfterFader_ = scene.listenAfterFader;
     sampleRate_ = scene.sampleRate;
 
     const std::size_t stereoFrames = static_cast<std::size_t>(maxFrames) * 2;
     scratch_.assign(channels_.size() * stereoFrames, 0.0f);
     accumulators_.assign(outputCount_ * stereoFrames, 0.0f);
+    monitorScratch_.assign(listenActive_ ? stereoFrames : 0, 0.0f);
     busBuffers_.assign(buses_.size() * stereoFrames, 0.0f);
 
     insertChains_.clear();
@@ -351,6 +361,18 @@ bool MixerEngine::prepare(const Scene& scene, int maxBlockFrames, std::string* e
                 if (const auto index = findByEffectId(strip.spectralDenoiserEffects, item.id)) {
                     added = spectralDenoiserLatencySamples(
                         strip.spectralDenoiserEffects[*index]);
+                }
+            } else if (item.type == ChainItemType::Delay) {
+                if (const auto index = findByEffectId(strip.delayEffects, item.id)) {
+                    added = delayLatencySamples(strip.delayEffects[*index], sampleRate);
+                }
+            } else if (item.type == ChainItemType::Reverb) {
+                if (const auto index = findByEffectId(strip.reverbEffects, item.id)) {
+                    added = reverbLatencySamples(strip.reverbEffects[*index], sampleRate);
+                }
+            } else if (item.type == ChainItemType::Saturation) {
+                if (const auto index = findByEffectId(strip.saturationEffects, item.id)) {
+                    added = saturationLatencySamples(strip.saturationEffects[*index], sampleRate);
                 }
             } else if (item.type == ChainItemType::Eq) {
                 // Offline keeps only the bypass flag, so it stands in for the
@@ -893,6 +915,35 @@ MixerEngine::StripDsp MixerEngine::buildStrip(const Strip& source, double sample
         processor.setEffect(effect);
         strip.spectralDenoisers.push_back(std::move(processor));
     }
+    strip.delays.reserve(source.delayEffects.size());
+    for (const DelayEffect& effect : source.delayEffects) {
+        DelayProcessor processor;
+        processor.prepare(sampleRate);
+        processor.setEffect(effect);
+        strip.delays.push_back(std::move(processor));
+    }
+    strip.reverbs.reserve(source.reverbEffects.size());
+    for (const ReverbEffect& effect : source.reverbEffects) {
+        ReverbProcessor processor;
+        processor.prepare(sampleRate);
+        processor.setEffect(effect);
+        strip.reverbs.push_back(std::move(processor));
+    }
+    strip.saturations.reserve(source.saturationEffects.size());
+    for (const SaturationEffect& effect : source.saturationEffects) {
+        SaturationProcessor processor;
+        processor.prepare(sampleRate);
+        processor.setEffect(effect);
+        strip.saturations.push_back(std::move(processor));
+    }
+
+    strip.generators.reserve(source.generatorEffects.size());
+    for (const GeneratorEffect& effect : source.generatorEffects) {
+        GeneratorProcessor processor;
+        processor.prepare(sampleRate);
+        processor.setEffect(effect);
+        strip.generators.push_back(std::move(processor));
+    }
 
     // Resolve the running order once. The scene's chain names effects by id;
     // an effect the chain leaves out does not run at all, matching live render,
@@ -952,6 +1003,34 @@ MixerEngine::StripDsp MixerEngine::buildStrip(const Strip& source, double sample
             break;
         case ChainItemType::SpectralDenoiser:
             if (const auto index = findByEffectId(source.spectralDenoiserEffects, item.id)) {
+                addStep(*index);
+            } else {
+                addStep(static_cast<std::size_t>(-1));
+            }
+            break;
+        case ChainItemType::Generator:
+            if (const auto index = findByEffectId(source.generatorEffects, item.id)) {
+                addStep(*index);
+            } else {
+                addStep(static_cast<std::size_t>(-1));
+            }
+            break;
+        case ChainItemType::Delay:
+            if (const auto index = findByEffectId(source.delayEffects, item.id)) {
+                addStep(*index);
+            } else {
+                addStep(static_cast<std::size_t>(-1));
+            }
+            break;
+        case ChainItemType::Reverb:
+            if (const auto index = findByEffectId(source.reverbEffects, item.id)) {
+                addStep(*index);
+            } else {
+                addStep(static_cast<std::size_t>(-1));
+            }
+            break;
+        case ChainItemType::Saturation:
+            if (const auto index = findByEffectId(source.saturationEffects, item.id)) {
                 addStep(*index);
             } else {
                 addStep(static_cast<std::size_t>(-1));
@@ -1026,6 +1105,18 @@ void MixerEngine::processStripRange(StripDsp& strip, float* left, float* right, 
             break;
         case ChainItemType::SpectralDenoiser:
             if (step.index < strip.spectralDenoisers.size()) strip.spectralDenoisers[step.index].process(left, right, frames);
+            break;
+        case ChainItemType::Generator:
+            if (step.index < strip.generators.size()) strip.generators[step.index].process(left, right, frames);
+            break;
+        case ChainItemType::Delay:
+            if (step.index < strip.delays.size()) strip.delays[step.index].process(left, right, frames);
+            break;
+        case ChainItemType::Reverb:
+            if (step.index < strip.reverbs.size()) strip.reverbs[step.index].process(left, right, frames);
+            break;
+        case ChainItemType::Saturation:
+            if (step.index < strip.saturations.size()) strip.saturations[step.index].process(left, right, frames);
             break;
         case ChainItemType::Eq:
             // Same order as live render: the EQ runs at the row, and its tap
@@ -1142,6 +1233,9 @@ void MixerEngine::render(std::span<const AudioBlock> channelInputs,
             accRight[i] = 0.0f;
         }
     }
+    if (listenActive_) {
+        std::fill(monitorScratch_.begin(), monitorScratch_.end(), 0.0f);
+    }
     // Destination feed buffers hold mid/post-chain joins; the strip walk
     // adds them at their join points below.
     std::fill(busFeedBuffers_.begin(), busFeedBuffers_.end(), 0.0f);
@@ -1179,7 +1273,7 @@ void MixerEngine::render(std::span<const AudioBlock> channelInputs,
         const int frames = clampFrames(input.numFrames, maxFrames);
         float* scratchLeft = scratch_.data() + (c * 2) * static_cast<std::size_t>(maxFrames);
         float* scratchRight = scratchLeft + maxFrames;
-        const bool silenced = cache.muted || (anySolo_ && !cache.soloed) ||
+        const bool silenced = cache.muted || (anySolo_ && !listenActive_ && !cache.soloed) ||
                                 (c < stoppedChannels_.size() && stoppedChannels_[c] != 0);
         const bool stopped = c < stoppedChannels_.size() && stoppedChannels_[c] != 0;
         const bool isMono = input.numChannels == 1;
@@ -1236,6 +1330,10 @@ void MixerEngine::render(std::span<const AudioBlock> channelInputs,
                 for (TapState& state : channelTaps_[c]) {
                     state.ring.push(scratchLeft, scratchRight, frames);
                 }
+            }
+            if (recorder_ != nullptr && c < channelIds_.size()) {
+                recorder_->pushBlock(RecordSourceKind::Channel, channelIds_[c],
+                                     scratchLeft, scratchRight, frames);
             }
             if (c < channelIds_.size()) {
                 meters_.observeChannelRealtime(channelIds_[c], 0.0f);
@@ -1309,6 +1407,23 @@ void MixerEngine::render(std::span<const AudioBlock> channelInputs,
             scrubbedSamples_ += static_cast<std::uint64_t>(
                 scrubNonFinite(scratchLeft, scratchRight, frames));
         }
+        // PFL: soloed channels join the monitor sum before the fader (and
+        // regardless of mute, like a console).
+        const bool listenFeed = listenActive_ && anySolo_ && cache.soloed &&
+                                !(c < stoppedChannels_.size() && stoppedChannels_[c] != 0);
+        if (listenFeed && !listenAfterFader_) {
+            float* monLeft = monitorScratch_.data();
+            float* monRight = monLeft + maxFrames;
+            for (int i = 0; i < frames; ++i) {
+                monLeft[i] += scratchLeft[i];
+                monRight[i] += scratchRight[i];
+            }
+        }
+        if (recorder_ != nullptr && c < channelIds_.size() &&
+            recorder_->tapPoint() == RecordTapPoint::PreFader) {
+            recorder_->pushBlock(RecordSourceKind::Channel, channelIds_[c],
+                                 scratchLeft, scratchRight, frames);
+        }
         if (silenced || cache.gain == 0.0f) {
             for (int i = 0; i < frames; ++i) {
                 scratchLeft[i] = 0.0f;
@@ -1322,9 +1437,22 @@ void MixerEngine::render(std::span<const AudioBlock> channelInputs,
                 scratchRight[i] *= rightScale;
             }
         }
+        if (listenFeed && listenAfterFader_) {
+            float* monLeft = monitorScratch_.data();
+            float* monRight = monLeft + maxFrames;
+            for (int i = 0; i < frames; ++i) {
+                monLeft[i] += scratchLeft[i];
+                monRight[i] += scratchRight[i];
+            }
+        }
         if (c < channelTaps_.size()) {
             pushTapKind(channelTaps_[c], Tap::Kind::Output, 0,
                         scratchLeft, scratchRight, frames);
+        }
+        if (recorder_ != nullptr && c < channelIds_.size() &&
+            recorder_->tapPoint() == RecordTapPoint::PostFader) {
+            recorder_->pushBlock(RecordSourceKind::Channel, channelIds_[c],
+                                 scratchLeft, scratchRight, frames);
         }
         float channelPeak = 0.0f;
         for (int i = 0; i < frames; ++i) {
@@ -1608,6 +1736,10 @@ void MixerEngine::render(std::span<const AudioBlock> channelInputs,
         }
         if (b < busIds_.size()) {
             meters_.observeBusRealtime(busIds_[b], busPeak);
+            if (recorder_ != nullptr) {
+                recorder_->pushBlock(RecordSourceKind::Bus, busIds_[b], busLeft, busRight,
+                                     blockFrames);
+            }
         }
         // The Output tap observes post-fader including Output-point joins, so
         // a tapped and an untapped Output read see the same signal.
@@ -1667,6 +1799,22 @@ void MixerEngine::render(std::span<const AudioBlock> channelInputs,
         for (int i = 0; i < frames; ++i) {
             accLeft[i] += busLeft[i] * route.sendGainL;
             accRight[i] += busRight[i] * route.sendGainR;
+        }
+    }
+
+    // Listen solo: while anything is soloed the monitor output carries the
+    // soloed sum instead of its normal mix; nothing else is muted.
+    if (listenActive_ && anySolo_ &&
+        static_cast<std::size_t>(monitorIndex_) < numOutputs) {
+        const std::size_t mo = static_cast<std::size_t>(monitorIndex_);
+        const int frames = clampFrames(outputBlocks[mo].numFrames, maxFrames);
+        float* accLeft = accumulators_.data() + (mo * 2) * static_cast<std::size_t>(maxFrames);
+        float* accRight = accLeft + maxFrames;
+        const float* monLeft = monitorScratch_.data();
+        const float* monRight = monLeft + maxFrames;
+        for (int i = 0; i < frames; ++i) {
+            accLeft[i] = monLeft[i];
+            accRight[i] = monRight[i];
         }
     }
 
@@ -1801,6 +1949,10 @@ void MixerEngine::render(std::span<const AudioBlock> channelInputs,
         }
         if (o < outputIds_.size()) {
             meters_.observeOutputRealtime(outputIds_[o], outputPeak);
+            if (recorder_ != nullptr) {
+                recorder_->pushBlock(RecordSourceKind::Output, outputIds_[o], accLeft,
+                                     accRight, frames);
+            }
         }
         if (output.channels == nullptr) {
             continue;

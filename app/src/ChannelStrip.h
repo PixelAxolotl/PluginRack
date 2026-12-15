@@ -14,10 +14,16 @@
 #include "LimiterWindow.h"
 #include "FeedbackSuppressorWindow.h"
 #include "SpectralDenoiserWindow.h"
+#include "GeneratorWindow.h"
+#include "SaturationWindow.h"
+#include "ReverbWindow.h"
+#include "DelayWindow.h"
 #include "InsertHost.h"
 #include "LevelMeter.h"
+#include "AutoTrimButton.h"
 #include "MeterTicker.h"
 #include "MiniButton.h"
+#include "PlaybackBar.h"
 #include "StripDialog.h"
 #include "Theme.h"
 #include "ValueEditSlider.h"
@@ -52,6 +58,10 @@ public:
     void openLimiterWindow();
     void openFeedbackSuppressorWindow();
     void openSpectralDenoiserWindow();
+    void openGeneratorWindow();
+    void openSaturationWindow();
+    void openReverbWindow();
+    void openDelayWindow();
     void refreshDynamicsButtons();
 
     // IInsertHost
@@ -105,6 +115,11 @@ private:
     void layoutSlots();
     int chainBoundaryY(int targetIndex) const;
     void applyInputMapping();
+    // Recorded-track source (UNCOMPILED): the choose-file flow and the
+    // transport row that replaces the input chip while a recording is the source.
+    void browseForRecording();
+    void chooseRecording(const juce::File& file);
+    void refreshPlaybackControls();
     void splitIntoMonoChannels();
     void rebuildInputCombos(int count);
     void paintDragHandle(juce::Graphics& g) const;
@@ -127,6 +142,11 @@ private:
 
     juce::TextButton inputChip;
     bool inputEditing = false;
+    // True while the strip's source is a recorded track. Mirrors the engine
+    // (refreshed with the input) so resized() can swap the chip for transport.
+    bool recordingMode_ = false;
+    PlaybackBar playbackBar;
+    std::unique_ptr<juce::FileChooser> recordingChooser;
     juce::Rectangle<int> dragHandleBounds;
     bool dragHandleVisible = false;
     bool draggingHandle = false;
@@ -167,6 +187,7 @@ private:
 
     juce::Label levelLabel{"", "Level"};
     ValueEditSlider levelKnob;
+    std::unique_ptr<AutoTrimButton> learnTrimButton;  // auto mic trim
     juce::Label panLabel{"", "Pan"};
     ValueEditSlider panKnob;
 
@@ -175,6 +196,8 @@ private:
     LevelMeter levelMeter;
 
     juce::TextButton muteButton{"Mute"};
+    // Record arm (session state). Shows a red dot while a take is running.
+    juce::TextButton recButton{"Rec"};
     juce::TextButton soloButton{"Solo"};
     EQWindow* eqWindow = nullptr;
     DynamicsWindow* dynamicsWindow = nullptr;
@@ -183,5 +206,9 @@ private:
     LimiterWindow* limiterWindow = nullptr;
     FeedbackSuppressorWindow* feedbackSuppressorWindow = nullptr;
     SpectralDenoiserWindow* spectralDenoiserWindow = nullptr;
+    GeneratorWindow* generatorWindow = nullptr;
+    SaturationWindow* saturationWindow = nullptr;
+    ReverbWindow* reverbWindow = nullptr;
+    DelayWindow* delayWindow = nullptr;
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(ChannelStrip)
 };
