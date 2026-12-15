@@ -1,4 +1,5 @@
 #include "pluginrack/StreamingWav.h"
+#include "pluginrack/Utf8Path.h"
 
 #include <cmath>
 #include <cstring>
@@ -76,7 +77,7 @@ bool StreamingWavWriter::open(const std::string& path, int numChannels, int samp
     rate_ = sampleRate;
     format_ = format;
     frames_ = 0;
-    out_.open(tempPath_, std::ios::binary | std::ios::trunc);
+    out_.open(utf8Path(tempPath_), std::ios::binary | std::ios::trunc);
     if (!out_) {
         return false;
     }
@@ -145,7 +146,7 @@ bool StreamingWavWriter::finalize() {
         return false;
     }
     std::error_code ec;
-    std::filesystem::rename(tempPath_, path_, ec);
+    std::filesystem::rename(utf8Path(tempPath_), utf8Path(path_), ec);
     return !ec;
 }
 

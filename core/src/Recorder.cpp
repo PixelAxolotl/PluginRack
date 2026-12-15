@@ -1,4 +1,5 @@
 #include "pluginrack/Recorder.h"
+#include "pluginrack/Utf8Path.h"
 
 #include <algorithm>
 #include <cctype>
@@ -201,13 +202,13 @@ MultiTrackRecorder::StartResult MultiTrackRecorder::start(
 #endif
     namespace fs = std::filesystem;
     std::error_code ec;
-    fs::path folder = fs::path(baseFolder) / takeFolderName(local);
+    fs::path folder = utf8Path(baseFolder) / takeFolderName(local);
     for (int n = 2; fs::exists(folder, ec); ++n) {
-        folder = fs::path(baseFolder) / (takeFolderName(local) + "_" + std::to_string(n));
+        folder = utf8Path(baseFolder) / (takeFolderName(local) + "_" + std::to_string(n));
     }
     fs::create_directories(folder, ec);
     if (ec) {
-        result.error = "Cannot create " + folder.string() + ": " + ec.message();
+        result.error = "Cannot create " + utf8String(folder) + ": " + ec.message();
         return result;
     }
 
@@ -226,7 +227,7 @@ MultiTrackRecorder::StartResult MultiTrackRecorder::start(
         track->scratch.assign(static_cast<std::size_t>(maxBlockFrames) *
                                   static_cast<std::size_t>(track->spec.numChannels),
                               0.0f);
-        const std::string path = (folder / (names[i] + ".wav")).string();
+        const std::string path = utf8String(folder / utf8Path(names[i] + ".wav"));
         if (!track->writer.open(path, track->spec.numChannels, sampleRate, format.sample)) {
             result.error = "Cannot write " + path;
             tracks.clear(); // writers finalize and leave empty files
@@ -238,7 +239,7 @@ MultiTrackRecorder::StartResult MultiTrackRecorder::start(
 
     tracks_ = std::move(tracks);
     fileNames_ = std::move(names);
-    takeFolder_ = folder.string();
+    takeFolder_ = utf8String(folder);
     sampleRate_ = sampleRate;
     maxFrames_ = maxBlockFrames;
     diskError_.store(false);
