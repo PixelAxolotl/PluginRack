@@ -80,6 +80,12 @@ juce::String AudioEngine::setChannelPlaybackFile(std::uint32_t channelId, const 
             playbackGroup_.add(*player);
         }
         channel->player = std::move(player);
+        // Remember the live input this strip had, so unlinking the recording
+        // can bring it back. For a Recording strip sourceDeviceId is that
+        // remembered device (it is saved with the scene).
+        if (channel->sourceKind != pluginrack::SourceKind::Recording && channel->sourceDeviceId.empty()
+            && !isSilentDeviceName(channel->inputDeviceName))
+            channel->sourceDeviceId = channel->inputDeviceName.toStdString();
         channel->sourceKind = pluginrack::SourceKind::Recording;
         channel->playbackFile = file.getFullPathName().toStdString();
         channel->playbackError = error;
@@ -89,7 +95,6 @@ juce::String AudioEngine::setChannelPlaybackFile(std::uint32_t channelId, const 
         channel->duplexInput = false;
         channel->duplexInputChannels = 0;
         channel->inputDeviceName = silentDeviceName();
-        channel->sourceDeviceId.clear();
         channel->inputError.clear();
         pruneUnusedCaptures(retiredCaptures);
     }
@@ -100,8 +105,9 @@ juce::String AudioEngine::setChannelPlaybackFile(std::uint32_t channelId, const 
     return error;
 }
 
-void AudioEngine::clearChannelPlayback(std::uint32_t channelId) {
+void AudioEngine::clearChannelPlayback(std::uint32_t channelId, bool restoreLiveInput) {
     std::shared_ptr<pluginrack::FilePlayer> retired;
+    juce::String liveDevice;
     {
         const juce::ScopedLock lock(stateLock);
         auto* channel = findChannel(channelId);
@@ -112,9 +118,63 @@ void AudioEngine::clearChannelPlayback(std::uint32_t channelId) {
         channel->playbackFile.clear();
         channel->playbackLoop = false;
         channel->playbackError.clear();
+        if (restoreLiveInput && !channel->sourceDeviceId.empty())
+            liveDevice = juce::String(channel->sourceDeviceId);
     }
     retired.reset();
     bumpStructureRevision();
+    if (liveDevice.isNotEmpty()) {
+        // Reopen the device the strip listened to before the recording was
+        // linked. The driver probe blocks, so it runs off the message thread.
+        juce::Thread::launch([this, channelId, liveDevice] {
+            reassignChannelInputDevice(channelId, liveDevice);
+            juce::MessageManager::callAsync([this] { bumpStructureRevision(); });
+        });
+    }
+}
+
+AudioEngine::TransportState AudioEngine::getTransportState() const {
+    TransportState t;
+    const juce::ScopedLock lock(stateLock);
+    for (const auto& channel : channels) {
+        if (channel->player == nullptr) continue;
+        ++t.linked;
+        const auto state = channel->player->state();
+        if (state == pluginrack::FilePlayer::State::Playing) t.playing = true;
+        if (t.linked == 1) {
+            t.positionSeconds = channel->player->positionSeconds();
+            t.loop = channel->playbackLoop;
+        }
+        t.lengthSeconds = juce::jmax(t.lengthSeconds, channel->player->lengthSeconds());
+        t.underruns += channel->player->underrunCount();
+    }
+    return t;
+}
+
+void AudioEngine::seekAllLinked(double seconds) {
+    // Pause, move every player to the same frame, then resume as one group so
+    // the tracks never drift against each other.
+    const bool wasPlaying = isAnyLinkedPlaying();
+    if (wasPlaying) playbackGroup_.pauseAll();
+    {
+        const juce::ScopedLock lock(stateLock);
+        const double clamped = juce::jmax(0.0, seconds);
+        for (const auto& channel : channels)
+            if (channel->player != nullptr)
+                channel->player->seek(static_cast<std::uint64_t>(clamped * channel->player->engineRate()));
+    }
+    if (wasPlaying) playbackGroup_.playAll(2.0);
+}
+
+void AudioEngine::setAllLinkedLoop(bool loop) {
+    {
+        const juce::ScopedLock lock(stateLock);
+        for (const auto& channel : channels) {
+            channel->playbackLoop = loop;
+            if (channel->player != nullptr) channel->player->setLoop(loop);
+        }
+    }
+    bumpStructureRevision(); // saved with the scene
 }
 
 void AudioEngine::setChannelPlaybackLoop(std::uint32_t channelId, bool loop) {

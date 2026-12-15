@@ -15,6 +15,7 @@
 
 #include "AudioEngine.h"
 #include "PageHeader.h"
+#include "PlaybackBar.h"
 
 // The Record tab. Top half: the Record button, record folder / format / tap
 // settings, per-track arm switches and, for the running (or last) take, one
@@ -157,6 +158,7 @@ private:
     void layoutTakeArea();
     void updateStatus();
     void updateRecordButton();
+    void updateTransport();
     void startScan();
     void onScanFinished(std::vector<pluginrack::RecordedTake> takes);
     void applyPlayability();
@@ -169,6 +171,13 @@ private:
     PageHeader header{"Record"};
     juce::TextButton recordButton{"Record"};
     juce::Label timeLabel;
+    // Global transport for every recording linked to a channel. One set of
+    // controls so the linked tracks start, pause, stop and seek together.
+    juce::TextButton transportPlay{"Play"};
+    juce::TextButton transportStop{"Stop"};
+    juce::TextButton transportLoop{"Loop"};
+    PlaybackBar transportBar;
+    juce::Label transportInfo;
     juce::TextButton folderButton{"Record folder..."};
     juce::Label folderLabel;
     juce::ComboBox formatCombo;

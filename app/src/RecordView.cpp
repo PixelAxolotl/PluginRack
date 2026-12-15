@@ -336,6 +336,33 @@ RecordView::RecordView(AudioEngine& engine)
     timeLabel.setJustificationType(juce::Justification::centredLeft);
     addAndMakeVisible(timeLabel);
 
+    for (auto* button : {&transportPlay, &transportStop, &transportLoop}) {
+        theme::ui::styleButton(*button);
+        addAndMakeVisible(*button);
+    }
+    transportPlay.setTooltip("Play or pause every recording linked to a channel, sample-aligned");
+    transportPlay.onClick = [this] {
+        if (audioEngine.isAnyLinkedPlaying()) audioEngine.pauseAllLinked();
+        else audioEngine.playAllLinked();
+        updateTransport();
+    };
+    transportStop.setTooltip("Stop and rewind every linked recording");
+    transportStop.onClick = [this] {
+        audioEngine.stopAllLinked();
+        updateTransport();
+    };
+    transportLoop.setTooltip("Loop every linked recording");
+    transportLoop.setClickingTogglesState(true);
+    transportLoop.onClick = [this] { audioEngine.setAllLinkedLoop(transportLoop.getToggleState()); };
+    transportBar.setTooltip("Position of the linked recordings - click or drag to seek them all together");
+    transportBar.onSeek = [this](double fraction) {
+        audioEngine.seekAllLinked(fraction * audioEngine.getTransportState().lengthSeconds);
+    };
+    addAndMakeVisible(transportBar);
+    transportInfo.setFont(theme::ui::captionFont());
+    transportInfo.setColour(juce::Label::textColourId, theme::dim());
+    addAndMakeVisible(transportInfo);
+
     theme::ui::styleButton(folderButton);
     folderButton.setTooltip("Choose the folder that receives one timestamped folder per take.");
     folderButton.onClick = [this] {
@@ -481,10 +508,27 @@ void RecordView::timerCallback() {
         updateStatus();
         refreshTakes();
     }
+    updateTransport();
     if (++slowTicks >= 8 || justStopped) {
         slowTicks = 0;
         tickSlow();
     }
+}
+
+void RecordView::updateTransport() {
+    const auto t = audioEngine.getTransportState();
+    const bool any = t.linked > 0;
+    transportPlay.setButtonText(t.playing ? "Pause" : "Play");
+    transportPlay.setEnabled(any);
+    transportStop.setEnabled(any);
+    transportLoop.setEnabled(any);
+    transportLoop.setToggleState(t.loop, juce::dontSendNotification);
+    transportBar.setActive(any);
+    transportBar.setPosition(t.lengthSeconds > 0.0 ? t.positionSeconds / t.lengthSeconds : 0.0,
+                             t.positionSeconds, t.lengthSeconds);
+    transportInfo.setText(any ? juce::String(t.linked) + (t.linked == 1 ? " track linked" : " tracks linked")
+                              : juce::String("Nothing linked - press Play on a take below"),
+                          juce::dontSendNotification);
 }
 
 void RecordView::tickSlow() {
@@ -845,6 +889,17 @@ void RecordView::resized() {
     formatCombo.setBounds(row2.removeFromRight(150));
     row2.removeFromRight(theme::ui::kRowGap);
     folderLabel.setBounds(row2);
+    area.removeFromTop(theme::ui::kRowGap);
+
+    auto row3 = area.removeFromTop(theme::ui::kControlH);
+    transportPlay.setBounds(row3.removeFromLeft(80));
+    row3.removeFromLeft(theme::ui::kRowGap);
+    transportStop.setBounds(row3.removeFromLeft(70));
+    row3.removeFromLeft(theme::ui::kRowGap);
+    transportLoop.setBounds(row3.removeFromLeft(70));
+    row3.removeFromLeft(theme::ui::kRowGap);
+    transportInfo.setBounds(row3.removeFromRight(juce::jmin(240, row3.getWidth() / 3)));
+    transportBar.setBounds(row3);
     area.removeFromTop(theme::ui::kSpace3);
 
     const int tracksH = juce::jmax(140, (area.getHeight() - theme::ui::kSectionGap) * 2 / 5);

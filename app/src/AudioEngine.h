@@ -850,7 +850,9 @@ public:
     // silence.
     juce::String setChannelPlaybackFile(std::uint32_t channelId, const juce::File& file);
     // Back to the silent input: drops the player and the saved path.
-    void clearChannelPlayback(std::uint32_t channelId);
+    // restoreLiveInput brings back the device the strip listened to before the
+    // recording was linked (reopened off the message thread).
+    void clearChannelPlayback(std::uint32_t channelId, bool restoreLiveInput = false);
     void setChannelPlaybackLoop(std::uint32_t channelId, bool loop);
     void playChannelPlayback(std::uint32_t channelId);
     void pauseChannelPlayback(std::uint32_t channelId);
@@ -860,6 +862,19 @@ public:
     // Every channel whose source is a recording with an open player. Play
     // resumes from the first member's position and starts all of them on the
     // same render block.
+    // One transport for every linked recording. Position and length are the
+    // first member's position and the longest file; loop applies to all.
+    struct TransportState {
+        int linked = 0;
+        bool playing = false;
+        bool loop = false;
+        double positionSeconds = 0.0;
+        double lengthSeconds = 0.0;
+        std::uint64_t underruns = 0;
+    };
+    TransportState getTransportState() const;
+    void seekAllLinked(double seconds);
+    void setAllLinkedLoop(bool loop);
     bool playAllLinked();
     void pauseAllLinked();
     void stopAllLinked();

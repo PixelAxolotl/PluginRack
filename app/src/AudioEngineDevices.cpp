@@ -199,7 +199,9 @@ juce::String AudioEngine::setChannelInputDeviceImpl(std::uint32_t channelId, con
             channel->duplexInput = false;
             channel->duplexInputChannels = 0;
             channel->inputDeviceName = silentDeviceName();
-            channel->sourceDeviceId.clear();
+            // A recording strip keeps the device it will return to.
+            if (channel->sourceKind != pluginrack::SourceKind::Recording)
+                channel->sourceDeviceId.clear();
             channel->inputError.clear();
             pruneUnusedCaptures(retiredCaptures);
             if (deadline) deadline->finish();

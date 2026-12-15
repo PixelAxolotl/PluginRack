@@ -1196,8 +1196,9 @@ juce::String AudioEngine::commitSceneRestoreWholeRig() {
         for (const auto& [id, name] : job.desiredInputDevices) {
             if (auto* channel = findChannel(id)) {
                 channel->inputDeviceName = name;
-                channel->sourceDeviceId = isSilentDeviceName(name) ? std::string{}
-                                                                 : name.toStdString();
+                if (channel->sourceKind != pluginrack::SourceKind::Recording) // keeps its live device
+                    channel->sourceDeviceId = isSilentDeviceName(name) ? std::string{}
+                                                                     : name.toStdString();
                 channel->inputError.clear();
             }
         }
@@ -1380,8 +1381,9 @@ juce::String AudioEngine::commitSceneRestorePerStrip() {
         for (const auto& [id, name] : job.desiredInputDevices) {
             if (auto* channel = findChannel(id)) {
                 channel->inputDeviceName = name;
-                channel->sourceDeviceId = isSilentDeviceName(name) ? std::string{}
-                                                                   : name.toStdString();
+                if (channel->sourceKind != pluginrack::SourceKind::Recording) // keeps its live device
+                    channel->sourceDeviceId = isSilentDeviceName(name) ? std::string{}
+                                                                       : name.toStdString();
                 channel->inputError.clear();
             }
         }

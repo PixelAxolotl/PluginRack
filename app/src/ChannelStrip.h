@@ -145,9 +145,6 @@ private:
     // True while the strip's source is a recorded track. Mirrors the engine
     // (refreshed with the input) so resized() can swap the chip for transport.
     bool recordingMode_ = false;
-    MiniButton playButton{juce::String::fromUTF8("\xe2\x96\xb6")};
-    MiniButton stopButton{juce::String::fromUTF8("\xe2\x96\xa0")};
-    MiniButton loopButton{"Loop"};
     PlaybackBar playbackBar;
     std::unique_ptr<juce::FileChooser> recordingChooser;
     juce::Rectangle<int> dragHandleBounds;
