@@ -237,6 +237,16 @@ void FilePlayer::seek(std::uint64_t frame) {
     state_.compare_exchange_strong(expected, static_cast<int>(State::Paused));
 }
 
+void FilePlayer::setLoop(bool loop) noexcept {
+    const bool was = loop_.exchange(loop, std::memory_order_acq_rel);
+    // A reader that already reached the end has queued the end marker; seeking
+    // to the current position restarts it so the loop takes effect.
+    if (loop && !was && open_ && state() != State::Ended
+        && readerAtEnd_.load(std::memory_order_acquire)) {
+        requestSeek(positionFrames());
+    }
+}
+
 void FilePlayer::setGroup(PlaybackGroup* group) noexcept {
     appliedGroupSeq_ = group != nullptr ? (group->pendingCommand() >> 8) : 0;
     group_.store(group, std::memory_order_release);
@@ -413,6 +423,7 @@ void FilePlayer::readerLoop() {
             stream_->seek(seekTarget_.load(std::memory_order_acquire));
             timeline = 0;
             eos = false;
+            readerAtEnd_.store(false, std::memory_order_release);
             pushed = 0;
         }
         if (eos || hold_.load(std::memory_order_acquire)) {
@@ -443,6 +454,7 @@ void FilePlayer::readerLoop() {
             slot.frames = 0;
             slot.filePos = filePos;
             eos = true;
+            readerAtEnd_.store(true, std::memory_order_release);
         } else {
             slot.eos = false;
             slot.frames = n;
@@ -522,10 +534,11 @@ bool PlaybackGroup::playAll(double timeoutSeconds) {
     std::uint64_t from = 0;
     {
         const std::lock_guard<std::mutex> lock(mutex_);
-        if (!members_.empty()) {
-            const FilePlayer& first = *members_.front();
-            if (first.state() != FilePlayer::State::Ended && first.state() != FilePlayer::State::Stopped) {
-                from = first.positionFrames();
+        // Resume from the furthest member that has not ended: a shorter track
+        // is clamped to its own length and must not drag the others back.
+        for (const FilePlayer* m : members_) {
+            if (m->state() != FilePlayer::State::Ended) {
+                from = std::max(from, m->positionFrames());
             }
         }
     }

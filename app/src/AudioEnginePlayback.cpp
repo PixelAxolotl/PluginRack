@@ -257,20 +257,31 @@ bool AudioEngine::isAnyLinkedPlaying() const {
 }
 
 juce::Array<juce::File> AudioEngine::listRecordedTakes(int maxTakes) const {
-    juce::Array<juce::File> takes;
-    const juce::File root(recordFolder_);
-    if (recordFolder_.isEmpty() || !root.isDirectory()) return takes;
-    for (const auto& entry : juce::RangedDirectoryIterator(root, false, "*", juce::File::findDirectories)) {
-        const auto name = entry.getFile().getFileName();
-        // yyyymmdd_hhmmss, the folder MultiTrackRecorder::start() creates.
-        bool match = name.length() == 15 && name[8] == '_';
-        for (int i = 0; match && i < 15; ++i)
-            if (i != 8 && !juce::CharacterFunctions::isDigit(name[i])) match = false;
-        if (match) takes.add(entry.getFile());
+    const auto now = juce::Time::getMillisecondCounter();
+    if (takeCacheFolder_ != recordFolder_ || takeCacheTime_ == 0 || now - takeCacheTime_ > 2000) {
+        takeCacheFolder_ = recordFolder_;
+        takeCacheTime_ = now;
+        takeCache_.clear();
+        const juce::File root(recordFolder_);
+        if (recordFolder_.isNotEmpty() && root.isDirectory()) {
+            // Any folder holding WAV files is a take: the recorder adds "_2" to
+            // a name already used, and the Record tab lets takes be renamed.
+            for (const auto& entry : juce::RangedDirectoryIterator(root, false, "*", juce::File::findDirectories)) {
+                const auto folder = entry.getFile();
+                for (const auto& wav : juce::RangedDirectoryIterator(folder, false, "*.wav")) {
+                    juce::ignoreUnused(wav);
+                    takeCache_.add(folder);
+                    break;
+                }
+            }
+            std::sort(takeCache_.begin(), takeCache_.end(), [](const juce::File& a, const juce::File& b) {
+                const auto ta = a.getLastModificationTime();
+                const auto tb = b.getLastModificationTime();
+                return ta != tb ? ta > tb : a.getFileName() > b.getFileName();
+            });
+        }
     }
-    std::sort(takes.begin(), takes.end(), [](const juce::File& a, const juce::File& b) {
-        return a.getFileName() > b.getFileName();
-    });
+    auto takes = takeCache_;
     if (takes.size() > maxTakes) takes.removeRange(maxTakes, takes.size() - maxTakes);
     return takes;
 }

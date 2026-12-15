@@ -997,13 +997,37 @@ MainComponent::MainComponent(AudioEngine* shared, bool controller)
             const auto base = juce::String(pluginrack::sanitizeTrackName(text.toStdString())).toLowerCase();
             return stem == base || (stem.startsWith(base + "_") && stem.substring(base.length() + 1).containsOnly("0123456789"));
         };
+        // Exact names first. A "_2" suffix means the second strip recording
+        // under that name, so two strips called alike each get their own file.
+        const auto link = [this, &wav](std::uint32_t id) {
+            const auto error = audioEngine.setChannelPlaybackFile(id, wav);
+            if (error.isNotEmpty()) showError(error);
+            return error.isEmpty();
+        };
+        const auto baseOf = [](const juce::String& text) {
+            return juce::String(pluginrack::sanitizeTrackName(text.toStdString())).toLowerCase();
+        };
         for (const auto& channel : audioEngine.getChannels()) {
-            if (matches(channel->recordName) || matches(channel->name)) {
-                const auto error = audioEngine.setChannelPlaybackFile(channel->id, wav);
-                if (error.isNotEmpty()) showError(error);
-                return error.isEmpty();
+            const auto& own = channel->recordName.isNotEmpty() ? channel->recordName : channel->name;
+            if (baseOf(own) == stem) return link(channel->id);
+        }
+        const auto suffix = stem.fromLastOccurrenceOf("_", false, false);
+        if (stem.containsChar('_') && suffix.isNotEmpty() && suffix.containsOnly("0123456789")) {
+            const auto base = stem.upToLastOccurrenceOf("_", false, false);
+            std::vector<std::uint32_t> named;
+            for (const auto& channel : audioEngine.getChannels()) {
+                const auto& own = channel->recordName.isNotEmpty() ? channel->recordName : channel->name;
+                if (baseOf(own) == base) named.push_back(channel->id);
+            }
+            if (!named.empty()) {
+                const auto index = juce::jlimit(0, static_cast<int>(named.size()) - 1,
+                                                suffix.getIntValue() - 1);
+                return link(named[static_cast<std::size_t>(index)]);
             }
         }
+        // Takes made before a patch name was set carry the strip name.
+        for (const auto& channel : audioEngine.getChannels())
+            if (matches(channel->name)) return link(channel->id);
         return false;
     };
     router.getRecordView().onPlayTake = [this, linkTrack](const juce::File& folder) {

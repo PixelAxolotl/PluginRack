@@ -780,6 +780,7 @@ public:
     bool stopRecording();
     // Message thread: ends a take before a device reload changes rate/streams.
     void interruptRecordingForReload();
+    void interruptRecordingIfRateChanges(double newRate);
     bool isRecording() const { return recorder_.isRecording(); }
     // Frames recorded so far / frames lost to full rings, for the UI.
     double getRecordElapsedSeconds() const;
@@ -2038,6 +2039,12 @@ private:
     // Live recorder: audio thread pushes through pushRecordTap, the recorder's
     // own writer thread drains. Format/folder are message-thread state.
     pluginrack::MultiTrackRecorder recorder_;
+    // Serialises start and stop: the device worker can end a take too.
+    juce::CriticalSection recordControlLock_;
+    // listRecordedTakes() is polled by views; rescan at most every 2 s.
+    mutable juce::Array<juce::File> takeCache_;
+    mutable juce::String takeCacheFolder_;
+    mutable juce::uint32 takeCacheTime_ = 0;
     // Starts every recording channel on one render block; beginBlock() runs at
     // the top of each render pass. Members are the Channel::player objects.
     pluginrack::PlaybackGroup playbackGroup_;

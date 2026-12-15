@@ -106,6 +106,7 @@ std::vector<pluginrack::RecordTrackSpec> AudioEngine::getArmedTrackSpecs() const
 
 AudioEngine::RecordStartResult AudioEngine::startRecording() {
     RecordStartResult result;
+    const juce::ScopedLock control(recordControlLock_);
     if (recorder_.isRecording()) {
         result.error = "Already recording.";
         return result;
@@ -132,6 +133,7 @@ AudioEngine::RecordStartResult AudioEngine::startRecording() {
 }
 
 bool AudioEngine::stopRecording() {
+    const juce::ScopedLock control(recordControlLock_);
     return recorder_.stop();
 }
 
@@ -140,7 +142,16 @@ double AudioEngine::getRecordElapsedSeconds() const {
     return rate > 0 ? static_cast<double>(recorder_.elapsedFrames()) / rate : 0.0;
 }
 
+void AudioEngine::interruptRecordingIfRateChanges(double newRate) {
+    const juce::ScopedLock control(recordControlLock_);
+    // A take's WAV headers carry the rate it started at.
+    if (newRate > 0.0 && recorder_.isRecording()
+        && std::abs(newRate - static_cast<double>(recorder_.sampleRate())) > 0.5)
+        interruptRecordingForReload();
+}
+
 void AudioEngine::interruptRecordingForReload() {
+    const juce::ScopedLock control(recordControlLock_);
     if (!recorder_.isRecording()) return;
     recorder_.stop();
     recordInterrupted_.store(true);
