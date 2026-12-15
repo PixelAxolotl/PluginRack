@@ -29,14 +29,37 @@ std::vector<AudioEngine::RecordArmEntry> AudioEngine::getRecordArmEntries() cons
     const juce::ScopedLock lock(stateLock);
     for (const auto& channel : channels)
         entries.push_back({pluginrack::RecordSourceKind::Channel, channel->id, channel->name,
-                           channel->recordArmed.get()});
+                           channel->recordArmed.get(), channel->recordName});
     for (const auto& bus : buses)
         entries.push_back({pluginrack::RecordSourceKind::Bus, bus->id, bus->name,
-                           bus->recordArmed.get()});
+                           bus->recordArmed.get(), bus->recordName});
     for (const auto& output : outputs)
         entries.push_back({pluginrack::RecordSourceKind::Output, output->id, output->name,
-                           output->recordArmed.get()});
+                           output->recordArmed.get(), output->recordName});
     return entries;
+}
+
+void AudioEngine::setRecordName(pluginrack::RecordSourceKind kind, std::uint32_t id,
+                                const juce::String& name) {
+    const auto trimmed = name.trim();
+    {
+        const juce::ScopedLock lock(stateLock);
+        switch (kind) {
+            case pluginrack::RecordSourceKind::Channel:
+                for (auto& channel : channels)
+                    if (channel->id == id) channel->recordName = trimmed;
+                break;
+            case pluginrack::RecordSourceKind::Bus:
+                for (auto& bus : buses)
+                    if (bus->id == id) bus->recordName = trimmed;
+                break;
+            case pluginrack::RecordSourceKind::Output:
+                for (auto& output : outputs)
+                    if (output->id == id) output->recordName = trimmed;
+                break;
+        }
+    }
+    bumpStructureRevision(); // saved with the scene
 }
 
 void AudioEngine::setRecordArmed(pluginrack::RecordSourceKind kind, std::uint32_t id, bool armed) {
@@ -70,17 +93,18 @@ std::vector<pluginrack::RecordTrackSpec> AudioEngine::getArmedTrackSpecs() const
     for (const auto& channel : channels) {
         if (!channel->recordArmed.get()) continue;
         specs.push_back({pluginrack::RecordSourceKind::Channel, channel->id,
-                         channel->name.toStdString(),
+                         (channel->recordName.isNotEmpty() ? channel->recordName : channel->name).toStdString(),
                          channel->layout == pluginrack::ChannelLayout::Mono ? 1 : 2});
     }
     for (const auto& bus : buses) {
         if (!bus->recordArmed.get()) continue;
-        specs.push_back({pluginrack::RecordSourceKind::Bus, bus->id, bus->name.toStdString(), 2});
+        specs.push_back({pluginrack::RecordSourceKind::Bus, bus->id,
+                         (bus->recordName.isNotEmpty() ? bus->recordName : bus->name).toStdString(), 2});
     }
     for (const auto& output : outputs) {
         if (!output->recordArmed.get()) continue;
         specs.push_back({pluginrack::RecordSourceKind::Output, output->id,
-                         output->name.toStdString(), 2});
+                         (output->recordName.isNotEmpty() ? output->recordName : output->name).toStdString(), 2});
     }
     return specs;
 }

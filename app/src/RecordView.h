@@ -15,6 +15,7 @@
 
 #include "AudioEngine.h"
 #include "PageHeader.h"
+#include "PatchView.h"
 #include "PlaybackBar.h"
 
 // The Record tab. Top half: the Record button, record folder / format / tap
@@ -178,6 +179,9 @@ private:
     juce::TextButton transportLoop{"Loop"};
     PlaybackBar transportBar;
     juce::Label transportInfo;
+    // Patch bay overlay: record names and playback targets drawn as cables.
+    juce::TextButton patchButton{"Patch"};
+    PatchView patchView{audioEngine};
     juce::TextButton folderButton{"Record folder..."};
     juce::Label folderLabel;
     juce::ComboBox formatCombo;

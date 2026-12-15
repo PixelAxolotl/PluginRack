@@ -704,6 +704,7 @@ void to_json(nlohmann::json& j, const Strip& strip) {
         {"eqRtaOffsetDb", strip.eqRtaOffsetDb},
         {"eqRtaWeighting", strip.eqRtaWeighting},
     };
+    if (!strip.recordName.empty()) j["recordName"] = strip.recordName;
 }
 
 void from_json(const nlohmann::json& j, Strip& strip) {
@@ -746,6 +747,7 @@ void from_json(const nlohmann::json& j, Strip& strip) {
     strip.eqDelayMs = j.value("eqDelayMs", 0.0f);
     strip.eqPhaseFlip = j.value("eqPhaseFlip", false);
     strip.colourHue = j.value("colourHue", 0.0f);
+    strip.recordName = j.value("recordName", std::string{});
     // Absent before the offset was saved: 0 is the default view.
     strip.eqRtaOffsetDb = j.value("eqRtaOffsetDb", 0.0f);
     strip.eqRtaWeighting = j.value("eqRtaWeighting", 0);

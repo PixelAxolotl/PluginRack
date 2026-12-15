@@ -336,6 +336,16 @@ RecordView::RecordView(AudioEngine& engine)
     timeLabel.setJustificationType(juce::Justification::centredLeft);
     addAndMakeVisible(timeLabel);
 
+    theme::ui::styleButton(patchButton);
+    patchButton.setClickingTogglesState(true);
+    patchButton.setTooltip("Open the patch bay: choose each strip's file name and which channel plays each file");
+    patchButton.onClick = [this] {
+        patchView.setVisible(patchButton.getToggleState());
+        if (patchButton.getToggleState()) patchView.toFront(false);
+    };
+    addAndMakeVisible(patchButton);
+    addChildComponent(patchView);
+
     for (auto* button : {&transportPlay, &transportStop, &transportLoop}) {
         theme::ui::styleButton(*button);
         addAndMakeVisible(*button);
@@ -878,8 +888,10 @@ void RecordView::resized() {
     auto row1 = area.removeFromTop(theme::ui::kControlH);
     recordButton.setBounds(row1.removeFromLeft(110));
     row1.removeFromLeft(theme::ui::kSpace3);
+    patchButton.setBounds(row1.removeFromRight(90));
     timeLabel.setBounds(row1);
     area.removeFromTop(theme::ui::kRowGap);
+    patchView.setBounds(area);
 
     auto row2 = area.removeFromTop(theme::ui::kControlH);
     folderButton.setBounds(row2.removeFromLeft(140));

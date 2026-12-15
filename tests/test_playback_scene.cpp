@@ -289,3 +289,16 @@ TEST_CASE("a recording channel and a tone channel render side by side offline") 
     for (std::size_t i = 2500 * 2; i < result[0].size(); ++i) tail = std::max(tail, std::fabs(result[0][i]));
     CHECK(tail > 0.1f);
 }
+
+TEST_CASE("a strip's record name round-trips and is omitted when empty") {
+    Scene scene = makeScene("", false);
+    scene.channels[0].recordName = "Lead vocal";
+    const std::string text = toJson(scene);
+    const SceneLoadResult loaded = fromJson(text);
+    REQUIRE(loaded.scene.has_value());
+    CHECK(loaded.scene->channels[0].recordName == "Lead vocal");
+    CHECK(*loaded.scene == scene);
+
+    scene.channels[0].recordName.clear();
+    CHECK(toJson(scene).find("recordName") == std::string::npos);
+}

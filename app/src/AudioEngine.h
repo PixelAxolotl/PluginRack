@@ -227,6 +227,7 @@ public:
     struct Channel {
         std::uint32_t id = 0;
         juce::String name;
+        juce::String recordName; // patch: file name to record under ("" = name); stateLock
         juce::Atomic<float> gainDb{0.0f};
         juce::Atomic<float> trimDb{0.0f};
         // Auto mic trim: the message thread posts a command and polls state;
@@ -401,6 +402,7 @@ public:
     struct Output {
         std::uint32_t id = 0;
         juce::String name;
+        juce::String recordName; // patch: file name to record under ("" = name); stateLock
         juce::Atomic<float> peak{0.0f};
         // Per-side peaks for the stereo meter; same writer/reader rule as the
         // channel strip's pair.
@@ -801,10 +803,14 @@ public:
         std::uint32_t id = 0;
         juce::String name;
         bool armed = false;
+        juce::String recordName; // "" = records under the strip name
     };
     // Every channel, bus and output, in mixer order.
     std::vector<RecordArmEntry> getRecordArmEntries() const;
     void setRecordArmed(pluginrack::RecordSourceKind kind, std::uint32_t id, bool armed);
+    // Patch: the file name a source records under ("" = its strip name).
+    // Saved with the scene.
+    void setRecordName(pluginrack::RecordSourceKind kind, std::uint32_t id, const juce::String& name);
     // The current (or, once stopped, the last) take. Counts stay valid until
     // the next startRecording().
     int getRecordTrackCount() const { return static_cast<int>(recorder_.trackCount()); }

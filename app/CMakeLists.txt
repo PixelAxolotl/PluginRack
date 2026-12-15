@@ -51,6 +51,8 @@ target_sources(pluginrack_app PRIVATE
     src/PageHeader.h
     src/PresetSelector.cpp
     src/PresetSelector.h
+    src/PatchView.cpp
+    src/PatchView.h
     src/PlaybackBar.h
     src/RealtimeThread.h
     src/DeviceMenu.h

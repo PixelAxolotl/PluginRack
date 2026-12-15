@@ -10,6 +10,7 @@ namespace {
 template <typename Strip>
 void clearIdentity(Strip& strip) {
     strip.name.clear();
+    strip.recordName.clear();
     strip.colourHue = 0.0f;
 }
 

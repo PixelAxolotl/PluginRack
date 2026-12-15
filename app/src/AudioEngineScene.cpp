@@ -62,6 +62,7 @@ template <typename LiveStrip, typename SavedStrip>
 void copyStripFields(const LiveStrip& from, SavedStrip& to) {
     to.id = from.id;
     to.name = from.name.toStdString();
+    to.recordName = from.recordName.toStdString();
     to.layout = from.layout;
     to.gainDb = from.gainDb.get();
     to.muted = from.muted.get();

@@ -992,10 +992,16 @@ MainComponent::MainComponent(AudioEngine* shared, bool controller)
     // channel's device menu.
     const auto linkTrack = [this](const juce::File& wav) {
         const auto stem = wav.getFileNameWithoutExtension().toLowerCase();
+        // A channel matches by the file name it records under (its patch name,
+        // or the strip name) and by its strip name, for takes made before the
+        // patch name was set. The patch bay (Record tab) links files explicitly.
+        const auto matches = [&stem](const juce::String& text) {
+            if (text.isEmpty()) return false;
+            const auto base = juce::String(pluginrack::sanitizeTrackName(text.toStdString())).toLowerCase();
+            return stem == base || (stem.startsWith(base + "_") && stem.substring(base.length() + 1).containsOnly("0123456789"));
+        };
         for (const auto& channel : audioEngine.getChannels()) {
-            const auto base = juce::String(pluginrack::sanitizeTrackName(channel->name.toStdString()))
-                                  .toLowerCase();
-            if (stem == base || (stem.startsWith(base + "_") && stem.substring(base.length() + 1).containsOnly("0123456789"))) {
+            if (matches(channel->recordName) || matches(channel->name)) {
                 const auto error = audioEngine.setChannelPlaybackFile(channel->id, wav);
                 if (error.isNotEmpty()) showError(error);
                 return error.isEmpty();

@@ -169,6 +169,9 @@ inline Tap resolveItemTap(const std::vector<ChainItem>& chain, Tap tap) {
 struct Strip {
     std::uint32_t id = 0;
     std::string name;
+    // File name this strip records under (patch). Empty means "use the strip
+    // name". Additive: absent in older scenes.
+    std::string recordName;
     ChannelLayout layout = ChannelLayout::Stereo;
     float gainDb = 0.0f;
     bool muted = false;

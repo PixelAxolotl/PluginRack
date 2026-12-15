@@ -209,6 +209,7 @@ void clearIdentity(Scene& scene) {
     scene.audio.reset();
     for (Channel& channel : scene.channels) {
         channel.name.clear();
+        channel.recordName.clear();
         channel.colourHue = 0.0f;
         channel.sourceKind = SourceKind::Hardware;
         channel.sourceDeviceId.clear();
@@ -218,6 +219,7 @@ void clearIdentity(Scene& scene) {
     }
     for (Output& output : scene.outputs) {
         output.name.clear();
+        output.recordName.clear();
         output.colourHue = 0.0f;
         output.kind = OutputKind::Physical;
         output.deviceId.clear();
@@ -225,6 +227,7 @@ void clearIdentity(Scene& scene) {
     }
     for (Bus& bus : scene.buses) {
         bus.name.clear();
+        bus.recordName.clear();
         bus.colourHue = 0.0f;
     }
 }

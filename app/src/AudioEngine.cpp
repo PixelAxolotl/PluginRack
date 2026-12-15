@@ -5548,6 +5548,7 @@ juce::String AudioEngine::prepareSceneRestore(const pluginrack::Scene& scene, bo
         auto channel = std::make_unique<Channel>();
         channel->id = savedChannel.id;
         channel->name = savedChannel.name;
+        channel->recordName = juce::String(savedChannel.recordName);
         channel->gainDb = savedChannel.gainDb;
         channel->trimDb = savedChannel.trimDb;
         channel->pan = savedChannel.pan;
@@ -5696,6 +5697,7 @@ juce::String AudioEngine::prepareSceneRestore(const pluginrack::Scene& scene, bo
         auto output = std::make_unique<Output>();
         output->id = savedOutput.id;
         output->name = savedOutput.name;
+        output->recordName = juce::String(savedOutput.recordName);
         output->layout = savedOutput.layout;
         output->flipped = savedOutput.flipped;
         output->monitor = savedOutput.monitor;
@@ -5814,6 +5816,7 @@ juce::String AudioEngine::prepareSceneRestore(const pluginrack::Scene& scene, bo
         auto bus = std::make_unique<Bus>();
         bus->id = savedBus.id;
         bus->name = savedBus.name;
+        bus->recordName = juce::String(savedBus.recordName);
         bus->layout = savedBus.layout;
         bus->gainDb = savedBus.gainDb;
         bus->trimDb = savedBus.trimDb;
