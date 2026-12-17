@@ -252,10 +252,7 @@ void drawSaturation(juce::Graphics& g, juce::Rectangle<float> area,
 
 void EffectGraphComponent::paint(juce::Graphics& g) {
     const auto bounds = getLocalBounds().toFloat();
-    g.setColour(theme::control());
-    g.fillRoundedRectangle(bounds, 4.0f);
-    g.setColour(theme::border());
-    g.drawRoundedRectangle(bounds.reduced(0.5f), 4.0f, 1.0f);
+    theme::ui::drawDisplay(g, bounds);
     const auto inner = bounds.reduced(2.0f);
     switch (kind) {
         case Kind::Reverb: drawReverb(g, inner, reverb, false); break;

@@ -193,10 +193,7 @@ void drawFrame(juce::Graphics& g, juce::Rectangle<float> bounds, juce::Rectangle
                bool frequencyScale, std::size_t historySamples = 0,
                double historyIntervalSeconds = 0.0) {
     g.fillAll(theme::bg());
-    g.setColour(theme::control());
-    g.fillRoundedRectangle(bounds.reduced(1.0f), 4.0f);
-    g.setColour(theme::border());
-    g.drawRoundedRectangle(bounds.reduced(1.0f), 4.0f, 1.0f);
+    theme::ui::drawDisplay(g, bounds.reduced(1.0f));
 
     static const juce::Font gridFont{juce::FontOptions(9.0f)};
     g.setFont(gridFont);

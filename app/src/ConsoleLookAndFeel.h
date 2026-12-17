@@ -17,6 +17,14 @@ public:
                           float sliderPos, float minSliderPos, float maxSliderPos,
                           juce::Slider::SliderStyle, juce::Slider&) override;
 
+    // Combo boxes and tick boxes share the console's button material.
+    void drawComboBox(juce::Graphics&, int width, int height, bool isButtonDown,
+                      int buttonX, int buttonY, int buttonW, int buttonH,
+                      juce::ComboBox&) override;
+    void drawTickBox(juce::Graphics&, juce::Component&, float x, float y, float w, float h,
+                     bool ticked, bool isEnabled, bool shouldDrawButtonAsHighlighted,
+                     bool shouldDrawButtonAsDown) override;
+
     // Every slider value box is a numeric readout, so it is created in the
     // monospace face once here instead of being restyled slider by slider.
     // A dragged fader or a routing send then never reflows its own text.

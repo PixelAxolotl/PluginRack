@@ -108,6 +108,7 @@ void DelayWindow::paint(juce::Graphics& g) {
     theme::ui::drawWindowHeader(
         g, getLocalBounds().reduced(theme::ui::kEffectPad)
                .removeFromTop(theme::ui::kEffectHeaderH));
+    theme::ui::drawDeck(g, *this, { &time, &feedback, &lowCut, &highCut, &mix });
 }
 
 void DelayWindow::lookAndFeelChanged() {

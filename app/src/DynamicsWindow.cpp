@@ -263,6 +263,8 @@ void DynamicsWindow::paint(juce::Graphics& g) {
     theme::ui::drawWindowHeader(
         g, getLocalBounds().reduced(theme::ui::kEffectPad)
                .removeFromTop(theme::ui::kEffectHeaderH));
+    theme::ui::drawDeck(g, *this, { &gateThreshold, &gateRange, &gateAttack, &gateRelease, &gateHold, &gateHysteresis, &gateSidechain });
+    theme::ui::drawDeck(g, *this, { &threshold, &ratio, &attack, &release, &makeup, &inputGain, &knee, &mix });
 }
 
 void DynamicsWindow::lookAndFeelChanged() {
@@ -492,10 +494,7 @@ void DynamicsWindow::timerCallback() {
 
 void DynamicsWindow::GainReductionGauge::paint(juce::Graphics& g) {
     auto bounds = getLocalBounds().toFloat().reduced(1.0f);
-    g.setColour(theme::control());
-    g.fillRoundedRectangle(bounds, 4.0f);
-    g.setColour(theme::border());
-    g.drawRoundedRectangle(bounds, 4.0f, 1.0f);
+    theme::ui::drawDisplay(g, bounds);
 
     g.setColour(theme::dim());
     g.setFont(juce::Font(juce::FontOptions(10.0f)));

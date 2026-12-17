@@ -269,7 +269,7 @@ void MultibandCurveComponent::mouseDoubleClick(const juce::MouseEvent& e) {
 }
 
 void MultibandCurveComponent::paint(juce::Graphics& g) {
-    g.fillAll(theme::strip());
+    g.fillAll(theme::ui::displayColour());
 
     const auto graph = TraceGraphComponent::graphBounds(getLocalBounds());
     if (graph.getWidth() < 40.0f || graph.getHeight() < 40.0f || effect.bands.empty()) return;

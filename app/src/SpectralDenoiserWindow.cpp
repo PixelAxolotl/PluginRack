@@ -115,10 +115,7 @@ float SpectralDenoiserProfileView::trimPixelsPerDb() const {
 
 void SpectralDenoiserProfileView::paint(juce::Graphics& g) {
     auto plot = plotArea();
-    g.setColour(theme::control());
-    g.fillRoundedRectangle(getLocalBounds().toFloat(), 4.0f);
-    g.setColour(theme::border());
-    g.drawRoundedRectangle(getLocalBounds().toFloat().reduced(0.5f), 4.0f, 1.0f);
+    theme::ui::drawDisplay(g, getLocalBounds().toFloat());
 
     g.setColour(theme::line().withAlpha(0.35f));
     const double nyquist = (effect.profileSampleRate > 0.0 ? effect.profileSampleRate : 48000.0) * 0.5;
@@ -657,6 +654,7 @@ void SpectralDenoiserWindow::paint(juce::Graphics& g) {
     theme::ui::drawWindowHeader(
         g, getLocalBounds().reduced(theme::ui::kEffectPad)
                .removeFromTop(theme::ui::kEffectHeaderH));
+    theme::ui::drawDeck(g, *this, { &reduction, &thresholdOffset, &mix, &speed, &stereoLink, &learnLength });
 }
 
 void SpectralDenoiserWindow::lookAndFeelChanged() {

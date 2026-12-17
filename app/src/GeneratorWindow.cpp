@@ -158,6 +158,7 @@ void GeneratorWindow::paint(juce::Graphics& g) {
     g.fillAll(theme::bg());
     theme::ui::drawWindowHeader(
         g, getLocalBounds().reduced(theme::ui::kEffectPad).removeFromTop(theme::ui::kEffectHeaderH));
+    theme::ui::drawDeck(g, *this, { &level, &frequency, &sweepStart, &sweepEnd, &sweepSeconds });
 }
 
 void GeneratorWindow::lookAndFeelChanged() {

@@ -483,6 +483,8 @@ void MultibandWindow::paint(juce::Graphics& g) {
     theme::ui::drawWindowHeader(
         g, getLocalBounds().reduced(theme::ui::kEffectPad)
                .removeFromTop(theme::ui::kEffectHeaderH));
+    theme::ui::drawDeck(g, *this, { &freq, &q, &threshold, &range, &attack, &release, &hold });
+    theme::ui::drawDeck(g, *this, { &inputGain, &outputGain, &mix, &lookahead });
 }
 
 void MultibandWindow::lookAndFeelChanged() {

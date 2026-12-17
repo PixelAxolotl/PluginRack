@@ -114,10 +114,21 @@ inline const std::vector<float>& stripHues() {
     return hues;
 }
 
+// Every hue is brought to the same relative luminance, so no channel colour
+// shouts over another: bright hues are dimmed, dark ones (blue, violet) are
+// washed toward white. Both steps keep the hue itself.
 inline juce::Colour stripColour(float hueDegrees) {
-    if (isLight())
-        return juce::Colour::fromHSV(hueDegrees / 360.0f, 0.78f, 0.72f, 1.0f);
-    return juce::Colour::fromHSV(hueDegrees / 360.0f, 0.75f, 0.95f, 1.0f);
+    const float target = isLight() ? 0.20f : 0.42f;
+    const auto pure = juce::Colour::fromHSV(hueDegrees / 360.0f, 0.68f, 1.0f, 1.0f);
+    const bool tooBright = relativeLuminance(pure) > target;
+    const auto other = tooBright ? juce::Colours::black : juce::Colours::white;
+    float low = 0.0f, high = 1.0f;
+    for (int i = 0; i < 10; ++i) {
+        const float mid = 0.5f * (low + high);
+        const bool past = (relativeLuminance(pure.interpolatedWith(other, mid)) < target) == tooBright;
+        (past ? high : low) = mid;
+    }
+    return pure.interpolatedWith(other, 0.5f * (low + high));
 }
 
 inline float randomStripHue(juce::Random& rng) {
@@ -167,8 +178,10 @@ inline void drawStripAccent(juce::Graphics& g, juce::Rectangle<int> bounds, floa
 // Rack left panel, so edges always round identically.
 inline void drawStripFace(juce::Graphics& g, juce::Rectangle<int> bounds) {
     constexpr float kCorner = 6.0f;
-    g.setColour(strip());
-    g.fillRoundedRectangle(bounds.toFloat(), kCorner);
+    const auto face = bounds.toFloat();
+    g.setGradientFill(juce::ColourGradient::vertical(elevated(strip(), 0.06f), face.getY(),
+                                                     strip(), face.getY() + 90.0f));
+    g.fillRoundedRectangle(face, kCorner);
     g.setColour(border());
     g.drawRoundedRectangle(bounds.toFloat().reduced(0.5f), kCorner, 1.0f);
 }
@@ -266,6 +279,17 @@ inline juce::Font numberBoldFont(float heightPx) {
 inline juce::Font numberFont() { return numberFont(kBodyPt); }
 inline juce::Font numberBoldFont() { return numberBoldFont(kBodyPt); }
 
+// Recessed "glass" behind every curve, trace and effect picture.
+inline juce::Colour displayColour() {
+    return isLight() ? strip() : bg().darker(0.35f);
+}
+inline void drawDisplay(juce::Graphics& g, juce::Rectangle<float> bounds) {
+    g.setColour(displayColour());
+    g.fillRoundedRectangle(bounds, 4.0f);
+    g.setColour(border());
+    g.drawRoundedRectangle(bounds.reduced(0.5f), 4.0f, 1.0f);
+}
+
 // Panel fill + hairline, the console's only container treatment.
 inline void drawPanel(juce::Graphics& g, juce::Rectangle<int> bounds,
                       juce::Colour fill = panel(), juce::Colour outline = border()) {
@@ -275,26 +299,44 @@ inline void drawPanel(juce::Graphics& g, juce::Rectangle<int> bounds,
     g.drawRoundedRectangle(bounds.toFloat().reduced(0.5f), 3.0f, 1.0f);
 }
 
-// Built-in window top bar: the same encased bar in every plugin window.
-// Panel fill + hairline, plus a 4 px cyan accent on the left so the bar
-// reads as a unit that holds the title, Enable, and preset.
+// Built-in window top bar: the same faceplate in every plugin window, with a
+// lit lamp beside the title so the bar reads as one unit of hardware.
 inline void drawWindowHeader(juce::Graphics& g, juce::Rectangle<int> bounds) {
-    drawPanel(g, bounds);
-    const auto strip = juce::Rectangle<float>(static_cast<float>(bounds.getX()) + 6.0f,
-                                              static_cast<float>(bounds.getY()) + 6.0f,
-                                              4.0f,
-                                              static_cast<float>(bounds.getHeight() - 12));
-    g.setColour(cyan());
-    g.fillRoundedRectangle(strip, 2.0f);
+    const auto plate = bounds.toFloat();
+    g.setGradientFill(juce::ColourGradient::vertical(elevated(panel(), 0.16f), plate.getY(),
+                                                     panel(), plate.getBottom()));
+    g.fillRoundedRectangle(plate, 4.0f);
+    g.setColour(border());
+    g.drawRoundedRectangle(plate.reduced(0.5f), 4.0f, 1.0f);
+    const auto lamp = juce::Rectangle<float>(7.0f, 7.0f)
+                          .withCentre({ plate.getX() + 9.0f, plate.getCentreY() });
+    g.setColour(green().withAlpha(0.22f));
+    g.fillEllipse(lamp.expanded(3.0f));
+    g.setColour(green());
+    g.fillEllipse(lamp);
 }
 
-// Built-in window title: 15 px bold cyan, left-aligned, truncated with an
-// ellipsis so a long title never overlaps the Enable button.
+// Built-in window title: left-aligned, truncated with an ellipsis so a long
+// title never overlaps the Enable button.
 inline void styleTitleLabel(juce::Label& label) {
-    label.setFont(juce::Font(juce::FontOptions(15.0f, juce::Font::bold)));
-    label.setColour(juce::Label::textColourId, cyan());
+    label.setFont(juce::Font(juce::FontOptions(16.0f, juce::Font::bold)));
+    label.setColour(juce::Label::textColourId, theme::text());
     label.setJustificationType(juce::Justification::centredLeft);
     label.setMinimumHorizontalScale(0.7f);
+}
+
+// Raised deck behind a window's controls: wraps whatever the given components
+// cover, so the panel follows the layout instead of repeating its numbers.
+inline void drawDeck(juce::Graphics& g, const juce::Component& window,
+                     std::initializer_list<const juce::Component*> controls) {
+    juce::Rectangle<int> deck;
+    for (const auto* control : controls)
+        if (control->isVisible() && !control->getBounds().isEmpty())
+            deck = deck.getUnion(window.getLocalArea(control, control->getLocalBounds()));
+    if (deck.isEmpty()) return;
+    // The extra height takes in the captions that sit above the knobs.
+    deck = deck.expanded(8, 4).withTop(deck.getY() - 18).getIntersection(window.getLocalBounds().reduced(2));
+    drawPanel(g, deck);
 }
 
 // One rotary-knob vocabulary for every built-in window, from the EQ knob

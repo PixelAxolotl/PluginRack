@@ -196,8 +196,7 @@ void FeedbackSuppressorGraph::paint(juce::Graphics& g) {
     auto bounds = getLocalBounds().reduced(1);
     if (bounds.getWidth() < 40 || bounds.getHeight() < 40) return;
 
-    g.setColour(theme::panel());
-    g.fillRoundedRectangle(bounds.toFloat(), 3.0f);
+    theme::ui::drawDisplay(g, bounds.toFloat());
 
     auto plot = bounds.reduced(8);
     auto title = plot.removeFromTop(14);
@@ -494,7 +493,7 @@ FeedbackSuppressorWindow::FeedbackSuppressorWindow(const juce::String& title,
               kFeedbackSuppressorMaxGainReductionMultiplier, 0.05, "x",
               kFeedbackSuppressorDefaultGainReductionMultiplier, theme::amber());
     gainReductionMultiplier.textFromValueFunction = [](double value) {
-        return juce::String(value, 2) + "x";
+        return juce::String(value, 2);
     };
     gainReductionMultiplier.setTooltip(
         "Multiplies the detected gain reduction before the Attenuation cap");
@@ -764,6 +763,7 @@ void FeedbackSuppressorWindow::paint(juce::Graphics& g) {
     theme::ui::drawWindowHeader(
         g, getLocalBounds().reduced(theme::ui::kEffectPad)
                .removeFromTop(theme::ui::kEffectHeaderH));
+    theme::ui::drawDeck(g, *this, { &strength, &attenuation, &gainReductionMultiplier, &sensitivity, &highPass, &lowPass, &attack, &hold, &release, &detectionDelay });
 }
 
 void FeedbackSuppressorWindow::lookAndFeelChanged() {

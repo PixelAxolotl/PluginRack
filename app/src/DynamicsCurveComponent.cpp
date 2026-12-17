@@ -124,10 +124,7 @@ void DynamicsCurveComponent::rebuildCurves(juce::Rectangle<float> graph) {
 
 void DynamicsCurveComponent::paint(juce::Graphics& g) {
     auto bounds = getLocalBounds().toFloat().reduced(1.0f);
-    g.setColour(theme::control());
-    g.fillRoundedRectangle(bounds, 4.0f);
-    g.setColour(theme::border());
-    g.drawRoundedRectangle(bounds, 4.0f, 1.0f);
+    theme::ui::drawDisplay(g, bounds);
 
     auto inner = bounds.reduced(10.0f);
     const auto caption = inner.removeFromTop(12.0f);

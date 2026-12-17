@@ -313,7 +313,7 @@ void EQCurveComponent::rebuildCurvePaths() {
 }
 
 void EQCurveComponent::paint(juce::Graphics& g) {
-    g.fillAll(theme::strip());
+    g.fillAll(theme::ui::displayColour());
 
     const int w = getWidth();
     const int h = getHeight();

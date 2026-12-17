@@ -97,6 +97,7 @@ void ReverbWindow::paint(juce::Graphics& g) {
     theme::ui::drawWindowHeader(
         g, getLocalBounds().reduced(theme::ui::kEffectPad)
                .removeFromTop(theme::ui::kEffectHeaderH));
+    theme::ui::drawDeck(g, *this, { &size, &damping, &preDelay, &width, &mix });
 }
 
 void ReverbWindow::lookAndFeelChanged() {

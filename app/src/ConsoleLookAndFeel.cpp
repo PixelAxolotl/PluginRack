@@ -3,7 +3,20 @@
 #include "LevelMeter.h"
 #include "Theme.h"
 
+namespace {
+// A cap or plate lit from above: the one material every control is made of.
+void fillLit(juce::Graphics& g, juce::Rectangle<float> r, juce::Colour face, float corner) {
+    g.setGradientFill(juce::ColourGradient::vertical(theme::elevated(face, 0.14f), r.getY(),
+                                                     theme::recessed(face, 0.10f), r.getBottom()));
+    g.fillRoundedRectangle(r, corner);
+}
+} // namespace
+
 ConsoleLookAndFeel::ConsoleLookAndFeel() {
+    // Bahnschrift is the DIN engineering face that ships with Windows: the
+    // lettering of rack gear. Without it the system sans stays.
+    if (juce::Font::findAllTypefaceNames().contains("Bahnschrift"))
+        setDefaultSansSerifTypefaceName("Bahnschrift");
     refreshColours();
 }
 
@@ -40,6 +53,16 @@ void ConsoleLookAndFeel::refreshColours() {
     setColour(juce::TextEditor::textColourId, text());
     setColour(juce::TextEditor::outlineColourId, border());
     setColour(juce::TextEditor::focusedOutlineColourId, cyan());
+    setColour(juce::ComboBox::backgroundColourId, control());
+    setColour(juce::ComboBox::textColourId, text());
+    setColour(juce::ComboBox::arrowColourId, dim());
+    setColour(juce::ComboBox::outlineColourId, border());
+    setColour(juce::ToggleButton::textColourId, text());
+    setColour(juce::ToggleButton::tickColourId, green());
+    setColour(juce::ToggleButton::tickDisabledColourId, dim());
+    setColour(juce::Slider::trackColourId, green());
+    setColour(juce::Slider::backgroundColourId, control());
+    setColour(juce::Slider::thumbColourId, text());
     setColour(juce::CaretComponent::caretColourId, text());
     setColour(juce::ResizableWindow::backgroundColourId, bg());
 }
@@ -60,37 +83,49 @@ void ConsoleLookAndFeel::drawRotarySlider(juce::Graphics& g, int x, int y, int w
     const auto outline = slider.findColour(juce::Slider::rotarySliderOutlineColourId);
     const auto fill = slider.findColour(juce::Slider::rotarySliderFillColourId);
 
-    g.setColour(theme::elevated(theme::bg(), 0.08f));
-    g.fillEllipse(bounds);
-    g.setColour(outline.withAlpha(0.9f));
-    g.drawEllipse(bounds, 1.0f);
+    const bool enabled = slider.isEnabled();
+    const float alpha = enabled ? 1.0f : 0.4f;
+
+    // Printed scale around the knob, only where there is room to read it.
+    if (radius >= 22.0f) {
+        g.setColour(theme::line().withMultipliedAlpha(alpha));
+        for (int i = 0; i <= 10; ++i) {
+            const float a = rotaryStartAngle
+                            + (float)i / 10.0f * (rotaryEndAngle - rotaryStartAngle);
+            g.drawLine({ centre.getPointOnCircumference(radius + 0.5f, a),
+                         centre.getPointOnCircumference(radius + 3.5f, a) }, 1.0f);
+        }
+    }
 
     juce::Path track;
-    track.addArc(centre.x - arcRadius, centre.y - arcRadius, arcRadius * 2.0f, arcRadius * 2.0f,
-                 rotaryStartAngle, rotaryEndAngle, true);
-    g.setColour(theme::elevated(theme::control(), 0.15f));
-    g.strokePath(track, juce::PathStrokeType(3.0f, juce::PathStrokeType::curved,
+    track.addCentredArc(centre.x, centre.y, arcRadius, arcRadius, 0.0f,
+                        rotaryStartAngle, rotaryEndAngle, true);
+    g.setColour(theme::recessed(theme::control(), 0.35f));
+    g.strokePath(track, juce::PathStrokeType(3.5f, juce::PathStrokeType::curved,
                                              juce::PathStrokeType::rounded));
 
     juce::Path active;
-    active.addArc(centre.x - arcRadius, centre.y - arcRadius, arcRadius * 2.0f, arcRadius * 2.0f,
-                  rotaryStartAngle, angle, true);
-    g.setColour(fill);
-    g.strokePath(active, juce::PathStrokeType(3.0f, juce::PathStrokeType::curved,
+    active.addCentredArc(centre.x, centre.y, arcRadius, arcRadius, 0.0f,
+                         rotaryStartAngle, angle, true);
+    g.setColour(fill.withMultipliedAlpha(alpha));
+    g.strokePath(active, juce::PathStrokeType(3.5f, juce::PathStrokeType::curved,
                                                juce::PathStrokeType::rounded));
 
-    g.setColour(theme::isLight() ? theme::strip() : theme::panel().brighter(0.22f));
-    g.fillEllipse(centre.x - radius * 0.55f, centre.y - radius * 0.55f,
-                  radius * 1.1f, radius * 1.1f);
-    g.setColour(theme::elevated(theme::border(), 0.15f));
-    g.drawEllipse(centre.x - radius * 0.55f, centre.y - radius * 0.55f,
-                  radius * 1.1f, radius * 1.1f, 1.0f);
+    const float capRadius = juce::jmax(2.0f, arcRadius - 5.0f);
+    const auto cap = juce::Rectangle<float>(capRadius * 2.0f, capRadius * 2.0f).withCentre(centre);
+    g.setColour(juce::Colours::black.withAlpha(theme::isLight() ? 0.12f : 0.35f));
+    g.fillEllipse(cap.translated(0.0f, 2.0f));
+    const auto capFace = theme::isLight() ? theme::strip() : theme::control().brighter(0.12f);
+    g.setGradientFill(juce::ColourGradient::vertical(capFace.brighter(0.18f), cap.getY(),
+                                                     capFace.darker(0.18f), cap.getBottom()));
+    g.fillEllipse(cap);
+    g.setColour(theme::isLight() ? theme::border() : outline.brighter(0.25f));
+    g.drawEllipse(cap, 1.0f);
 
-    juce::Line<float> indicator(centre.x, centre.y - radius * 0.42f,
-                                centre.x, centre.y - radius * 0.68f);
-    indicator.applyTransform(juce::AffineTransform::rotation(angle, centre.x, centre.y));
-    g.setColour(theme::isLight() ? fill.darker(0.15f) : fill.brighter(0.2f));
-    g.drawLine(indicator, 2.0f);
+    g.setColour(theme::text().withMultipliedAlpha(alpha));
+    g.drawLine({ centre.getPointOnCircumference(capRadius * 0.35f, angle),
+                 centre.getPointOnCircumference(capRadius * 0.88f, angle) },
+               juce::jlimit(1.5f, 3.0f, capRadius * 0.14f));
 }
 
 juce::Label* ConsoleLookAndFeel::createSliderTextBox(juce::Slider& slider) {
@@ -115,8 +150,7 @@ void ConsoleLookAndFeel::drawButtonBackground(juce::Graphics& g, juce::Button& b
     const auto bounds = button.getLocalBounds().toFloat().reduced(0.5f);
     constexpr float radius = 3.0f;
 
-    g.setColour(face);
-    g.fillRoundedRectangle(bounds, radius);
+    fillLit(g, bounds, face, radius);
     g.setColour(theme::border().withMultipliedAlpha(button.isEnabled() ? 1.0f : 0.5f));
     g.drawRoundedRectangle(bounds, radius, 1.0f);
 
@@ -166,13 +200,58 @@ void ConsoleLookAndFeel::drawLinearSlider(juce::Graphics& g, int x, int y, int w
     }
 
     const float thumbWidth = juce::jmin(34.0f, (float)width - 4.0f);
-    const float thumbHeight = 12.0f;
-    g.setColour(theme::isLight() ? theme::strip() : theme::panel().brighter(0.18f));
-    g.fillRoundedRectangle(centreX - thumbWidth * 0.5f, sliderPos - thumbHeight * 0.5f,
-                           thumbWidth, thumbHeight, 3.0f);
+    const float thumbHeight = 14.0f;
+    const auto cap = juce::Rectangle<float>(thumbWidth, thumbHeight)
+                         .withCentre({ centreX, sliderPos });
+    g.setColour(juce::Colours::black.withAlpha(theme::isLight() ? 0.14f : 0.4f));
+    g.fillRoundedRectangle(cap.translated(0.0f, 2.0f), 3.0f);
+    fillLit(g, cap, theme::isLight() ? theme::strip() : theme::control().brighter(0.2f), 3.0f);
+    g.setColour(theme::isLight() ? theme::line() : theme::line().brighter(0.3f));
+    g.drawRoundedRectangle(cap, 3.0f, 1.0f);
+    // The index line carries the slider's own colour; grip lines flank it.
     g.setColour(thumbColour);
-    g.drawRoundedRectangle(centreX - thumbWidth * 0.5f, sliderPos - thumbHeight * 0.5f,
-                           thumbWidth, thumbHeight, 3.0f, 1.5f);
-    g.drawHorizontalLine(juce::roundToInt(sliderPos), centreX - thumbWidth * 0.34f,
-                         centreX + thumbWidth * 0.34f);
+    g.fillRect(cap.getX() + 3.0f, sliderPos - 1.0f, cap.getWidth() - 6.0f, 2.0f);
+    g.setColour(theme::line());
+    for (const float offset : { -4.0f, 4.0f })
+        g.fillRect(cap.getX() + 6.0f, sliderPos + offset - 0.5f, cap.getWidth() - 12.0f, 1.0f);
+}
+
+void ConsoleLookAndFeel::drawComboBox(juce::Graphics& g, int width, int height, bool isButtonDown,
+                                      int, int, int, int, juce::ComboBox& box) {
+    const auto bounds = juce::Rectangle<int>(width, height).toFloat().reduced(0.5f);
+    auto face = box.findColour(juce::ComboBox::backgroundColourId);
+    if (isButtonDown) face = theme::pressed(face, 0.10f);
+    else if (box.isMouseOver(true)) face = theme::hover(face, 0.08f);
+    fillLit(g, bounds, face, 3.0f);
+    g.setColour(box.hasKeyboardFocus(true)
+                    ? theme::cyan() : box.findColour(juce::ComboBox::outlineColourId));
+    g.drawRoundedRectangle(bounds, 3.0f, 1.0f);
+
+    const juce::Point<float> centre((float)width - 11.0f, (float)height * 0.5f);
+    juce::Path chevron;
+    chevron.startNewSubPath(centre.x - 3.5f, centre.y - 2.0f);
+    chevron.lineTo(centre.x, centre.y + 2.0f);
+    chevron.lineTo(centre.x + 3.5f, centre.y - 2.0f);
+    g.setColour(box.findColour(juce::ComboBox::arrowColourId)
+                    .withMultipliedAlpha(box.isEnabled() ? 1.0f : 0.4f));
+    g.strokePath(chevron, juce::PathStrokeType(1.6f));
+}
+
+void ConsoleLookAndFeel::drawTickBox(juce::Graphics& g, juce::Component& component,
+                                     float x, float y, float w, float h, bool ticked,
+                                     bool isEnabled, bool highlighted, bool) {
+    // A panel lamp: dark socket when off, lit in the toggle's colour when on.
+    const float size = juce::jmin(w, h);
+    const auto socket = juce::Rectangle<float>(size, size)
+                            .withCentre({ x + w * 0.5f, y + h * 0.5f }).reduced(1.0f);
+    const float alpha = isEnabled ? 1.0f : 0.4f;
+    g.setColour(theme::recessed(theme::control(), 0.35f).withMultipliedAlpha(alpha));
+    g.fillRoundedRectangle(socket, 3.0f);
+    g.setColour((highlighted ? theme::dim() : theme::line()).withMultipliedAlpha(alpha));
+    g.drawRoundedRectangle(socket, 3.0f, 1.0f);
+    if (ticked) {
+        g.setColour(component.findColour(juce::ToggleButton::tickColourId)
+                        .withMultipliedAlpha(alpha));
+        g.fillRoundedRectangle(socket.reduced(3.0f), 2.0f);
+    }
 }

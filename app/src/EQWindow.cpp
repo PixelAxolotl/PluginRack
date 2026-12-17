@@ -583,6 +583,7 @@ void EQWindow::closeButtonPressed() {
 void EQWindow::paint(juce::Graphics& g) {
     g.fillAll(theme::bg());
     theme::ui::drawWindowHeader(g, getLocalBounds().reduced(theme::ui::kEffectPad).removeFromTop(36));
+    theme::ui::drawDeck(g, *this, { &freqKnob, &gainKnob, &qKnob, &delayKnob });
 }
 
 void EQWindow::lookAndFeelChanged() {
