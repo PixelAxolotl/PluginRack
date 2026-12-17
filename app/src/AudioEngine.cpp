@@ -762,7 +762,7 @@ void AudioEngine::prepareToPlayImpl(int maxBlockFrames, bool openInputs) {
     // The render block size may have changed (device reload); reopen any
     // capture whose ring was sized for a smaller block. Unchanged captures
     // are reused without touching the device.
-    if (openInputs) prepareInputs();
+    if (openInputs) prepareInputsWithoutBlocking();
 }
 
 void AudioEngine::pushSilenceToOutputs(int frames) {

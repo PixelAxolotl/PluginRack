@@ -707,6 +707,23 @@ void restoreOriginalEndpointFormats() noexcept
 namespace DeviceThreading {
 namespace {
 std::atomic<bool> messageThreadIsJoining{false};
+
+struct PendingCall {
+    std::function<void()> fn;
+    // Whoever wins this runs fn; every other side leaves it alone, so the
+    // close happens exactly once.
+    std::atomic<bool> claimed{false};
+    juce::WaitableEvent finished{false};
+
+    void runIfUnclaimed() {
+        if (claimed.exchange(true)) return;
+        fn();
+        finished.signal();
+    }
+};
+
+juce::CriticalSection pendingLock;
+std::vector<std::shared_ptr<PendingCall>> pendingCalls;
 }
 
 void setMessageThreadJoining(bool joining) {
@@ -725,33 +742,34 @@ void runOnMessageThreadAndWait(const std::function<void()>& fn) {
         return;
     }
 
-    struct PendingCall {
-        std::function<void()> fn;
-        // Whoever wins this runs fn; the other side leaves it alone, so the
-        // close happens exactly once.
-        std::atomic<bool> claimed{false};
-        juce::WaitableEvent finished{false};
-    };
     auto call = std::make_shared<PendingCall>();
     call->fn = fn;
-    juce::MessageManager::callAsync([call] {
-        if (call->claimed.exchange(true)) return;
-        call->fn();
-        call->finished.signal();
-    });
+    {
+        const juce::ScopedLock lock(pendingLock);
+        pendingCalls.push_back(call);
+    }
+    juce::MessageManager::callAsync([call] { call->runIfUnclaimed(); });
 
     for (;;) {
-        if (call->finished.wait(50)) return;
+        if (call->finished.wait(50)) break;
         // The message thread is blocked joining a device worker and cannot
         // dispatch this. Closing here is the lesser evil: it is not inside the
         // device's own reopen callback, and the queued call is now a no-op.
-        if (messageThreadIsJoining.load(std::memory_order_acquire)
-            && !call->claimed.exchange(true)) {
-            call->fn();
-            call->finished.signal();
-            return;
-        }
+        if (messageThreadIsJoining.load(std::memory_order_acquire))
+            call->runIfUnclaimed();
     }
+    const juce::ScopedLock lock(pendingLock);
+    std::erase(pendingCalls, call);
+}
+
+void serviceMessageThreadCalls() {
+    if (!juce::MessageManager::existsAndIsCurrentThread()) return;
+    std::vector<std::shared_ptr<PendingCall>> calls;
+    {
+        const juce::ScopedLock lock(pendingLock);
+        calls = pendingCalls;
+    }
+    for (const auto& call : calls) call->runIfUnclaimed();
 }
 }
 
@@ -775,6 +793,10 @@ struct EnumerationSnapshot {
 // and the opener worker share this single-pass snapshot.
 juce::CriticalSection snapshotLock;
 EnumerationSnapshot snapshot;
+// Copy of the last finished scan. Its lock is never held across a scan.
+juce::CriticalSection publishedLock;
+EnumerationSnapshot published;
+std::atomic<bool> refreshQueued{false};
 
 const EnumerationSnapshot& ensureSnapshotLocked() {
     const auto now = juce::Time::currentTimeMillis();
@@ -862,18 +884,56 @@ const EnumerationSnapshot& ensureSnapshotLocked() {
     next.timeMs = now;
     next.valid = true;
     snapshot = std::move(next);
+    {
+        const juce::ScopedLock sl(publishedLock);
+        published = snapshot;
+    }
     return snapshot;
+}
+
+EnumerationSnapshot scanNow() {
+    const juce::ScopedLock sl(snapshotLock);
+    return ensureSnapshotLocked();
+}
+
+// A driver scan can take seconds, or hang on a device that is half gone, so the
+// message thread gets the last finished scan and a fresh one runs behind it.
+// Only before the first scan does it scan itself, and only if nobody else is.
+EnumerationSnapshot currentSnapshot() {
+    if (!juce::MessageManager::existsAndIsCurrentThread()) return scanNow();
+
+    EnumerationSnapshot last;
+    {
+        const juce::ScopedLock sl(publishedLock);
+        last = published;
+    }
+    if (!last.valid) {
+        const juce::ScopedTryLock sl(snapshotLock);
+        return sl.isLocked() ? ensureSnapshotLocked() : last;
+    }
+    if (juce::Time::currentTimeMillis() - last.timeMs >= kCacheTtlMs
+        && !refreshQueued.exchange(true)) {
+        juce::Thread::launch([] {
+           #if JUCE_WINDOWS
+            const auto comResult = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+           #endif
+            scanNow();
+            refreshQueued.store(false);
+           #if JUCE_WINDOWS
+            if (SUCCEEDED(comResult)) CoUninitialize();
+           #endif
+        });
+    }
+    return last;
 }
 } // namespace
 
 juce::StringArray inputs() {
-    const juce::ScopedLock sl(snapshotLock);
-    return ensureSnapshotLocked().inputs;
+    return currentSnapshot().inputs;
 }
 
 juce::StringArray outputs() {
-    const juce::ScopedLock sl(snapshotLock);
-    return ensureSnapshotLocked().outputs;
+    return currentSnapshot().outputs;
 }
 
 namespace {
@@ -924,8 +984,7 @@ juce::StringArray outputsCached() {
 
 juce::StringArray asioDevices() {
 #if JUCE_ASIO
-    const juce::ScopedLock sl(snapshotLock);
-    return ensureSnapshotLocked().asio;
+    return currentSnapshot().asio;
 #else
     return {};
 #endif
@@ -935,9 +994,9 @@ juce::String preferredTypeFor(bool wantInput,
                               const juce::String& deviceName,
                               const std::vector<std::string_view>& policyOrder) {
     if (deviceName.isEmpty() || policyOrder.empty()) return {};
-    const juce::ScopedLock sl(snapshotLock);
-    if (!snapshot.valid) return {};
-    const auto& map = wantInput ? snapshot.inputBackendsByName : snapshot.outputBackendsByName;
+    const juce::ScopedLock sl(publishedLock);
+    if (!published.valid) return {};
+    const auto& map = wantInput ? published.inputBackendsByName : published.outputBackendsByName;
     const auto it = map.find(deviceName);
     if (it == map.end()) return {};
 

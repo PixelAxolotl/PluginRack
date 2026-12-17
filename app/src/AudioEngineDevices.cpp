@@ -113,7 +113,9 @@ bool runBoundedOpen(int timeoutMs, std::function<void()> work,
         const auto remaining = budget - elapsed;
         if (remaining == 0)
             break;
-        finished->wait(static_cast<int>(juce::jmin<juce::uint32>(50, remaining)));
+        // On the message thread the helper's stream teardown needs this thread.
+        DeviceThreading::serviceMessageThreadCalls();
+        finished->wait(static_cast<int>(juce::jmin<juce::uint32>(10, remaining)));
     }
     if (!done->load(std::memory_order_acquire)) {
         if (doneOut != nullptr) *doneOut = done;
@@ -613,6 +615,23 @@ void AudioEngine::prepareInputs() {
     }
 }
 
+void AudioEngine::prepareInputsWithoutBlocking() {
+    // A capture open is a driver call: never make the UI wait for one.
+    if (!juce::MessageManager::existsAndIsCurrentThread()) {
+        prepareInputs();
+        return;
+    }
+    bool wanted = false;
+    {
+        const juce::ScopedLock lock(stateLock);
+        for (const auto& channel : channels) {
+            wanted |= channel->inputDeviceName.isNotEmpty()
+                      && !isSilentDeviceName(channel->inputDeviceName);
+        }
+    }
+    if (wanted) reopenInputsAsync();
+}
+
 void AudioEngine::pruneUnusedCaptures(
     std::vector<std::shared_ptr<InputCapture>>& retired) {
     for (auto it = inputCaptures_.begin(); it != inputCaptures_.end();) {
@@ -699,7 +718,7 @@ juce::String AudioEngine::setOutputDevice(std::uint32_t outputId, const juce::St
                 }
             }
         }
-        prepareInputs();
+        prepareInputsWithoutBlocking();
     }
     if (!error.isEmpty() && isClock) {
         // Opening a replacement clock closes the previous stream first, so a
@@ -1594,7 +1613,7 @@ bool AudioEngine::maybeReclaimClock() {
         if (blockChange && !grew)
             prepareToPlayImpl(reclaimedBuffer, true);
         else if (!blockChange)
-            prepareInputs();  // a duplex clock loss released these captures
+            prepareInputsWithoutBlocking();  // a duplex clock loss released these captures
 
         reclaimGate_.onSuccess();
         juce::Logger::writeToLog("audio: Clock reclaimed by " + preferredName);
@@ -1846,7 +1865,7 @@ juce::String AudioEngine::forceAsio() {    const auto asio = DeviceEnumeration::
                     }
                 }
             }
-            prepareInputs();
+            prepareInputsWithoutBlocking();
         }
         return "ASIO refused: " + error;
     }
@@ -1912,13 +1931,10 @@ bool AudioEngine::startDeviceJob(std::function<void(const std::function<bool()>&
         openingDevices_.store(false, std::memory_order_release);
         return false;
     }
-    {
-        const juce::ScopedLock lock(deviceOpenErrorsLock_);
-        deviceOpenErrors_.clear();
-    }
+    // Errors and the finished flag stay until the UI reads them: an input
+    // reopen can start right behind a pass whose result is still unread.
     deviceOpenProgress_.store(0);
     deviceOpenTotal_.store(0);
-    deviceOpenFinished_.store(false);
     clearDeviceOpens();
 
     if (deviceOpenThread_ != nullptr) {

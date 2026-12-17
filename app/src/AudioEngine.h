@@ -1111,6 +1111,8 @@ public:
     // opened wide enough for the highest physical index it maps. Callers that
     // change inputChannels/layout must re-assign the device or call this.
     void prepareInputs();
+    // prepareInputs on a worker when called from the message thread.
+    void prepareInputsWithoutBlocking();
 
     std::uint32_t addChannel();
     // Removes a channel and its routes. Returns an empty string on success, or
