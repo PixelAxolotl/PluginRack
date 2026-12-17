@@ -196,7 +196,7 @@ void drawSaturation(juce::Graphics& g, juce::Rectangle<float> area,
         g.drawHorizontalLine(juce::roundToInt(toY(edge)), plot.getX(), plot.getRight());
     }
     // Unity (no processing) line.
-    g.setColour(theme::dim().withAlpha(0.6f));
+    g.setColour(theme::quietText(0.6f));
     g.drawLine(toX(-1.0f), toY(-1.0f), toX(1.0f), toY(1.0f), 1.0f);
 
     // Tone cannot be drawn on a static curve: tint the line (darker = amber,

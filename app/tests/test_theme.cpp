@@ -144,3 +144,34 @@ TEST_CASE("loadAndApplyTheme handles built-ins, custom files, and graceful fallb
     REQUIRE(missing.resolvedId == theme::kDarkId);
     REQUIRE(missing.warning.isNotEmpty());
 }
+
+TEST_CASE("Light theme text and accents meet WCAG AA on every surface", "[theme]") {
+    RestoreDarkTheme guard;
+    theme::setActivePalette(theme::lightPalette());
+    const auto p = theme::lightPalette();
+
+    // recessed(bg) is the darkest surface any light-theme text sits on.
+    const juce::Colour surfaces[] = { p.bg, p.panel, p.strip, p.control,
+                                      theme::recessed(p.bg, 0.16f) };
+    const juce::Colour inks[] = { p.text, theme::quietText(0.8f), p.green, p.deepGreen,
+                                  p.red, p.amber, p.orange, p.cyan, p.blue,
+                                  p.violet, p.pink };
+    for (const auto surface : surfaces)
+        for (const auto ink : inks) {
+            CAPTURE(surface.toString(), ink.toString());
+            CHECK(theme::contrastRatio(ink, surface) >= 4.5f);
+        }
+
+    // Lit buttons: the ink chosen for each accent fill.
+    for (const auto ink : inks) {
+        CAPTURE(ink.toString());
+        CHECK(theme::contrastRatio(ink, theme::onAccent(ink)) >= 4.5f);
+    }
+
+    // Channel colours name strips and patch cards.
+    for (const float hue : theme::stripHues()) {
+        CAPTURE(hue);
+        CHECK(theme::contrastRatio(theme::stripColour(hue), p.strip) >= 4.5f);
+        CHECK(theme::contrastRatio(theme::stripColour(hue), p.bg) >= 4.5f);
+    }
+}

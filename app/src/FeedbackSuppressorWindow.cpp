@@ -276,7 +276,7 @@ void FeedbackSuppressorGraph::paint(juce::Graphics& g) {
         if (x == plot.getX()) curve.startNewSubPath((float)x, y);
         else curve.lineTo((float)x, y);
     }
-    g.setColour(notchCount > 0 ? theme::cyan() : theme::dim().withAlpha(0.6f));
+    g.setColour(notchCount > 0 ? theme::cyan() : theme::quietText(0.6f));
     g.strokePath(curve, juce::PathStrokeType(1.6f));
 
     if (notchCount > 0) {

@@ -376,7 +376,7 @@ void InsertMiniView::paintMultiband(juce::Graphics& g) {
     TraceGraphComponent::drawSpectrum(g, graph, spectrum, sampleRateHz,
                                       kTraceRtaDefaultOffsetDb + spectrumOffsetDb,
                                       weightingFromIndex(weightingIndex));
-    TraceGraphComponent::drawMiniTrace(g, graph, multibandTarget, theme::dim().withAlpha(0.6f), false);
+    TraceGraphComponent::drawMiniTrace(g, graph, multibandTarget, theme::quietText(0.6f), false);
     TraceGraphComponent::drawMiniTrace(g, graph, multibandGainChange, theme::amber(), false);
     const auto freqToX = [graph](double hz) {
         const double pos = std::log(juce::jlimit(20.0, 20000.0, hz) / 20.0) / std::log(1000.0);

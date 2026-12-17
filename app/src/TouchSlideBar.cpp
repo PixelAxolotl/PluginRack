@@ -60,12 +60,12 @@ void TouchSlideBar::paint(juce::Graphics& g) {
 
     // Top line: what the strip is linked to, so a touchscreen user can see
     // which dial the next slide will move.
-    g.setColour(live ? theme::amber() : theme::dim().withAlpha(0.65f));
+    g.setColour(live ? theme::amber() : theme::quietText(0.65f));
     g.setFont(juce::Font(juce::FontOptions(10.0f, juce::Font::bold)));
     g.drawFittedText(live ? dial->name : juce::String("--"), caption.removeFromTop(14),
                      juce::Justification::centred, 2);
 
-    g.setColour(theme::dim().withAlpha(0.85f));
+    g.setColour(theme::quietText(0.85f));
     g.setFont(juce::Font(juce::FontOptions(9.0f, juce::Font::bold)));
     // Two words fit the narrow strip; three stacked words read as a wrapped
     // accident rather than a caption.
@@ -111,7 +111,7 @@ void TouchSlideBar::paint(juce::Graphics& g) {
 
     // Readout: the dial's own value text, so the strip reads like the dial.
     auto readout = getLocalBounds().reduced(4).removeFromBottom(kReadoutH - 4);
-    g.setColour(live ? theme::text() : theme::dim().withAlpha(0.6f));
+    g.setColour(live ? theme::text() : theme::quietText(0.6f));
     g.setFont(juce::Font(juce::FontOptions(10.0f, juce::Font::bold)));
     g.drawFittedText(live ? dial->getText() : juce::String("--"),
                      readout, juce::Justification::centred, 1);

@@ -225,7 +225,7 @@ public:
         indexLabel.setColour(juce::Label::textColourId, theme::dim());
         delayLabel.setColour(juce::Label::textColourId, theme::dim());
         if (addSlot) {
-            nameLabel.setColour(juce::Label::textColourId, theme::violet().withAlpha(0.75f));
+            nameLabel.setColour(juce::Label::textColourId, theme::violet().withAlpha(theme::isLight() ? 1.0f : 0.75f));
         } else if (builtIn) {
             nameLabel.setColour(juce::Label::textColourId, theme::text());
         } else if (insert != nullptr) {
@@ -298,7 +298,7 @@ public:
         pairSecondButton.setVisible(false);
         nameLabel.setText(primary ? "+ Add VST3" : juce::String(),
                           juce::dontSendNotification);
-        nameLabel.setColour(juce::Label::textColourId, theme::violet().withAlpha(0.75f));
+        nameLabel.setColour(juce::Label::textColourId, theme::violet().withAlpha(theme::isLight() ? 1.0f : 0.75f));
         nameLabel.setTooltip("Add a VST3 plugin to this slot");
         bypassButton.setVisible(false);
         removeButton.setVisible(false);

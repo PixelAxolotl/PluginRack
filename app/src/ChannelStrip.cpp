@@ -1608,7 +1608,7 @@ void ChannelStrip::setDragHandleVisible(bool visible) {
 
 void ChannelStrip::paintDragHandle(juce::Graphics& g) const {
     if (!dragHandleVisible || dragHandleBounds.isEmpty()) return;
-    g.setColour(draggingHandle ? theme::cyan() : theme::dim().withAlpha(0.65f));
+    g.setColour(draggingHandle ? theme::cyan() : theme::quietText(0.65f));
     const auto centre = dragHandleBounds.toFloat().getCentre();
     // Two columns of three dots: the usual "grab me to reorder" grip.
     for (int row = -1; row <= 1; ++row) {

@@ -90,18 +90,18 @@ Palette lightPalette() {
     p.strip     = juce::Colour(0xfffffefb);
     p.control   = juce::Colour(0xffe6e3dd);
     p.border    = juce::Colour(0xffcbc6bd);
-    p.line      = juce::Colour(0xff938c81);
+    p.line      = juce::Colour(0xff746d62);
     p.text      = juce::Colour(0xff1c1915);
-    p.dim       = juce::Colour(0xff5b554c);
-    p.green     = juce::Colour(0xff4b7a0c);
-    p.deepGreen = juce::Colour(0xff3f6709);
-    p.red       = juce::Colour(0xffd92647);
-    p.amber     = juce::Colour(0xffb86e00);
-    p.orange    = juce::Colour(0xffc25900);
-    p.cyan      = juce::Colour(0xff0c8599);
-    p.blue      = juce::Colour(0xff0284c7);
-    p.violet    = juce::Colour(0xff7c3aed);
-    p.pink      = juce::Colour(0xffdb2777);
+    p.dim       = juce::Colour(0xff4f4940);
+    p.green     = juce::Colour(0xff3b6406);
+    p.deepGreen = juce::Colour(0xff325505);
+    p.red       = juce::Colour(0xffb3152f);
+    p.amber     = juce::Colour(0xff7d4b00);
+    p.orange    = juce::Colour(0xff984200);
+    p.cyan      = juce::Colour(0xff065f6e);
+    p.blue      = juce::Colour(0xff025d8f);
+    p.violet    = juce::Colour(0xff6428cc);
+    p.pink      = juce::Colour(0xffab175c);
     return p;
 }
 

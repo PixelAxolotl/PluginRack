@@ -335,7 +335,7 @@ void EQCurveComponent::paint(juce::Graphics& g) {
     g.setFont(labelFont);
     for (const int f : kLabelFreqs) {
         const float x = freqToX(static_cast<double>(f));
-        g.setColour(theme::dim().withAlpha(0.8f));
+        g.setColour(theme::quietText(0.8f));
         // Keep the label boxes fully inside the card: the outer labels were
         // centred on their gridline, so left-half and right-half of "20" /
         // "20k" were half-clipped by the card border.
@@ -347,7 +347,7 @@ void EQCurveComponent::paint(juce::Graphics& g) {
         const float y = gainToY(static_cast<double>(db));
         g.setColour(db == 0 ? theme::line().withAlpha(0.8f) : theme::border().withAlpha(0.4f));
         g.drawLine(0.0f, y, static_cast<float>(w), y, db == 0 ? 1.0f : 0.5f);
-        g.setColour(theme::dim().withAlpha(0.9f));
+        g.setColour(theme::quietText(0.9f));
         g.fillRect(0.0f, y - 0.5f, 6.0f, 1.0f);
         g.setFont(dbFont);
         // Clamped inside the component: the top and bottom marks used to be

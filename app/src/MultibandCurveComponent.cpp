@@ -289,7 +289,7 @@ void MultibandCurveComponent::paint(juce::Graphics& g) {
     g.setFont(labelFont);
     for (const int f : kLabelFreqs) {
         const float x = hzToX(static_cast<double>(f), graph);
-        g.setColour(theme::dim().withAlpha(0.8f));
+        g.setColour(theme::quietText(0.8f));
         const int labelX = juce::jlimit(0, std::max(0, getWidth() - 40), static_cast<int>(x) - 20);
         g.drawText(freqLabel(f), juce::Rectangle<int>(labelX, static_cast<int>(graph.getBottom()) + 2, 40, 12),
                    juce::Justification::centred, false);
@@ -299,7 +299,7 @@ void MultibandCurveComponent::paint(juce::Graphics& g) {
         g.setColour(db == 0 ? theme::line().withAlpha(0.8f) : theme::border().withAlpha(0.4f));
         g.drawLine(graph.getX(), y, graph.getRight(), y, db == 0 ? 1.0f : 0.5f);
         g.setFont(dbFont);
-        g.setColour(theme::dim().withAlpha(0.9f));
+        g.setColour(theme::quietText(0.9f));
         g.drawText((db > 0 ? "+" : "") + juce::String(db) + " dB",
                    juce::Rectangle<int>(2, static_cast<int>(y) - 6, 30, 12),
                    juce::Justification::left, false);
@@ -354,7 +354,7 @@ void MultibandCurveComponent::paint(juce::Graphics& g) {
     for (const float change : reductionsDb)
         if (change != 0.0f) { anyReduction = true; break; }
 
-    g.setColour(theme::dim().withAlpha(0.6f));
+    g.setColour(theme::quietText(0.6f));
     g.strokePath(maxPath, bandStroke);
     if (anyReduction) {
         juce::Path liveFill = livePath;

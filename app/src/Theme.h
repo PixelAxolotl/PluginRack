@@ -105,6 +105,12 @@ inline juce::Colour blue()      { return active().blue; }
 inline juce::Colour violet()    { return active().violet; }
 inline juce::Colour pink()      { return active().pink; }
 
+// Captions and axis labels sit back on a dark surface; on a light one any
+// fade drops them under the 4.5:1 floor, so they stay at full strength.
+inline juce::Colour quietText(float alpha) {
+    return isLight() ? dim() : dim().withAlpha(alpha);
+}
+
 // Curated identity palette for per-strip colours (hue degrees). Fifteen hues
 // stay distinguishable across a large session; hex entry covers anything else.
 inline const std::vector<float>& stripHues() {
@@ -118,7 +124,7 @@ inline const std::vector<float>& stripHues() {
 // shouts over another: bright hues are dimmed, dark ones (blue, violet) are
 // washed toward white. Both steps keep the hue itself.
 inline juce::Colour stripColour(float hueDegrees) {
-    const float target = isLight() ? 0.20f : 0.42f;
+    const float target = isLight() ? 0.12f : 0.42f;
     const auto pure = juce::Colour::fromHSV(hueDegrees / 360.0f, 0.68f, 1.0f, 1.0f);
     const bool tooBright = relativeLuminance(pure) > target;
     const auto other = tooBright ? juce::Colours::black : juce::Colours::white;
@@ -373,7 +379,7 @@ inline void placeWindowKnob(juce::Rectangle<int> slot, juce::Label& label, juce:
 // Uppercase caption that names a panel section (INPUTS, INSERTS, ROUND-TRIP).
 inline void drawSectionCaption(juce::Graphics& g, juce::Rectangle<int> bounds,
                                const juce::String& text) {
-    g.setColour(dim().withAlpha(0.8f));
+    g.setColour(quietText(0.8f));
     g.setFont(sectionFont());
     g.drawText(text.toUpperCase(), bounds, juce::Justification::centredLeft, true);
 }

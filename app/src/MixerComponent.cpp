@@ -894,7 +894,7 @@ void MixerComponent::OutputStrip::setDragHandleVisible(bool visible) {
 
 void MixerComponent::OutputStrip::paintDragHandle(juce::Graphics& g) const {
     if (!dragHandleVisible || dragHandleBounds.isEmpty()) return;
-    g.setColour(draggingHandle ? theme::cyan() : theme::dim().withAlpha(0.65f));
+    g.setColour(draggingHandle ? theme::cyan() : theme::quietText(0.65f));
     const auto centre = dragHandleBounds.toFloat().getCentre();
     // Two columns of three dots: the same 6-dot grip the input strips carry.
     for (int row = -1; row <= 1; ++row) {
@@ -1421,12 +1421,12 @@ MixerComponent::MixerComponent(AudioEngine& engine)
     masterHeader.setText("OUTPUTS", juce::dontSendNotification);
     masterHeader.setJustificationType(juce::Justification::centredLeft);
     masterHeader.setFont(theme::ui::sectionFont());
-    masterHeader.setColour(juce::Label::textColourId, theme::dim().withAlpha(0.8f));
+    masterHeader.setColour(juce::Label::textColourId, theme::quietText(0.8f));
     masterPanel.addAndMakeVisible(masterHeader);
 
     inputHeader.setJustificationType(juce::Justification::centredLeft);
     inputHeader.setFont(theme::ui::sectionFont());
-    inputHeader.setColour(juce::Label::textColourId, theme::dim().withAlpha(0.8f));
+    inputHeader.setColour(juce::Label::textColourId, theme::quietText(0.8f));
     addAndMakeVisible(inputHeader);
 
     masterViewport.setViewedComponent(&masterContent, false);
@@ -1436,7 +1436,7 @@ MixerComponent::MixerComponent(AudioEngine& engine)
 
     busHeader.setJustificationType(juce::Justification::centredLeft);
     busHeader.setFont(theme::ui::sectionFont());
-    busHeader.setColour(juce::Label::textColourId, theme::dim().withAlpha(0.8f));
+    busHeader.setColour(juce::Label::textColourId, theme::quietText(0.8f));
     busPanel.addAndMakeVisible(busHeader);
     busViewport.setViewedComponent(&busContent, false);
     busViewport.setScrollBarsShown(false, true);
@@ -1451,9 +1451,9 @@ void MixerComponent::lookAndFeelChanged() {
     addChannelButton.setColour(juce::TextButton::textColourOffId, theme::text());
     theme::ui::styleButton(addOutputButton);
     theme::ui::styleButton(addBusButton);
-    masterHeader.setColour(juce::Label::textColourId, theme::dim().withAlpha(0.8f));
-    inputHeader.setColour(juce::Label::textColourId, theme::dim().withAlpha(0.8f));
-    busHeader.setColour(juce::Label::textColourId, theme::dim().withAlpha(0.8f));
+    masterHeader.setColour(juce::Label::textColourId, theme::quietText(0.8f));
+    inputHeader.setColour(juce::Label::textColourId, theme::quietText(0.8f));
+    busHeader.setColour(juce::Label::textColourId, theme::quietText(0.8f));
     repaint();
 }
 

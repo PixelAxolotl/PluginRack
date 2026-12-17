@@ -658,7 +658,7 @@ void SettingsView::setActiveTheme(const juce::String& themeId, const juce::Strin
 
 void SettingsView::lookAndFeelChanged() {
     auto restyleCaption = [](juce::Label& l) {
-        l.setColour(juce::Label::textColourId, theme::dim().withAlpha(0.85f));
+        l.setColour(juce::Label::textColourId, theme::quietText(0.85f));
     };
     restyleCaption(statusCaption);
     restyleCaption(clockStatCaption);
