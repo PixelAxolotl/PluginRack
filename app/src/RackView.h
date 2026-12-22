@@ -83,6 +83,9 @@ public:
     // still alive. The deferred form above only queues a timer, which is too
     // late for a scene swap.
     void releaseEditorsNow();
+    // Closes the docked built-in panels (EQ, Dynamics and the effect windows)
+    // so a strip swap cannot leave one editing the replacement strip.
+    void closeBuiltInWindows();
     // Releases the docked editor only when its insert is gone from the engine.
     // A structure change (adding an insert) must not tear a live editor down and
     // rebuild it: that costs a full UI re-create and some plugins hang on the
@@ -292,10 +295,11 @@ private:
     juce::Label trimCaption;
     ValueEditSlider trimKnob;     // gain/trim rotary
     std::unique_ptr<AutoTrimButton> learnTrimButton;  // auto mic trim
-    std::unique_ptr<LevelMeter> meter;
     // One beat for the single meter this view shows; the meter follows the
-    // selected strip and is rebuilt on every header refresh.
+    // selected strip and is rebuilt on every header refresh. Declared before
+    // the meter so it outlives it: ~LevelMeter unregisters from the ticker.
     MeterTicker meterTicker;
+    std::unique_ptr<LevelMeter> meter;
     juce::Label panCaption;
     ValueEditSlider panSlider;    // rotary
     juce::TextButton muteButton{"Mute"};

@@ -1084,14 +1084,11 @@ bool PluginHost::ensureUiHostStarted(const juce::String& stateBase64, void* pare
     error.clear();
     if (remoteEditorRunning()) return true;
     if (remoteEditorStarting()) {
-        // A preload is already loading this slot: wait for it instead of
-        // stopping it and paying the load again.
-        for (;;) {
-            const int result = pollStartUiHost(error);
-            if (result < 0) return false;
-            if (result > 0) return true;
-            juce::Thread::sleep(20);
-        }
+        // A preload is already loading this slot: reuse it instead of stopping
+        // it and paying the load again. Never sleep on the message thread
+        // waiting for it - the rack timer polls the start and re-docks.
+        error = "The plugin editor is still loading.";
+        return false;
     }
     return startUiHost(stateBase64, parentHwnd, timeoutMs, error);
 }
@@ -1115,17 +1112,18 @@ bool PluginHost::showEditorInBay(void* parentHwnd, int clientX, int clientY, int
     // Starts the UI host on demand: the first dock pays the 5 s load, later
     // docks reuse the running editor. The state is the live child state with
     // the last-known fallback, never a truncated or in-process blob.
+    if (remoteEditorStarting()) {
+        // The process exists but is still loading: sending show now would time
+        // out and kill it. The rack timer finishes the start and re-docks.
+        return false;
+    }
     if (!remoteEditorRunning()) {
         juce::String error;
         if (remoteEditorStarting()) {
-            // A hover prewarm is already loading this slot: wait for it
-            // instead of starting a second host (startUiHost would stop it).
-            for (;;) {
-                const int result = pollStartUiHost(error);
-                if (result < 0) return false;
-                if (result > 0) break;
-                juce::Thread::sleep(20);
-            }
+            // A hover prewarm is already loading this slot: never start a
+            // second host (startUiHost would stop it), and never sleep on the
+            // message thread - the rack timer polls and re-docks when ready.
+            return false;
         } else {
             // The live child state, falling back to the last state it
             // confirmed (getStateAsBase64 already does both).

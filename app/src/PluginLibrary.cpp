@@ -208,9 +208,9 @@ void PluginLibrary::ensureCacheLoaded() {
     juce::Array<juce::PluginDescription> loadedPlugins;
     juce::Array<juce::File> loadedFolders;
     readCacheXml(*xml, loadedPlugins, loadedFolders);
-    // The cache is advisory. Never restore scan roots from user-writable XML,
-    // and only retain entries that still point at an existing bundle below a
-    // platform-provided scan root.
+    // The cache is advisory. Never restore scan roots from user-writable XML
+    // (they are session-only and no longer written), and only retain entries
+    // that still point at an existing bundle below a platform-provided root.
     loadedFolders.clear();
     juce::Array<juce::File> trustedRoots;
     juce::VST3PluginFormat format;
@@ -238,17 +238,18 @@ void PluginLibrary::ensureCacheLoaded() {
 
 void PluginLibrary::saveCache() {
     juce::Array<juce::PluginDescription> pluginCopy;
-    juce::Array<juce::File> folderCopy;
     {
         const juce::ScopedLock lock(listLock);
         pluginCopy = plugins;
-        folderCopy = extraFolders;
     }
 
     const juce::ScopedLock lock(saveLock);
     const auto file = cacheFile();
     file.getParentDirectory().createDirectory();
-    buildCacheXml(pluginCopy, folderCopy)->writeTo(file);
+    // Extra scan roots are session-only by policy: ensureCacheLoaded never
+    // trusts them from user-writable XML, so writing them would promise a
+    // persistence the next start discards.
+    buildCacheXml(pluginCopy, {})->writeTo(file);
 }
 
 void PluginLibrary::runScan(const juce::File& onlyFolder, bool clearAll, bool force) {

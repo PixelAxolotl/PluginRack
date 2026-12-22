@@ -1204,6 +1204,19 @@ void RackView::timerCallback() {
     // Channel preload: start the selected chain's editor hosts one at a time
     // from this timer, so a click on any of them skips the plugin load.
     pumpPrewarm();
+    // A dock request only starts the isolated editor host; this tick finishes
+    // it, so the message thread never sleeps on a plugin load.
+    if (dockedHost != nullptr && dockedHost->remoteEditorStarting()) {
+        juce::String pollError;
+        const int polled = dockedHost->pollStartUiHost(pollError);
+        if (polled > 0) {
+            refreshEditor();
+        } else if (polled < 0) {
+            noEditorLabel.setText("Editor unavailable: " + dockedHost->remoteEditorError(),
+                                  juce::dontSendNotification);
+            noEditorLabel.setVisible(true);
+        }
+    }
     // JUCE re-syncs a plugin's native window whenever the plugin resizes itself;
     // keep it parked inside the bay.
     if (dockedEditor != nullptr) layoutDockedEditor();
@@ -1647,6 +1660,12 @@ void RackView::applyVstThumbnail(std::uint32_t insertId, const juce::Image& thum
         if (auto* mini = card->second->miniView()) mini->setVstSnapshot(thumbnail);
 }
 
+void RackView::closeBuiltInWindows() {
+    closeEffectWindows();
+    closeEqWindow();
+    closeDynamicsWindow();
+}
+
 void RackView::releaseEditorsNow() {
     // Must run while every processor is still alive: a plugin editor's
     // destructor calls back into its processor, so deleting one after the
@@ -2066,6 +2085,12 @@ void RackView::refreshEditor() {
         // Start first: the host publishes the editor's natural size, and the
         // fitted rectangle below needs it before the first show. Starting and
         // showing in one call would place the editor at full bay size.
+        if (dockedHost->remoteEditorStarting()) {
+            // In flight (hover prewarm or an earlier click): the timer polls it
+            // and re-docks when it is ready; show would time out right now.
+            resized();
+            return;
+        }
         if (!dockedHost->remoteEditorRunning()) {
             juce::String error;
             // A channel preload may already be loading this slot: reuse it.

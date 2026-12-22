@@ -433,9 +433,11 @@ void PluginUiHostClient::publishAudio(const juce::AudioBuffer<float>& buffer, in
     // A docked host is always fed. A warm host is fed only while the setting
     // asks for it, read per block so toggling it applies to hosts that are
     // already prepared.
+    // seq_cst pairs with teardown's seq_cst clear + writer drain: either the
+    // writer sees the closed gate, or teardown sees its counter.
     const auto feedOpen = [this] {
-        return audioOpen_.load(std::memory_order_acquire)
-               || (prepared_.load(std::memory_order_acquire) && keepWarmAudioEnabled());
+        return audioOpen_.load(std::memory_order_seq_cst)
+               || (prepared_.load(std::memory_order_seq_cst) && keepWarmAudioEnabled());
     };
     if (!feedOpen()) return;
     audioWriters_.fetch_add(1, std::memory_order_acq_rel);
@@ -475,9 +477,10 @@ void PluginUiHostClient::close() {
     // A close during a pending beginStart cancels it: pollStart must not
     // report the host ready after the caller asked for it to stop.
     starting_ = false;
-    audioOpen_.store(false, std::memory_order_release);
-    prepared_.store(false, std::memory_order_release);
-    if (!launched && child == nullptr) return;
+    if (!launched && child == nullptr) {
+        teardown();
+        return;
+    }
     if (isAlive() && uiSection.data() != nullptr && requestEvent.isOpen()
         && responseEvent.isOpen()) {
         juce::String ignored;
@@ -488,13 +491,6 @@ void PluginUiHostClient::close() {
             child->kill();
             child->waitForProcessToFinish(kCloseTimeoutMs);
         }
-    }
-    // Drain in-flight audio writers before unmapping: the tap holds the client
-    // pointer across close, so the section must stay mapped until it is out.
-    // Each writer is a bounded memcpy, so wait for zero rather than unmapping
-    // under a writer that lost the scheduling race.
-    while (audioWriters_.load(std::memory_order_acquire) != 0) {
-        juce::Thread::sleep(1);
     }
     teardown();
 }
@@ -569,6 +565,16 @@ juce::String PluginUiHostClient::outputAfterExit() {
 }
 
 void PluginUiHostClient::teardown() {
+    // Every teardown path, including abort() after a timed-out UI command, must
+    // stop the audio feed and wait out in-flight writers before unmapping: the
+    // tap holds the client pointer across close. The flags are cleared first
+    // (seq_cst so a writer that read them before the clear is ordered before
+    // the drain) and each writer is a bounded memcpy, so the wait is short.
+    audioOpen_.store(false, std::memory_order_seq_cst);
+    prepared_.store(false, std::memory_order_seq_cst);
+    while (audioWriters_.load(std::memory_order_seq_cst) != 0) {
+        juce::Thread::sleep(1);
+    }
     stopWatcher();
     lateState_ = false;
     launched = false;

@@ -122,10 +122,7 @@ void reopenMenu(juce::Component::SafePointer<juce::Component> anchor, ChooseCall
     juce::MessageManager::callAsync(
         [anchor, onChoose = std::move(onChoose), onBuiltIn = std::move(onBuiltIn)]() mutable {
             if (anchor == nullptr) return;
-            if (onBuiltIn)
-                PluginMenu::showAddPluginMenu(*anchor, std::move(onChoose), std::move(onBuiltIn));
-            else
-                PluginMenu::showAddPluginMenu(*anchor, std::move(onChoose));
+            PluginMenu::showAddPluginMenu(*anchor, std::move(onChoose), std::move(onBuiltIn));
         });
 }
 
@@ -155,6 +152,10 @@ public:
         }
     }
 
+    // The shown menu was dismissed without picking an item: drop the pending
+    // reopen so a finishing scan does not pop the menu back up uninvited.
+    void menuClosed() { clearPending(); }
+
 private:
     void changeListenerCallback(juce::ChangeBroadcaster*) override {
         if (pendingAnchor == nullptr || !pendingAnchor->isShowing()) {
@@ -166,10 +167,7 @@ private:
         auto onChoose = std::move(pendingChoose);
         auto onBuiltIn = std::move(pendingBuiltIn);
         clearPending();
-        if (onBuiltIn)
-            PluginMenu::showAddPluginMenu(*anchor, std::move(onChoose), std::move(onBuiltIn));
-        else
-            PluginMenu::showAddPluginMenu(*anchor, std::move(onChoose));
+        PluginMenu::showAddPluginMenu(*anchor, std::move(onChoose), std::move(onBuiltIn));
     }
 
     void clearPending() {
@@ -239,10 +237,7 @@ private:
         // fires the old menu's async callback, and onMenuClosed must no-op.
         cancel();
         juce::PopupMenu::dismissAllActiveMenus();
-        if (builtIn)
-            PluginMenu::showAddPluginMenu(*anchorCopy, std::move(choose), std::move(builtIn));
-        else
-            PluginMenu::showAddPluginMenu(*anchorCopy, std::move(choose));
+        PluginMenu::showAddPluginMenu(*anchorCopy, std::move(choose), std::move(builtIn));
     }
 
     static std::unique_ptr<FirstScanRefresh>& getSlot() {
@@ -313,23 +308,16 @@ void addActionRows(juce::PopupMenu& menu, juce::Component::SafePointer<juce::Com
 
 void buildAddPluginMenu(juce::PopupMenu& menu,
                         juce::Component::SafePointer<juce::Component> anchor,
-                        const ChooseCallback& onChoose) {
-    menu.addSectionHeader("ADD PLUGIN");
-    addScanProgressRow(menu);
-    addPluginBranches(menu, PluginLibrary::getInstance().getPlugins(), onChoose);
-    addActionRows(menu, anchor, onChoose);
-}
-
-void buildAddPluginMenu(juce::PopupMenu& menu,
-                        juce::Component::SafePointer<juce::Component> anchor,
                         const ChooseCallback& onChoose,
                         const PluginMenu::BuiltInCallback& onBuiltIn) {
     menu.addSectionHeader("ADD PLUGIN");
 
     // Built-in effects sit above the VST branches so the singleton move is
     // discoverable without leaving the picker. Dynamics id 1 is the
-    // compressor and id 2 the gate (the original chain order).
+    // compressor and id 2 the gate (the original chain order). Without a
+    // callback the submenu would offer items that cannot run.
     juce::PopupMenu builtInMenu;
+    if (onBuiltIn) {
     builtInMenu.addItem("EQ", true, false, [onBuiltIn] {
         onBuiltIn({pluginrack::ChainItemType::Eq, 0});
     });
@@ -365,7 +353,8 @@ void buildAddPluginMenu(juce::PopupMenu& menu,
     builtInMenu.addItem("Delay", true, false, [onBuiltIn] {
         onBuiltIn({pluginrack::ChainItemType::Delay, 1});
     });
-    menu.addSubMenu("Built-In effects", builtInMenu);
+    }
+    if (onBuiltIn) menu.addSubMenu("Built-In effects", builtInMenu);
 
     addScanProgressRow(menu);
     addPluginBranches(menu, PluginLibrary::getInstance().getPlugins(), onChoose);
@@ -375,10 +364,6 @@ void buildAddPluginMenu(juce::PopupMenu& menu,
 } // namespace
 
 namespace PluginMenu {
-
-void showAddPluginMenu(juce::Component& anchor, std::function<void(const juce::File&, int)> onChoose) {
-    showAddPluginMenu(anchor, std::move(onChoose), {});
-}
 
 void showAddPluginMenu(juce::Component& anchor, std::function<void(const juce::File&, int)> onChoose,
                        BuiltInCallback onBuiltIn) {
@@ -405,7 +390,12 @@ void showAddPluginMenu(juce::Component& anchor, std::function<void(const juce::F
     menu.showMenuAsync(juce::PopupMenu::Options()
                            .withTargetComponent(anchor)
                            .withMinimumWidth(260),
-                       [](int) { FirstScanRefresh::onMenuClosed(); });
+                       [](int result) {
+                           FirstScanRefresh::onMenuClosed();
+                           // A picked item may have armed a scan-finished
+                           // reopen; only a plain dismissal disarms it.
+                           if (result == 0) ScanRefresh::getInstance().menuClosed();
+                       });
 }
 
 } // namespace PluginMenu
