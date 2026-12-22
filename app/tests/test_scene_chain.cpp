@@ -11,6 +11,47 @@
 #include "AudioEngine.h"
 
 #include <pluginrack/Scene.h>
+#include <pluginrack/SceneValidator.h>
+
+TEST_CASE("removing an insert retargets its taps and prunes its tap point") {
+    // A VST insert row can be deleted from the rack. Its Item taps must fall
+    // back to Output (the post-fader signal render already uses) and its tap
+    // point ring must go, or the next save fails validation.
+    pluginrack::Scene scene;
+    pluginrack::Channel channel;
+    channel.id = 1;
+    channel.name = "ch";
+    pluginrack::InsertSlot insert;
+    insert.id = 1;
+    insert.pluginPath = "/nonexistent/pluginrack-test-plugin.vst3";
+    channel.inserts.push_back(insert);
+    channel.chain.push_back({pluginrack::ChainItemType::Insert, 1});
+    scene.channels.push_back(channel);
+    pluginrack::Output output;
+    output.id = 1;
+    output.name = "mains";
+    scene.outputs.push_back(output);
+    pluginrack::Route route;
+    route.channelId = 1;
+    route.outputId = 1;
+    route.tap = {pluginrack::Tap::Kind::Item, 1, true, pluginrack::ChainItemType::Insert};
+    scene.routes.push_back(route);
+
+    AudioEngine engine;
+    engine.restoreScene(scene, false); // the insert may fail to load; the row still exists
+    REQUIRE(engine.getChannels().size() == 1);
+    REQUIRE_FALSE(engine.getChannels()[0]->tapPoints.empty());
+
+    engine.removePlugin(1, 1);
+
+    const auto saved = engine.makeScene(false);
+    CHECK(pluginrack::validate(saved).empty());
+    REQUIRE(saved.routes.size() == 1);
+    CHECK(saved.routes[0].tap.kind == pluginrack::Tap::Kind::Output);
+    for (const auto& point : engine.getChannels()[0]->tapPoints) {
+        CHECK_FALSE((point.tap.kind == pluginrack::Tap::Kind::Item && point.tap.itemId == 1));
+    }
+}
 
 TEST_CASE("a dangling chain row heals to a default effect on restore") {
     pluginrack::Scene scene;

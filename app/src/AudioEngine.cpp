@@ -2949,6 +2949,13 @@ void AudioEngine::addPluginAsync(std::uint32_t channelId, const juce::File& file
     });
 }
 
+// Defined below; removePlugin retargets and prunes like the other removal paths.
+bool tapNamesRemovedRow(const pluginrack::Tap& tap,
+                        const pluginrack::ChainItem& removed,
+                        const std::vector<pluginrack::ChainItem>& chain);
+void pruneDeadTapPoints(std::vector<AudioEngine::TapPoint>& points,
+                        const std::vector<pluginrack::ChainItem>& chain);
+
 void AudioEngine::removePlugin(std::uint32_t channelId, std::uint32_t insertId) {
     std::unique_ptr<InsertSlot> removed;
     {
@@ -2974,7 +2981,23 @@ void AudioEngine::removePlugin(std::uint32_t channelId, std::uint32_t insertId) 
         if (removed != nullptr) {
             // The plan held a raw pointer to this slot; it must not outlive the
             // erase, and the chain latency drops by the insert's report.
+            // Erasing the row strands taps like a row delete, so the channel
+            // path applies the same retarget, prune and refresh as the output
+            // path in removeOutputPlugin.
             rebuildRenderPlan(*channel, currentSampleRate);
+            const pluginrack::ChainItem erased{pluginrack::ChainItemType::Insert, insertId};
+            for (auto& route : routes) {
+                if (route->channelId == channelId
+                    && tapNamesRemovedRow(route->tap, erased, channel->chain))
+                    route->tap.kind = pluginrack::Tap::Kind::Output;
+            }
+            for (auto& send : busSends) {
+                if (send->channelId == channelId
+                    && tapNamesRemovedRow(send->tap, erased, channel->chain))
+                    send->tap.kind = pluginrack::Tap::Kind::Output;
+            }
+            pruneDeadTapPoints(channel->tapPoints, channel->chain);
+            refreshLatencyAlignmentLocked();
         }
     }
     if (removed == nullptr) {
@@ -2985,7 +3008,6 @@ void AudioEngine::removePlugin(std::uint32_t channelId, std::uint32_t insertId) 
     // keeping both alive until shutdown. The UI host stops outside the lock
     // too: its close/kill can block, and the lock must never wait on it.
     audioengine_detail::retireInsert(*removed);
-    removed->pluginHost.stopUiHost();
     bumpStructureRevision();
 }
 
