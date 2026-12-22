@@ -8,6 +8,7 @@
 #include "DeviceBackend.h"
 #include "DeviceNames.h"
 #include "Theme.h"
+#include "WasapiLoopbackCapture.h"
 
 #include <pluginrack/AsioDeviceMatch.h>
 #include <pluginrack/AudioDeviceProbe.h>
@@ -2881,6 +2882,11 @@ juce::String AudioEngine::openAllDevicesPass(const std::function<bool()>& should
                                     && !isSilentDeviceName(request.name);
                 if (absent) {
                     probe->result = kNoSuchDevice + request.name;
+                    // The opener would have written this on refusal; the strip
+                    // must not stay green just because no driver call ran.
+                    const juce::ScopedLock sl(stateLock);
+                    if (auto* output = findOutput(request.id))
+                        output->outputError = probe->result;
                 } else {
                     beginDeviceOpen(probe->status);
                     probe->result = setOutputDeviceImpl(request.id, request.name, rate, false,
@@ -2927,12 +2933,22 @@ juce::String AudioEngine::openAllDevicesPass(const std::function<bool()>& should
                 // enumeration says is gone would otherwise sit in the driver
                 // for up to kDeviceOpenTimeoutMs.
                 const auto present = getAvailableInputDevices();
-                const bool absent = !present.isEmpty()
+                // The loopback pseudo-device is listed even when Windows
+                // enumeration failed, so a list made only of it proves nothing.
+                const bool listUsable =
+                    !present.isEmpty()
+                    && (present.size() > 1
+                        || present.indexOf(WasapiLoopbackDevice::kDeviceName, true) < 0);
+                const bool absent = listUsable
                                     && present.indexOf(request.name, true) < 0
                                     && !isSystemDefaultName(request.name)
                                     && !isSilentDeviceName(request.name);
                 if (absent) {
                     probe->result = kNoSuchDevice + request.name;
+                    const juce::ScopedLock sl(stateLock);
+                    for (auto& channel : channels)
+                        if (channel->inputDeviceName == request.name)
+                            channel->inputError = probe->result;
                 } else {
                     beginDeviceOpen(probe->status);
                     probe->result = setChannelInputDeviceImpl(request.id, request.name, force,
@@ -2976,8 +2992,21 @@ juce::String AudioEngine::openAllDevicesPass(const std::function<bool()>& should
     // is exactly the recovery pressing Force ASIO performs by hand.
     if (!shouldExit() && !outputResults.empty() && !outputsWanted.empty()) {
         const auto firstError = outputResults[clockRequestIdx];
+        // One enumeration read serves the retry loop and the message-thread
+        // reopen below: an endpoint that is not installed cannot be opened by
+        // either, and calling the driver anyway is where the 20 s stall comes
+        // from. "System Default" may resolve to ASIO, exactly as the input
+        // ordering above already assumes.
+        const auto& clockName = outputsWanted[clockRequestIdx].name;
+        const auto asioNames = DeviceEnumeration::asioDevices();
+        const auto presentOutputs = getAvailableOutputDevices();
+        const bool clockIsAsio = asioNames.contains(clockName)
+                                 || (!asioNames.isEmpty() && isSystemDefaultName(clockName));
+        const bool clockPresent = presentOutputs.indexOf(clockName, true) >= 0
+                                  || (isSystemDefaultName(clockName) && !presentOutputs.isEmpty());
         for (int attempt = 2;
-             attempt <= kClockOpenAttempts && outputResults[clockRequestIdx].isNotEmpty();
+             clockPresent && attempt <= kClockOpenAttempts
+                 && outputResults[clockRequestIdx].isNotEmpty();
              ++attempt) {
             // Only a driver-busy refusal is worth retrying; a rejected buffer
             // size or a missing endpoint would fail the same way again.
@@ -3009,10 +3038,6 @@ juce::String AudioEngine::openAllDevicesPass(const std::function<bool()>& should
         // installed. A WASAPI endpoint that is simply gone cannot be fixed by
         // opening it on the message thread - that call is where the 20 s UI
         // freeze in the log comes from.
-        const bool clockIsAsio =
-            DeviceEnumeration::asioDevices().contains(outputsWanted[clockRequestIdx].name);
-        const bool clockPresent = getAvailableOutputDevices().indexOf(
-                                      outputsWanted[clockRequestIdx].name, true) >= 0;
         if (!shouldExit() && outputResults[clockRequestIdx].isNotEmpty()
             && audioengine_detail::isNoSuchDeviceError(outputResults[clockRequestIdx])
             && allowClockReopenOnMessageThread && clockIsAsio && clockPresent

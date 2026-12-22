@@ -3459,11 +3459,12 @@ void MainComponent::autosaveIfChanged() {
             autosaveFailureShown_ = true;
             showError("Auto-save failed: " + error);
         }
-        // Retry after another quiet interval instead of on every tick. Clearing
-        // the staleness trigger is the point: left set, its clause retried on
-        // every 4 Hz tick and each retry captured the whole scene again.
+        // Retry after another quiet interval instead of on every tick, and
+        // re-arm the staleness cap from now: left untouched, its clause retried
+        // on every 4 Hz tick; zeroed, a session that never pauses 30 s would
+        // lose the cap that saves it during continuous editing.
         lastSceneChangeMs_ = juce::Time::getMillisecondCounterHiRes();
-        autosaveDueSinceMs_ = 0.0;
+        autosaveDueSinceMs_ = lastSceneChangeMs_;
         return;
     }
     haveSavedBaseline_ = true;
