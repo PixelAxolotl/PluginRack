@@ -1228,13 +1228,17 @@ void PluginHost::showEditor() {
         if (plugin != nullptr && plugin->getActiveEditor() != nullptr) return;
     }
 
-    juce::AudioProcessorEditor* ed = nullptr;
+    // The instance is owned and replaced only on the message thread, and the
+    // audio callback never touches editors, so the pointer stays valid while
+    // the editor is built. Holding pluginLock here instead made the audio
+    // thread miss blocks for the whole build (hundreds of ms on some plugins).
+    juce::AudioPluginInstance* instance = nullptr;
     {
         const juce::ScopedLock lock(pluginLock);
-        if (plugin != nullptr && plugin->hasEditor()) {
-            ed = plugin->createEditorAndMakeActive();
-        }
+        if (plugin != nullptr && plugin->hasEditor()) instance = plugin.get();
     }
+    juce::AudioProcessorEditor* ed =
+        instance != nullptr ? instance->createEditorAndMakeActive() : nullptr;
 
     if (ed == nullptr) {
         juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::InfoIcon, "PluginRack",
@@ -1253,10 +1257,16 @@ juce::AudioProcessorEditor* PluginHost::createEditorForDock() {
     // (fallback flag, diagnostic probes) keep the legacy path below.
     if (hasRemoteEditor()) return nullptr;
     closeFloatingEditor();
-    const juce::ScopedLock lock(pluginLock);
-    if (plugin != nullptr && plugin->hasEditor()) {
+    // Same rule as showEditor: the instance pointer is stable on the message
+    // thread, so the editor builds without starving the audio callback.
+    juce::AudioPluginInstance* instance = nullptr;
+    {
+        const juce::ScopedLock lock(pluginLock);
+        if (plugin != nullptr && plugin->hasEditor()) instance = plugin.get();
+    }
+    if (instance != nullptr) {
         const auto start = juce::Time::getMillisecondCounterHiRes();
-        auto* editor = plugin->createEditorAndMakeActive();
+        auto* editor = instance->createEditorAndMakeActive();
         juce::Logger::writeToLog("plugin: editor "
                                  + juce::String(
                                        juce::Time::getMillisecondCounterHiRes() - start, 1)
