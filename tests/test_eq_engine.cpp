@@ -417,6 +417,66 @@ TEST_CASE("eq shelf Q above one changes the shape and stays finite") {
     REQUIRE(differs20);
 }
 
+TEST_CASE("eq low and high shelf boost the correct side") {
+    // The two RBJ shelf factories were swapped: LowShelf boosted highs and
+    // HighShelf boosted lows. Check the factories directly and the rendered
+    // band response, because the band type is what users choose.
+    constexpr double kRate = 48000.0;
+    auto magnitudeDb = [kRate](const dsp::Biquad& biquad, double hz) {
+        return dsp::gainToDb(dsp::biquadMagnitude(biquad, hz, kRate));
+    };
+
+    const dsp::Biquad lowBoost = dsp::lowShelf(500.0, 0.707, 12.0, kRate);
+    REQUIRE(magnitudeDb(lowBoost, 20.0) == Catch::Approx(12.0).margin(1.0));
+    REQUIRE(magnitudeDb(lowBoost, 16000.0) == Catch::Approx(0.0).margin(1.0));
+    const dsp::Biquad lowCut = dsp::lowShelf(500.0, 0.707, -12.0, kRate);
+    REQUIRE(magnitudeDb(lowCut, 20.0) == Catch::Approx(-12.0).margin(1.0));
+    const dsp::Biquad highBoost = dsp::highShelf(500.0, 0.707, 12.0, kRate);
+    REQUIRE(magnitudeDb(highBoost, 16000.0) == Catch::Approx(12.0).margin(1.0));
+    REQUIRE(magnitudeDb(highBoost, 20.0) == Catch::Approx(0.0).margin(1.0));
+
+    auto renderGainDb = [kRate](EqType type, double toneHz) {
+        EqEngine engine;
+        engine.prepare(kRate);
+        auto bands = defaultEqBands();
+        for (auto& band : bands) {
+            band.enabled = false;
+            band.solo = false;
+        }
+        bands[1].enabled = true;
+        bands[1].type = type;
+        bands[1].freqHz = 500.0f;
+        bands[1].gainDb = 12.0f;
+        bands[1].q = 0.707f;
+        engine.setBands(bands);
+
+        constexpr int kFrames = 24000;
+        std::vector<float> L(static_cast<std::size_t>(kFrames));
+        std::vector<float> R(static_cast<std::size_t>(kFrames));
+        double phase = 0.0;
+        for (int i = 0; i < kFrames; ++i) {
+            const float sample = static_cast<float>(std::sin(phase));
+            L[static_cast<std::size_t>(i)] = sample;
+            R[static_cast<std::size_t>(i)] = sample;
+            phase += 2.0 * 3.141592653589793 * toneHz / kRate;
+        }
+        engine.process(L.data(), R.data(), kFrames);
+        const int from = kFrames / 2;
+        double sum = 0.0;
+        for (int i = from; i < kFrames; ++i) {
+            const double sample = L[static_cast<std::size_t>(i)];
+            sum += sample * sample;
+        }
+        const double rms = std::sqrt(sum / (kFrames - from));
+        return 20.0 * std::log10(rms / std::sqrt(0.5));
+    };
+
+    REQUIRE(renderGainDb(EqType::LowShelf, 100.0) == Catch::Approx(12.0).margin(2.0));
+    REQUIRE(renderGainDb(EqType::LowShelf, 8000.0) == Catch::Approx(0.0).margin(2.0));
+    REQUIRE(renderGainDb(EqType::HighShelf, 8000.0) == Catch::Approx(12.0).margin(2.0));
+    REQUIRE(renderGainDb(EqType::HighShelf, 100.0) == Catch::Approx(0.0).margin(2.0));
+}
+
 TEST_CASE("eq 24 and 48 dB/oct slopes attenuate more than 12") {
     // One soloed filter point, a tone on the stop side, tail RMS only. Each
     // extra stage repeats the same biquad, so the stop band must keep dropping.

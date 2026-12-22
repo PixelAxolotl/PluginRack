@@ -230,12 +230,12 @@ inline Biquad lowShelf(double freqHz, double q, double gainDb, double sampleRate
     const double alpha = std::sin(w) * 0.5 *
         std::sqrt(std::max(0.0, (a + 1.0 / a) * (1.0 / slope - 1.0) + 2.0));
     const double twoSqrtAAlpha = 2.0 * std::sqrt(a) * alpha;
-    return normalise(a * ((a + 1.0) + (a - 1.0) * cosW + twoSqrtAAlpha),
-                     -2.0 * a * ((a - 1.0) + (a + 1.0) * cosW),
-                     a * ((a + 1.0) + (a - 1.0) * cosW - twoSqrtAAlpha),
-                     (a + 1.0) - (a - 1.0) * cosW + twoSqrtAAlpha,
-                     2.0 * ((a - 1.0) - (a + 1.0) * cosW),
-                     (a + 1.0) - (a - 1.0) * cosW - twoSqrtAAlpha);
+    return normalise(a * ((a + 1.0) - (a - 1.0) * cosW + twoSqrtAAlpha),
+                     2.0 * a * ((a - 1.0) - (a + 1.0) * cosW),
+                     a * ((a + 1.0) - (a - 1.0) * cosW - twoSqrtAAlpha),
+                     (a + 1.0) + (a - 1.0) * cosW + twoSqrtAAlpha,
+                     -2.0 * ((a - 1.0) + (a + 1.0) * cosW),
+                     (a + 1.0) + (a - 1.0) * cosW - twoSqrtAAlpha);
 }
 
 inline Biquad highShelf(double freqHz, double q, double gainDb, double sampleRateHz,
@@ -249,12 +249,12 @@ inline Biquad highShelf(double freqHz, double q, double gainDb, double sampleRat
     const double alpha = std::sin(w) * 0.5 *
         std::sqrt(std::max(0.0, (a + 1.0 / a) * (1.0 / slope - 1.0) + 2.0));
     const double twoSqrtAAlpha = 2.0 * std::sqrt(a) * alpha;
-    return normalise(a * ((a + 1.0) - (a - 1.0) * cosW + twoSqrtAAlpha),
-                     2.0 * a * ((a - 1.0) - (a + 1.0) * cosW),
-                     a * ((a + 1.0) - (a - 1.0) * cosW - twoSqrtAAlpha),
-                     (a + 1.0) + (a - 1.0) * cosW + twoSqrtAAlpha,
-                     -2.0 * ((a - 1.0) + (a + 1.0) * cosW),
-                     (a + 1.0) + (a - 1.0) * cosW - twoSqrtAAlpha);
+    return normalise(a * ((a + 1.0) + (a - 1.0) * cosW + twoSqrtAAlpha),
+                     -2.0 * a * ((a - 1.0) + (a + 1.0) * cosW),
+                     a * ((a + 1.0) + (a - 1.0) * cosW - twoSqrtAAlpha),
+                     (a + 1.0) - (a - 1.0) * cosW + twoSqrtAAlpha,
+                     2.0 * ((a - 1.0) - (a + 1.0) * cosW),
+                     (a + 1.0) - (a - 1.0) * cosW - twoSqrtAAlpha);
 }
 
 } // namespace pluginrack::dsp
