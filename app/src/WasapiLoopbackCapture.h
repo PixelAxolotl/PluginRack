@@ -41,7 +41,6 @@ private:
     void fireCallback (const float* const* inputs, int numInputs) noexcept;
     std::unique_ptr<Reader> reader_;
 
-    juce::String name_ = kDeviceName;
     juce::String lastError_;    juce::CriticalSection stateLock_;
     juce::AudioIODeviceCallback* callback_ = nullptr;
     std::atomic<bool> openFlag_ { false };

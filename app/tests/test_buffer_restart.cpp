@@ -35,12 +35,16 @@ TEST_CASE("applyBufferSize guards reject bad sizes and missing devices") {
 }
 
 TEST_CASE("input and output buffer sizes are independently configurable") {
+    // The production path is the whole DeviceSettings unit; the per-buffer
+    // setters were test-only wrappers around it.
     AudioEngine engine;
-    REQUIRE(engine.setInputBufferSize(128).isEmpty());
-    REQUIRE(engine.setOutputBufferSize(512).isEmpty());
-    const auto settings = engine.getDeviceSettings();
-    CHECK(settings.inputBuffer == 128);
-    CHECK(settings.outputBuffer == 512);
+    auto settings = engine.getDeviceSettings();
+    settings.inputBuffer = 128;
+    settings.outputBuffer = 512;
+    engine.applyDeviceSettings(settings);
+    const auto applied = engine.getDeviceSettings();
+    CHECK(applied.inputBuffer == 128);
+    CHECK(applied.outputBuffer == 512);
 }
 
 TEST_CASE("applyBufferSize reports a driver that keeps the old size") {

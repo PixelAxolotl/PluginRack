@@ -146,10 +146,14 @@ public:
                       const juce::String& preferredBackendHint = {});
     void close();
 
-    double getSampleRate() const { return sampleRate; }
+    double getSampleRate() const { return sampleRate.load(std::memory_order_relaxed); }
     // Device type the last successful open() selected (e.g. "Windows Audio
     // (Low Latency Mode)"). Diagnostics only; empty while closed.
-    juce::String getActiveDeviceType() const { return activeDeviceType_; }
+    juce::String getActiveDeviceType() const
+    {
+        const juce::SpinLock::ScopedLockType lock(textLock);
+        return activeDeviceType_;
+    }
 
     // The clock has negotiated its buffer: settle the read delay on the real
     // render block instead of the placeholder the open may have used. Skipped
@@ -177,14 +181,17 @@ public:
     int availableInputCount() const { return availableInputCount_.load(std::memory_order_relaxed); }
     juce::String getInputError() const
     {
-        if (inputError.isNotEmpty()) return inputError;
+        {
+            const juce::SpinLock::ScopedLockType lock(textLock);
+            if (inputError.isNotEmpty()) return inputError;
+        }
         if (inputUnavailable_.load(std::memory_order_relaxed))
             return "An input became unavailable.";
         return {};
     }
 
     int getLatencySamples() const { return latencySamples.load(std::memory_order_relaxed); }
-    int getDeviceBufferSize() const { return deviceBufferSize; }
+    int getDeviceBufferSize() const { return deviceBufferSize.load(std::memory_order_relaxed); }
     std::uint64_t getInputOverruns() const { return inputOverruns.load(std::memory_order_relaxed); }
     std::uint64_t getInputUnderruns() const { return inputUnderruns.load(std::memory_order_relaxed); }
     std::uint64_t getInputDroppedFrames() const { return inputDroppedFrames.load(std::memory_order_relaxed); }
@@ -237,12 +244,6 @@ public:
     void audioDeviceStopped() override;
 
 private:
-    // Raw capture point of the detected latency impulse. The public API
-    // reports the derived round trip (getLatencyRoundTripSamples()).
-    std::uint64_t getLatencyImpulseInputSample() const {
-        return latencyImpulseInputSample.load(std::memory_order_relaxed);
-    }
-
     juce::AudioDeviceManager manager;
     // Test stub for the driver side of applyBufferSize (see setTestDriverStub).
     std::optional<TestDriverStub> testDriverStub_;
@@ -272,14 +273,17 @@ private:
     // Starvation reports in the first half second are the device priming, not
     // a sign the margin is too small; honouring them made loads inconsistent.
     std::atomic<std::uint32_t> openedAtMs_{0};
-    double sampleRate = 0.0;
+    std::atomic<double> sampleRate{0.0};
+    // Open/close run on device workers while the UI reads these.
+    mutable juce::SpinLock textLock;
     juce::String inputError;
     juce::String activeDeviceType_;
     int inputChannelCount_ = 0;
     std::atomic<int> availableInputCount_{0};
     std::atomic<bool> inputUnavailable_{false};
-    int deviceInputLatency = 0;
-    int deviceBufferSize = 0;
+    // Written on the driver-restart thread, read by the render clock.
+    std::atomic<int> deviceInputLatency{0};
+    std::atomic<int> deviceBufferSize{0};
     // Read-delay width open() was asked for (1 = low latency, 2 =
     // conservative). Reused when resettleForBufferSize rebuilds the plan.
     int readDelayBlocks_ = 2;
@@ -339,13 +343,17 @@ public:
     // close caller can never see it freed underneath it.
     bool isFullyClosed() const { return fullyClosed_.load(std::memory_order_acquire); }
 
-    double getSampleRate() const { return sampleRate; }
-    int getBufferSize() const { return bufferSize; }
+    double getSampleRate() const { return sampleRate.load(std::memory_order_relaxed); }
+    int getBufferSize() const { return bufferSize.load(std::memory_order_relaxed); }
     int getFillFrames() const { return fillFrames.load(std::memory_order_relaxed); }
     int getTargetFillFrames() const { return targetFillFrames.load(std::memory_order_relaxed); }
     // Device type the last successful open() selected (e.g. "Windows Audio
     // (Low Latency Mode)"). Diagnostics only; empty while closed.
-    juce::String getActiveDeviceType() const { return activeDeviceType_; }
+    juce::String getActiveDeviceType() const
+    {
+        const juce::SpinLock::ScopedLockType lock(textLock);
+        return activeDeviceType_;
+    }
 
     // Liveness for the engine's clock watchdog. The device callback stamps the
     // time it last ran, so a stream whose driver stopped calling back (device
@@ -424,7 +432,10 @@ public:
     // stuttering the last block. The next real push fades back in.
     void pushSilence(int frames);
 
-    int getNumDeviceOutputChannels() const { return currentNumOutputChannels; }
+    int getNumDeviceOutputChannels() const
+    {
+        return currentNumOutputChannels.load(std::memory_order_relaxed);
+    }
 
     void audioDeviceIOCallbackWithContext (const float* const* inputChannelData, int numInputChannels, float* const* outputChannelData, int numOutputChannels, int numSamples, const juce::AudioIODeviceCallbackContext& context) override;
     void audioDeviceAboutToStart(juce::AudioIODevice* device) override;
@@ -441,14 +452,17 @@ private:
     std::unique_ptr<juce::AbstractFifo> fifo;
     juce::AudioBuffer<float> storage;
     int capacity = 0;
-    int bufferSize = 256;
+    std::atomic<int> bufferSize{256};
     int renderBlockFrames_ = 0;
     // Atomic because the device callback can raise it (a short read at a zero
     // target) while the message thread lowers it on a reopen.
     std::atomic<int> targetFillFrames{0};
-    double sampleRate = 0.0;
+    std::atomic<double> sampleRate{0.0};
+    // Open/close run on device workers while the UI reads these.
+    mutable juce::SpinLock textLock;
     juce::String activeDeviceType_;
-    int deviceOutputLatency = 0;
+    // Written on the driver-restart thread, read by the render clock.
+    std::atomic<int> deviceOutputLatency{0};
     std::atomic<int> latencySamples{0};
     std::atomic<int> fillFrames{0};
     // Fractional FIFO read position for independent-clock drift correction.
@@ -492,7 +506,9 @@ private:
     // the FIFO is only ever consumed by one thread.
     std::atomic<bool> trimToTarget{false};
     float* const* currentOutputChannels = nullptr;
-    int currentNumOutputChannels = 0;
+    // The device callback writes this every block; the engine's scene carry
+    // reads it from the message thread.
+    std::atomic<int> currentNumOutputChannels{0};
     // Requested pair offset (see setFirstChannel). The write paths remap
     // through effectivePairOffset(), so a device that opened narrower than
     // the requested pair falls back to 1/2 instead of going silent.

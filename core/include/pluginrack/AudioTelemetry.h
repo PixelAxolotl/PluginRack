@@ -219,19 +219,31 @@ public:
 
     void configure(double windowMs = 60000.0,
                    const StreamHealthThresholds& thresholds = {}) noexcept {
-        windowMs_ = windowMs > 1000.0 ? windowMs : 1000.0;
-        thresholds_ = thresholds;
-        reset();
+        windowMs_.store(windowMs > 1000.0 ? windowMs : 1000.0, std::memory_order_relaxed);
+        thresholdYellow_.store(thresholds.yellowUnderrunsPerMinute, std::memory_order_relaxed);
+        thresholdRed_.store(thresholds.redUnderrunsPerMinute, std::memory_order_relaxed);
+        thresholdPinned_.store(thresholds.pinnedToEdgeMs, std::memory_order_relaxed);
+        // The window state is owned by the audio thread; ask it to reset on
+        // its next block instead of writing its fields from here.
+        resetRequested_.store(true, std::memory_order_release);
     }
 
-    StreamHealthThresholds thresholds() const noexcept { return thresholds_; }
+    StreamHealthThresholds thresholds() const noexcept {
+        StreamHealthThresholds result;
+        result.yellowUnderrunsPerMinute = thresholdYellow_.load(std::memory_order_relaxed);
+        result.redUnderrunsPerMinute = thresholdRed_.load(std::memory_order_relaxed);
+        result.pinnedToEdgeMs = thresholdPinned_.load(std::memory_order_relaxed);
+        return result;
+    }
 
-    void noteError() noexcept { error_ = true; }
+    void noteError() noexcept { error_.store(true, std::memory_order_relaxed); }
 
     // Called once per block from the audio thread. Never allocates.
     void onBlock(double nowMs, bool underrun, bool fillPinnedToEdge) noexcept {
+        if (resetRequested_.exchange(false, std::memory_order_acquire)) reset();
+        const double windowMs = windowMs_.load(std::memory_order_relaxed);
         if (windowStartMs_ < 0.0) windowStartMs_ = nowMs;
-        if (nowMs - windowStartMs_ > windowMs_) {
+        if (nowMs - windowStartMs_ > windowMs) {
             // Roll the window; only the new block survives the reset.
             windowStartMs_ = nowMs;
             underrunCount_ = 0;
@@ -250,24 +262,25 @@ public:
 
     StreamWindow window(double nowMs) const noexcept {
         StreamWindow result;
-        result.error = error_;
+        result.error = error_.load(std::memory_order_relaxed);
         if (windowStartMs_ < 0.0) return result;
-        prune(nowMs);
-        const double minutes = windowMs_ / 60000.0;
+        const double windowMs = windowMs_.load(std::memory_order_relaxed);
+        prune(nowMs, windowMs);
+        const double minutes = windowMs / 60000.0;
         result.underrunsPerMinute =
             minutes > 0.0 ? static_cast<double>(underrunCount_) / minutes : 0.0;
-        result.fillPinnedToEdgeMs = pinnedMs_ > windowMs_ ? windowMs_ : pinnedMs_;
+        result.fillPinnedToEdgeMs = pinnedMs_ > windowMs ? windowMs : pinnedMs_;
         return result;
     }
 
     StreamHealth health(double nowMs) const noexcept {
-        return classifyHealth(window(nowMs), thresholds_);
+        return classifyHealth(window(nowMs), thresholds());
     }
 
     int underrunsInWindow() const noexcept { return underrunCount_; }
 
     void reset() noexcept {
-        error_ = false;
+        error_.store(false, std::memory_order_relaxed);
         underrunCount_ = 0;
         pinnedMs_ = 0.0;
         lastBlockMs_ = -1.0;
@@ -278,8 +291,8 @@ public:
 private:
     // Reads prune in place so the rolling window never grows; the mutable
     // state is what lets a const health snapshot do that pruning.
-    void prune(double nowMs) const noexcept {
-        const double cutoff = nowMs - windowMs_;
+    void prune(double nowMs, double windowMs) const noexcept {
+        const double cutoff = nowMs - windowMs;
         int kept = 0;
         for (int i = 0; i < underrunCount_; ++i) {
             if (underrunTimes_[static_cast<std::size_t>(i)] >= cutoff) {
@@ -291,12 +304,15 @@ private:
         underrunCount_ = kept;
     }
 
-    double windowMs_ = 60000.0;
-    StreamHealthThresholds thresholds_{};
+    std::atomic<double> windowMs_{60000.0};
+    std::atomic<double> thresholdYellow_{1.0};
+    std::atomic<double> thresholdRed_{10.0};
+    std::atomic<double> thresholdPinned_{5000.0};
+    std::atomic<bool> resetRequested_{false};
     mutable double windowStartMs_ = -1.0;
     mutable std::array<double, kMaxUnderrunEvents> underrunTimes_{};
     mutable int underrunCount_ = 0;
-    bool error_ = false;
+    std::atomic<bool> error_{false};
     mutable double pinnedMs_ = 0.0;
     mutable double lastBlockMs_ = -1.0;
     mutable bool lastPinned_ = false;

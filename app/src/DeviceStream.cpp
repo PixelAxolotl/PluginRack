@@ -927,17 +927,24 @@ juce::String InputCapture::open(const juce::String& preferredDeviceName,
                                int capacityReserveFrames,
                                const juce::String& preferredBackendHint) {
     close();
-    inputError.clear();
+    {
+        const juce::SpinLock::ScopedLockType lock(textLock);
+        inputError.clear();
+    }
 
     const int numInputChannels = juce::jmax(2, numChannelsNeeded);
     // One attempt in the preferred device type (shared, or exclusive when it
     // was explicitly enabled). A refusal is reported, never retried.
-    activeDeviceType_ = openWithPreferredType(manager, preferredDeviceName, /*wantInput*/ true,
-                                              numInputChannels, 0,
-                                              engineSampleRate, requestedBufferSize, errorOut,
-                                              preferExclusive, pluginrack::StreamRole::Input,
-                                              0, preferredBackendHint);
-    if (activeDeviceType_.isEmpty()) {
+    const auto activeType = openWithPreferredType(manager, preferredDeviceName, /*wantInput*/ true,
+                                                  numInputChannels, 0,
+                                                  engineSampleRate, requestedBufferSize, errorOut,
+                                                  preferExclusive, pluginrack::StreamRole::Input,
+                                                  0, preferredBackendHint);
+    {
+        const juce::SpinLock::ScopedLockType lock(textLock);
+        activeDeviceType_ = activeType;
+    }
+    if (activeType.isEmpty()) {
         return errorOut;
     }
 
@@ -957,10 +964,11 @@ juce::String InputCapture::open(const juce::String& preferredDeviceName,
         return msg;
     }
 
-    sampleRate = actual;
-    deviceInputLatency = dev->getInputLatencyInSamples();
-    deviceBufferSize = dev->getCurrentBufferSizeSamples();
-    if (deviceBufferSize <= 0) deviceBufferSize = 256;
+    sampleRate.store(actual, std::memory_order_relaxed);
+    deviceInputLatency.store(dev->getInputLatencyInSamples(), std::memory_order_relaxed);
+    int openedBuffer = dev->getCurrentBufferSizeSamples();
+    if (openedBuffer <= 0) openedBuffer = 256;
+    deviceBufferSize.store(openedBuffer, std::memory_order_relaxed);
 
     // Keep every physical input the device actually provides. Requested
     // indexes it does not have are reported via getInputError() and stay
@@ -972,8 +980,10 @@ juce::String InputCapture::open(const juce::String& preferredDeviceName,
     if (inputChannelCount_ < numChannelsNeeded) {
         juce::StringArray missing;
         for (int i = inputChannelCount_ + 1; i <= numChannelsNeeded; ++i) missing.add(juce::String(i));
-        inputError = "Missing input" + (numChannelsNeeded - inputChannelCount_ > 1 ? juce::String("s ") : juce::String(" "))
+        const auto message = "Missing input" + (numChannelsNeeded - inputChannelCount_ > 1 ? juce::String("s ") : juce::String(" "))
                      + missing.joinIntoString(", ");
+        const juce::SpinLock::ScopedLockType lock(textLock);
+        inputError = message;
         inputUnavailable_.store(true, std::memory_order_relaxed);
     }
 
@@ -982,7 +992,7 @@ juce::String InputCapture::open(const juce::String& preferredDeviceName,
     // buffer settings). Size the history for the larger of the two so a
     // 32-sample input feeding a 4096-sample render block still has a full
     // window to read.
-    const int blockFrames = inputRingBlockFrames(deviceBufferSize, renderBlockFrames);
+    const int blockFrames = inputRingBlockFrames(openedBuffer, renderBlockFrames);
     // The reserve only sizes the ring. Keeping it out of blockFrames matters:
     // the read delay below is derived from blockFrames, so a reserve sized for
     // a probe that has not finished yet would become ~85 ms of real latency.
@@ -1002,7 +1012,7 @@ juce::String InputCapture::open(const juce::String& preferredDeviceName,
     pluginrack::InputDelayPlan::Config planConfig;
     planConfig.readDelayBlocks = juce::jmax(1, readDelayBlocks);
     readDelayBlocks_ = planConfig.readDelayBlocks;
-    delayPlan_.open(deviceBufferSize, renderBlockFrames, planConfig);
+    delayPlan_.open(openedBuffer, renderBlockFrames, planConfig);
     const int delay = juce::jlimit(0, maxDelay, delayPlan_.delay());
     readDelaySamples.store(delay, std::memory_order_relaxed);
     initialReadDelay_.store(delay, std::memory_order_relaxed);
@@ -1019,7 +1029,8 @@ juce::String InputCapture::open(const juce::String& preferredDeviceName,
     lastPlayed_[1] = 0.0f;
     lastUnderrunEpoch_ = 0;
     fadeInEpoch_ = 0;
-    latencySamples.store(deviceInputLatency + delay, std::memory_order_relaxed);
+    latencySamples.store(deviceInputLatency.load(std::memory_order_relaxed) + delay,
+                         std::memory_order_relaxed);
     inputOverruns.store(0, std::memory_order_relaxed);
     inputUnderruns.store(0, std::memory_order_relaxed);
     inputDroppedFrames.store(0, std::memory_order_relaxed);
@@ -1036,10 +1047,13 @@ void InputCapture::close() {
         manager.closeAudioDevice();
     });
     storage.setSize(0, 0, false, true, false);
-    sampleRate = 0.0;
-    activeDeviceType_.clear();
-    deviceInputLatency = 0;
-    deviceBufferSize = 0;
+    sampleRate.store(0.0, std::memory_order_relaxed);
+    {
+        const juce::SpinLock::ScopedLockType lock(textLock);
+        activeDeviceType_.clear();
+    }
+    deviceInputLatency.store(0, std::memory_order_relaxed);
+    deviceBufferSize.store(0, std::memory_order_relaxed);
     inputChannelCount_ = 0;
     availableInputCount_.store(0, std::memory_order_relaxed);
     inputUnavailable_.store(false, std::memory_order_relaxed);
@@ -1131,7 +1145,7 @@ juce::String InputCapture::applyBufferSize(int newSize) {
 void InputCapture::resettleForBufferSize(int renderBlockFrames) {
     pluginrack::InputDelayPlan::Config planConfig;
     planConfig.readDelayBlocks = readDelayBlocks_;
-    delayPlan_.open(deviceBufferSize, renderBlockFrames, planConfig);
+    delayPlan_.open(deviceBufferSize.load(std::memory_order_relaxed), renderBlockFrames, planConfig);
     applyRenderBlockFrames(renderBlockFrames);
 }
 
@@ -1188,8 +1202,9 @@ bool InputCapture::pull(juce::AudioBuffer<float>& dest, int frames,
         // Calm is therefore "no starvation and no overrun", which is exactly
         // what the controller needs; the cursor already steers clock drift
         // through its read ratio.
-        const double blockMs = sampleRate > 0.0
-                                   ? static_cast<double>(frames) / sampleRate * 1000.0
+        const double currentRate = sampleRate.load(std::memory_order_relaxed);
+        const double blockMs = currentRate > 0.0
+                                   ? static_cast<double>(frames) / currentRate * 1000.0
                                    : 0.0;
         // The first half second is the device priming: a short window there is
         // expected and says nothing about how much margin the stream needs.
@@ -1224,7 +1239,7 @@ bool InputCapture::pull(juce::AudioBuffer<float>& dest, int frames,
     }
     const bool applyFadeIn = !window.underrun && epoch == fadeInEpoch_;
 
-    latencySamples.store(deviceInputLatency +
+    latencySamples.store(deviceInputLatency.load(std::memory_order_relaxed) +
                              readDelaySamples.load(std::memory_order_relaxed),
                          std::memory_order_relaxed);
 
@@ -1375,11 +1390,12 @@ void InputCapture::audioDeviceIOCallbackWithContext (const float* const* inputCh
 
 void InputCapture::audioDeviceAboutToStart(juce::AudioIODevice* device) {
     if (device != nullptr) {
-        sampleRate = device->getCurrentSampleRate();
-        deviceInputLatency = device->getInputLatencyInSamples();
-        deviceBufferSize = device->getCurrentBufferSizeSamples();
-        if (deviceBufferSize <= 0) deviceBufferSize = 256;
-        latencySamples.store(deviceInputLatency +
+        sampleRate.store(device->getCurrentSampleRate(), std::memory_order_relaxed);
+        deviceInputLatency.store(device->getInputLatencyInSamples(), std::memory_order_relaxed);
+        int startedBuffer = device->getCurrentBufferSizeSamples();
+        if (startedBuffer <= 0) startedBuffer = 256;
+        deviceBufferSize.store(startedBuffer, std::memory_order_relaxed);
+        latencySamples.store(deviceInputLatency.load(std::memory_order_relaxed) +
                                  readDelaySamples.load(std::memory_order_relaxed),
                              std::memory_order_relaxed);
     }
@@ -1423,23 +1439,27 @@ juce::String OutputPlayback::open(const juce::String& preferredDeviceName,
     // was explicitly enabled). A refusal is reported, never retried.
     // The pair offset rides along: playing 3/4 needs the device opened with
     // room for four channels, not two.
-    activeDeviceType_ = openWithPreferredType(manager, preferredDeviceName, /*wantInput*/ false,
-                                              0, 2 + pairOffset_,
-                                              engineSampleRate, requestedBufferSize, errorOut,
-                                              preferExclusive, role,
-                                              duplexInputChannels, preferredBackendHint);
-    if (activeDeviceType_.isEmpty() && pairOffset_ > 0) {
+    auto activeType = openWithPreferredType(manager, preferredDeviceName, /*wantInput*/ false,
+                                            0, 2 + pairOffset_,
+                                            engineSampleRate, requestedBufferSize, errorOut,
+                                            preferExclusive, role,
+                                            duplexInputChannels, preferredBackendHint);
+    if (activeType.isEmpty() && pairOffset_ > 0) {
         // The endpoint refuses a wider open (a stereo pair in shared mode is
         // the usual case). Fall back to stereo and let the write path play
         // 1/2 instead of leaving the strip silent.
         errorOut.clear();
-        activeDeviceType_ = openWithPreferredType(manager, preferredDeviceName, /*wantInput*/ false,
-                                                  0, 2,
-                                                  engineSampleRate, requestedBufferSize, errorOut,
-                                                  preferExclusive, role,
-                                                  duplexInputChannels, preferredBackendHint);
+        activeType = openWithPreferredType(manager, preferredDeviceName, /*wantInput*/ false,
+                                           0, 2,
+                                           engineSampleRate, requestedBufferSize, errorOut,
+                                           preferExclusive, role,
+                                           duplexInputChannels, preferredBackendHint);
     }
-    if (activeDeviceType_.isEmpty()) {
+    {
+        const juce::SpinLock::ScopedLockType lock(textLock);
+        activeDeviceType_ = activeType;
+    }
+    if (activeType.isEmpty()) {
         return errorOut;
     }
     auto* dev = manager.getCurrentAudioDevice();
@@ -1458,7 +1478,7 @@ juce::String OutputPlayback::open(const juce::String& preferredDeviceName,
         return msg;
     }
 
-    sampleRate = actual;
+    sampleRate.store(actual, std::memory_order_relaxed);
     duplex_.store(duplexInputChannels > 0, std::memory_order_relaxed);
     if (duplex_.load(std::memory_order_relaxed)) {
         duplexInputChannels_.store(static_cast<int>(dev->getInputChannelNames().size()),
@@ -1470,15 +1490,16 @@ juce::String OutputPlayback::open(const juce::String& preferredDeviceName,
         targetFillBlocks = 0;
         primeBlocks = 0;
     }
-    bufferSize = dev->getCurrentBufferSizeSamples();
-    if (bufferSize <= 0) bufferSize = 256;
-    renderBlockFrames_ = renderBlockFrames > 0 ? renderBlockFrames : bufferSize;
-    deviceOutputLatency = dev->getOutputLatencyInSamples();
+    int openedBuffer = dev->getCurrentBufferSizeSamples();
+    if (openedBuffer <= 0) openedBuffer = 256;
+    bufferSize.store(openedBuffer, std::memory_order_relaxed);
+    renderBlockFrames_ = renderBlockFrames > 0 ? renderBlockFrames : openedBuffer;
+    deviceOutputLatency.store(dev->getOutputLatencyInSamples(), std::memory_order_relaxed);
     // Target the requested number of device buffers of headroom with two
     // spare blocks for bursts. The old fixed 16384 cap could make the ring
     // smaller than the priming target at large device buffer sizes, so the
     // first push was always dropped.
-    const auto layout = outputFifoLayout(bufferSize, targetFillBlocks, primeBlocks,
+    const auto layout = outputFifoLayout(openedBuffer, targetFillBlocks, primeBlocks,
                                          renderBlockFrames);
     const int targetFrames = layout.targetFrames;
     targetFillFrames.store(targetFrames, std::memory_order_relaxed);
@@ -1506,7 +1527,7 @@ juce::String OutputPlayback::open(const juce::String& preferredDeviceName,
         fifo->write(primeFrames);
     }
     fillFrames.store(primeFrames > 0 ? primeFrames : 0, std::memory_order_relaxed);
-    latencySamples.store(deviceOutputLatency + bufferSize,
+    latencySamples.store(deviceOutputLatency.load(std::memory_order_relaxed) + openedBuffer,
                          std::memory_order_relaxed);
 
     fullyClosed_.store(false, std::memory_order_release);
@@ -1540,9 +1561,12 @@ void OutputPlayback::close() {
         fifo.reset();
         storage.setSize(0, 0, false, true, false);
     }
-    sampleRate = 0.0;
-    activeDeviceType_.clear();
-    deviceOutputLatency = 0;
+    sampleRate.store(0.0, std::memory_order_relaxed);
+    {
+        const juce::SpinLock::ScopedLockType lock(textLock);
+        activeDeviceType_.clear();
+    }
+    deviceOutputLatency.store(0, std::memory_order_relaxed);
     renderBlockFrames_ = 0;
     latencySamples.store(0, std::memory_order_relaxed);
     fillFrames.store(0, std::memory_order_relaxed);
@@ -1555,8 +1579,9 @@ void OutputPlayback::close() {
 }
 
 void OutputPlayback::setTargetFillBlocks(int blocks) {
-    if (bufferSize <= 0) return;
-    const int wanted = bufferSize * juce::jmax(0, blocks);
+    const int currentBuffer = bufferSize.load(std::memory_order_relaxed);
+    if (currentBuffer <= 0) return;
+    const int wanted = currentBuffer * juce::jmax(0, blocks);
     if (wanted == targetFillFrames.load(std::memory_order_relaxed)) return;
     targetFillFrames.store(wanted, std::memory_order_relaxed);
     trimToTarget.store(true, std::memory_order_release);
@@ -1637,8 +1662,9 @@ void OutputPlayback::push(const juce::AudioBuffer<float>& src, int frames) {
             return;
         }
         const int srcChans = juce::jmax(1, src.getNumChannels());
-        const int base = effectivePairOffset(currentNumOutputChannels);
-        const int chans = juce::jmin(2, currentNumOutputChannels - base);
+        const int outputChannels = currentNumOutputChannels.load(std::memory_order_relaxed);
+        const int base = effectivePairOffset(outputChannels);
+        const int chans = juce::jmin(2, outputChannels - base);
         for (int ch = base; ch < base + chans; ++ch) {
             float* dst = currentOutputChannels[ch];
             if (dst == nullptr) continue;
@@ -1707,7 +1733,8 @@ void OutputPlayback::push(const juce::AudioBuffer<float>& src, int frames) {
     fillFrames.store(fifo->getNumReady(), std::memory_order_relaxed);
     // Structural delay only (see InputCapture::pull): device + one buffer.
     // The FIFO fill itself is reported separately by getFillFrames().
-    latencySamples.store(deviceOutputLatency + bufferSize,
+    latencySamples.store(deviceOutputLatency.load(std::memory_order_relaxed)
+                             + bufferSize.load(std::memory_order_relaxed),
                          std::memory_order_relaxed);
 }
 
@@ -1717,8 +1744,9 @@ void OutputPlayback::pushSilence(int frames) {
     if (duplex_.load(std::memory_order_relaxed)) {
         // Nothing is queued in duplex mode: silence the device buffer directly.
         if (currentOutputChannels != nullptr) {
-            const int base = effectivePairOffset(currentNumOutputChannels);
-            const int chans = juce::jmin(2, currentNumOutputChannels - base);
+            const int outputChannels = currentNumOutputChannels.load(std::memory_order_relaxed);
+            const int base = effectivePairOffset(outputChannels);
+            const int chans = juce::jmin(2, outputChannels - base);
             for (int ch = base; ch < base + chans; ++ch) {
                 if (currentOutputChannels[ch] != nullptr) {
                     juce::FloatVectorOperations::clear(currentOutputChannels[ch], frames);
@@ -1781,7 +1809,7 @@ void OutputPlayback::audioDeviceIOCallbackWithContext (const float* const* input
     callbackCount.fetch_add(1, std::memory_order_relaxed);
 
     currentOutputChannels = outputChannelData;
-    currentNumOutputChannels = numOutputChannels;
+    currentNumOutputChannels.store(numOutputChannels, std::memory_order_relaxed);
 
     // Duplex: this callback owns both directions, so hand the capture to the
     // engine before it renders. No ring, no second device client.
@@ -1847,7 +1875,7 @@ void OutputPlayback::audioDeviceIOCallbackWithContext (const float* const* input
     const int readyBefore = fifo->getNumReady();
     constexpr double kMaxDriftCorrection = 0.005;
     const int targetFill = targetFillFrames.load(std::memory_order_relaxed);
-    const int fillScale = juce::jmax(1, juce::jmax(targetFill, bufferSize));
+    const int fillScale = juce::jmax(1, juce::jmax(targetFill, bufferSize.load(std::memory_order_relaxed)));
     const int fillError = readyBefore - targetFill;
     const int deadband = juce::jmax(2, bufferSize / 8);
     const double fillCorrection = (!rendered && targetFill > 0 && std::abs(fillError) > deadband)
@@ -1965,13 +1993,14 @@ void OutputPlayback::audioDeviceIOCallbackWithContext (const float* const* input
     // Count low-watermark events, not every callback spent below the mark: a
     // persistent starvation would otherwise inflate the counter forever. A
     // zero target (the clock's running depth) is not a watermark at all.
-    const bool low = targetFill > 0 && ready < bufferSize;
+    const int currentBuffer = bufferSize.load(std::memory_order_relaxed);
+    const bool low = targetFill > 0 && ready < currentBuffer;
     if (low) {
         if (!lowWatermarkActive) {
             outputLowWatermarks.fetch_add(1, std::memory_order_relaxed);
             lowWatermarkActive = true;
         }
-    } else if (ready >= bufferSize * 2) {
+    } else if (ready >= currentBuffer * 2) {
         lowWatermarkActive = false;
     }
     {
@@ -1986,11 +2015,12 @@ void OutputPlayback::audioDeviceAboutToStart(juce::AudioIODevice* device) {
     deviceStopped_.store(false, std::memory_order_relaxed);
     lastCallbackMs.store(juce::Time::getMillisecondCounter(), std::memory_order_relaxed);
     if (device != nullptr) {
-        sampleRate = device->getCurrentSampleRate();
-        bufferSize = device->getCurrentBufferSizeSamples();
-        if (bufferSize <= 0) bufferSize = 256;
-        deviceOutputLatency = device->getOutputLatencyInSamples();
-        latencySamples.store(deviceOutputLatency + bufferSize,
+        sampleRate.store(device->getCurrentSampleRate(), std::memory_order_relaxed);
+        int startedBuffer = device->getCurrentBufferSizeSamples();
+        if (startedBuffer <= 0) startedBuffer = 256;
+        bufferSize.store(startedBuffer, std::memory_order_relaxed);
+        deviceOutputLatency.store(device->getOutputLatencyInSamples(), std::memory_order_relaxed);
+        latencySamples.store(deviceOutputLatency.load(std::memory_order_relaxed) + startedBuffer,
                              std::memory_order_relaxed);
     }
 }

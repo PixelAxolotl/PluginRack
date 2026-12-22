@@ -1,5 +1,7 @@
 #include "WasapiLoopbackCapture.h"
 
+#include "WasapiLoopbackDecode.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -217,38 +219,7 @@ private:
 
     void readFrame (const BYTE* data, int frame, float& s0, float& s1) const noexcept
     {
-        if (srcTag_ == 3) // IEEE float
-        {
-            const auto* f = reinterpret_cast<const float*> (data);
-            s0 = f[(size_t) frame * (size_t) srcChannels_];
-            s1 = srcChannels_ > 1 ? f[(size_t) frame * (size_t) srcChannels_ + 1] : s0;
-            return;
-        }
-        if (srcBits_ == 16)
-        {
-            const auto* v = reinterpret_cast<const std::int16_t*> (data);
-            s0 = (float) v[(size_t) frame * (size_t) srcChannels_] / 32768.0f;
-            s1 = srcChannels_ > 1
-                ? (float) v[(size_t) frame * (size_t) srcChannels_ + 1] / 32768.0f : s0;
-            return;
-        }
-        if (srcBits_ == 24)
-        {
-            const BYTE* p = data + (size_t) frame * (size_t) srcChannels_ * 3;
-            auto lane = [] (const BYTE* q) {
-                std::int32_t v = (std::int32_t) (q[0] | (q[1] << 8) | (q[2] << 16));
-                if ((v & 0x800000) != 0) v |= ~0xffffff;
-                return (float) v / 8388608.0f;
-            };
-            s0 = lane (p);
-            s1 = srcChannels_ > 1 ? lane (p + 3) : s0;
-            return;
-        }
-        // 32-bit PCM fallback.
-        const auto* v = reinterpret_cast<const std::int32_t*> (data);
-        s0 = (float) v[(size_t) frame * (size_t) srcChannels_] / 2147483648.0f;
-        s1 = srcChannels_ > 1
-            ? (float) v[(size_t) frame * (size_t) srcChannels_ + 1] / 2147483648.0f : s0;
+        wasapiloopback::decodeFrame (data, frame, srcChannels_, srcTag_, srcBits_, s0, s1);
     }
 
     void fireBlock() noexcept
@@ -286,7 +257,6 @@ struct WasapiLoopbackHandles
     ComRef<IAudioClient> client;
     ComRef<IAudioCaptureClient> capture;
     HANDLE event = nullptr;
-    WAVEFORMATEXTENSIBLE srcFormat {};
     REFERENCE_TIME streamLatency = 0;
     int srcChannels = 0;
     int srcTag = 0;
@@ -300,7 +270,6 @@ struct WasapiLoopbackHandles
         srcTag = 0;
         srcBits = 0;
         streamLatency = 0;
-        std::memset (&srcFormat, 0, sizeof (srcFormat));
     }
     static WasapiLoopbackHandles& get();
 };
@@ -469,37 +438,15 @@ juce::String WasapiLoopbackDevice::open (const juce::BigInteger& inputChannels,
         }
     }
 
-    // Remember what the endpoint hands us so the pump can convert it. With
-    // AUTOCONVERTPCM the frames are already at the requested rate; the tag
-    // below only selects int16/24/32 vs float32 conversion.
+    // The client was initialized with `wanted` (float32 at numChannels), and
+    // AUTOCONVERTPCM delivers packets in exactly that format. GetMixFormat
+    // describes the endpoint, not our stream: on a 5.1/7.1 endpoint its
+    // channel count made the pump step past each packet.
     if (error.isEmpty())
     {
-        WAVEFORMATEX* current = nullptr;
-        if (SUCCEEDED (h.client->GetMixFormat (&current)) && current != nullptr)
-        {
-            h.srcChannels = (int) current->nChannels;
-            int tag = (int) current->wFormatTag;
-            // Shared-mode endpoints report WAVE_FORMAT_EXTENSIBLE, whose real
-            // format is the SubFormat GUID. Reading the 0xFFFE tag as a plain
-            // PCM tag decoded float audio as int32 and played noise.
-            const auto extra = (size_t) current->cbSize;
-            const auto maxExtra = sizeof (WAVEFORMATEXTENSIBLE) - sizeof (WAVEFORMATEX);
-            if (tag == WAVE_FORMAT_EXTENSIBLE && extra >= maxExtra)
-                tag = (int) reinterpret_cast<const WAVEFORMATEXTENSIBLE*> (current)->SubFormat.Data1;
-            h.srcTag = tag;
-            h.srcBits = (int) current->wBitsPerSample;
-            std::memcpy (&h.srcFormat, current,
-                         sizeof (WAVEFORMATEX) + juce::jmin (extra, maxExtra));
-            CoTaskMemFree (current);
-        }
-        else
-        {
-            h.srcChannels = numChannels;
-            h.srcTag = 3;
-            h.srcBits = 32;
-        }
-        if (h.srcChannels <= 0)
-            h.srcChannels = numChannels;
+        h.srcChannels = numChannels;
+        h.srcTag = 3; // IEEE float, the SubFormat asked for above
+        h.srcBits = 32;
     }
 
     if (shouldUninit)

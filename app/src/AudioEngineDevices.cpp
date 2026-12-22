@@ -1325,80 +1325,6 @@ juce::String AudioEngine::setOutputDeviceImpl(std::uint32_t outputId, const juce
     return {};
 }
 
-juce::String AudioEngine::setDeviceBufferSize(int size) {
-    const auto inputError = setInputBufferSize(size);
-    const auto outputError = setOutputBufferSize(size);
-    return inputError.isNotEmpty() ? inputError : outputError;
-}
-
-juce::String AudioEngine::setInputBufferSize(int size) {
-    if (isOpeningDevices()) return "Audio devices are still starting up. Try again in a moment.";
-    DeviceCacheBatchGuard cacheBatch(*this);
-    const int previous = requestedInputBufferSize_.load();
-    requestedInputBufferSize_.store(size);
-    std::vector<std::pair<std::uint32_t, juce::String>> targets;
-    {
-        const juce::ScopedLock sl(stateLock);
-        juce::StringArray seenDevices;
-        for (const auto& channel : channels) {
-            if (channel->inputDeviceName.isNotEmpty()
-                && !isSilentDeviceName(channel->inputDeviceName)
-                && !seenDevices.contains(channel->inputDeviceName)) {
-                seenDevices.add(channel->inputDeviceName);
-                targets.emplace_back(channel->id, channel->inputDeviceName);
-            }
-        }
-    }
-    juce::String firstError;
-    for (const auto& [channelId, deviceName] : targets) {
-        const auto e = setChannelInputDeviceImpl(channelId, deviceName,
-                                                 /*forceReopen=*/true);
-        if (firstError.isEmpty() && e.isNotEmpty()) firstError = e;
-    }
-    if (firstError.isNotEmpty() && previous != size) {
-        // The device refused: put every capture back on the old size so the
-        // setting that was working stays in effect.
-        requestedInputBufferSize_.store(previous);
-        for (const auto& [channelId, deviceName] : targets) {
-            setChannelInputDeviceImpl(channelId, deviceName,
-                                      /*forceReopen=*/true);
-        }
-        return "The input device refused the new buffer size; kept the previous one.\n"
-             + firstError;
-    }
-    bumpStructureRevision();
-    return firstError;
-}
-
-juce::String AudioEngine::setOutputBufferSize(int size) {
-    if (isOpeningDevices()) return "Audio devices are still starting up. Try again in a moment.";
-    const int previous = requestedOutputBufferSize_;
-    requestedOutputBufferSize_ = size;
-    juce::String firstError;
-    for (auto& output : outputs) {
-        if (output->outputDeviceName.isNotEmpty() &&
-            !isSilentDeviceName(output->outputDeviceName)) {
-            const auto e = setOutputDeviceImpl(output->id, output->outputDeviceName,
-                                                currentSampleRate, /*forceReopen=*/true);
-            if (firstError.isEmpty() && e.isNotEmpty()) firstError = e;
-        }
-    }
-    if (firstError.isNotEmpty() && previous != size) {
-        requestedOutputBufferSize_ = previous;
-        for (auto& output : outputs) {
-            if (output->outputDeviceName.isNotEmpty() &&
-                !isSilentDeviceName(output->outputDeviceName)) {
-                setOutputDeviceImpl(output->id, output->outputDeviceName, currentSampleRate,
-                                    /*forceReopen=*/true);
-            }
-        }
-        return "The output device refused the new buffer size; kept the previous one.\n"
-             + firstError;
-    }
-    bumpStructureRevision();
-    return firstError;
-}
-
 void AudioEngine::handleClockLoss() {
     std::vector<pluginrack::ClockCandidate> candidates;
     std::uint32_t lost = 0;
@@ -1490,11 +1416,19 @@ void AudioEngine::handleClockLoss() {
             } else {
                 prepareToPlayImpl(promotedBuffer, true);
             }
+        } else {
+            // Same block size: no prepare pass runs, but the channels that
+            // were fed by the old duplex callback still need their own
+            // captures back.
+            reopenInputsAsync();
         }
         if (promotedName.isNotEmpty())
             juce::Logger::writeToLog("Clock promoted to " + promotedName);
     } else {
         startInternalClock(lastRate);
+        // Nothing re-prepares on the internal clock, so reopen the captures
+        // the duplex clear above left empty.
+        reopenInputsAsync();
         juce::Logger::writeToLog(
             "Clock output was lost; rendering on the internal clock at "
             + juce::String(lastRate) + " Hz");
@@ -2653,6 +2587,9 @@ void AudioEngine::reloadDevicesAsync(const std::vector<ReloadableDevice>& device
         // clock now, so the other devices do not stay silent until the next UI
         // availability poll.
         checkClockHealth();
+        // handleClockLoss above may have asked for an input reopen while this
+        // job owned the worker; run that pass here instead of dropping it.
+        if (inputsReopenPending_.exchange(false, std::memory_order_acq_rel)) prepareInputs();
 
         clearDeviceOpens();
         modeCacheBypass_.store(false, std::memory_order_relaxed);
