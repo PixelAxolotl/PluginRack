@@ -3,6 +3,8 @@
 #include "ParameterMetadata.h"
 #include "RealtimeThread.h"
 
+#include <pluginrack/SceneLimits.h>
+
 #include <atomic>
 #include <cmath>
 #include <immintrin.h>
@@ -198,25 +200,37 @@ bool PluginProcessHost::waitReady(int timeoutMs, juce::String& error) {
     }
 }
 
-bool PluginProcessHost::controlCall(pluginHostIpc::ControlOp op, const juce::String& requestJson,
-                                    int timeoutMs, juce::String& responseJson,
-                                    juce::String& error) {
-    const auto deadline =
-        juce::Time::getMillisecondCounterHiRes() + juce::jmax(0, timeoutMs);
+bool PluginProcessHost::lockControlUntil(double deadlineMs, juce::String& error) {
     // The deadline covers the lock wait too. A parameter-resync worker may be
     // inside a 5 s setState; a save capture must fall back instead of sitting
     // behind it and blowing its own budget.
     while (!controlLock_.tryEnter()) {
-        if (juce::Time::getMillisecondCounterHiRes() >= deadline) {
+        if (juce::Time::getMillisecondCounterHiRes() >= deadlineMs) {
             error = "The plugin host control channel is busy.";
             return false;
         }
         juce::Thread::sleep(1);
     }
+    return true;
+}
+
+bool PluginProcessHost::controlCall(pluginHostIpc::ControlOp op, const juce::String& requestJson,
+                                    int timeoutMs, juce::String& responseJson,
+                                    juce::String& error) {
+    const auto deadline =
+        juce::Time::getMillisecondCounterHiRes() + juce::jmax(0, timeoutMs);
+    if (!lockControlUntil(deadline, error)) return false;
     struct Unlock {
         juce::CriticalSection& lock;
         ~Unlock() { lock.exit(); }
     } unlock{controlLock_};
+    return controlCallLocked(op, requestJson, timeoutMs, deadline, responseJson, error);
+}
+
+bool PluginProcessHost::controlCallLocked(pluginHostIpc::ControlOp op,
+                                          const juce::String& requestJson, int timeoutMs,
+                                          double deadlineMs, juce::String& responseJson,
+                                          juce::String& error) {
     if (!controlSection.isOpen() || !controlRequestEvent.isOpen()
         || !controlResponseEvent.isOpen()) {
         error = "The plugin host control channel is not open.";
@@ -229,12 +243,22 @@ bool PluginProcessHost::controlCall(pluginHostIpc::ControlOp op, const juce::Str
 
     auto* control = static_cast<pluginHostIpc::ControlSection*>(controlSection.data());
     auto request = control->requestSeq.load(std::memory_order_acquire);
-    const auto response = control->responseSeq.load(std::memory_order_acquire);
-    if (response != request) {
-        // Recover (fix 4): a previous timeout left the sequences out of step.
-        // Abandon the stale request and continue rather than poisoning forever.
-        request = response;
-        control->requestSeq.store(response, std::memory_order_release);
+    // A timed-out call may still be running in the child. Wait for its reply
+    // before reusing the single request slot, and never roll requestSeq back:
+    // a late answer must stay attached to the request that produced it.
+    for (;;) {
+        if (control->responseSeq.load(std::memory_order_acquire) == request) break;
+        if (isDead()) {
+            error = "The plugin host exited during a control request (exit "
+                    + exitCodeText(exitCode()) + ")";
+            return false;
+        }
+        const double remaining = deadlineMs - juce::Time::getMillisecondCounterHiRes();
+        if (remaining <= 0.0) {
+            error = "The plugin host did not answer the previous control request in time.";
+            return false;
+        }
+        controlResponseEvent.wait(static_cast<unsigned long>(juce::jmax(1.0, std::ceil(remaining))));
     }
 
     pluginHostIpc::controlBeginWrite(*control);
@@ -258,18 +282,14 @@ bool PluginProcessHost::controlCall(pluginHostIpc::ControlOp op, const juce::Str
                     + exitCodeText(exitCode()) + ")";
             return false;
         }
-        const double remaining = deadline - juce::Time::getMillisecondCounterHiRes();
+        const double remaining = deadlineMs - juce::Time::getMillisecondCounterHiRes();
         if (remaining <= 0.0) {
-            // Recover the sequence (fix 4): abandon the in-flight request so the
-            // next control call is not poisoned with "still answering previous".
-            control->requestSeq.store(control->responseSeq.load(std::memory_order_acquire),
-                                     std::memory_order_release);
             error = juce::String("The plugin host did not answer '")
                     + pluginHostIpc::controlOpName(op) + "' within " + juce::String(timeoutMs)
                     + " ms.";
             return false;
         }
-        controlResponseEvent.wait(static_cast<unsigned long>(juce::jmax(1.0, remaining)));
+        controlResponseEvent.wait(static_cast<unsigned long>(juce::jmax(1.0, std::ceil(remaining))));
     }
 
     if (!pluginHostIpc::controlPayloadTerminated(*control)) {
@@ -289,15 +309,55 @@ bool PluginProcessHost::controlCall(pluginHostIpc::ControlOp op, const juce::Str
 bool PluginProcessHost::setState(const juce::String& stateBase64, int timeoutMs,
                                  juce::String& error, std::uint64_t paramSeq) {
     if (stateBase64.isEmpty()) return true;
-    auto* object = new juce::DynamicObject();
-    object->setProperty("state", stateBase64);
-    if (paramSeq > 0) object->setProperty("paramSeq", (juce::int64) paramSeq);
+    if (stateBase64.length() > pluginrack::kMaxPluginStateBase64Chars) {
+        error = "The plugin state is too large to save.";
+        return false;
+    }
+    const auto deadline = juce::Time::getMillisecondCounterHiRes() + juce::jmax(0, timeoutMs);
+    if (!lockControlUntil(deadline, error)) return false;
+    struct Unlock {
+        juce::CriticalSection& lock;
+        ~Unlock() { lock.exit(); }
+    } unlock{controlLock_};
+
+    auto makeBody = [](const juce::String& text, int offset, int total, std::uint64_t seq,
+                       bool chunked) {
+        auto* object = new juce::DynamicObject();
+        if (chunked) {
+            object->setProperty("stateChunk", text);
+            object->setProperty("stateOffset", offset);
+            object->setProperty("stateTotal", total);
+        } else {
+            object->setProperty("state", text);
+        }
+        if (seq > 0) object->setProperty("paramSeq", (juce::int64) seq);
+        return juce::JSON::toString(juce::var(object), false);
+    };
+
+    const auto total = static_cast<int>(stateBase64.length());
+    const auto full = makeBody(stateBase64, 0, total, paramSeq, false);
+    bool ok = false;
     juce::String reply;
-    const bool ok =
-        controlCall(pluginHostIpc::ControlOp::setState, juce::JSON::toString(juce::var(object), true),
-                    timeoutMs, reply, error);
+    if (static_cast<std::size_t>(full.getNumBytesAsUTF8())
+        < pluginHostIpc::kControlPayloadBytes) {
+        ok = controlCallLocked(pluginHostIpc::ControlOp::setState, full, timeoutMs, deadline,
+                               reply, error);
+    } else {
+        const int chunkCap =
+            static_cast<int>(pluginHostIpc::kControlPayloadBytes) - 1024;
+        ok = true;
+        for (int offset = 0; offset < total && ok;) {
+            const int next = juce::jmin(total, offset + chunkCap);
+            const bool last = next >= total;
+            const auto chunk = stateBase64.substring(offset, next);
+            const auto request =
+                makeBody(chunk, offset, total, last ? paramSeq : 0, true);
+            ok = controlCallLocked(pluginHostIpc::ControlOp::setState, request, timeoutMs, deadline,
+                                   reply, error);
+            offset = next;
+        }
+    }
     if (ok) {
-        const juce::ScopedLock lock(controlLock_);
         lastKnownState_ = stateBase64;
         lastKnownStateAtMs_ = juce::Time::currentTimeMillis();
     }
@@ -305,13 +365,62 @@ bool PluginProcessHost::setState(const juce::String& stateBase64, int timeoutMs,
 }
 
 juce::String PluginProcessHost::getState(int timeoutMs, juce::String& error) {
-    juce::String reply;
-    if (!controlCall(pluginHostIpc::ControlOp::getState, "{}", timeoutMs, reply, error)) {
+    const auto deadline = juce::Time::getMillisecondCounterHiRes() + juce::jmax(0, timeoutMs);
+    if (!lockControlUntil(deadline, error)) return {};
+    struct Unlock {
+        juce::CriticalSection& lock;
+        ~Unlock() { lock.exit(); }
+    } unlock{controlLock_};
+
+    juce::String state;
+    int offset = 0;
+    for (;;) {
+        const auto request = offset == 0
+                                 ? juce::String("{}")
+                                 : "{\"offset\":" + juce::String(offset) + "}";
+        juce::String response;
+        if (!controlCallLocked(pluginHostIpc::ControlOp::getState, request, timeoutMs, deadline,
+                               response, error)) {
+            return {};
+        }
+        const auto parsed = juce::JSON::parse(response);
+        auto* object = parsed.getDynamicObject();
+        if (object == nullptr) {
+            error = "The plugin host sent malformed state.";
+            return {};
+        }
+        if (object->hasProperty("state")) {
+            state = object->getProperty("state").toString();
+            break;
+        }
+        const auto totalValue = object->getProperty("total");
+        const auto nextValue = object->getProperty("nextOffset");
+        if ((!totalValue.isInt() && !totalValue.isInt64())
+            || (!nextValue.isInt() && !nextValue.isInt64())) {
+            error = "The plugin host sent malformed state chunk metadata.";
+            return {};
+        }
+        const auto totalWide = static_cast<juce::int64>(totalValue);
+        const auto nextWide = static_cast<juce::int64>(nextValue);
+        if (totalWide <= 0 || totalWide > pluginrack::kMaxPluginStateBase64Chars
+            || nextWide <= offset || nextWide > totalWide) {
+            error = "The plugin host sent an invalid state chunk.";
+            return {};
+        }
+        const auto chunk = object->getProperty("chunk").toString();
+        if (chunk.isEmpty()) {
+            error = "The plugin host sent an empty state chunk.";
+            return {};
+        }
+        state << chunk;
+        offset = static_cast<int>(nextWide);
+        if (offset >= totalWide) break;
+    }
+    if (state.length() > pluginrack::kMaxPluginStateBase64Chars) {
+        error = "The plugin state is too large to save.";
         return {};
     }
-    const auto state = jsonValue(reply, "state").toString();
     if (state.isNotEmpty()) {
-        const juce::ScopedLock lock(controlLock_);
         lastKnownState_ = state;
         lastKnownStateAtMs_ = juce::Time::currentTimeMillis();
     }

@@ -5,7 +5,10 @@
 #include "PluginPrepare.h"
 #include "RealtimeThread.h"
 
+#include <pluginrack/SceneLimits.h>
+
 #include <atomic>
+#include <mutex>
 #include <thread>
 
 #include <tlhelp32.h>
@@ -210,6 +213,17 @@ int RestrictedHost::runHost(const juce::File& file, int pluginUniqueId,
     std::uint64_t lastAppliedParamSeq = 0;
     double currentRate = sampleRate;
     int currentBufferSize = blockSize;
+    // Chunked state transfers: a getState cycle caches the encoded blob once
+    // and serves slices from memory, while setState accumulates slices until
+    // the final one arrives. Control requests are serialized by the parent.
+    juce::String pendingStateReply_;
+    juce::String pendingStateUpload_;
+    int pendingStateUploadTotal_ = 0;
+    // Control requests run on their own thread while audio keeps rendering.
+    // State-mutating control ops still gate against the render loop; getState
+    // intentionally stays outside the gate so a slow plugin state read does
+    // not stall audio.
+    std::mutex audioGate;
 
     const auto applyParams = [&] {
         pluginHostIpc::ParamMsg msg;
@@ -256,7 +270,6 @@ int RestrictedHost::runHost(const juce::File& file, int pluginUniqueId,
                 const auto value = body.getProperty(key, juce::var());
                 return value.isVoid() ? fallback : static_cast<int>(value);
             };
-
             switch (op) {
                 case pluginHostIpc::ControlOp::prepare: {
                     const auto rate = getDouble("sampleRate", currentRate);
@@ -272,18 +285,64 @@ int RestrictedHost::runHost(const juce::File& file, int pluginUniqueId,
                     // reseed internal state in prepareToPlay must be given the
                     // same lifecycle here or they render differently - the null
                     // test caught exactly that with a compressor.
-                    pluginprepare::prepareInstance(*plugin, rate, frames);
-                    currentRate = rate;
-                    currentBufferSize = frames;
-                    block->latencySamples = plugin->getLatencySamples();
+                    {
+                        std::lock_guard<std::mutex> gate(audioGate);
+                        pluginprepare::prepareInstance(*plugin, rate, frames);
+                        currentRate = rate;
+                        currentBufferSize = frames;
+                        block->latencySamples = plugin->getLatencySamples();
+                    }
                     reply = okReply();
                     break;
                 }
                 case pluginHostIpc::ControlOp::setState: {
-                    const auto encoded = body.getProperty("state", juce::var()).toString();
+                    juce::String encoded;
+                    const bool chunked = body.hasProperty("stateChunk");
+                    if (chunked) {
+                        const int offset = getInt("stateOffset", -1);
+                        const int total = getInt("stateTotal", -1);
+                        const auto chunk = body.getProperty("stateChunk", juce::var()).toString();
+                        if (offset < 0 || total <= 0
+                            || total > pluginrack::kMaxPluginStateBase64Chars) {
+                            status = pluginHostIpc::ControlStatus::refused;
+                            reply = errorReply("invalid state transfer size");
+                            break;
+                        }
+                        if (offset == 0) {
+                            pendingStateUpload_.clear();
+                            pendingStateUploadTotal_ = total;
+                        }
+                        if (total != pendingStateUploadTotal_
+                            || offset != pendingStateUpload_.length()
+                            || pendingStateUpload_.length() + chunk.length() > total) {
+                            pendingStateUpload_.clear();
+                            pendingStateUploadTotal_ = 0;
+                            status = pluginHostIpc::ControlStatus::failed;
+                            reply = errorReply("state chunks arrived out of order");
+                            break;
+                        }
+                        pendingStateUpload_ << chunk;
+                        if (pendingStateUpload_.length() < total) {
+                            auto* progress = new juce::DynamicObject();
+                            progress->setProperty("ok", true);
+                            progress->setProperty("nextOffset", pendingStateUpload_.length());
+                            reply = juce::JSON::toString(juce::var(progress), true);
+                            break;
+                        }
+                        encoded = pendingStateUpload_;
+                        pendingStateUpload_.clear();
+                        pendingStateUploadTotal_ = 0;
+                    } else {
+                        encoded = body.getProperty("state", juce::var()).toString();
+                    }
                     if (encoded.isEmpty()) {
                         status = pluginHostIpc::ControlStatus::refused;
                         reply = errorReply("empty state");
+                        break;
+                    }
+                    if (encoded.length() > pluginrack::kMaxPluginStateBase64Chars) {
+                        status = pluginHostIpc::ControlStatus::refused;
+                        reply = errorReply("the plugin state is too large");
                         break;
                     }
                     auto decoded = juce::MemoryBlock();
@@ -297,6 +356,7 @@ int RestrictedHost::runHost(const juce::File& file, int pluginUniqueId,
                     // up to it are stale relative to the blob.
                     const auto snapshotSeq = static_cast<std::uint64_t>(
                         static_cast<juce::int64>(body.getProperty("paramSeq", 0)));
+                    std::lock_guard<std::mutex> gate(audioGate);
                     plugin->setStateInformation(decoded.getData(),
                                                 static_cast<int>(decoded.getSize()));
                     block->latencySamples = plugin->getLatencySamples();
@@ -322,24 +382,59 @@ int RestrictedHost::runHost(const juce::File& file, int pluginUniqueId,
                     break;
                 }
                 case pluginHostIpc::ControlOp::getState: {
-                    juce::MemoryBlock state;
-                    plugin->getStateInformation(state);
-                    const auto encoded = state.toBase64Encoding();
-                    if (encoded.isEmpty()) {
-                        status = pluginHostIpc::ControlStatus::refused;
-                        reply = errorReply(pluginHostIpc::kNoStateReply);
+                    const int offset = getInt("offset", 0);
+                    constexpr int kReplyReserve = 512;
+                    const int budget =
+                        static_cast<int>(pluginHostIpc::kControlPayloadBytes) - kReplyReserve;
+                    if (offset == 0) {
+                        juce::MemoryBlock state;
+                        plugin->getStateInformation(state);
+                        const auto encoded = state.toBase64Encoding();
+                        if (encoded.isEmpty()) {
+                            pendingStateReply_.clear();
+                            status = pluginHostIpc::ControlStatus::refused;
+                            reply = errorReply(pluginHostIpc::kNoStateReply);
+                            break;
+                        }
+                        if (encoded.length() > pluginrack::kMaxPluginStateBase64Chars) {
+                            pendingStateReply_.clear();
+                            status = pluginHostIpc::ControlStatus::refused;
+                            reply = errorReply("the plugin state is too large to save");
+                            break;
+                        }
+                        pendingStateReply_ = encoded;
+                    }
+                    const int total = pendingStateReply_.length();
+                    if (total <= 0 || offset < 0 || offset > total) {
+                        pendingStateReply_.clear();
+                        status = pluginHostIpc::ControlStatus::failed;
+                        reply = errorReply("state chunk offset is out of range");
                         break;
                     }
                     auto* object = new juce::DynamicObject();
                     object->setProperty("ok", true);
-                    object->setProperty("state", encoded);
+                    if (offset == 0 && total <= budget) {
+                        object->setProperty("state", pendingStateReply_);
+                        pendingStateReply_.clear();
+                    } else {
+                        const int next = juce::jmin(total, offset + juce::jmax(1, budget - 256));
+                        object->setProperty("chunk", pendingStateReply_.substring(offset, next));
+                        object->setProperty("total", total);
+                        object->setProperty("nextOffset", next);
+                        if (next >= total) pendingStateReply_.clear();
+                    }
                     reply = juce::JSON::toString(juce::var(object), true);
                     break;
                 }
                 case pluginHostIpc::ControlOp::getLatency: {
+                    int latency = 0;
+                    {
+                        std::lock_guard<std::mutex> gate(audioGate);
+                        latency = plugin->getLatencySamples();
+                    }
                     auto* object = new juce::DynamicObject();
                     object->setProperty("ok", true);
-                    object->setProperty("latencySamples", plugin->getLatencySamples());
+                    object->setProperty("latencySamples", latency);
                     reply = juce::JSON::toString(juce::var(object), true);
                     break;
                 }
@@ -348,6 +443,7 @@ int RestrictedHost::runHost(const juce::File& file, int pluginUniqueId,
                     reply = okReply();
                     break;
                 case pluginHostIpc::ControlOp::getParameters: {
+                    std::lock_guard<std::mutex> gate(audioGate);
                     const auto& parameters = plugin->getParameters();
                     if (parameters.size() > pluginrack::kMaxParameterMetadataEntries) {
                         status = pluginHostIpc::ControlStatus::refused;
@@ -487,20 +583,33 @@ int RestrictedHost::runHost(const juce::File& file, int pluginUniqueId,
     realtime::registerProAudioThread();
     const juce::ScopedNoDenormals noDenormals;
 
-    // One loop, two wake-ups: audio blocks and control requests. Waiting on
-    // both handles keeps control off the system timer tick too; the 1 s timeout
-    // is only an idle re-check (e.g. after the app stopped feeding).
-    HANDLE wakeups[2] = {requestEvent.nativeHandle(), controlRequestEvent.nativeHandle()};
-    for (;;) {
-        const DWORD signalled = ::WaitForMultipleObjects(2, wakeups, FALSE, 1000);
-        if (signalled == WAIT_OBJECT_0) {
-            processOneBlock();
-        } else if (signalled == WAIT_OBJECT_0 + 1) {
-            processOneBlock();
-            serviceControl();
-            processOneBlock();
+    // One audio loop and one control loop. The audio block runs on its own
+    // thread while the process's JUCE message thread services control requests:
+    // a slow getStateInformation used to hold the only thread and stall audio,
+    // and moving the control thread instead broke VST3 calls that require the
+    // message thread. State-mutating control ops still gate against render.
+    std::thread([&] {
+        for (;;) {
+            if (::WaitForSingleObject(requestEvent.nativeHandle(), INFINITE)
+                == WAIT_OBJECT_0) {
+                std::lock_guard<std::mutex> gate(audioGate);
+                processOneBlock();
+            }
         }
-        // Both set in the same wake-up: the second event stays signalled and
-        // the next iteration services it, so nothing is missed.
+    }).detach();
+
+    // The main thread stays the JUCE message thread so VST3 prepare/state
+    // calls work, and it pumps async plugin notifications (such as latency
+    // changes) while waiting for control requests.
+    const HANDLE controlHandle = controlRequestEvent.nativeHandle();
+    for (;;) {
+        const DWORD signalled =
+            ::MsgWaitForMultipleObjects(1, &controlHandle, FALSE, 5, QS_ALLINPUT);
+        if (signalled == WAIT_OBJECT_0) serviceControl();
+        MSG message;
+        while (::PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+            ::TranslateMessage(&message);
+            ::DispatchMessageW(&message);
+        }
     }
 }

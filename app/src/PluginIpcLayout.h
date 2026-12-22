@@ -280,9 +280,10 @@ inline bool paramSeqGapped(std::uint64_t previous, std::uint64_t next) {
 
 // --- Control channel ------------------------------------------------------
 
-// One request in flight at a time, message/worker threads only. Sized for the
-// base64 state cap (PluginHost.cpp's kMaxPluginStateBase64Chars) plus slack;
-// sections are pagefile-backed, so the committed cost is the touched pages.
+// One request/reply in flight at a time, message/worker threads only. Large
+// plugin state is chunked across several control round trips, so this bounds
+// one message rather than the whole state blob; sections are pagefile-backed,
+// so the committed cost is the touched pages.
 constexpr std::size_t kControlPayloadBytes = 1024 * 1024 + 4096;
 
 enum class ControlOp : std::uint32_t {

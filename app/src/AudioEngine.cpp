@@ -671,6 +671,9 @@ void AudioEngine::prepareToPlayImpl(int maxBlockFrames, bool openInputs) {
                 point.ring.prepare(pluginrack::kMaxTapDelaySamples + maxBlockFrames_ + 2);
             }
             audioengine_detail::prepareStripProcessors(*channel, prepareRate);
+            channel->trimRamp.reset();
+            channel->gainRampL.reset();
+            channel->gainRampR.reset();
             for (auto& insert : channel->inserts) {
                 insert->sideChainBuffer.setSize(2, maxBlockFrames_, false, true, true);
                 insert->sideChainBuffer.clear();
@@ -688,6 +691,8 @@ void AudioEngine::prepareToPlayImpl(int maxBlockFrames, bool openInputs) {
             output->sideChainPostTap.setSize(2, maxBlockFrames_, false, true, true);
             output->sideChainPostTap.clear();
             audioengine_detail::prepareStripProcessors(*output, prepareRate);
+            output->faderRamp.reset();
+            output->muteRamp.reset();
             for (auto& insert : output->inserts) {
                 insert->sideChainBuffer.setSize(2, maxBlockFrames_, false, true, true);
                 insert->sideChainBuffer.clear();
@@ -710,6 +715,8 @@ void AudioEngine::prepareToPlayImpl(int maxBlockFrames, bool openInputs) {
                 point.ring.prepare(pluginrack::kMaxTapDelaySamples + maxBlockFrames_ + 2);
             }
             audioengine_detail::prepareStripProcessors(*bus, prepareRate);
+            bus->faderRamp.reset();
+            bus->muteRamp.reset();
             for (auto& insert : bus->inserts) {
                 insert->sideChainBuffer.setSize(2, maxBlockFrames_, false, true, true);
                 insert->sideChainBuffer.clear();
@@ -723,6 +730,22 @@ void AudioEngine::prepareToPlayImpl(int maxBlockFrames, bool openInputs) {
         for (auto& channel : channels) rebuildRenderPlan(*channel, prepareRate);
         for (auto& output : outputs) rebuildRenderPlan(*output, prepareRate);
         for (auto& bus : buses) rebuildRenderPlan(*bus, prepareRate);
+        for (auto& route : routes) {
+            route->sendRampL.reset();
+            route->sendRampR.reset();
+        }
+        for (auto& send : busSends) {
+            send->sendRampL.reset();
+            send->sendRampR.reset();
+        }
+        for (auto& route : busRoutes) {
+            route->sendRampL.reset();
+            route->sendRampR.reset();
+        }
+        for (auto& send : busBusSends) {
+            send->sendRampL.reset();
+            send->sendRampR.reset();
+        }
         refreshAllSideChainCachesLocked();
     }
     // Prepare before raising the ceiling: until every host has allocated for
@@ -1009,6 +1032,8 @@ void AudioEngine::render(int frames) {
     }
 
     const std::uint64_t epoch = ++renderEpoch_;
+    const int paramRampFrames = juce::jlimit(
+        1, 4096, static_cast<int>(std::lround(currentSampleRate * 0.01)));
     // Deadline-aware rendering: plan equal slices up front and check a
     // monotonic deadline before each one. A plugin that overruns now costs at
     // most one slice of audio; the rest of the block is silenced and flagged
@@ -1082,10 +1107,9 @@ void AudioEngine::render(int frames) {
     // moves up with the capture: the key is post-trim, as before.
     for (auto& channel : channels) {
         const float trim = decibelsToGain(channel->trimDb.get());
-        if (trim != 1.0f) {
-            channel->buffer.applyGain(0, 0, frames, trim);
-            channel->buffer.applyGain(1, 0, frames, trim);
-        }
+        channel->trimRamp.setTarget(trim, paramRampFrames);
+        channel->trimRamp.process(channel->buffer.getWritePointer(0), frames);
+        channel->trimRamp.process(channel->buffer.getWritePointer(1), frames);
         audioengine_detail::runAutoTrim(*channel, frames, currentSampleRate);
         if (channel->preInsertTap.getNumSamples() >= frames) {
             channel->preInsertTap.copyFrom(0, 0, channel->buffer, 0, 0, frames);
@@ -1187,75 +1211,74 @@ void AudioEngine::render(int frames) {
         for (auto& point : strip.tapPoints) point.ring.push(zl, zr, count);
     };
 
-    const auto pushChannelStepTap = [&](Channel* channel, const RenderStep& step,
-                                        const juce::AudioBuffer<float>& block, int count) {
-        if (step.tapOwned) {
-            pluginrack::Tap stepTap;
-            stepTap.kind = pluginrack::Tap::Kind::Item;
-            stepTap.itemId = step.itemId;
-            stepTap.hasItemType = true;
-            stepTap.itemType = step.type;
-            if (auto* point = findTapPoint(*channel, stepTap)) {
-                point->ring.push(block.getReadPointer(0), block.getReadPointer(1), count);
-            }
+    const auto pushStepTap = [&](auto* strip, const RenderStep& step,
+                                 const juce::AudioBuffer<float>& block, int count) {
+        if (!step.tapOwned) return;
+        pluginrack::Tap stepTap;
+        stepTap.kind = pluginrack::Tap::Kind::Item;
+        stepTap.itemId = step.itemId;
+        stepTap.hasItemType = true;
+        stepTap.itemType = step.type;
+        if (auto* point = findTapPoint(*strip, stepTap)) {
+            point->ring.push(block.getReadPointer(0), block.getReadPointer(1), count);
         }
     };
 
-    const auto runChannelNonChildStep = [&](Channel* channel, const RenderStep& step,
-                                            juce::AudioBuffer<float>& block, int start, int count) {
+    const auto runStripNonChildStep = [&](auto* strip, const RenderStep& step,
+                                          juce::AudioBuffer<float>& block, int start, int count) {
         if (step.type == pluginrack::ChainItemType::Eq) {
-            channel->eqTap.writeTap(false, block.getReadPointer(0), block.getReadPointer(1), count);
-            if (!channel->eqBypassed.get())
-                channel->eq.process(block.getWritePointer(0), block.getWritePointer(1), count);
-            channel->eqTap.writeTap(true, block.getReadPointer(0), block.getReadPointer(1), count);
+            strip->eqTap.writeTap(false, block.getReadPointer(0), block.getReadPointer(1), count);
+            if (!strip->eqBypassed.get())
+                strip->eq.process(block.getWritePointer(0), block.getWritePointer(1), count);
+            strip->eqTap.writeTap(true, block.getReadPointer(0), block.getReadPointer(1), count);
         } else if (step.type == pluginrack::ChainItemType::Dynamics) {
-            channel->dynamicsTap.writeTap(false, block.getReadPointer(0), block.getReadPointer(1), count);
-            if (step.index < channel->effectProcessors.size())
-                channel->effectProcessors[step.index].process(
+            strip->dynamicsTap.writeTap(false, block.getReadPointer(0), block.getReadPointer(1), count);
+            if (step.index < strip->effectProcessors.size())
+                strip->effectProcessors[step.index].process(
                     block.getWritePointer(0), block.getWritePointer(1), count);
-            channel->dynamicsTap.writeTap(true, block.getReadPointer(0), block.getReadPointer(1), count);
+            strip->dynamicsTap.writeTap(true, block.getReadPointer(0), block.getReadPointer(1), count);
         } else if (step.type == pluginrack::ChainItemType::Multiband) {
-            channel->multibandTap.writeTap(false, block.getReadPointer(0), block.getReadPointer(1), count);
-            if (step.index < channel->multibandProcessors.size())
-                channel->multibandProcessors[step.index].process(block.getWritePointer(0), block.getWritePointer(1), count);
-            channel->multibandTap.writeTap(true, block.getReadPointer(0), block.getReadPointer(1), count);
+            strip->multibandTap.writeTap(false, block.getReadPointer(0), block.getReadPointer(1), count);
+            if (step.index < strip->multibandProcessors.size())
+                strip->multibandProcessors[step.index].process(block.getWritePointer(0), block.getWritePointer(1), count);
+            strip->multibandTap.writeTap(true, block.getReadPointer(0), block.getReadPointer(1), count);
         } else if (step.type == pluginrack::ChainItemType::DeEsser) {
-            channel->deEsserTap.writeTap(false, block.getReadPointer(0), block.getReadPointer(1), count);
-            if (step.index < channel->deEsserProcessors.size())
-                channel->deEsserProcessors[step.index].process(block.getWritePointer(0), block.getWritePointer(1), count);
-            channel->deEsserTap.writeTap(true, block.getReadPointer(0), block.getReadPointer(1), count);
+            strip->deEsserTap.writeTap(false, block.getReadPointer(0), block.getReadPointer(1), count);
+            if (step.index < strip->deEsserProcessors.size())
+                strip->deEsserProcessors[step.index].process(block.getWritePointer(0), block.getWritePointer(1), count);
+            strip->deEsserTap.writeTap(true, block.getReadPointer(0), block.getReadPointer(1), count);
         } else if (step.type == pluginrack::ChainItemType::Limiter) {
-            channel->limiterTap.writeTap(false, block.getReadPointer(0), block.getReadPointer(1), count);
-            if (step.index < channel->limiterProcessors.size())
-                channel->limiterProcessors[step.index].process(block.getWritePointer(0), block.getWritePointer(1), count);
-            channel->limiterTap.writeTap(true, block.getReadPointer(0), block.getReadPointer(1), count);
+            strip->limiterTap.writeTap(false, block.getReadPointer(0), block.getReadPointer(1), count);
+            if (step.index < strip->limiterProcessors.size())
+                strip->limiterProcessors[step.index].process(block.getWritePointer(0), block.getWritePointer(1), count);
+            strip->limiterTap.writeTap(true, block.getReadPointer(0), block.getReadPointer(1), count);
         } else if (step.type == pluginrack::ChainItemType::FeedbackSuppressor) {
-            channel->feedbackTap.writeTap(false, block.getReadPointer(0), block.getReadPointer(1), count);
-            if (step.index < channel->feedbackSuppressorProcessors.size())
-                channel->feedbackSuppressorProcessors[step.index].process(block.getWritePointer(0), block.getWritePointer(1), count);
-            channel->feedbackTap.writeTap(true, block.getReadPointer(0), block.getReadPointer(1), count);
+            strip->feedbackTap.writeTap(false, block.getReadPointer(0), block.getReadPointer(1), count);
+            if (step.index < strip->feedbackSuppressorProcessors.size())
+                strip->feedbackSuppressorProcessors[step.index].process(block.getWritePointer(0), block.getWritePointer(1), count);
+            strip->feedbackTap.writeTap(true, block.getReadPointer(0), block.getReadPointer(1), count);
         } else if (step.type == pluginrack::ChainItemType::SpectralDenoiser) {
-            if (step.index < channel->spectralDenoiserProcessors.size())
-                channel->spectralDenoiserProcessors[step.index].process(block.getWritePointer(0), block.getWritePointer(1), count);
+            if (step.index < strip->spectralDenoiserProcessors.size())
+                strip->spectralDenoiserProcessors[step.index].process(block.getWritePointer(0), block.getWritePointer(1), count);
         } else if (step.type == pluginrack::ChainItemType::Generator) {
-            if (step.index < channel->generatorProcessors.size())
-                channel->generatorProcessors[step.index].process(block.getWritePointer(0), block.getWritePointer(1), count);
+            if (step.index < strip->generatorProcessors.size())
+                strip->generatorProcessors[step.index].process(block.getWritePointer(0), block.getWritePointer(1), count);
         } else if (step.type == pluginrack::ChainItemType::Saturation) {
-            if (step.index < channel->saturationProcessors.size()) {
-                if (step.index < channel->saturationMeters.size())
-                    pluginrack::processSaturationMetered(channel->saturationProcessors[step.index],
-                                                         channel->saturationMeters[step.index],
+            if (step.index < strip->saturationProcessors.size()) {
+                if (step.index < strip->saturationMeters.size())
+                    pluginrack::processSaturationMetered(strip->saturationProcessors[step.index],
+                                                         strip->saturationMeters[step.index],
                                                          block.getWritePointer(0), block.getWritePointer(1), count,
                                                          currentSampleRate);
                 else
-                    channel->saturationProcessors[step.index].process(block.getWritePointer(0), block.getWritePointer(1), count);
+                    strip->saturationProcessors[step.index].process(block.getWritePointer(0), block.getWritePointer(1), count);
             }
         } else if (step.type == pluginrack::ChainItemType::Reverb) {
-            if (step.index < channel->reverbProcessors.size())
-                channel->reverbProcessors[step.index].process(block.getWritePointer(0), block.getWritePointer(1), count);
+            if (step.index < strip->reverbProcessors.size())
+                strip->reverbProcessors[step.index].process(block.getWritePointer(0), block.getWritePointer(1), count);
         } else if (step.type == pluginrack::ChainItemType::Delay) {
-            if (step.index < channel->delayProcessors.size())
-                channel->delayProcessors[step.index].process(block.getWritePointer(0), block.getWritePointer(1), count);
+            if (step.index < strip->delayProcessors.size())
+                strip->delayProcessors[step.index].process(block.getWritePointer(0), block.getWritePointer(1), count);
         } else if (step.type == pluginrack::ChainItemType::Insert) {
             auto* insert = step.insert;
             if (insert != nullptr) {
@@ -1273,8 +1296,8 @@ void AudioEngine::render(int frames) {
                 recordChildFaultIfFailed(*insert);
             }
         }
-        scrubRange(channel->buffer, start, count);
-        pushChannelStepTap(channel, step, block, count);
+        scrubRange(strip->buffer, start, count);
+        pushStepTap(strip, step, block, count);
     };
 
     // Parallel wavefront across all channels: independent child-DSP inserts
@@ -1340,11 +1363,11 @@ void AudioEngine::render(int frames) {
                                 }
                                 recordChildFaultIfFailed(*insert);
                                 scrubRange(channel->buffer, start, count);
-                                pushChannelStepTap(channel, step, block, count);
+                                pushStepTap(channel, step, block, count);
                                 ++stepIdx[s];
                                 continue;
                             }
-                            runChannelNonChildStep(channel, step, block, start, count);
+                            runStripNonChildStep(channel, step, block, start, count);
                             ++stepIdx[s];
                         }
                         if (pending[s] == nullptr && stepIdx[s] >= channel->renderSteps.size()) {
@@ -1366,7 +1389,7 @@ void AudioEngine::render(int frames) {
                         insert->pluginHost.finishChildBlock(block);
                         recordChildFaultIfFailed(*insert);
                         scrubRange(channel->buffer, start, count);
-                        pushChannelStepTap(channel, channel->renderSteps[stepIdx[s]], block, count);
+                        pushStepTap(channel, channel->renderSteps[stepIdx[s]], block, count);
                         ++stepIdx[s];
                         if (stepIdx[s] >= channel->renderSteps.size()) {
                             audioengine_detail::runFallbackSteps(*channel, channel->fallbackSteps,
@@ -1410,8 +1433,12 @@ void AudioEngine::render(int frames) {
             monitorScratch.addFrom(0, 0, channel->buffer, 0, 0, frames);
             monitorScratch.addFrom(1, 0, channel->buffer, 1, 0, frames);
         }
-        channel->buffer.applyGain(0, 0, frames, gain * std::cos(theta));
-        channel->buffer.applyGain(1, 0, frames, gain * std::sin(theta));
+        const float targetL = silent ? 0.0f : gain * std::cos(theta);
+        const float targetR = silent ? 0.0f : gain * std::sin(theta);
+        channel->gainRampL.setTarget(targetL, paramRampFrames);
+        channel->gainRampR.setTarget(targetR, paramRampFrames);
+        channel->gainRampL.process(channel->buffer.getWritePointer(0), frames);
+        channel->gainRampR.process(channel->buffer.getWritePointer(1), frames);
         if (listenFeed && listenAfter) {
             monitorScratch.addFrom(0, 0, channel->buffer, 0, 0, frames);
             monitorScratch.addFrom(1, 0, channel->buffer, 1, 0, frames);
@@ -1552,19 +1579,6 @@ void AudioEngine::render(int frames) {
         return bus.cachedChainLatencySamples;
     };
 
-    const auto pushBusStepTap = [&](Output* bus, const RenderStep& step,
-                                    const juce::AudioBuffer<float>& block, int count) {
-        if (!step.tapOwned) return;
-        pluginrack::Tap stepTap;
-        stepTap.kind = pluginrack::Tap::Kind::Item;
-        stepTap.itemId = step.itemId;
-        stepTap.hasItemType = true;
-        stepTap.itemType = step.type;
-        if (auto* point = findTapPoint(*bus, stepTap)) {
-            point->ring.push(block.getReadPointer(0), block.getReadPointer(1), count);
-        }
-    };
-
     for (const auto& send : busSends) {
         // P01: the plan resolved these once; re-check the id so a stale plan
         // can never route a send to a strip that replaced the original.
@@ -1581,7 +1595,9 @@ void AudioEngine::render(int frames) {
         if (sourceChannel.postFaderTap.getNumSamples() < frames) continue;
         const float sendGainL = decibelsToGain(send->sendGainDbL.get());
         const float sendGainR = decibelsToGain(send->sendGainDbR.get());
-        if (sendGainL == 0.0f && sendGainR == 0.0f) continue;
+        send->sendRampL.setTarget(sendGainL, paramRampFrames);
+        send->sendRampR.setTarget(sendGainR, paramRampFrames);
+        if (send->sendRampL.isSilent() && send->sendRampR.isSilent()) continue;
         // Pad the send to the bus exit: the tap itself is already aligned to
         // the source end, so the extra delay is the bus exit minus this feed's
         // arrival (the channel alignment) and its downstream travel to its
@@ -1618,8 +1634,12 @@ void AudioEngine::render(int frames) {
             sumLeft = send->cachedDestFeedIndex * 2;
             sumRight = sumLeft + 1;
         }
-        if (sendGainL != 0.0f) sumBuffer->addFrom(sumLeft, 0, *source, 0, 0, frames, sendGainL);
-        if (sendGainR != 0.0f) sumBuffer->addFrom(sumRight, 0, *source, rightTap, 0, frames, sendGainR);
+        if (!send->sendRampL.isSilent())
+            send->sendRampL.addScaled(sumBuffer->getWritePointer(sumLeft),
+                                      source->getReadPointer(0), frames);
+        if (!send->sendRampR.isSilent())
+            send->sendRampR.addScaled(sumBuffer->getWritePointer(sumRight),
+                                      source->getReadPointer(rightTap), frames);
     }
     // The send sum is the bus's pre-insert key: publish a trimmed copy for
     // bus-to-bus keys before any bus chain runs, so keys are order
@@ -1637,82 +1657,6 @@ void AudioEngine::render(int frames) {
             }
         }
     }
-
-    // One strip step helper and parallel wavefront, shared by outputs and buses.
-    const auto runOutputNonChildStep = [&](Output* strip, const RenderStep& step,
-                                           juce::AudioBuffer<float>& block, int start, int count) {
-        if (step.type == pluginrack::ChainItemType::Eq) {
-            strip->eqTap.writeTap(false, block.getReadPointer(0), block.getReadPointer(1), count);
-            if (!strip->eqBypassed.get())
-                strip->eq.process(block.getWritePointer(0), block.getWritePointer(1), count);
-            strip->eqTap.writeTap(true, block.getReadPointer(0), block.getReadPointer(1), count);
-        } else if (step.type == pluginrack::ChainItemType::Dynamics) {
-            strip->dynamicsTap.writeTap(false, block.getReadPointer(0), block.getReadPointer(1), count);
-            if (step.index < strip->effectProcessors.size())
-                strip->effectProcessors[step.index].process(
-                    block.getWritePointer(0), block.getWritePointer(1), count);
-            strip->dynamicsTap.writeTap(true, block.getReadPointer(0), block.getReadPointer(1), count);
-        } else if (step.type == pluginrack::ChainItemType::Multiband) {
-            strip->multibandTap.writeTap(false, block.getReadPointer(0), block.getReadPointer(1), count);
-            if (step.index < strip->multibandProcessors.size())
-                strip->multibandProcessors[step.index].process(block.getWritePointer(0), block.getWritePointer(1), count);
-            strip->multibandTap.writeTap(true, block.getReadPointer(0), block.getReadPointer(1), count);
-        } else if (step.type == pluginrack::ChainItemType::DeEsser) {
-            strip->deEsserTap.writeTap(false, block.getReadPointer(0), block.getReadPointer(1), count);
-            if (step.index < strip->deEsserProcessors.size())
-                strip->deEsserProcessors[step.index].process(block.getWritePointer(0), block.getWritePointer(1), count);
-            strip->deEsserTap.writeTap(true, block.getReadPointer(0), block.getReadPointer(1), count);
-        } else if (step.type == pluginrack::ChainItemType::Limiter) {
-            strip->limiterTap.writeTap(false, block.getReadPointer(0), block.getReadPointer(1), count);
-            if (step.index < strip->limiterProcessors.size())
-                strip->limiterProcessors[step.index].process(block.getWritePointer(0), block.getWritePointer(1), count);
-            strip->limiterTap.writeTap(true, block.getReadPointer(0), block.getReadPointer(1), count);
-        } else if (step.type == pluginrack::ChainItemType::FeedbackSuppressor) {
-            strip->feedbackTap.writeTap(false, block.getReadPointer(0), block.getReadPointer(1), count);
-            if (step.index < strip->feedbackSuppressorProcessors.size())
-                strip->feedbackSuppressorProcessors[step.index].process(block.getWritePointer(0), block.getWritePointer(1), count);
-            strip->feedbackTap.writeTap(true, block.getReadPointer(0), block.getReadPointer(1), count);
-        } else if (step.type == pluginrack::ChainItemType::SpectralDenoiser) {
-            if (step.index < strip->spectralDenoiserProcessors.size())
-                strip->spectralDenoiserProcessors[step.index].process(block.getWritePointer(0), block.getWritePointer(1), count);
-        } else if (step.type == pluginrack::ChainItemType::Generator) {
-            if (step.index < strip->generatorProcessors.size())
-                strip->generatorProcessors[step.index].process(block.getWritePointer(0), block.getWritePointer(1), count);
-        } else if (step.type == pluginrack::ChainItemType::Saturation) {
-            if (step.index < strip->saturationProcessors.size()) {
-                if (step.index < strip->saturationMeters.size())
-                    pluginrack::processSaturationMetered(strip->saturationProcessors[step.index],
-                                                         strip->saturationMeters[step.index],
-                                                         block.getWritePointer(0), block.getWritePointer(1), count,
-                                                         currentSampleRate);
-                else
-                    strip->saturationProcessors[step.index].process(block.getWritePointer(0), block.getWritePointer(1), count);
-            }
-        } else if (step.type == pluginrack::ChainItemType::Reverb) {
-            if (step.index < strip->reverbProcessors.size())
-                strip->reverbProcessors[step.index].process(block.getWritePointer(0), block.getWritePointer(1), count);
-        } else if (step.type == pluginrack::ChainItemType::Delay) {
-            if (step.index < strip->delayProcessors.size())
-                strip->delayProcessors[step.index].process(block.getWritePointer(0), block.getWritePointer(1), count);
-        } else if (step.type == pluginrack::ChainItemType::Insert) {
-            auto* insert = step.insert;
-            if (insert != nullptr) {
-                const bool hasSideChain =
-                    insert->sideChainSource != pluginrack::SideChainSource::None
-                    && insert->sideChainSourceId != 0;
-                fillSideChain(*insert, start, count);
-                crash_context::setCurrentRender(insert->crashLabel);
-                insert->pluginHost.processBlock(
-                    block, insert->bypassed.get(),
-                    hasSideChain ? insert->sideChainBuffer.getReadPointer(0) + start : nullptr,
-                    hasSideChain ? insert->sideChainBuffer.getReadPointer(1) + start : nullptr,
-                    hasSideChain ? count : 0);
-                crash_context::clearCurrentRender();
-                recordChildFaultIfFailed(*insert);
-            }
-        }
-        scrubRange(strip->buffer, start, count);
-    };
 
     // Add every destination feed whose join fires now: a join with stepAfter
     // == completedSteps lands right after that many renderSteps ran on this
@@ -1817,11 +1761,12 @@ void AudioEngine::render(int frames) {
                             }
                             recordChildFaultIfFailed(*insert);
                             scrubRange(strip->buffer, start, count);
+                            pushStepTap(strip, step, block, count);
                             ++stepIdx[s];
                             joinFeedsAtStep(strip, static_cast<int>(stepIdx[s]), joinCursor[s], start, count);
                             continue;
                         }
-                        runOutputNonChildStep(strip, step, block, start, count);
+                        runStripNonChildStep(strip, step, block, start, count);
                         ++stepIdx[s];
                         joinFeedsAtStep(strip, static_cast<int>(stepIdx[s]), joinCursor[s], start, count);
                     }
@@ -1844,6 +1789,7 @@ void AudioEngine::render(int frames) {
                     insert->pluginHost.finishChildBlock(block);
                     recordChildFaultIfFailed(*insert);
                     scrubRange(strip->buffer, start, count);
+                    pushStepTap(strip, strip->renderSteps[stepIdx[s]], block, count);
                     ++stepIdx[s];
                     joinFeedsAtStep(strip, static_cast<int>(stepIdx[s]), joinCursor[s], start, count);
                     if (stepIdx[s] >= strip->renderSteps.size()) {
@@ -1916,13 +1862,12 @@ void AudioEngine::render(int frames) {
                         }
                         recordChildFaultIfFailed(*insert);
                         scrubRange(strip->buffer, start, count);
-                        pushBusStepTap(strip, step, block, count);
+                        pushStepTap(strip, step, block, count);
                         ++stepIdx;
                         joinFeedsAtStep(strip, static_cast<int>(stepIdx), joinCursor, start, count);
                         continue;
                     }
-                    runOutputNonChildStep(strip, step, block, start, count);
-                    pushBusStepTap(strip, step, block, count);
+                    runStripNonChildStep(strip, step, block, start, count);
                     ++stepIdx;
                     joinFeedsAtStep(strip, static_cast<int>(stepIdx), joinCursor, start, count);
                 }
@@ -1933,7 +1878,7 @@ void AudioEngine::render(int frames) {
                     recordChildFaultIfFailed(*insert);
                     scrubRange(strip->buffer, start, count);
                     if (stepIdx < strip->renderSteps.size())
-                        pushBusStepTap(strip, strip->renderSteps[stepIdx], block, count);
+                        pushStepTap(strip, strip->renderSteps[stepIdx], block, count);
                     ++stepIdx;
                     joinFeedsAtStep(strip, static_cast<int>(stepIdx), joinCursor, start, count);
                     continue;
@@ -1967,7 +1912,9 @@ void AudioEngine::render(int frames) {
             auto& source = *buses[fromIdx];
             const float gainL = decibelsToGain(send->sendGainDbL.get());
             const float gainR = decibelsToGain(send->sendGainDbR.get());
-            if (gainL == 0.0f && gainR == 0.0f) continue;
+            send->sendRampL.setTarget(gainL, paramRampFrames);
+            send->sendRampR.setTarget(gainR, paramRampFrames);
+            if (send->sendRampL.isSilent() && send->sendRampR.isSilent()) continue;
             const int sendExtra = compensate
                 ? juce::jmax(0, bus.cachedExitLatencySamples
                                      - source.cachedExitLatencySamples
@@ -1994,8 +1941,12 @@ void AudioEngine::render(int frames) {
                 sumLeft = send->cachedDestFeedIndex * 2;
                 sumRight = sumLeft + 1;
             }
-            if (gainL != 0.0f) sumBuffer->addFrom(sumLeft, 0, *read.buffer, 0, 0, frames, gainL);
-            if (gainR != 0.0f) sumBuffer->addFrom(sumRight, 0, *read.buffer, rightTap, 0, frames, gainR);
+            if (!send->sendRampL.isSilent())
+                send->sendRampL.addScaled(sumBuffer->getWritePointer(sumLeft),
+                                          read.buffer->getReadPointer(0), frames);
+            if (!send->sendRampR.isSilent())
+                send->sendRampR.addScaled(sumBuffer->getWritePointer(sumRight),
+                                          read.buffer->getReadPointer(rightTap), frames);
         }
         const float busTrim = decibelsToGain(bus.trimDb.get());
         if (busTrim != 1.0f) {
@@ -2006,21 +1957,18 @@ void AudioEngine::render(int frames) {
         // per-bus overwrite here would make sidechain keys depend on bus
         // processing order, so it stays untouched for the whole block.
         runSingleBusStrip(&bus);
-        const float busGain = decibelsToGain(bus.gainDb.get());
-        if (busGain != 1.0f) {
-            bus.buffer.applyGain(0, 0, frames, busGain);
-            bus.buffer.applyGain(1, 0, frames, busGain);
-        }
+        bus.faderRamp.setTarget(decibelsToGain(bus.gainDb.get()), paramRampFrames);
+        bus.faderRamp.process(bus.buffer.getWritePointer(0), frames);
+        bus.faderRamp.process(bus.buffer.getWritePointer(1), frames);
         // The post-chain joins land after the bus fader, mirroring the
         // offline mixer where an Output-landing feed skips the destination
         // fader: mute, taps and meters still see it.
         joinPostFaderFeeds(&bus, frames);
         // Mute lands after the post-fader joins: a muted bus passes nothing,
         // neither its chain nor feeds landing past its fader.
-        if (bus.muted.get()) {
-            bus.buffer.clear(0, 0, frames);
-            bus.buffer.clear(1, 0, frames);
-        }
+        bus.muteRamp.setTarget(bus.muted.get() ? 0.0f : 1.0f, paramRampFrames);
+        bus.muteRamp.process(bus.buffer.getWritePointer(0), frames);
+        bus.muteRamp.process(bus.buffer.getWritePointer(1), frames);
         if (bus.postFaderTap.getNumSamples() >= frames) {
             bus.postFaderTap.copyFrom(0, 0, bus.buffer, 0, 0, frames);
             bus.postFaderTap.copyFrom(1, 0, bus.buffer, 1, 0, frames);
@@ -2063,7 +2011,9 @@ void AudioEngine::render(int frames) {
         auto& outputStrip = *outputs[route->cachedOutputIndex];
         const float sendGainL = decibelsToGain(route->sendGainDbL.get());
         const float sendGainR = decibelsToGain(route->sendGainDbR.get());
-        if (sendGainL == 0.0f && sendGainR == 0.0f) continue;
+        route->sendRampL.setTarget(sendGainL, paramRampFrames);
+        route->sendRampR.setTarget(sendGainR, paramRampFrames);
+        if (route->sendRampL.isSilent() && route->sendRampR.isSilent()) continue;
         const int busExtra = compensate
             ? juce::jmax(0, outputStrip.cachedMaxPathLatencySamples
                               - busStrip.cachedExitLatencySamples
@@ -2092,8 +2042,12 @@ void AudioEngine::render(int frames) {
             sumLeft = route->cachedDestFeedIndex * 2;
             sumRight = sumLeft + 1;
         }
-        if (sendGainL != 0.0f) sumBuffer->addFrom(sumLeft, 0, *read.buffer, 0, 0, frames, sendGainL);
-        if (sendGainR != 0.0f) sumBuffer->addFrom(sumRight, 0, *read.buffer, rightTap, 0, frames, sendGainR);
+        if (!route->sendRampL.isSilent())
+            route->sendRampL.addScaled(sumBuffer->getWritePointer(sumLeft),
+                                       read.buffer->getReadPointer(0), frames);
+        if (!route->sendRampR.isSilent())
+            route->sendRampR.addScaled(sumBuffer->getWritePointer(sumRight),
+                                       read.buffer->getReadPointer(rightTap), frames);
     }
 
     for (const auto& route : routes) {
@@ -2108,7 +2062,9 @@ void AudioEngine::render(int frames) {
 
         const float sendGainL = decibelsToGain(route->sendGainDbL.get());
         const float sendGainR = decibelsToGain(route->sendGainDbR.get());
-        if (sendGainL == 0.0f && sendGainR == 0.0f) {
+        route->sendRampL.setTarget(sendGainL, paramRampFrames);
+        route->sendRampR.setTarget(sendGainR, paramRampFrames);
+        if (route->sendRampL.isSilent() && route->sendRampR.isSilent()) {
             continue;
         }
         auto& sourceChannel = *channels[route->cachedChannelIndex];
@@ -2142,11 +2098,13 @@ void AudioEngine::render(int frames) {
             sumLeft = route->cachedDestFeedIndex * 2;
             sumRight = sumLeft + 1;
         }
-        if (sendGainL != 0.0f) {
-            sumBuffer->addFrom(sumLeft, 0, *source, 0, 0, frames, sendGainL);
+        if (!route->sendRampL.isSilent()) {
+            route->sendRampL.addScaled(sumBuffer->getWritePointer(sumLeft),
+                                       source->getReadPointer(0), frames);
         }
-        if (sendGainR != 0.0f) {
-            sumBuffer->addFrom(sumRight, 0, *source, rightTap, 0, frames, sendGainR);
+        if (!route->sendRampR.isSilent()) {
+            route->sendRampR.addScaled(sumBuffer->getWritePointer(sumRight),
+                                       source->getReadPointer(rightTap), frames);
         }
     }
 
@@ -2181,11 +2139,9 @@ void AudioEngine::render(int frames) {
                                : 0;
 
     for (auto& output : outputs) {
-        const float outGain = decibelsToGain(output->gainDb.get());
-        if (outGain != 1.0f) {
-            output->buffer.applyGain(0, 0, frames, outGain);
-            output->buffer.applyGain(1, 0, frames, outGain);
-        }
+        output->faderRamp.setTarget(decibelsToGain(output->gainDb.get()), paramRampFrames);
+        output->faderRamp.process(output->buffer.getWritePointer(0), frames);
+        output->faderRamp.process(output->buffer.getWritePointer(1), frames);
         // The post-chain joins land after the fader but before layout, flip
         // and fade, mirroring the offline mixer where an Output-landing feed
         // skips the destination fader yet still meets the stages after it.
@@ -2225,10 +2181,9 @@ void AudioEngine::render(int frames) {
         }
         // Mute lands after the joins and the scene fade: a muted output is
         // silent even for feeds landing past its fader.
-        if (output->muted.get()) {
-            output->buffer.clear(0, 0, frames);
-            output->buffer.clear(1, 0, frames);
-        }
+        output->muteRamp.setTarget(output->muted.get() ? 0.0f : 1.0f, paramRampFrames);
+        output->muteRamp.process(output->buffer.getWritePointer(0), frames);
+        output->muteRamp.process(output->buffer.getWritePointer(1), frames);
         if (output->postFaderTap.getNumSamples() >= frames) {
             output->postFaderTap.copyFrom(0, 0, output->buffer, 0, 0, frames);
             output->postFaderTap.copyFrom(1, 0, output->buffer, 1, 0, frames);
@@ -3566,6 +3521,25 @@ void AudioEngine::removeBus(std::uint32_t busId) {
     if (!removed.empty()) bumpStructureRevision();
 }
 
+void AudioEngine::pruneDetachedSends() {
+    const juce::ScopedLock lock(stateLock);
+    bool changed = false;
+    const auto settled = [](const auto& feed) {
+        return feed->detached && feed->sendRampL.isSettledAtZero()
+            && feed->sendRampR.isSettledAtZero();
+    };
+    const auto eraseSettled = [&](auto& feeds) {
+        const auto before = feeds.size();
+        feeds.erase(std::remove_if(feeds.begin(), feeds.end(), settled), feeds.end());
+        if (feeds.size() != before) changed = true;
+    };
+    eraseSettled(routes);
+    eraseSettled(busSends);
+    eraseSettled(busRoutes);
+    eraseSettled(busBusSends);
+    if (changed) refreshLatencyAlignmentLocked();
+}
+
 void AudioEngine::setBusSend(std::uint32_t channelId, std::uint32_t busId,
                              float gainDbL, float gainDbR) {
     const juce::ScopedLock lock(stateLock);
@@ -3573,11 +3547,13 @@ void AudioEngine::setBusSend(std::uint32_t channelId, std::uint32_t busId,
     for (auto it = busSends.begin(); it != busSends.end(); ++it) {
         if ((*it)->channelId != channelId || (*it)->busId != busId) continue;
         if (off) {
-            busSends.erase(it);
-            refreshLatencyAlignmentLocked();
+            (*it)->detached = true;
+            (*it)->sendGainDbL = kSendOffDb;
+            (*it)->sendGainDbR = kSendOffDb;
             bumpStructureRevision();
             return;
         }
+        (*it)->detached = false;
         (*it)->sendGainDbL = gainDbL;
         (*it)->sendGainDbR = gainDbR;
         bumpStructureRevision();
@@ -3590,6 +3566,8 @@ void AudioEngine::setBusSend(std::uint32_t channelId, std::uint32_t busId,
     send->busId = busId;
     send->sendGainDbL = gainDbL;
     send->sendGainDbR = gainDbR;
+    send->sendRampL.primeSilent();
+    send->sendRampR.primeSilent();
     busSends.push_back(std::move(send));
     refreshLatencyAlignmentLocked();
     bumpStructureRevision();
@@ -3610,11 +3588,13 @@ void AudioEngine::setBusRoute(std::uint32_t busId, std::uint32_t outputId,
     for (auto it = busRoutes.begin(); it != busRoutes.end(); ++it) {
         if ((*it)->busId != busId || (*it)->outputId != outputId) continue;
         if (off) {
-            busRoutes.erase(it);
-            refreshLatencyAlignmentLocked();
+            (*it)->detached = true;
+            (*it)->sendGainDbL = kSendOffDb;
+            (*it)->sendGainDbR = kSendOffDb;
             bumpStructureRevision();
             return;
         }
+        (*it)->detached = false;
         (*it)->sendGainDbL = gainDbL;
         (*it)->sendGainDbR = gainDbR;
         bumpStructureRevision();
@@ -3627,6 +3607,8 @@ void AudioEngine::setBusRoute(std::uint32_t busId, std::uint32_t outputId,
     route->outputId = outputId;
     route->sendGainDbL = gainDbL;
     route->sendGainDbR = gainDbR;
+    route->sendRampL.primeSilent();
+    route->sendRampR.primeSilent();
     busRoutes.push_back(std::move(route));
     refreshLatencyAlignmentLocked();
     bumpStructureRevision();
@@ -3773,11 +3755,13 @@ void AudioEngine::setBusBusSend(std::uint32_t fromBusId, std::uint32_t toBusId,
     for (auto it = busBusSends.begin(); it != busBusSends.end(); ++it) {
         if ((*it)->fromBusId != fromBusId || (*it)->toBusId != toBusId) continue;
         if (off) {
-            busBusSends.erase(it);
-            refreshLatencyAlignmentLocked();
+            (*it)->detached = true;
+            (*it)->sendGainDbL = kSendOffDb;
+            (*it)->sendGainDbR = kSendOffDb;
             bumpStructureRevision();
             return;
         }
+        (*it)->detached = false;
         (*it)->sendGainDbL = gainDbL;
         (*it)->sendGainDbR = gainDbR;
         bumpStructureRevision();
@@ -3792,6 +3776,8 @@ void AudioEngine::setBusBusSend(std::uint32_t fromBusId, std::uint32_t toBusId,
     send->toBusId = toBusId;
     send->sendGainDbL = gainDbL;
     send->sendGainDbR = gainDbR;
+    send->sendRampL.primeSilent();
+    send->sendRampR.primeSilent();
     busBusSends.push_back(std::move(send));
     refreshLatencyAlignmentLocked();
     bumpStructureRevision();
@@ -3903,7 +3889,7 @@ bool AudioEngine::busBusWouldCycle(std::uint32_t fromBusId, std::uint32_t toBusI
         stack.pop_back();
         if (cur == fromBusId) return true;
         for (const auto& send : busBusSends) {
-            if (send->fromBusId != cur) continue;
+            if (send->detached || send->fromBusId != cur) continue;
             if (seen.insert(send->toBusId).second) stack.push_back(send->toBusId);
         }
     }
@@ -4490,6 +4476,7 @@ void AudioEngine::setChannelMapping(std::uint32_t channelId, pluginrack::Channel
 void AudioEngine::setSendGain(std::uint32_t channelId, std::uint32_t outputId, float gainDb) {
     for (auto& route : routes) {
         if (route->channelId == channelId && route->outputId == outputId) {
+            route->detached = false;
             route->sendGainDbL = gainDb;
             route->sendGainDbR = gainDb;
             bumpStructureRevision();
@@ -4501,6 +4488,7 @@ void AudioEngine::setSendGain(std::uint32_t channelId, std::uint32_t outputId, f
 void AudioEngine::setSendGainL(std::uint32_t channelId, std::uint32_t outputId, float gainDb) {
     for (auto& route : routes) {
         if (route->channelId == channelId && route->outputId == outputId) {
+            route->detached = false;
             route->sendGainDbL = gainDb;
             bumpStructureRevision();
             return;
@@ -4511,6 +4499,7 @@ void AudioEngine::setSendGainL(std::uint32_t channelId, std::uint32_t outputId, 
 void AudioEngine::setSendGainR(std::uint32_t channelId, std::uint32_t outputId, float gainDb) {
     for (auto& route : routes) {
         if (route->channelId == channelId && route->outputId == outputId) {
+            route->detached = false;
             route->sendGainDbR = gainDb;
             bumpStructureRevision();
             return;
@@ -4526,6 +4515,7 @@ void AudioEngine::connectSend(std::uint32_t channelId, std::uint32_t outputId,
     }
     for (auto& route : routes) {
         if (route->channelId == channelId && route->outputId == outputId) {
+            route->detached = false;
             route->sendGainDbL = 0.0f;
             route->sendGainDbR = 0.0f;
             route->tap = tap;
@@ -4544,6 +4534,8 @@ void AudioEngine::connectSend(std::uint32_t channelId, std::uint32_t outputId,
     route->sendGainDbL = 0.0f;
     route->sendGainDbR = 0.0f;
     route->tap = tap;
+    route->sendRampL.primeSilent();
+    route->sendRampR.primeSilent();
     ensureTapPoint(*findChannel(channelId), tap);
     routes.push_back(std::move(route));
     refreshLatencyAlignmentLocked();
@@ -4552,17 +4544,16 @@ void AudioEngine::connectSend(std::uint32_t channelId, std::uint32_t outputId,
 
 void AudioEngine::removeSend(std::uint32_t channelId, std::uint32_t outputId) {
     const juce::ScopedLock lock(stateLock);
-    const auto before = routes.size();
-    routes.erase(std::remove_if(routes.begin(), routes.end(),
-                                [channelId, outputId](const auto& route) {
-                                    return route->channelId == channelId
-                                           && route->outputId == outputId;
-                                }),
-                 routes.end());
-    if (routes.size() != before) {
-        refreshLatencyAlignmentLocked();
-        bumpStructureRevision();
+    bool changed = false;
+    for (auto& route : routes) {
+        if (route->channelId != channelId || route->outputId != outputId) continue;
+        if (route->detached) continue;
+        route->detached = true;
+        route->sendGainDbL = kSendOffDb;
+        route->sendGainDbR = kSendOffDb;
+        changed = true;
     }
+    if (changed) bumpStructureRevision();
 }
 
 void AudioEngine::setOutputGain(std::uint32_t outputId, float gainDb) {
@@ -5964,16 +5955,23 @@ juce::String AudioEngine::prepareSceneRestore(const pluginrack::Scene& scene, bo
             job.desiredInputDevices[savedChannel.id] = live->second;
         }
     }
+    // The engine owns at most one output stream per device. Older scenes could
+    // save the same endpoint on several outputs; keep the first owner and
+    // leave the duplicates silent rather than opening the endpoint twice.
+    std::set<juce::String> claimedOutputDevices;
     for (const auto& savedOutput : scene.outputs) {
-        const juce::String sceneDevice(savedOutput.deviceId);
-        if (sceneDevice.isNotEmpty()) {
-            job.desiredOutputDevices[savedOutput.id] = sceneDevice;
-            continue;
+        juce::String resolvedDevice(savedOutput.deviceId);
+        if (resolvedDevice.isEmpty()) {
+            const auto live = savedOutputDevices.find(savedOutput.id);
+            if (live != savedOutputDevices.end() && live->second.isNotEmpty())
+                resolvedDevice = live->second;
         }
-        const auto live = savedOutputDevices.find(savedOutput.id);
-        if (live != savedOutputDevices.end() && live->second.isNotEmpty()) {
-            job.desiredOutputDevices[savedOutput.id] = live->second;
+        if (resolvedDevice.isNotEmpty() && !isSilentDeviceName(resolvedDevice)
+            && !claimedOutputDevices.insert(resolvedDevice).second) {
+            resolvedDevice = silentDeviceName();
         }
+        if (resolvedDevice.isNotEmpty())
+            job.desiredOutputDevices[savedOutput.id] = resolvedDevice;
     }
     // Progress is published only once every insert is queued.
     restoreDone_.store(0, std::memory_order_relaxed);

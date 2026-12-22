@@ -46,7 +46,7 @@ PluginRack gives streamers, podcasters, musicians, and creators a Voicemeeter-st
 
 ## Tour of the Workspace
 
-The top toolbar switches between six views:
+The top toolbar switches between seven views:
 
 | View | What it's for |
 | --- | --- |
@@ -55,6 +55,7 @@ The top toolbar switches between six views:
 | **Patches** | Visual node-and-cable routing map. Drag from an input (or an expanded mid-chain tap point) to a bus or output to connect; right-click a cable to remove it; click a node to focus its connections. |
 | **I/O** | Focused device-patching view split into **Inputs**, **Outputs**, and **Buses** tabs—handy for large setups and picking stereo output channel pairs (**From**). |
 | **Saves** | Manage named saves, load previous sessions or autosaves, set your startup default (**DEF**), and manage mix **Snapshots** inside a save. |
+| **Record** | Arm channels and outputs, record a multitrack take, monitor live track levels, and browse, rename, open, delete or play back previous takes. |
 | **Settings** | Check clock & latency status, adjust buffer sizes, run **Measure Round-Trip** or **Find low-latency setting**, switch meters between **RMS** and **LUFS**, enable **Force ASIO**, keep hidden plugin editors running, and reload audio devices. |
 
 The top bar also gives you one-click access to **Snapshot**, the **Scenes** dropdown (for instant snapshot switching), **Save**, and **Menu** (Save As, Load, Undo Last Load, Open Scenes Folder, Reset to Defaults).

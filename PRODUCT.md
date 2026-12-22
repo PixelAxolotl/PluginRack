@@ -55,9 +55,11 @@ and a DAW does not offer this routing surface.
 
 Confirmed by the implementation and its design spec:
 
-- Six views, wired and in use: Rack, Mixer, I/O, Saves, Settings, Patches
+- Seven views, wired and in use: Racks, Mixer, Patches, I/O, Saves, Record and Settings
   (`AppView` in `app/src/MainComponent.h`). There is no separate Routing view.
-- Per-strip insert chain of up to 64 VST3 slots, hosted in-process, ordered with built-in effects.
+- Per-strip insert chain of up to 64 VST3 slots, hosted in restricted child
+  processes by default (with an `--in-process-dsp` debug fallback), ordered with
+  built-in effects.
 - Channel processing: six-band EQ with delay, a compressor and a gate, plus
   Multiband Comp, De-esser, and Limiter. The compressor and the gate share one
   `Dynamics` editor and are drawn as one `Dynamics` card with a bypass switch

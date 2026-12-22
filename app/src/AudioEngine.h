@@ -224,6 +224,98 @@ public:
         int cachedLatencySamples = 0;
     };
 
+    // 10 ms linear gain ramp for one mono path. Owned by the audio thread:
+    // target changes ramp from the last applied gain so fader, pan, mute and
+    // send edits never step the waveform.
+    struct GainRamp {
+        float current = 1.0f;
+        float target = 1.0f;
+        float step = 0.0f;
+        int remaining = 0;
+        bool primed = false;
+
+        void reset() noexcept {
+            current = target = 1.0f;
+            step = 0.0f;
+            remaining = 0;
+            primed = false;
+        }
+        void primeSilent() noexcept {
+            current = target = 0.0f;
+            step = 0.0f;
+            remaining = 0;
+            primed = true;
+        }
+        bool isSettledAtZero() const noexcept {
+            return primed && remaining == 0 && target == 0.0f;
+        }
+        void setTarget(float next, int rampFrames) noexcept {
+            if (!primed) {
+                primed = true;
+                current = target = next;
+                step = 0.0f;
+                remaining = 0;
+                return;
+            }
+            if (next == target) return;
+            target = next;
+            if (rampFrames <= 0 || current == target) {
+                current = target;
+                step = 0.0f;
+                remaining = 0;
+                return;
+            }
+            remaining = rampFrames;
+            step = (target - current) / static_cast<float>(rampFrames);
+        }
+        bool isSilent() const noexcept { return remaining == 0 && target == 0.0f; }
+        void process(float* data, int frames) noexcept {
+            if (frames <= 0) return;
+            if (!primed) { primed = true; current = target; }
+            int i = 0;
+            if (remaining > 0) {
+                const int count = juce::jmin(frames, remaining);
+                float g = current;
+                for (; i < count; ++i) {
+                    data[i] *= g;
+                    g += step;
+                }
+                current = g;
+                remaining -= count;
+                if (remaining == 0) current = target;
+            }
+            if (i >= frames) return;
+            const float g = target;
+            if (g == 0.0f) {
+                for (; i < frames; ++i) data[i] = 0.0f;
+            } else if (g != 1.0f) {
+                for (; i < frames; ++i) data[i] *= g;
+            }
+        }
+        void addScaled(float* dest, const float* src, int frames) noexcept {
+            if (frames <= 0 || !primed || isSilent()) return;
+            int i = 0;
+            if (remaining > 0) {
+                const int count = juce::jmin(frames, remaining);
+                float g = current;
+                for (; i < count; ++i) {
+                    dest[i] += src[i] * g;
+                    g += step;
+                }
+                current = g;
+                remaining -= count;
+                if (remaining == 0) current = target;
+            }
+            if (i >= frames) return;
+            const float g = target;
+            if (g == 1.0f) {
+                for (; i < frames; ++i) dest[i] += src[i];
+            } else if (g != 0.0f) {
+                for (; i < frames; ++i) dest[i] += src[i] * g;
+            }
+        }
+    };
+
     struct Channel {
         std::uint32_t id = 0;
         juce::String name;
@@ -247,6 +339,9 @@ public:
         } autoTrim;
         juce::Atomic<float> pan{0.0f};
         juce::Atomic<bool> muted{false};
+        GainRamp trimRamp;
+        GainRamp gainRampL;
+        GainRamp gainRampR;
         // Session-only record arm (never saved in a scene).
         juce::Atomic<bool> recordArmed{false};
         juce::Atomic<bool> soloed{false};
@@ -423,6 +518,8 @@ public:
         // never show or use it.
         juce::Atomic<float> trimDb{0.0f};
         juce::Atomic<bool> muted{false};
+        GainRamp faderRamp;
+        GainRamp muteRamp;
         // Session-only record arm (never saved in a scene).
         juce::Atomic<bool> recordArmed{false};
         pluginrack::ChannelLayout layout = pluginrack::ChannelLayout::Stereo;
@@ -553,6 +650,9 @@ public:
         std::uint32_t busId = 0;
         juce::Atomic<float> sendGainDbL{0.0f};
         juce::Atomic<float> sendGainDbR{0.0f};
+        GainRamp sendRampL;
+        GainRamp sendRampR;
+        bool detached = false;
         // Where on the channel the send taps. Written under stateLock.
         pluginrack::Tap tap;
         // Where on the destination bus the feed lands. Input means the legacy
@@ -578,6 +678,9 @@ public:
         std::uint32_t outputId = 0;
         juce::Atomic<float> sendGainDbL{0.0f};
         juce::Atomic<float> sendGainDbR{0.0f};
+        GainRamp sendRampL;
+        GainRamp sendRampR;
+        bool detached = false;
         // Where on the bus the route taps. Written under stateLock.
         pluginrack::Tap tap;
         // Where on the destination output the feed lands (see BusSend).
@@ -594,6 +697,9 @@ public:
         std::uint32_t toBusId = 0;
         juce::Atomic<float> sendGainDbL{0.0f};
         juce::Atomic<float> sendGainDbR{0.0f};
+        GainRamp sendRampL;
+        GainRamp sendRampR;
+        bool detached = false;
         // Where on the source bus the send taps. Written under stateLock.
         pluginrack::Tap tap;
         // Where on the destination bus the feed lands (see BusSend).
@@ -610,6 +716,9 @@ public:
         std::uint32_t outputId = 0;
         juce::Atomic<float> sendGainDbL{0.0f};
         juce::Atomic<float> sendGainDbR{0.0f};
+        GainRamp sendRampL;
+        GainRamp sendRampR;
+        bool detached = false;
         // Where on the channel the route taps. Written under stateLock.
         pluginrack::Tap tap;
         // Where on the destination output the feed lands (see BusSend).
@@ -711,7 +820,10 @@ public:
     // same worker: opening a capture is a driver call that can block for
     // seconds, so the message thread that made the edit must not run it.
     void reopenInputsAsync();
-    bool isOpeningDevices() const { return openingDevices_.load(std::memory_order_relaxed); }
+    bool isOpeningDevices() const {
+        return openingDevices_.load(std::memory_order_relaxed)
+            || changingDevice_.load(std::memory_order_relaxed);
+    }
     int getDeviceOpenProgress() const { return deviceOpenProgress_.load(std::memory_order_relaxed); }
     int getDeviceOpenTotal() const { return deviceOpenTotal_.load(std::memory_order_relaxed); }
     // The endpoints being opened right now, e.g. `... input "Ch 1" - USB Audio`.
@@ -1632,10 +1744,12 @@ private:
         void timerCallback() override {
             owner.pollPluginLatencyChanges();
             owner.refreshPlaybackSources();
+            owner.pruneDetachedSends();
         }
         AudioEngine& owner;
     };
     LatencyPollTimer latencyPollTimer{*this};
+    void pruneDetachedSends();
 
     Channel* findChannel(std::uint32_t channelId);
     // Locked copy of a recording channel's player (null when it has none).
@@ -2124,6 +2238,10 @@ private:
     std::shared_ptr<std::atomic<bool>> prepareAliveToken_ =
         std::make_shared<std::atomic<bool>>(true);
     std::atomic<bool> openingDevices_{false};
+    // A synchronous single-output change (the device menu) claims this slot
+    // instead of openingDevices_. Public busy guards see either flag, while
+    // the startup-only size/prepare branches read openingDevices_ directly.
+    std::atomic<bool> changingDevice_{false};
     // A mapping edit arrived while a device job was already running; that job
     // may have read the old channel state, so the inputs get one more pass
     // when it finishes instead of the edit being dropped.

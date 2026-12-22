@@ -165,4 +165,4 @@ jobs:
       - name: Run isolated editor and side-chain containment tests
         run: >
           ctest --test-dir build/app --output-on-failure --no-tests=error --timeout 300
-          -R "pluginrack_ui_host|pluginrack_child_sidechain|pluginrack_child_parameters"
+          -R "pluginrack_ui_host|pluginrack_child_sidechain|pluginrack_child_latency|pluginrack_child_parameters"

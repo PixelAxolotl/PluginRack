@@ -161,6 +161,11 @@ private:
     // One request/response round trip on the control channel.
     bool controlCall(pluginHostIpc::ControlOp op, const juce::String& requestJson, int timeoutMs,
                      juce::String& responseJson, juce::String& error);
+    // Same, with controlLock_ already held and an absolute deadline.
+    bool controlCallLocked(pluginHostIpc::ControlOp op, const juce::String& requestJson,
+                           int timeoutMs, double deadlineMs, juce::String& responseJson,
+                           juce::String& error);
+    bool lockControlUntil(double deadlineMs, juce::String& error);
 
     std::unique_ptr<juce::ChildProcess> child;
     juce::String sharedName;

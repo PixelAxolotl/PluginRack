@@ -156,6 +156,7 @@ target_sources(pluginrack_app PRIVATE
 
 target_compile_features(pluginrack_app PRIVATE cxx_std_20)
 target_compile_definitions(pluginrack_app PRIVATE
+    PLUGINRACK_VERSION="${PROJECT_VERSION}"
     JUCE_PLUGINHOST_VST=0
     JUCE_PLUGINHOST_VST3=1
     JUCE_STANDALONE_APPLICATION=1
@@ -204,9 +205,10 @@ if(MSVC)
     target_compile_options(pluginrack_app PRIVATE /utf-8)
     # Keep symbols in every configuration: a crash report only names the module
     # and a code offset, and resolving it needs the matching PDB. The build
-    # script copies PluginRack.pdb next to the exe.
+    # script copies PluginRack.pdb next to the exe. Let the linker drop unreferenced
+    # code and fold identical COMDATs so the release binary stays lean.
     target_compile_options(pluginrack_app PRIVATE /Zi)
-    target_link_options(pluginrack_app PRIVATE /DEBUG)
+    target_link_options(pluginrack_app PRIVATE /DEBUG /OPT:REF /OPT:ICF)
 endif()
 
 # The core suite never runs app code: it reads app sources as text. This target
@@ -233,6 +235,7 @@ if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
         tests/test_device_threading.cpp
         tests/test_render_stages.cpp
         tests/test_scene_guards.cpp
+        tests/test_output_device_binding.cpp
         tests/test_scene_bridge.cpp
         tests/test_scene_chain.cpp
         tests/test_level_meter.cpp
