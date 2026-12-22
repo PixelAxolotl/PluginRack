@@ -350,6 +350,7 @@ public:
 private:
     void saveScene();
     void saveSceneAs();
+    void saveScenePrompt(const juce::String& initialName);
     // Snapshot: captures the live mix under a name into the active save.
     void captureSnapshot();
     void captureSnapshotWithLive(pluginrack::Scene live);

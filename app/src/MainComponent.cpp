@@ -928,31 +928,9 @@ MainComponent::MainComponent(AudioEngine* shared, bool controller)
         refreshSceneSelector();
     };
     toolbar.onSave = [this] {
-        // Stay where the user is: overwrite the active save, or ask for a
-        // name when nothing is active yet. No teleport to the Saves tab.
-        if (refuseSaveWhileRestoring()) return;
-        if (activeSaveName_.isEmpty()) {
-            saveSceneAs();
-            return;
-        }
-        const auto write = [this] {
-            const auto error = writeActiveDocument(true);
-            if (error.isNotEmpty()) {
-                showError(error);
-                return;
-            }
-            sceneChangedSinceSave_ = false;
-            namedSaveDirty_ = false;
-            router.refreshViews();
-        };
-        juce::Component::SafePointer<MainComponent> safe(this);
-        juce::AlertWindow::showOkCancelBox(
-            juce::MessageBoxIconType::QuestionIcon, "Overwrite save",
-            "Overwrite save \"" + activeSaveName_ + "\" with the current rig?",
-            "Overwrite Save", "Cancel", nullptr,
-            juce::ModalCallbackFunction::create([safe, write](int result) {
-                if (result == 1 && safe != nullptr) write();
-            }));
+        // Stay where the user is: the name prompt prefilled with the active
+        // save overwrites it unchanged, or saves under a new name when edited.
+        saveScenePrompt(activeSaveName_);
     };
     toolbar.onMenu = [this] { showMenu(); };
     toolbar.onRecordToggle = [this] {
@@ -1825,13 +1803,23 @@ void MainComponent::saveScene() {
 }
 
 void MainComponent::saveSceneAs() {
+    saveScenePrompt({});
+}
+
+void MainComponent::saveScenePrompt(const juce::String& initialName) {
     if (isController_) {
         showError("Scenes save on the main window.");
         return;
     }
     if (refuseSaveWhileRestoring()) return;
-    auto* w = new juce::AlertWindow("Save Scene", "Enter a name for this save.", juce::MessageBoxIconType::QuestionIcon);
-    w->addTextEditor("name", "", "Save name");
+    const bool hasActive = activeSaveName_.isNotEmpty();
+    auto* w = new juce::AlertWindow(
+        "Save Scene",
+        hasActive ? "Keep \"" + activeSaveName_ +
+                        "\" to overwrite it, or enter a new name to save a new save."
+                  : "Enter a name for this save.",
+        juce::MessageBoxIconType::QuestionIcon);
+    w->addTextEditor("name", initialName, "Save name");
     w->addButton("Save", 1, juce::KeyPress(juce::KeyPress::returnKey));
     w->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
     juce::Component::SafePointer<MainComponent> safe(this);
@@ -1842,6 +1830,27 @@ void MainComponent::saveSceneAs() {
             if (const auto error = SceneBridge::checkSaveName(typedName, clean);
                 error.isNotEmpty()) {
                 safe->showError(error);
+                delete w;
+                return;
+            }
+            if (safe->activeSaveName_.isNotEmpty() &&
+                clean.equalsIgnoreCase(safe->activeSaveName_)) {
+                // Unchanged name: overwrite the loaded save, live mix included.
+                safe->captureLiveSceneAsync(
+                    safe->audioEngine.makeScene(false),
+                    [safe](pluginrack::Scene base) mutable {
+                        if (safe == nullptr) return;
+                        const auto error =
+                            safe->writeActiveDocumentFromBase(std::move(base), true);
+                        if (error.isNotEmpty()) {
+                            safe->showError(error);
+                            return;
+                        }
+                        safe->sceneChangedSinceSave_ = false;
+                        safe->autosaveDueSinceMs_ = 0.0;
+                        safe->namedSaveDirty_ = false;
+                        safe->router.refreshViews();
+                    });
                 delete w;
                 return;
             }
@@ -1869,6 +1878,15 @@ void MainComponent::saveSceneAs() {
                             document.defaultScene = 0;
                             document.activeScene = 0;
                         } else {
+                            if (safe->activeScene_ >= 0 &&
+                                safe->activeScene_ <
+                                    static_cast<int>(document.scenes.size())) {
+                                auto& current =
+                                    document.scenes[static_cast<std::size_t>(
+                                        safe->activeScene_)];
+                                current = pluginrack::captureSceneMix(
+                                    document.base, current.name);
+                            }
                             document.defaultScene = std::clamp(
                                 safe->defaultScene_, 0,
                                 static_cast<int>(document.scenes.size()) - 1);
@@ -1890,6 +1908,7 @@ void MainComponent::saveSceneAs() {
                         safe->activeScene_ = document.activeScene;
                         safe->defaultScene_ = document.defaultScene;
                         safe->sceneChangedSinceSave_ = false;
+                        safe->autosaveDueSinceMs_ = 0.0;
                         safe->namedSaveDirty_ = false;
                         safe->refreshSceneSelector();
                         safe->router.refreshSavesView();
@@ -3440,8 +3459,11 @@ void MainComponent::autosaveIfChanged() {
             autosaveFailureShown_ = true;
             showError("Auto-save failed: " + error);
         }
-        // Retry after another quiet interval instead of on every tick.
+        // Retry after another quiet interval instead of on every tick. Clearing
+        // the staleness trigger is the point: left set, its clause retried on
+        // every 4 Hz tick and each retry captured the whole scene again.
         lastSceneChangeMs_ = juce::Time::getMillisecondCounterHiRes();
+        autosaveDueSinceMs_ = 0.0;
         return;
     }
     haveSavedBaseline_ = true;

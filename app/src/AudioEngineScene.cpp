@@ -253,6 +253,24 @@ pluginrack::Scene AudioEngine::makeScene(bool includePluginState) const {
     // The tuning the session runs with travels with the save, so loading it
     // restores the same buffers, stream modes and device watchdog.
     scene.audio = getDeviceSettings();
+    if (scene.audio.has_value()) {
+        // A stale watch entry (a strip deleted before the engine pruned it)
+        // must not make the whole scene fail validation on save.
+        std::erase_if(scene.audio->watchedDevices,
+                      [&](const pluginrack::WatchedDevice& device) {
+                          if (device.isInput)
+                              return std::none_of(
+                                  scene.channels.begin(), scene.channels.end(),
+                                  [&](const pluginrack::Channel& channel) {
+                                      return channel.id == device.stripId;
+                                  });
+                          return std::none_of(
+                              scene.outputs.begin(), scene.outputs.end(),
+                              [&](const pluginrack::Output& output) {
+                                  return output.id == device.stripId;
+                              });
+                      });
+    }
     scene.soloMode = listenSolo_.load() ? pluginrack::SoloMode::Listen
                                         : pluginrack::SoloMode::SoloInPlace;
     scene.listenAfterFader = listenAfterFader_.load();

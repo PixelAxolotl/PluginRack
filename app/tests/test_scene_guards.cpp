@@ -14,6 +14,7 @@
 
 #include <pluginrack/EqEngine.h>
 #include <pluginrack/Scene.h>
+#include <pluginrack/SceneValidator.h>
 
 TEST_CASE("value recall passes the EQ bypassed polarity") {
     AudioEngine engine;
@@ -80,6 +81,34 @@ TEST_CASE("the engine snaps illegal EQ slopes to the legal set") {
     const auto recalled = engine.makeScene().channels[0].eqBands;
     REQUIRE(recalled.size() == bands.size());
     CHECK(recalled[0].slopeDbPerOct == 48);
+}
+
+TEST_CASE("deleting a watched strip drops its watch entry so the scene saves") {
+    AudioEngine engine;
+    engine.addChannel();
+    REQUIRE(engine.getChannels().size() == 2);
+    const auto keptId = engine.getChannels()[0]->id;
+    const auto removedId = engine.getChannels()[1]->id;
+    const auto outputId = engine.getOutputs().front()->id;
+    engine.setWatchedDevices({
+        {true, keptId},
+        {true, removedId},
+        {false, outputId},
+    });
+
+    REQUIRE(engine.removeChannel(removedId).isEmpty());
+    const auto watched = engine.getWatchedDevices();
+    REQUIRE(watched.size() == 2);
+    CHECK(watched[0].isInput);
+    CHECK(watched[0].stripId == keptId);
+    CHECK_FALSE(watched[1].isInput);
+    CHECK(watched[1].stripId == outputId);
+    CHECK(pluginrack::validate(engine.makeScene()).empty());
+
+    // A stale entry reaching the engine anyway is still filtered from the
+    // captured scene, so saving cannot fail validation.
+    engine.setWatchedDevices({{true, removedId}});
+    CHECK(pluginrack::validate(engine.makeScene()).empty());
 }
 
 TEST_CASE("the engine refuses strips past the scene caps and keeps the last channel") {

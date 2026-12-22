@@ -2446,6 +2446,7 @@ juce::String AudioEngine::removeChannel(std::uint32_t channelId) {
     // Released the lock first: render() can no longer reach the strip, and
     // stopping its plugins joins sandbox processes and closes editors on this
     // message thread.
+    pruneWatchedDevices();
     audioengine_detail::retireStripInserts(*removed);
     bumpStructureRevision();
     return {};
@@ -2695,6 +2696,7 @@ juce::String AudioEngine::removeOutput(std::uint32_t outputId) {
         }
         publishRenderOutputsLocked();
     }
+    pruneWatchedDevices();
     if (removed != nullptr) {
         // Same rule as removeChannel: the strip is unlinked from the render
         // set, so its plugins can be stopped without the lock.

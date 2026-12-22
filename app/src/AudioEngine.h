@@ -1016,6 +1016,9 @@ public:
     int getRackThumbnailFps() const { return rackThumbnailFps_.load(); }
     void setWatchedDevices(const std::vector<pluginrack::WatchedDevice>& devices);
     std::vector<pluginrack::WatchedDevice> getWatchedDevices() const;
+    // Drops watched entries whose channel or output strip no longer exists, so
+    // deleting a strip cannot make every later save fail validation.
+    void pruneWatchedDevices();
 
     // Snapshot of a strip's device strings, copied under stateLock. The device
     // opener writes those fields on its own worker thread; copying a juce::String
@@ -2013,8 +2016,10 @@ private:
     void prepareToPlayImpl(int maxBlockFrames, bool openInputs);
     // One full open pass over every output and input; returns the errors
     // without publishing them, so the caller can retry with previous settings.
-    juce::String openAllDevicesPass(const std::function<bool()>& shouldExit, bool forceInputs);
-    void openStripsDevicesNow(const std::function<bool()>& shouldExit, bool forceInputs);
+    juce::String openAllDevicesPass(const std::function<bool()>& shouldExit, bool forceInputs,
+                                    bool allowClockReopenOnMessageThread);
+    void openStripsDevicesNow(const std::function<bool()>& shouldExit, bool forceInputs,
+                              bool allowClockReopenOnMessageThread);
     // Returns false when a job is already running; the caller then leaves its
     // work to that job through inputsReopenPending_ (or simply retries later).
     bool startDeviceJob(std::function<void(const std::function<bool()>&)> job);

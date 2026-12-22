@@ -1959,15 +1959,18 @@ void AudioEngine::reopenInputsAsync() {
 void AudioEngine::openStripsDevicesAsync() {
     interruptRecordingForReload();
     startDeviceJob([this](const std::function<bool()>& shouldExit) {
-        openStripsDevicesNow(shouldExit, /*forceInputs=*/false);
+        openStripsDevicesNow(shouldExit, /*forceInputs=*/false,
+                             /*allowClockReopenOnMessageThread=*/false);
     });
 }
 
-void AudioEngine::openStripsDevicesNow(const std::function<bool()>& shouldExit, bool forceInputs) {
+void AudioEngine::openStripsDevicesNow(const std::function<bool()>& shouldExit, bool forceInputs,
+                                       bool allowClockReopenOnMessageThread) {
     // Exactly one pass. A device that refuses is reported and left silent
     // instead of being retried with another type, rate, or buffer size.
     juce::Logger::writeToLog("audio: opening devices");
-    const auto errors = openAllDevicesPass(shouldExit, forceInputs);
+    const auto errors = openAllDevicesPass(shouldExit, forceInputs,
+                                           allowClockReopenOnMessageThread);
     modeCacheBypass_.store(false, std::memory_order_relaxed);
     clearDeviceOpens();
     // A mapping edit arrived while this pass was running: the pass may have
@@ -2111,6 +2114,22 @@ void AudioEngine::setWatchedDevices(const std::vector<pluginrack::WatchedDevice>
 std::vector<pluginrack::WatchedDevice> AudioEngine::getWatchedDevices() const {
     const juce::ScopedLock lock(watchedDevicesLock_);
     return watchedDevices_;
+}
+
+void AudioEngine::pruneWatchedDevices() {
+    const juce::ScopedLock lock(stateLock);
+    const juce::ScopedLock watchedLock(watchedDevicesLock_);
+    const auto exists = [&](const pluginrack::WatchedDevice& device) {
+        if (device.isInput) {
+            return std::any_of(channels.begin(), channels.end(),
+                               [&](const auto& channel) { return channel->id == device.stripId; });
+        }
+        return std::any_of(outputs.begin(), outputs.end(),
+                           [&](const auto& output) { return output->id == device.stripId; });
+    };
+    const auto before = watchedDevices_.size();
+    std::erase_if(watchedDevices_, [&](const auto& device) { return !exists(device); });
+    if (watchedDevices_.size() != before) bumpStructureRevision();
 }
 
 pluginrack::StreamHealth AudioEngine::getChannelHealth(std::uint32_t channelId) const {
@@ -2287,7 +2306,8 @@ void AudioEngine::applyDeviceSettings(const DeviceSettings& settings) {
     // trusted by the automatic startup pass.
     modeCacheBypass_.store(true, std::memory_order_relaxed);
     startDeviceJob([this](const std::function<bool()>& shouldExit) {
-        openStripsDevicesNow(shouldExit, /*forceInputs=*/true);
+        openStripsDevicesNow(shouldExit, /*forceInputs=*/true,
+                             /*allowClockReopenOnMessageThread=*/true);
     });
 }
 
@@ -2607,7 +2627,9 @@ void AudioEngine::reloadDevicesAsync(const std::vector<ReloadableDevice>& device
     });
 }
 
-juce::String AudioEngine::openAllDevicesPass(const std::function<bool()>& shouldExit, bool forceInputs) {
+juce::String AudioEngine::openAllDevicesPass(const std::function<bool()>& shouldExit,
+                                             bool forceInputs,
+                                             bool allowClockReopenOnMessageThread) {
     DeviceCacheBatchGuard cacheBatch(*this);
     struct Request {
         std::uint32_t id = 0;
@@ -2823,11 +2845,24 @@ juce::String AudioEngine::openAllDevicesPass(const std::function<bool()>& should
                #if JUCE_WINDOWS
                 const auto comResult = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
                #endif
-                beginDeviceOpen(probe->status);
-                probe->result = setOutputDeviceImpl(request.id, request.name, rate, false,
-                                                    probe->deadline);
+                // A device the enumeration already says is gone cannot open;
+                // calling the driver anyway costs up to kDeviceOpenTimeoutMs
+                // inside a driver that waits for the endpoint. An empty list
+                // means enumeration failed, so only a non-empty miss fails fast.
+                const auto present = getAvailableOutputDevices();
+                const bool absent = !present.isEmpty()
+                                    && present.indexOf(request.name, true) < 0
+                                    && !isSystemDefaultName(request.name)
+                                    && !isSilentDeviceName(request.name);
+                if (absent) {
+                    probe->result = kNoSuchDevice + request.name;
+                } else {
+                    beginDeviceOpen(probe->status);
+                    probe->result = setOutputDeviceImpl(request.id, request.name, rate, false,
+                                                        probe->deadline);
+                    endDeviceOpen(probe->status);
+                }
                 probe->elapsedMs = (int) (juce::Time::getMillisecondCounter() - probe->startedMs);
-                endDeviceOpen(probe->status);
                 if (!probe->progressCounted.exchange(true))
                     deviceOpenProgress_.fetch_add(1);
                 probe->done.store(true, std::memory_order_release);
@@ -2863,11 +2898,23 @@ juce::String AudioEngine::openAllDevicesPass(const std::function<bool()>& should
                #if JUCE_WINDOWS
                 const auto comResult = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
                #endif
-                beginDeviceOpen(probe->status);
-                probe->result = setChannelInputDeviceImpl(request.id, request.name, force, rate,
-                                                          probe->deadline);
+                // Same fail-fast as the output probe: a capture endpoint the
+                // enumeration says is gone would otherwise sit in the driver
+                // for up to kDeviceOpenTimeoutMs.
+                const auto present = getAvailableInputDevices();
+                const bool absent = !present.isEmpty()
+                                    && present.indexOf(request.name, true) < 0
+                                    && !isSystemDefaultName(request.name)
+                                    && !isSilentDeviceName(request.name);
+                if (absent) {
+                    probe->result = kNoSuchDevice + request.name;
+                } else {
+                    beginDeviceOpen(probe->status);
+                    probe->result = setChannelInputDeviceImpl(request.id, request.name, force,
+                                                              rate, probe->deadline);
+                    endDeviceOpen(probe->status);
+                }
                 probe->elapsedMs = (int) (juce::Time::getMillisecondCounter() - probe->startedMs);
-                endDeviceOpen(probe->status);
                 if (!probe->progressCounted.exchange(true))
                     deviceOpenProgress_.fetch_add(1);
                 probe->done.store(true, std::memory_order_release);
@@ -2932,8 +2979,18 @@ juce::String AudioEngine::openAllDevicesPass(const std::function<bool()>& should
         // is interruptible: quitting must not leave the message thread blocked
         // in stopDeviceOpenThread() while this worker waits for it to dispatch
         // the reopen.
+        // The message-thread reopen is the ASIO single-client workaround, so it
+        // runs only for a user-initiated pass, on an ASIO clock that is still
+        // installed. A WASAPI endpoint that is simply gone cannot be fixed by
+        // opening it on the message thread - that call is where the 20 s UI
+        // freeze in the log comes from.
+        const bool clockIsAsio =
+            DeviceEnumeration::asioDevices().contains(outputsWanted[clockRequestIdx].name);
+        const bool clockPresent = getAvailableOutputDevices().indexOf(
+                                      outputsWanted[clockRequestIdx].name, true) >= 0;
         if (!shouldExit() && outputResults[clockRequestIdx].isNotEmpty()
             && audioengine_detail::isNoSuchDeviceError(outputResults[clockRequestIdx])
+            && allowClockReopenOnMessageThread && clockIsAsio && clockPresent
             && !juce::MessageManager::existsAndIsCurrentThread()) {
             struct ClockReopen {
                 std::uint32_t id = 0;
