@@ -625,7 +625,8 @@ juce::String AudioEngine::restoreScene(const pluginrack::Scene& scene, bool open
 juce::String AudioEngine::beginSceneRestore(const pluginrack::Scene& scene, bool openDevicesNow,
                                             std::function<void(juce::String)> onFinished,
                                             bool keepClockRunning,
-                                            const pluginrack::Scene* liveScene) {
+                                            const pluginrack::Scene* liveScene,
+                                            std::function<void()> beforeCommit) {
     if (restoreActive_.load(std::memory_order_acquire)) {
         return "A scene is already loading. Please try again in a moment.";
     }
@@ -633,6 +634,7 @@ juce::String AudioEngine::beginSceneRestore(const pluginrack::Scene& scene, bool
     if (error.isNotEmpty()) return error;
     restoreJob_->keepClockRunning = keepClockRunning;
     restoreJob_->onFinished = std::move(onFinished);
+    restoreJob_->beforeCommit = std::move(beforeCommit);
     restoreActive_.store(true, std::memory_order_release);
     startTimer(1);
     return {};
@@ -922,13 +924,26 @@ std::uint32_t AudioEngine::carryOverSceneDevicesLocked(
         // Pin the choice for the reclaim tick: only a reload may move it.
         preferredClockOutputId = carriedClockId;
     } else {
-        // The clock device is gone or changed format: drop the duplex capture
-        // path with it, or channels would wait on a callback that no longer runs.
-        clockOutputId = 0;
-        duplexActive_.store(false, std::memory_order_release);
-        duplexDeviceName_.clear();
-        duplexInputBuffers_ = nullptr;
-        duplexInputBufferCount_ = 0;
+        // A per-strip recall retains the clock output object together with its
+        // live stream, so the pool never saw it. Keep the clock role (and the
+        // duplex capture path) when the same output still runs.
+        auto* retained = findOutput(oldClockId);
+        const bool clockRetained = oldClockId != 0 && retained != nullptr
+            && retained->output != nullptr
+            && retained->output->getSampleRate() > 0.0;
+        if (clockRetained) {
+            carriedClockId = oldClockId;
+            clockOutputId = oldClockId;
+            preferredClockOutputId = oldClockId;
+        } else {
+            // The clock device is gone or changed format: drop the duplex capture
+            // path with it, or channels would wait on a callback that no longer runs.
+            clockOutputId = 0;
+            duplexActive_.store(false, std::memory_order_release);
+            duplexDeviceName_.clear();
+            duplexInputBuffers_ = nullptr;
+            duplexInputBufferCount_ = 0;
+        }
     }
     return carriedClockId;
 }
@@ -1370,6 +1385,25 @@ juce::String AudioEngine::commitSceneRestorePerStrip() {
                 continue;
             }
             previous = std::move(*slot);
+            // The capture map is keyed by device: a rebuilt strip that drops
+            // its shared_ptr leaves the capture owned by the map with nothing
+            // feeding it. Same device and mapping: hand it over, and re-arm the
+            // clock's duplex feed whose flags the carry-over set on the strip
+            // being replaced.
+            const auto wantedIt = job.desiredInputDevices.find(id);
+            const juce::String wanted =
+                wantedIt != job.desiredInputDevices.end() ? wantedIt->second : juce::String();
+            const bool sameInput = wanted.isNotEmpty() && !isSilentDeviceName(wanted)
+                && previous->inputDeviceName == wanted
+                && previous->inputChannels == rebuilt->inputChannels;
+            if (sameInput) {
+                if (previous->duplexInput.get()) {
+                    rebuilt->duplexInput = true;
+                    rebuilt->duplexInputChannels = previous->duplexInputChannels;
+                } else if (rebuilt->input == nullptr) {
+                    rebuilt->input = previous->input;
+                }
+            }
             *slot = std::move(rebuilt);
             rebuildRenderPlan(**slot, swapRate);
             refreshAllSideChainCachesLocked();
@@ -1430,6 +1464,16 @@ void AudioEngine::timerCallback() {
         return;
     }
     stopTimer();
+    // Last message-thread point before the swap: UI callers close editors and
+    // effect windows here, while the strips they reference are still alive.
+    // Completion stays with the job during the hook: it may cancel the restore,
+    // and cancelSceneRestore reports that itself.
+    if (restoreJob_->beforeCommit) {
+        auto hook = std::move(restoreJob_->beforeCommit);
+        restoreJob_->beforeCommit = {};
+        hook();
+    }
+    if (!restoreActive_.load(std::memory_order_acquire) || restoreJob_ == nullptr) return;
     auto finished = std::move(restoreJob_->onFinished);
     const auto errors = commitSceneRestore();
     restoreActive_.store(false, std::memory_order_release);

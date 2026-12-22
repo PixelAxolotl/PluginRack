@@ -473,7 +473,7 @@ public:
         juce::String inputError;
         pluginrack::SourceKind sourceKind = pluginrack::SourceKind::Hardware;
         std::string sourceDeviceId;
-        // SourceKind::Recording (UNCOMPILED): a recorded WAV plays in place of
+        // SourceKind::Recording: a recorded WAV plays in place of
         // a device and the strip keeps the silent device name, so no device
         // pass ever opens anything for it. Guarded by stateLock. The player is
         // pulled by render() under that lock and replaced only on the message
@@ -875,7 +875,7 @@ public:
     // Reopens every device with the current settings (no setting change).
     void reloadAllDevicesAsync();
 
-    // ---- Live multitrack recording (UNCOMPILED: app/ is Windows-only) ----
+    // ---- Live multitrack recording ----
     // Arm switches live on the strips (channels, outputs, buses) and are
     // session state. startRecording() freezes the track list of armed strips;
     // strips added or removed afterwards do not change the take.
@@ -940,7 +940,7 @@ public:
     // Reading the status resets the track's peak, so one view should poll it.
     RecordTrackStatus takeRecordTrackStatus(int track);
     juce::File getLastTakeFolder() const { return juce::File(juce::String(recorder_.takeFolder())); }
-    // ---- Recorded-track playback (UNCOMPILED: app/ is Windows-only) ----
+    // ---- Recorded-track playback ----
     // A channel can take a recorded WAV as its input source instead of a
     // device. The track runs through the strip's EQ, effects and sends like
     // live audio. The file path and loop flag are saved with the scene
@@ -1132,9 +1132,6 @@ public:
     // so the shared capture opens once at the widest mapping.
     void assignChannelInputDevice(std::uint32_t channelId, const juce::String& deviceName);
     juce::String setOutputDevice(std::uint32_t outputId, const juce::String& deviceName);
-    juce::String setDeviceBufferSize(int size);
-    juce::String setInputBufferSize(int size);
-    juce::String setOutputBufferSize(int size);
     juce::String getClockDescription() const;
     // The device name behind the clock output; empty when no output owns the
     // clock. I/O uses it to name the stream the measurement travels through.
@@ -1599,7 +1596,8 @@ public:
     juce::String beginSceneRestore(const pluginrack::Scene& scene, bool openDevicesNow,
                                    std::function<void(juce::String)> onFinished,
                                    bool keepClockRunning = false,
-                                   const pluginrack::Scene* liveScene = nullptr);
+                                   const pluginrack::Scene* liveScene = nullptr,
+                                   std::function<void()> beforeCommit = {});
     bool isSceneRestoreActive() const noexcept {
         return restoreActive_.load(std::memory_order_acquire);
     }
@@ -1686,6 +1684,10 @@ private:
         // only a full load that may reopen devices parks the clock.
         bool keepClockRunning = false;
         std::function<void(juce::String)> onFinished;
+        // Runs once on the message thread after the last insert load and
+        // immediately before the rig swap. UI callers close editors and effect
+        // windows here, while the strips they reference still exist.
+        std::function<void()> beforeCommit;
     };
 
     juce::String prepareSceneRestore(const pluginrack::Scene& scene, bool openDevicesNow,

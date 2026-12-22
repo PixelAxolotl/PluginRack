@@ -221,6 +221,10 @@ public:
     void releaseDockedEditor() {
         rackView.releaseEditorsNow();
     }
+    // Closes every editor and effect window on this window's boards. Called
+    // from the engine's pre-commit hook: the windows hold Channel&/Output&
+    // refs into the strips the swap is about to free.
+    void releaseSceneSwapEditors();
     void releaseOrphanedEditor() { rackView.releaseOrphanedDockedEditor(); }
     // Mirrors a narrow local change to the peer window. No-op until the host
     // wires onMirrorPeer in setPeer.
@@ -435,6 +439,9 @@ private:
     void showMenu();
     void showAudioErrors();
     void refreshViews(bool rebuildMixer = true);
+    // Releases both windows' docked editors and effect windows. Must run
+    // immediately before strips are swapped or removed.
+    void releaseEditorsForSceneSwap();
     // Device-health readout refresh on both windows: the controller never
     // probes, but it displays the same strips.
     void refreshDeviceStripsBoth();

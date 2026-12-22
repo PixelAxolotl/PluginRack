@@ -118,6 +118,12 @@ void IoView::markDirtyAndClearHidden() {
     busesBoard.clearStrips();
 }
 
+void IoView::closeAllEffectWindows() {
+    inputsBoard.closeAllEqWindows();
+    outputsBoard.closeAllEqWindows();
+    busesBoard.closeAllEqWindows();
+}
+
 void IoView::rebuild() {
     inputsDirty_ = true;
     outputsDirty_ = true;

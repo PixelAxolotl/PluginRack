@@ -658,6 +658,13 @@ void ViewRouter::markOtherViewsDirty(AppView activeView) noexcept {
     if (activeView != AppView::Settings) markViewDirty(AppView::Settings);
 }
 
+void ViewRouter::releaseSceneSwapEditors() {
+    rackView.releaseEditorsNow();
+    rackView.closeBuiltInWindows();
+    mixerView.closeAllEqWindows();
+    ioView.closeAllEffectWindows();
+}
+
 void ViewRouter::setView(AppView view) {
     const AppView oldView = currentView;
     currentView = view;
@@ -1532,16 +1539,12 @@ void MainComponent::showMenu() {
                                             "Reset", "Cancel", nullptr,
                                             juce::ModalCallbackFunction::create([this](int result) {
                                                 if (result != 1) return;
-                                                // The rack may have docked an editor owned by a strip
-                                                // removed below: release it while the processors are
-                                                // still alive. Release-only on purpose (see InsertHost.h).
-                                                if (auto release = pluginRemovingHook()) release();
-                                                // Mixer strips hold Channel&/Output& refs and their open
-                                                // EQ windows call back into those refs on destruction
-                                                // (analyzerTap): close them while the engine strips are
-                                                // still alive, before any removeChannel/removeOutput frees
-                                                // the refs the pending rebuild would otherwise tear down.
-                                                mixer.closeAllEqWindows();
+                                                // Strips removed below own docked editors and open
+                                                // effect windows that hold Channel&/Output& refs:
+                                                // release them while the processors are still alive,
+                                                // on both windows' boards. Release-only on purpose
+                                                // (see InsertHost.h).
+                                                releaseEditorsForSceneSwap();
                                                 std::vector<std::uint32_t> chIds;
                                                 for (const auto& c : audioEngine.getChannels()) chIds.push_back(c->id);
                                                 for (std::size_t i = 1; i < chIds.size(); ++i)
@@ -3063,8 +3066,9 @@ juce::String MainComponent::applySceneAsync(const pluginrack::Scene& scene, bool
                                             bool keepClockRunning,
                                             const pluginrack::Scene* liveScene) {
     // The engine instantiates one insert per message-loop turn; this call only
-    // validates, releases editors, and starts the staged build. sceneLoading_
-    // keeps menu/Saves loads and saves from overlapping it.
+    // validates and starts the staged build. Editors are released from the
+    // pre-commit hook, right before the strips swap. sceneLoading_ keeps
+    // menu/Saves loads and saves from overlapping it.
     if (sceneLoading_.exchange(true))
         return "A scene is already loading. Please try again in a moment.";
     if (audioEngine.isOpeningDevices()) {
@@ -3079,10 +3083,6 @@ juce::String MainComponent::applySceneAsync(const pluginrack::Scene& scene, bool
         previousScene_ = *liveScene;
     else if (!audioEngine.getChannels().empty() || !audioEngine.getOutputs().empty())
         previousScene_ = audioEngine.makeScene();
-    // An editor must not outlive the processor that backs it; close them while
-    // the old strips are still alive. refreshViews re-docks after the commit.
-    router.releaseDockedEditor();
-    mixer.closeAllEqWindows();
     juce::Component::SafePointer<MainComponent> safe(this);
     const auto error = audioEngine.beginSceneRestore(
         scene, openDevicesNow,
@@ -3093,7 +3093,10 @@ juce::String MainComponent::applySceneAsync(const pluginrack::Scene& scene, bool
             }
             if (onFinished) onFinished(pluginErrors);
         },
-        keepClockRunning, liveScene);
+        keepClockRunning, liveScene,
+        [safe] {
+            if (safe != nullptr) safe->releaseEditorsForSceneSwap();
+        });
     if (error.isNotEmpty()) {
         sceneLoading_.store(false);
         return error;
@@ -3125,8 +3128,7 @@ juce::String MainComponent::applyScene(const pluginrack::Scene& scene, bool open
     // windows call back into those refs on destruction (analyzerTap): close
     // them while the engine strips are still alive, before restoreScene
     // frees the refs the pending rebuild would otherwise tear down.
-    router.releaseDockedEditor();
-    mixer.closeAllEqWindows();
+    releaseEditorsForSceneSwap();
     const juce::String pluginErrors = audioEngine.restoreScene(scene, openDevicesNow);
     sceneLoading_.store(false);
     refreshViews();
@@ -3449,6 +3451,13 @@ void MainComponent::autosaveIfChanged() {
     autosaveDueSinceMs_ = 0.0;
     router.refreshSavesView();
     juce::Logger::writeToLog("autosave: wrote last scene");
+}
+
+void MainComponent::releaseEditorsForSceneSwap() {
+    router.releaseSceneSwapEditors();
+    // Both windows share the engine, so the peer's boards hold the same
+    // strips; release them too. One hop only: setPeer wires both sides.
+    if (peer_ != nullptr) peer_->router.releaseSceneSwapEditors();
 }
 
 void MainComponent::refreshViews(bool rebuildMixer) {

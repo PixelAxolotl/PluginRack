@@ -9,6 +9,7 @@
 #include <JuceHeader.h>
 
 #include "AudioEngine.h"
+#include "DeviceStream.h"
 
 namespace {
 
@@ -137,4 +138,66 @@ TEST_CASE("staged recall reuses unchanged strips and applies the rest") {
         CHECK(findChannelIn(engine, keptId) == keptBefore);
         CHECK(channelGainIn(engine.makeScene(false), changedId) == 3.0f);
     }
+}
+
+TEST_CASE("staged per-strip recall keeps an unchanged input capture") {
+    // The capture map is keyed by device, so a rebuilt channel that drops its
+    // shared_ptr leaves the capture owned by the map with no channel feeding
+    // it. When the device and mapping are unchanged, the swap must hand the
+    // live capture (and a duplex flag) to the rebuilt strip.
+    AudioEngine engine;
+    engine.setStagedRecall(true);
+    engine.addChannel();
+    const std::uint32_t channelId = engine.getChannels().front()->id;
+    auto capture = std::make_shared<InputCapture>();
+    {
+        auto* channel = engine.getChannels().front().get();
+        channel->input = capture;
+        channel->inputDeviceName = "Test Device";
+        channel->sourceDeviceId = "Test Device";
+        channel->inputChannels = {0, 1};
+    }
+    const auto scene = engine.makeScene(false);
+    engine.setChannelGain(channelId, 3.0f);
+
+    const auto result = runStagedRestore(engine, scene);
+    INFO("restore result: " << result.toStdString());
+    CHECK(result.isEmpty());
+    REQUIRE(!engine.getChannels().empty());
+    CHECK(engine.getChannels().front()->input == capture);
+}
+
+TEST_CASE("staged restore runs its pre-commit hook before the rig swaps") {
+    // UI callers close editors and effect windows from this hook: they hold
+    // Channel&/Output& and insert taps, so they must die before the engine
+    // frees the old strips. The hook runs on the message thread, after the
+    // last plugin load and immediately before the swap.
+    AudioEngine engine;
+    engine.addChannel();
+    const std::uint32_t channelId = engine.getChannels().front()->id;
+    const AudioEngine::Channel* oldChannel = engine.getChannels().front().get();
+    const std::size_t oldCount = engine.getChannels().size();
+    pluginrack::Scene target = engine.makeScene(false);
+    for (auto& channel : target.channels) {
+        if (channel.id == channelId) channel.gainDb = -6.0f;
+    }
+
+    bool hookRan = false;
+    bool oldRigAliveInHook = false;
+    juce::String finished = "<not called>";
+    const auto beginError = engine.beginSceneRestore(
+        target, false, [&](juce::String result) { finished = result; }, true, nullptr,
+        [&] {
+            hookRan = true;
+            oldRigAliveInHook = engine.getChannels().size() == oldCount
+                && engine.getChannels().front().get() == oldChannel;
+        });
+    REQUIRE(beginError.isEmpty());
+    juce::MessageManager::getInstance()->runDispatchLoopUntil(10000);
+    REQUIRE_FALSE(engine.isSceneRestoreActive());
+    CHECK(hookRan);
+    CHECK(oldRigAliveInHook);
+    CHECK(finished.isEmpty());
+    CHECK(findChannelIn(engine, channelId) != nullptr);
+    CHECK(channelGainIn(engine.makeScene(false), channelId) == -6.0f);
 }

@@ -28,6 +28,9 @@ public:
     // Marks all three tabs dirty and clears every board so hidden strips never
     // hold dangling references to removed engine channels or outputs.
     void markDirtyAndClearHidden();
+    // Closes every effect window on the three boards. Strips hold engine
+    // references, so this must run while the engine strips are still alive.
+    void closeAllEffectWindows();
     // Device assignments changed in the engine (a background open finished);
     // update the strips in place instead of rebuilding them.
     void refreshDeviceStrips();
