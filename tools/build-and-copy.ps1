@@ -100,6 +100,15 @@ function Copy-WithRetry {
 # Keep the opt-in WASAPI probe cap applied: `cmake --build` does not reconfigure,
 # so a JUCE checkout that was reset or updated would silently lose the patch.
 $cacheFile = Join-Path $repoRoot "build\dev\CMakeCache.txt"
+if (-not (Test-Path $cacheFile)) {
+    # Same Visual Studio environment as the build: a bare shell has neither
+    # cl.exe nor ninja.exe on PATH, so configuring there would fail first.
+    $configure = "call `"$vcVars`" >nul && `"$cmake`" -S `"$repoRoot`" -B `"$repoRoot\build\dev`" -G Ninja -DCMAKE_BUILD_TYPE=Release"
+    & $env:ComSpec /c $configure
+    if ($LASTEXITCODE -ne 0) {
+        throw "Configure failed with exit code $LASTEXITCODE"
+    }
+}
 if (Test-Path $cacheFile) {
     $juceLine = Select-String -Path $cacheFile -Pattern '^JUCE_DIR:PATH=(.+)$'
     if ($juceLine) {
@@ -108,7 +117,7 @@ if (Test-Path $cacheFile) {
                  "-DPATCH_FILE=$repoRoot\tools\juce-patches\0001-wasapi-probe-cap.patch" `
                  -P "$repoRoot\tools\juce-patches\apply-wasapi-probe-cap.cmake"
         if ($LASTEXITCODE -ne 0) {
-            throw "JUCE patch failed: 0001-wasapi-probe-cap.patch"
+            Write-Output "Warning: JUCE patch 0001-wasapi-probe-cap.patch was not applied; the probe cap setting stays inert"
         }
         & $cmake "-DJUCE_DIR=$juceDir" `
                  "-DPATCH_FILE=$repoRoot\tools\juce-patches\0002-vst3-manifest-custom-sdk.patch" `

@@ -47,15 +47,24 @@ if(PLUGINRACK_BUILD_APP AND PLUGINRACK_PATCH_JUCE_WASAPI_PROBE)
         COMMAND "${CMAKE_COMMAND}"
                 "-DJUCE_DIR=${JUCE_DIR}"
                 "-DPATCH_FILE=${CMAKE_CURRENT_SOURCE_DIR}/tools/juce-patches/0001-wasapi-probe-cap.patch"
-                -P "${CMAKE_CURRENT_SOURCE_DIR}/tools/juce-patches/apply-wasapi-probe-cap.cmake")
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/tools/juce-patches/apply-wasapi-probe-cap.cmake"
+        RESULT_VARIABLE wasapi_patch_result)
+    if(NOT wasapi_patch_result EQUAL 0)
+        message(WARNING "JUCE WASAPI probe patch was not applied; the probe cap setting stays inert")
+    endif()
     # The VST3 manifest helper hard-codes JUCE's bundled SDK path. With an
     # external VST3_SDK_DIR that compiles both header trees into one TU and
     # every VST3 target fails, so resolve the SDK through the include path.
+    # This one is fatal: without it the VST3 targets cannot build.
     execute_process(
         COMMAND "${CMAKE_COMMAND}"
                 "-DJUCE_DIR=${JUCE_DIR}"
                 "-DPATCH_FILE=${CMAKE_CURRENT_SOURCE_DIR}/tools/juce-patches/0002-vst3-manifest-custom-sdk.patch"
-                -P "${CMAKE_CURRENT_SOURCE_DIR}/tools/juce-patches/apply-wasapi-probe-cap.cmake")
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/tools/juce-patches/apply-wasapi-probe-cap.cmake"
+        RESULT_VARIABLE vst3_patch_result)
+    if(NOT vst3_patch_result EQUAL 0)
+        message(FATAL_ERROR "JUCE VST3 manifest patch failed; VST3 targets cannot build with an external VST3 SDK")
+    endif()
 endif()
 
 if(PLUGINRACK_BUILD_APP)

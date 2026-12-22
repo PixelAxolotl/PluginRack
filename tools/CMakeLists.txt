@@ -1,6 +1,9 @@
 add_executable(pluginrack-render render_cli/main.cpp)
 target_link_libraries(pluginrack-render PRIVATE pluginrack::core)
 
+# The fixtures keep their original schema versions on purpose (unity-440 is
+# schema 1, the rest 19): they double as legacy-load coverage for the current
+# schema-20 reader. Regenerate them only if a migration test needs it.
 foreach(soak_scene unity-440 soak-bus soak-chain)
     add_test(NAME pluginrack_render_soak_${soak_scene}
              COMMAND $<TARGET_FILE:pluginrack-render>

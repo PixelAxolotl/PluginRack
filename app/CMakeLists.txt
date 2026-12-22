@@ -211,9 +211,9 @@ if(MSVC)
     target_link_options(pluginrack_app PRIVATE /DEBUG /OPT:REF /OPT:ICF)
 endif()
 
-# The core suite never runs app code: it reads app sources as text. This target
-# links JUCE and Catch2 so at least one app behaviour is executed. Off by
-# default because it adds a second JUCE application to configure.
+# The core suite never runs app code. This target links JUCE and Catch2 so
+# app behaviour is executed against the real engine. Off by default because it
+# adds a second JUCE application to configure.
 option(PLUGINRACK_BUILD_APP_TESTS "Build the JUCE-linked app test binary" OFF)
 if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
     juce_add_console_app(pluginrack_app_tests
@@ -241,6 +241,7 @@ if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
         tests/test_level_meter.cpp
         tests/test_parameter_metadata.cpp
         tests/test_staged_commit.cpp
+        tests/test_wasapi_loopback_decode.cpp
         tests/test_theme.cpp
         src/AudioEngine.cpp
         src/AudioEngineInternal.cpp

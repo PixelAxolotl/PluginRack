@@ -29,9 +29,26 @@ cmake --build build/audit --parallel
 .\build\audit\tests\pluginrack_tests.exe
 ```
 
-Last verified 2026-12-02: **570 test cases, 1151721 assertions, all passing**
-(MSVC x64), plus one JUCE-linked app test (`pluginrack_app_tests`). The
-`core-linux` CI job keeps the core building with GCC/Clang.
+Last verified 2026-12-22: **737 test cases, 1633135 assertions** in the core
+suite and **67 cases / 6400 assertions** in `pluginrack_app_tests`, all passing
+(MSVC x64). The `core-linux` CI job keeps the core building with GCC/Clang.
+
+## 2026-12-22 fix pass
+
+Whole-tree trace followed by a fix pass (audited by a second model before it
+started). Behavior changes worth knowing:
+
+- EQ Low/High shelf bands were swapped in the RBJ factories; a saved session
+  with shelf bands now sounds the way the band names say (it was inverted).
+- Removing a VST insert retargets its Item taps to Output and prunes the tap
+  point, so saving no longer fails validation afterwards.
+- Scene load and "Reset to Defaults" release every docked editor and effect
+  window on both windows right before the engine swaps or removes strips.
+- WASAPI loopback decodes packets in the format it opened (float32, at most two
+  channels), not the endpoint mix format; multichannel endpoints no longer read
+  past a packet.
+- User-added plugin folders are session-only: the cache no longer writes them
+  because the loader never trusts scan roots from user-writable XML.
 
 ## Open items
 
