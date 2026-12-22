@@ -1,6 +1,3 @@
-// UNCOMPILED: app/ is Windows-only and this file was written without a
-// toolchain. It mirrors SavesView.cpp / SettingsView.cpp.
-
 #include "RecordView.h"
 
 #include <algorithm>

@@ -1,6 +1,3 @@
-// UNCOMPILED: app/ is Windows-only and this file was written without a
-// toolchain. It follows PatchesView.
-
 #include "PatchView.h"
 
 #include <algorithm>

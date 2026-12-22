@@ -5,7 +5,7 @@
 #include <functional>
 
 namespace DeviceMenu {
-// "Recording" source entries for a channel input menu (UNCOMPILED): play a
+// "Recording" source entries for a channel input menu: play a
 // recorded WAV instead of a device. Pass nullptr for outputs.
 struct RecordingChoices {
     // Take folders under the record folder, newest first

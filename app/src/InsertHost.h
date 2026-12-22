@@ -119,13 +119,6 @@ public:
         setMouseCursor(juce::MouseCursor::PointingHandCursor);
         setTooltip("Click to load a VST3 plugin");
 
-        indexLabel.setText(juce::String(index + 1), juce::dontSendNotification);
-        indexLabel.setJustificationType(juce::Justification::centred);
-        indexLabel.setFont(juce::Font(juce::FontOptions(10.0f)));
-        indexLabel.setColour(juce::Label::textColourId, theme::dim());
-        indexLabel.setInterceptsMouseClicks(false, false);
-        addAndMakeVisible(indexLabel);
-
         nameLabel.setJustificationType(juce::Justification::centred);
         nameLabel.setFont(juce::Font(juce::FontOptions(11.0f)));
         nameLabel.setInterceptsMouseClicks(false, false);
@@ -222,7 +215,6 @@ public:
     }
 
     void lookAndFeelChanged() override {
-        indexLabel.setColour(juce::Label::textColourId, theme::dim());
         delayLabel.setColour(juce::Label::textColourId, theme::dim());
         if (addSlot) {
             nameLabel.setColour(juce::Label::textColourId, theme::violet().withAlpha(theme::isLight() ? 1.0f : 0.75f));
@@ -444,7 +436,6 @@ public:
 
     void resized() override {
         auto area = getLocalBounds().reduced(3, 1);
-        indexLabel.setVisible(false);
         area.removeFromLeft(20);
         if (mini != nullptr)
             mini->setBounds(getLocalBounds().withTrimmedTop(kHeaderHeight).reduced(2, 0));
@@ -657,7 +648,6 @@ private:
     bool selected = false;
     std::unique_ptr<InsertMiniView> mini;
     int pendingTarget = -1;
-    juce::Label indexLabel;
     juce::Label nameLabel;
     juce::Label delayLabel;
     double delaySampleRate = 0.0;

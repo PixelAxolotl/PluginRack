@@ -1,7 +1,6 @@
 #pragma once
 
-// UNCOMPILED: app/ is Windows-only and this file was written without a
-// toolchain. It follows the Patches tab (PatchesView): cards with sockets,
+// It follows the Patches tab (PatchesView): cards with sockets,
 // dashed curved cables, drag from a socket onto a card, right-click a cable
 // to remove it.
 

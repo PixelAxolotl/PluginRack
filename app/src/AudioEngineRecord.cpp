@@ -1,5 +1,4 @@
 // Live multitrack recording: arm switches, take start/stop and the track list.
-// UNCOMPILED: written without a Windows toolchain; mirrors AudioEngineLatency.cpp.
 
 #include "AudioEngineInternal.h"
 

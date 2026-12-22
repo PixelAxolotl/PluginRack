@@ -1,7 +1,6 @@
 // Recorded-track playback sources: choosing a file, transport, the sample-
 // aligned group and the take list. The audio-thread half is one pull() in
 // AudioEngine::render(); the decoding lives in core/ (FilePlayer, tested).
-// UNCOMPILED: written without a Windows toolchain; mirrors AudioEngineRecord.cpp.
 
 #include "AudioEngineInternal.h"
 

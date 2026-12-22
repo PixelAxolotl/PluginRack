@@ -21,7 +21,6 @@
 //
 // User presets are JSON files under <app data>/presets/<effect kind>/, one per
 // name (see UserPresets.h for the format and its validation).
-// UNCOMPILED: written on Linux without JUCE.
 class PresetSelector final : public juce::TextButton, private juce::Timer {
 public:
     PresetSelector();

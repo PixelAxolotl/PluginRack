@@ -115,7 +115,7 @@ private:
     void layoutSlots();
     int chainBoundaryY(int targetIndex) const;
     void applyInputMapping();
-    // Recorded-track source (UNCOMPILED): the choose-file flow and the
+    // Recorded-track source: the choose-file flow and the
     // transport row that replaces the input chip while a recording is the source.
     void browseForRecording();
     void chooseRecording(const juce::File& file);

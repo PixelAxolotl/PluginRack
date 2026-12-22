@@ -11,7 +11,7 @@
 // Pictures of the built-in Reverb, Delay and Saturation drawn purely from
 // their settings (the maths lives in core/EffectVisuals.h). The same draw
 // functions serve the large editor graph and the small rack-card thumbnail;
-// `compact` drops the text. UNCOMPILED: written on Linux without JUCE.
+// `compact` drops the text.
 namespace effectgraphs {
 
 // Early reflections as bars above (left) and below (right) a centre line,

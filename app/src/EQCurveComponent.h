@@ -121,9 +121,6 @@ private:
     float freqToX(double hz) const;
     double yToGain(float y) const;
     float gainToY(double gainDb) const;
-    // Y of the analyzer fill at hz: linear interpolation between FFT-bin
-    // magnitudes, clamped to the +/-15 dB view (0 when no spectrum is set).
-    float spectrumY(double hz) const;
 
     std::vector<pluginrack::EqBand> bands{pluginrack::defaultEqBands()};
     int selectedBand = 2; // first peak band: a meaningful default selection
@@ -135,7 +132,7 @@ private:
     // open (setSampleRateHz). 48000 is the pre-injection fallback matching
     // the engine default; non-positive rates never land here. UI-thread only.
     double sampleRateHz = 48000.0;
-    // Added to each analyzer bin in spectrumY before the view clamp, so the
+    // Added to each analyzer bin before the view clamp, so the
     // RTA fill can be shifted up/down without touching the EQ response.
     // A per-surface value: EQWindow seeds it from the offset saved on the
     // strip and writes changes back through the engine, so every EQ view of

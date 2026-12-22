@@ -192,7 +192,6 @@ int RestrictedHost::runHost(const juce::File& file, int pluginUniqueId,
         return 1;
     }
 
-    juce::String instError;
     auto loaded = PluginHost::instantiate(chosen, file, sampleRate, blockSize, stateBase64);
     if (loaded.error.isNotEmpty() || loaded.instance == nullptr) {
         hostFail(loaded.error.isNotEmpty() ? loaded.error : juce::String("instantiate failed"));

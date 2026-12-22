@@ -1,6 +1,5 @@
 #pragma once
 
-// UNCOMPILED: written without a Windows toolchain; mirrors MiniButton/LevelMeter style.
 
 #include <JuceHeader.h>
 

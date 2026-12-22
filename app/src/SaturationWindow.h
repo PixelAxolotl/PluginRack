@@ -11,7 +11,7 @@
 
 // Editor for the built-in saturation. Every control edits a copy of the
 // effect and hands the whole struct back through ApplyCallback, like the other
-// built-in windows. UNCOMPILED: written on Linux without JUCE.
+// built-in windows.
 class SaturationWindow final : public juce::DocumentWindow, private juce::Timer {
 public:
     using ApplyCallback = std::function<void(const pluginrack::SaturationEffect&, bool bypassChanged)>;

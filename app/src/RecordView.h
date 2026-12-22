@@ -1,7 +1,6 @@
 #pragma once
 
-// UNCOMPILED: app/ is Windows-only and this file was written without a
-// toolchain. It mirrors SavesView / SettingsView.
+// It mirrors SavesView / SettingsView.
 
 #include <JuceHeader.h>
 

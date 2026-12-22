@@ -230,12 +230,6 @@ float EQCurveComponent::gainToY(double gainDb) const {
                                           - static_cast<double>(kMinDisplayDb))));
 }
 
-float EQCurveComponent::spectrumY(double hz) const {
-    return gainToY(displayRtaLevelDb(
-        TraceGraphComponent::spectrumLevelAtDb(spectrumDb, hz, sampleRateHz),
-        spectrumOffsetDb, weighting, hz));
-}
-
 void EQCurveComponent::rebuildCurvePaths() {
     curvePathsDirty = false;
     cachedCombinedPath.clear();
