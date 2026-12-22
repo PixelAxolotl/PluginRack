@@ -20,6 +20,11 @@
 namespace DeviceEnumeration {
 juce::StringArray inputs();
 juce::StringArray outputs();
+// Cached forms for the UI: hand back the last snapshot and refresh it in the
+// background when it is stale, so opening a menu never scans drivers on the
+// message thread. The first call ever still scans once.
+juce::StringArray inputsCached();
+juce::StringArray outputsCached();
 // ASIO driver names only. Empty when this build has no ASIO support or no
 // driver is installed, which is exactly what "Force ASIO" needs to know.
 juce::StringArray asioDevices();

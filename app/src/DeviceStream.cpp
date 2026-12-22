@@ -876,6 +876,52 @@ juce::StringArray outputs() {
     return ensureSnapshotLocked().outputs;
 }
 
+namespace {
+// Coalesced background refresh for the cached getters below: a driver scan on
+// the message thread is what made device menus stall.
+void refreshSnapshotAsync() {
+    static std::atomic<bool> running{false};
+    if (running.exchange(true, std::memory_order_acq_rel)) return;
+    juce::Thread::launch([] {
+        {
+            const juce::ScopedLock sl(snapshotLock);
+            ensureSnapshotLocked();
+        }
+        running.store(false, std::memory_order_release);
+    });
+}
+} // namespace
+
+juce::StringArray inputsCached() {
+    juce::StringArray cached;
+    bool valid = false;
+    bool stale = false;
+    {
+        const juce::ScopedLock sl(snapshotLock);
+        valid = snapshot.valid;
+        cached = snapshot.inputs;
+        stale = !valid || (juce::Time::currentTimeMillis() - snapshot.timeMs) >= kCacheTtlMs;
+    }
+    if (!valid) return inputs(); // first call ever: one scan, as today
+    if (stale) refreshSnapshotAsync();
+    return cached;
+}
+
+juce::StringArray outputsCached() {
+    juce::StringArray cached;
+    bool valid = false;
+    bool stale = false;
+    {
+        const juce::ScopedLock sl(snapshotLock);
+        valid = snapshot.valid;
+        cached = snapshot.outputs;
+        stale = !valid || (juce::Time::currentTimeMillis() - snapshot.timeMs) >= kCacheTtlMs;
+    }
+    if (!valid) return outputs();
+    if (stale) refreshSnapshotAsync();
+    return cached;
+}
+
 juce::StringArray asioDevices() {
 #if JUCE_ASIO
     const juce::ScopedLock sl(snapshotLock);

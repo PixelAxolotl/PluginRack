@@ -1748,6 +1748,14 @@ juce::StringArray AudioEngine::getAvailableOutputDevices() const {
     return DeviceEnumeration::outputs();
 }
 
+juce::StringArray AudioEngine::getAvailableInputDevicesForUi() const {
+    return DeviceEnumeration::inputsCached();
+}
+
+juce::StringArray AudioEngine::getAvailableOutputDevicesForUi() const {
+    return DeviceEnumeration::outputsCached();
+}
+
 juce::StringArray AudioEngine::getAsioDeviceNames() const {
     return DeviceEnumeration::asioDevices();
 }

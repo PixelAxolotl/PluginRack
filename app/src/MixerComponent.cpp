@@ -70,7 +70,7 @@ MixerComponent::OutputStrip::OutputStrip(MeterTicker& ticker,
     deviceControl.setOnClick([this] {
         DeviceMenu::showDeviceMenu(false, deviceControl,
                                    audioEngine.getOutputDeviceState(output.id).deviceName,
-                                   audioEngine.getAvailableOutputDevices(),
+                                   audioEngine.getAvailableOutputDevicesForUi(),
                                    [this](juce::String chosen) {
             const std::uint32_t outputId = output.id;
             // The strip is rebuilt (and the engine Output freed) on every

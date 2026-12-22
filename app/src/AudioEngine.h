@@ -1144,6 +1144,10 @@ public:
     bool isClockOutput(std::uint32_t outputId) const;
     juce::StringArray getAvailableInputDevices() const;
     juce::StringArray getAvailableOutputDevices() const;
+    // UI variants: never scan on the calling thread. They return the last
+    // snapshot and refresh it in the background when it is stale.
+    juce::StringArray getAvailableInputDevicesForUi() const;
+    juce::StringArray getAvailableOutputDevicesForUi() const;
     // ASIO drivers this build can reach; empty means "Force ASIO" is a no-op.
     juce::StringArray getAsioDeviceNames() const;
     // Points the clock output at the ASIO device that corresponds to the
