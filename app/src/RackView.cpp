@@ -2093,9 +2093,11 @@ void RackView::refreshEditor() {
         }
         if (!dockedHost->remoteEditorRunning()) {
             juce::String error;
-            // A channel preload may already be loading this slot: reuse it.
-            if (!dockedHost->ensureUiHostStarted(dockedHost->getStateAsBase64(), parent, 5000,
-                                                 error)) {
+            // Start the editor process and return: the 60 Hz timer polls the
+            // start and re-docks when it is ready. Sleeping on the message
+            // thread here froze the whole window for the plugin's load time.
+            if (!dockedHost->beginStartUiHost(dockedHost->getStateAsBase64(), parent, 5000,
+                                              error)) {
                 clearFrozenFrame();
                 lastRemoteBayBounds = {};
                 lastRemoteBayHost = nullptr;
@@ -2105,6 +2107,10 @@ void RackView::refreshEditor() {
                 resized();
                 return;
             }
+            noEditorLabel.setText("Loading plugin editor...", juce::dontSendNotification);
+            noEditorLabel.setVisible(true);
+            resized();
+            return;
         }
         const auto client = remoteEditorClientRect(bounds);
         // A second refresh for the same click (focus callback plus activation)
@@ -2932,14 +2938,14 @@ void RackView::refreshRemoteEditorLayout() {
         juce::Logger::writeToLog("rack: restarting missing editor: " + dockedPluginName);
         auto* parent = getPeer() != nullptr ? getPeer()->getNativeHandle() : nullptr;
         juce::String error;
-        if (dockedHost->ensureUiHostStarted(dockedHost->getStateAsBase64(), parent, 5000, error))
-            showDockedEditor();
-        if (lastRemoteBayHost != dockedHost) {
-            juce::Logger::writeToLog("rack: editor recovery failed: " + dockedPluginName
-                                     + " " + dockedHost->remoteEditorError());
-            noEditorLabel.setText("Editor unavailable. Reselect the plugin to retry.", juce::dontSendNotification);
-            noEditorLabel.setVisible(true);
-        }
+        // Same as the dock path: start and let the timer finish it, never
+        // sleep on the message thread.
+        if (dockedHost->beginStartUiHost(dockedHost->getStateAsBase64(), parent, 5000, error))
+            return;
+        juce::Logger::writeToLog("rack: editor recovery failed: " + dockedPluginName
+                                 + " " + dockedHost->remoteEditorError());
+        noEditorLabel.setText("Editor unavailable. Reselect the plugin to retry.", juce::dontSendNotification);
+        noEditorLabel.setVisible(true);
         return;
     }
 
