@@ -2382,6 +2382,19 @@ void AudioEngine::reloadDevicesAsync(const std::vector<ReloadableDevice>& device
         if (devices.size() <= 1) {
             for (const auto& device : devices) {
                 if (shouldExit()) break;
+                // An endpoint the enumeration says is gone cannot open: the
+                // driver call would sit there for up to kDeviceOpenTimeoutMs.
+                // An empty list means enumeration failed, so try anyway.
+                const auto present = device.isInput ? getAvailableInputDevices()
+                                                    : getAvailableOutputDevices();
+                if (!present.isEmpty() && present.indexOf(device.deviceName, true) < 0
+                    && !isSystemDefaultName(device.deviceName)
+                    && !isSilentDeviceName(device.deviceName)) {
+                    if (!device.quiet)
+                        failures.add(device.label + ": " + kNoSuchDevice + device.deviceName);
+                    deviceOpenProgress_.fetch_add(1);
+                    continue;
+                }
                 const auto status = "reloading " + device.label;
                 if (!device.quiet) beginDeviceOpen(status);
                 // Single attempt: a device that refuses stays silent and is
@@ -2509,15 +2522,27 @@ void AudioEngine::reloadDevicesAsync(const std::vector<ReloadableDevice>& device
                    #if JUCE_WINDOWS
                     const auto comResult = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
                    #endif
-                    if (!device.quiet) beginDeviceOpen(probe->status);
-                    probe->result = device.isInput
-                                        ? setChannelInputDeviceImpl(device.stripId, device.deviceName,
-                                                                    /*forceReopen=*/true, rate,
-                                                                    probe->deadline)
-                                        : setOutputDeviceImpl(device.stripId, device.deviceName,
-                                                              rate, /*forceReopen=*/true,
-                                                              probe->deadline);
-                    if (!device.quiet) endDeviceOpen(probe->status);
+                    // Same fail-fast as the open pass: only call the driver
+                    // for an endpoint the enumeration still lists.
+                    const auto present = device.isInput ? getAvailableInputDevices()
+                                                        : getAvailableOutputDevices();
+                    const bool absent = !present.isEmpty()
+                                        && present.indexOf(device.deviceName, true) < 0
+                                        && !isSystemDefaultName(device.deviceName)
+                                        && !isSilentDeviceName(device.deviceName);
+                    if (absent) {
+                        probe->result = kNoSuchDevice + device.deviceName;
+                    } else {
+                        if (!device.quiet) beginDeviceOpen(probe->status);
+                        probe->result = device.isInput
+                                            ? setChannelInputDeviceImpl(device.stripId, device.deviceName,
+                                                                        /*forceReopen=*/true, rate,
+                                                                        probe->deadline)
+                                            : setOutputDeviceImpl(device.stripId, device.deviceName,
+                                                                  rate, /*forceReopen=*/true,
+                                                                  probe->deadline);
+                        if (!device.quiet) endDeviceOpen(probe->status);
+                    }
                     if (!probe->progressCounted.exchange(true))
                         deviceOpenProgress_.fetch_add(1);
                     probe->done.store(true, std::memory_order_release);

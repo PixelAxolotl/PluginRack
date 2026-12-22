@@ -6,6 +6,7 @@
 #include <utility>
 
 #include "LevelMeter.h"
+#include "DeviceNames.h"
 
 namespace {
 constexpr int kBufferSizes[] = { 32, 64, 128, 256, 480, 512, 1024, 2048, 4096 };
@@ -1201,6 +1202,15 @@ void SettingsView::pollAutoReload() {
                                                       && entry.stripId == device.stripId;
                                            });
         if (!isWatched) continue;
+
+        // A device that is not installed cannot be reopened. Skip it without
+        // spending one of the bounded rounds, so re-plugging it retries at once.
+        const auto present = device.isInput ? audioEngine.getAvailableInputDevices()
+                                            : audioEngine.getAvailableOutputDevices();
+        if (!present.isEmpty() && present.indexOf(device.deviceName, true) < 0
+            && !isSystemDefaultName(device.deviceName)
+            && !isSilentDeviceName(device.deviceName))
+            continue;
 
         // Health-driven recovery: a starving stream is yellow/red before it
         // raises a hard error, so the same bounded 3 x 5 s reload backoff now
