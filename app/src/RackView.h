@@ -493,7 +493,9 @@ private:
     // Native plugin editors are captured on this worker: PrintWindow makes the
     // plugin repaint its whole UI, which stalled the message thread when it ran
     // inside the thumbnail timer.
-    nativedisplay::WindowCaptureWorker thumbnailWorker;
+    // Shared process-lifetime worker: no thread is joined when this view goes.
+    nativedisplay::WindowCaptureWorker& thumbnailWorker =
+        nativedisplay::sharedWindowCaptureWorker();
     // A software editor can only be rendered on the message thread; pace that
     // by what the previous snapshot actually cost.
     juce::uint32 lastSnapshotMs = 0;

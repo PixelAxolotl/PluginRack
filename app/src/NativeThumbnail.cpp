@@ -592,6 +592,14 @@ constexpr int kCaptureCostFactor = 3;
 
 } // namespace
 
+WindowCaptureWorker& sharedWindowCaptureWorker() {
+    // Deliberately process-lifetime: the thread parks on its wake event
+    // between captures, and the OS reclaims it at exit. Destroying it would
+    // join a PrintWindow that can outlast the window it captures.
+    static WindowCaptureWorker* worker = new WindowCaptureWorker();
+    return *worker;
+}
+
 WindowCaptureWorker::WindowCaptureWorker()
     : juce::Thread("PluginRack window capture") {
     startThread();

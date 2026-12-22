@@ -351,8 +351,9 @@ RackView::~RackView() {
     closeEffectWindows();
     closeEqWindow();
     closeDynamicsWindow();
-    // Stop the capture worker before the editor it captures goes away.
-    thumbnailWorker.stop();
+    // Drop any pending capture before the editor it captures goes away. The
+    // worker itself is shared and outlives this view.
+    thumbnailWorker.clearRequest();
     closeDockedEditor();
 }
 

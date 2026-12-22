@@ -147,4 +147,10 @@ private:
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(WindowCaptureWorker)
 };
 
+// One capture worker for the process. PrintWindow can block for seconds inside
+// the window's own paint, and a per-view worker made every rack teardown join
+// it on the message thread. The shared worker is idle between captures and
+// lives until the process ends, so closing a window never waits on it.
+WindowCaptureWorker& sharedWindowCaptureWorker();
+
 } // namespace nativedisplay
