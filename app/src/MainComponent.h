@@ -351,6 +351,8 @@ private:
     void saveScene();
     void saveSceneAs();
     void saveScenePrompt(const juce::String& initialName);
+    // Completion of the staged autosave capture started by autosaveIfChanged.
+    void finishAutosave(pluginrack::Scene scene, bool unchangedSinceCapture);
     // Snapshot: captures the live mix under a name into the active save.
     void captureSnapshot();
     void captureSnapshotWithLive(pluginrack::Scene live);
@@ -496,6 +498,12 @@ private:
     // session that never goes quiet still autosaves.
     double autosaveDueSinceMs_ = 0.0;
     bool sceneChangedSinceSave_ = false;
+    // One staged autosave capture at a time: it spans several message turns.
+    bool autosaveCaptureInFlight_ = false;
+    // Revisions when that capture started. An edit made meanwhile must keep the
+    // scene dirty instead of being cleared by the late completion.
+    std::uint64_t autosaveCaptureStructureRevision_ = 0;
+    std::uint64_t autosaveCapturePluginRevision_ = 0;
     // Edits not yet in the active *named* save. Autosave writes the session
     // snapshot, not the named file, so it must never clear this flag.
     bool namedSaveDirty_ = false;

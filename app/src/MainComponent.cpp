@@ -3428,8 +3428,30 @@ void MainComponent::autosaveIfChanged() {
         return;
     if (audioEngine.getChannels().empty() || audioEngine.getOutputs().empty())
         return;
+    // One staged capture at a time: it spans several message turns, and the
+    // 4 Hz timer would otherwise start a second save over the first.
+    if (autosaveCaptureInFlight_) return;
 
-    auto scene = audioEngine.makeScene();
+    autosaveCaptureInFlight_ = true;
+    autosaveCaptureStructureRevision_ = audioEngine.getStructureRevision();
+    autosaveCapturePluginRevision_ = audioEngine.getPluginEditRevision();
+    juce::Component::SafePointer<MainComponent> safe(this);
+    // Capture plugin state one insert per message turn instead of in one
+    // blocking pass: the window keeps painting between plugins.
+    audioEngine.captureScenePluginStates(
+        audioEngine.makeScene(false), [safe](pluginrack::Scene scene) mutable {
+            if (safe == nullptr) return;
+            safe->autosaveCaptureInFlight_ = false;
+            const bool unchanged =
+                safe->audioEngine.getStructureRevision()
+                    == safe->autosaveCaptureStructureRevision_
+                && safe->audioEngine.getPluginEditRevision()
+                    == safe->autosaveCapturePluginRevision_;
+            safe->finishAutosave(std::move(scene), unchanged);
+        });
+}
+
+void MainComponent::finishAutosave(pluginrack::Scene scene, bool unchangedSinceCapture) {
     const auto json = pluginrack::toJson(scene);
     const auto fingerprint = sceneFingerprint(json);
     const auto size = static_cast<juce::uint64>(json.size());
@@ -3441,9 +3463,12 @@ void MainComponent::autosaveIfChanged() {
     haveObservedBaseline_ = true;
 
     if (haveSavedBaseline_ && fingerprint == lastSavedHash_ && size == lastSavedSize_) {
-        // The edit was undone back to what is already on disk.
-        sceneChangedSinceSave_ = false;
-        autosaveDueSinceMs_ = 0.0;
+        // The edit was undone back to what is already on disk. Only clear when
+        // nothing moved during the capture, or a newer edit is lost.
+        if (unchangedSinceCapture) {
+            sceneChangedSinceSave_ = false;
+            autosaveDueSinceMs_ = 0.0;
+        }
         juce::Logger::writeToLog("autosave: scene matches the save, write skipped");
         return;
     }
@@ -3470,8 +3495,12 @@ void MainComponent::autosaveIfChanged() {
     haveSavedBaseline_ = true;
     lastSavedHash_ = fingerprint;
     lastSavedSize_ = size;
-    sceneChangedSinceSave_ = false;
-    autosaveDueSinceMs_ = 0.0;
+    // An edit that landed during the capture keeps the scene dirty; its own
+    // autosave follows.
+    if (unchangedSinceCapture) {
+        sceneChangedSinceSave_ = false;
+        autosaveDueSinceMs_ = 0.0;
+    }
     router.refreshSavesView();
     juce::Logger::writeToLog("autosave: wrote last scene");
 }
