@@ -654,7 +654,10 @@ juce::String AudioEngine::beginSceneRestore(const pluginrack::Scene& scene, bool
     restoreJob_->onFinished = std::move(onFinished);
     restoreJob_->beforeCommit = std::move(beforeCommit);
     restoreActive_.store(true, std::memory_order_release);
-    startTimer(1);
+    // One plugin per turn, with a real frame between turns: a 1 ms timer keeps
+    // the message queue saturated and starves paint, which is what made a scene
+    // load look frozen. The load takes the same time; the window paints.
+    startTimer(16);
     return {};
 }
 
