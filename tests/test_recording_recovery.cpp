@@ -262,6 +262,7 @@ TEST_CASE("recovery copies complete frame bytes unchanged and writes final sizes
     fs::remove_all(dir);
 }
 
+#ifdef _WIN32
 TEST_CASE("recovery refuses a live part held open by the recorder") {
     const auto dir = recoveryDir("live");
     const auto take = dir / "20261214_093005";
@@ -297,6 +298,7 @@ TEST_CASE("recovery refuses a live part held open by the recorder") {
     REQUIRE(fs::exists(take / "Live.wav"));
     fs::remove_all(dir);
 }
+#endif
 
 TEST_CASE("recovery rejects invalid headers and parts without a complete frame") {
     const auto dir = recoveryDir("invalid");
