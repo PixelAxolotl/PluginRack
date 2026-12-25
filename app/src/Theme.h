@@ -498,6 +498,40 @@ inline juce::Rectangle<int> appDisplayArea() {
     return {};
 }
 
+// Requested size shrunk to a work area with the margin placeWindowOverApp
+// uses, so preferred and minimum sizes both fit smaller screens.
+inline juce::Point<int> fitSizeToDisplay(int width, int height, juce::Rectangle<int> display) {
+    if (display.isEmpty()) return { width, height };
+    return { juce::jmin(width, juce::jmax(160, display.getWidth() - 24)),
+             juce::jmin(height, juce::jmax(120, display.getHeight() - 24)) };
+}
+
+// Bounds shrunk to the work area then slid fully inside it, so a position
+// saved on a now-unplugged display lands reachable on a visible one.
+inline juce::Rectangle<int> constrainToDisplayArea(juce::Rectangle<int> desired,
+                                                   juce::Rectangle<int> display) {
+    if (display.isEmpty() || desired.isEmpty()) return desired;
+    return juce::Rectangle<int>(desired.getX(), desired.getY(),
+                                juce::jmin(desired.getWidth(), display.getWidth()),
+                                juce::jmin(desired.getHeight(), display.getHeight()))
+        .constrainedWithin(display);
+}
+
+// Work area of the display holding bounds, or the app's display when no
+// visible display intersects them (their display was unplugged).
+inline juce::Rectangle<int> displayAreaForBounds(juce::Rectangle<int> bounds) {
+    auto& displays = juce::Desktop::getInstance().getDisplays();
+    if (auto* display = displays.getDisplayForRect(bounds.toFloat())) {
+        const auto area = display->userBounds.toNearestInt();
+        if (!area.getIntersection(bounds).isEmpty()) return area;
+    }
+    return appDisplayArea();
+}
+
+inline juce::Rectangle<int> constrainToVisibleDisplay(juce::Rectangle<int> desired) {
+    return constrainToDisplayArea(desired, displayAreaForBounds(desired));
+}
+
 // Where a floating window should be centred: over the app window when it is
 // visible, clipped to its display so the window cannot open off-screen.
 inline juce::Rectangle<int> floatingWindowArea() {
@@ -521,9 +555,8 @@ inline void placeWindowOverApp(juce::TopLevelWindow& window, int width, int heig
         return;
     }
 
-    const int w = juce::jmin(width, juce::jmax(160, display.getWidth() - 24));
-    const int h = juce::jmin(height, juce::jmax(120, display.getHeight() - 24));
-    const auto bounds = juce::Rectangle<int>(w, h)
+    const auto size = fitSizeToDisplay(width, height, display);
+    const auto bounds = juce::Rectangle<int>(size.x, size.y)
                             .withCentre(anchor.getCentre()
                                         + juce::Point<int>(offsetX, offsetY));
     window.setBounds(bounds.constrainedWithin(display));

@@ -175,3 +175,86 @@ TEST_CASE("Light theme text and accents meet WCAG AA on every surface", "[theme]
         CHECK(theme::contrastRatio(theme::stripColour(hue), p.bg) >= 4.5f);
     }
 }
+
+TEST_CASE("constrainToDisplayArea keeps visible bounds unchanged", "[theme]") {
+    const juce::Rectangle<int> display(0, 0, 1920, 1040);
+    const auto fitted = theme::ui::constrainToDisplayArea(juce::Rectangle<int>(100, 100, 1200, 800),
+                                                          display);
+    REQUIRE(fitted.getX() == 100);
+    REQUIRE(fitted.getY() == 100);
+    REQUIRE(fitted.getWidth() == 1200);
+    REQUIRE(fitted.getHeight() == 800);
+
+    // The same bounds on a still-attached secondary display stay put.
+    const juce::Rectangle<int> second(1920, 0, 1920, 1080);
+    const auto onSecond = theme::ui::constrainToDisplayArea(
+        juce::Rectangle<int>(2000, 50, 1200, 800), second);
+    REQUIRE(onSecond.getX() == 2000);
+    REQUIRE(onSecond.getY() == 50);
+    REQUIRE(onSecond.getWidth() == 1200);
+    REQUIRE(onSecond.getHeight() == 800);
+}
+
+TEST_CASE("constrainToDisplayArea recovers bounds from unplugged displays", "[theme]") {
+    const juce::Rectangle<int> display(0, 0, 1920, 1040);
+    const juce::Rectangle<int> cases[] = {
+        juce::Rectangle<int>(3000, 200, 1200, 800),  // wholly on a removed display to the right
+        juce::Rectangle<int>(-1400, 0, 1200, 800),   // wholly on a removed display to the left
+        juce::Rectangle<int>(1500, 900, 800, 600),   // straddling the right/bottom edges
+        juce::Rectangle<int>(100, 100, 3000, 2000),  // larger than the remaining display
+    };
+    for (const auto desired : cases) {
+        CAPTURE(desired.getX(), desired.getY(), desired.getWidth(), desired.getHeight());
+        const auto fitted = theme::ui::constrainToDisplayArea(desired, display);
+        REQUIRE_FALSE(fitted.isEmpty());
+        REQUIRE(fitted.getX() >= display.getX());
+        REQUIRE(fitted.getY() >= display.getY());
+        REQUIRE(fitted.getRight() <= display.getRight());
+        REQUIRE(fitted.getBottom() <= display.getBottom());
+        REQUIRE(fitted.getWidth() == juce::jmin(desired.getWidth(), display.getWidth()));
+        REQUIRE(fitted.getHeight() == juce::jmin(desired.getHeight(), display.getHeight()));
+    }
+
+    // Wholly off-screen bounds keep their size and land flush inside.
+    const auto recovered = theme::ui::constrainToDisplayArea(
+        juce::Rectangle<int>(3000, 200, 1200, 800), display);
+    REQUIRE(recovered.getX() == 720);
+    REQUIRE(recovered.getY() == 200);
+    REQUIRE(recovered.getWidth() == 1200);
+    REQUIRE(recovered.getHeight() == 800);
+}
+
+TEST_CASE("constrainToDisplayArea leaves bounds alone without a display", "[theme]") {
+    const juce::Rectangle<int> desired(3000, 0, 800, 600);
+    const auto fitted = theme::ui::constrainToDisplayArea(desired, {});
+    REQUIRE(fitted.getX() == desired.getX());
+    REQUIRE(fitted.getY() == desired.getY());
+    REQUIRE(fitted.getWidth() == desired.getWidth());
+    REQUIRE(fitted.getHeight() == desired.getHeight());
+    REQUIRE(theme::ui::constrainToDisplayArea(juce::Rectangle<int>(0, 0, 0, 0),
+                                              juce::Rectangle<int>(0, 0, 1920, 1080))
+                .isEmpty());
+}
+
+TEST_CASE("fitSizeToDisplay shrinks preferred and minimum sizes to smaller work areas", "[theme]") {
+    const auto large = theme::ui::fitSizeToDisplay(1600, 900, juce::Rectangle<int>(0, 0, 1920, 1080));
+    REQUIRE(large.x == 1600);
+    REQUIRE(large.y == 900);
+
+    const auto small = theme::ui::fitSizeToDisplay(1600, 900, juce::Rectangle<int>(0, 0, 1366, 728));
+    REQUIRE(small.x == 1342);
+    REQUIRE(small.y == 704);
+
+    // The nominal 1180x700 minimum must come down on a shorter work area.
+    const auto mins = theme::ui::fitSizeToDisplay(1180, 700, juce::Rectangle<int>(0, 0, 1280, 680));
+    REQUIRE(mins.x == 1180);
+    REQUIRE(mins.y == 656);
+
+    const auto tiny = theme::ui::fitSizeToDisplay(1180, 700, juce::Rectangle<int>(0, 0, 800, 500));
+    REQUIRE(tiny.x == 776);
+    REQUIRE(tiny.y == 476);
+
+    const auto noDisplay = theme::ui::fitSizeToDisplay(1600, 900, {});
+    REQUIRE(noDisplay.x == 1600);
+    REQUIRE(noDisplay.y == 900);
+}
