@@ -39,6 +39,30 @@ juce::File writeTempFile(const std::string& name, const std::string& text) {
     return file;
 }
 
+juce::File makeTempScenesDir(const std::string& name) {
+    auto dir = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                   .getChildFile("pluginrack-scene-bridge-" + name);
+    dir.deleteRecursively();
+    REQUIRE(dir.createDirectory().wasOk());
+    return dir;
+}
+
+pluginrack::SceneDocument sessionDocument(float gainDb) {
+    pluginrack::SceneDocument document;
+    document.base = oneChannelSession();
+    pluginrack::Scene mix = document.base;
+    mix.channels[0].gainDb = gainDb;
+    document.scenes.push_back(mix);
+    document.defaultScene = 0;
+    document.activeScene = 0;
+    return document;
+}
+
+void writeFileAt(const juce::File& file, const std::string& text, juce::Time when) {
+    REQUIRE(file.replaceWithText(text));
+    REQUIRE(file.setLastModificationTime(when));
+}
+
 } // namespace
 
 TEST_CASE("a saved session loads back through validation") {
@@ -108,4 +132,261 @@ TEST_CASE("save names reject Windows devices and excessive lengths") {
     CHECK(SceneBridge::checkSaveName("com1", clean).contains("reserved"));
     CHECK(SceneBridge::checkSaveName(std::string(65, 'x'), clean).contains("64"));
     CHECK(SceneBridge::checkSaveName("", clean).isNotEmpty());
+}
+
+TEST_CASE("a failed crash recovery sets aside each failing autosave once and keeps the backup") {
+    auto dir = makeTempScenesDir("failed-recovery-twice");
+    const auto now = juce::Time::getCurrentTime();
+    writeFileAt(SceneBridge::getCleanExitMarkerFile(dir), "clean",
+                now - juce::RelativeTime::seconds(120));
+    auto last = dir.getChildFile("last.json");
+    writeFileAt(last, "not a session {{{", now - juce::RelativeTime::seconds(60));
+    auto backup = dir.getChildFile("last.json.bak");
+    writeFileAt(backup, "also not a session", now - juce::RelativeTime::seconds(50));
+    REQUIRE(SceneBridge::hasUncleanAutosave(dir));
+
+    // First attempt fails on the primary autosave. Only that candidate moves
+    // aside; the older generation stays as the backup.
+    auto first = SceneBridge::beginStartupRecovery(dir);
+    CHECK(first.action == SceneBridge::StartupRecovery::Action::RestoreCrash);
+    CHECK(SceneBridge::hasRestoreAttemptMarker(dir));
+    const auto failed = SceneBridge::loadCrashedSession(dir);
+    CHECK_FALSE(failed.scene.has_value());
+    CHECK(failed.error.isNotEmpty());
+    const auto setAside = SceneBridge::finishRestoreAttempt(false, dir);
+    REQUIRE(setAside.existsAsFile());
+    CHECK(setAside.getFileName().startsWith("last-crashed-"));
+    CHECK(setAside.getFileName().endsWith("-last.json"));
+    CHECK(setAside.loadFileAsString().toStdString() == "not a session {{{");
+    CHECK_FALSE(last.existsAsFile());
+    REQUIRE(backup.existsAsFile());
+    CHECK(backup.loadFileAsString().toStdString() == "also not a session");
+    CHECK_FALSE(SceneBridge::hasRestoreAttemptMarker(dir));
+
+    // The next launch attempts the preserved backup, which fails too and is
+    // set aside the same way; the launch after that starts normally.
+    auto second = SceneBridge::beginStartupRecovery(dir);
+    CHECK(second.action == SceneBridge::StartupRecovery::Action::RestoreCrash);
+    const auto secondFailed = SceneBridge::loadCrashedSession(dir);
+    CHECK_FALSE(secondFailed.scene.has_value());
+    const auto secondSetAside = SceneBridge::finishRestoreAttempt(false, dir);
+    REQUIRE(secondSetAside.existsAsFile());
+    CHECK(secondSetAside.getFileName().endsWith("-last.json.bak"));
+    CHECK(secondSetAside.loadFileAsString().toStdString() == "also not a session");
+    CHECK_FALSE(backup.existsAsFile());
+
+    const auto third = SceneBridge::beginStartupRecovery(dir);
+    CHECK(third.action == SceneBridge::StartupRecovery::Action::StartNormal);
+    CHECK_FALSE(SceneBridge::hasRestoreAttemptMarker(dir));
+    CHECK(dir.findChildFiles(juce::File::findFiles, false, "last-crashed-*").size() == 2);
+    dir.deleteRecursively();
+}
+
+TEST_CASE("a restore that died mid-load is set aside on the next launch and keeps the backup") {
+    auto dir = makeTempScenesDir("restore-died");
+    const auto now = juce::Time::getCurrentTime();
+    writeFileAt(SceneBridge::getCleanExitMarkerFile(dir), "clean",
+                now - juce::RelativeTime::seconds(120));
+    auto last = dir.getChildFile("last.json");
+    const auto lastText = pluginrack::toJson(sessionDocument(-3.0f));
+    writeFileAt(last, lastText, now - juce::RelativeTime::seconds(60));
+    auto backup = dir.getChildFile("last.json.bak");
+    const auto backupText = pluginrack::toJson(sessionDocument(-6.0f));
+    writeFileAt(backup, backupText, now - juce::RelativeTime::seconds(50));
+
+    // The first launch opens an attempt and crashes before closing it.
+    auto first = SceneBridge::beginStartupRecovery(dir);
+    REQUIRE(first.action == SceneBridge::StartupRecovery::Action::RestoreCrash);
+    REQUIRE(SceneBridge::hasRestoreAttemptMarker(dir));
+
+    // The next launch sets the failing autosave aside, keeps the backup, and
+    // starts with the backup still available as the normal fallback.
+    auto second = SceneBridge::beginStartupRecovery(dir);
+    CHECK(second.action == SceneBridge::StartupRecovery::Action::SetAsideFailed);
+    REQUIRE(second.quarantined.existsAsFile());
+    CHECK(second.quarantined.loadFileAsString().toStdString() == lastText);
+    CHECK_FALSE(last.existsAsFile());
+    REQUIRE(backup.existsAsFile());
+    CHECK(backup.loadFileAsString().toStdString() == backupText);
+    CHECK_FALSE(SceneBridge::hasRestoreAttemptMarker(dir));
+    juce::String error;
+    const auto fallback = SceneBridge::loadLast(error, dir);
+    REQUIRE(fallback.has_value());
+    CHECK(fallback->channels[0].gainDb == -6.0f);
+
+    // A crash after that normal start attempts the backup through the guarded
+    // path; a successful restore closes its attempt again.
+    auto third = SceneBridge::beginStartupRecovery(dir);
+    CHECK(third.action == SceneBridge::StartupRecovery::Action::RestoreCrash);
+    const auto restored = SceneBridge::loadCrashedSession(dir);
+    REQUIRE(restored.scene.has_value());
+    CHECK(restored.scene->channels[0].gainDb == -6.0f);
+    SceneBridge::finishRestoreAttempt(true, dir);
+    CHECK_FALSE(SceneBridge::hasRestoreAttemptMarker(dir));
+    dir.deleteRecursively();
+}
+
+TEST_CASE("a successful restore closes its attempt so a later crash recovers") {
+    auto dir = makeTempScenesDir("restore-then-crash");
+    const auto now = juce::Time::getCurrentTime();
+    writeFileAt(SceneBridge::getCleanExitMarkerFile(dir), "clean",
+                now - juce::RelativeTime::seconds(120));
+    auto last = dir.getChildFile("last.json");
+    writeFileAt(last, pluginrack::toJson(sessionDocument(-3.0f)),
+                now - juce::RelativeTime::seconds(60));
+    auto backup = dir.getChildFile("last.json.bak");
+    writeFileAt(backup, pluginrack::toJson(sessionDocument(-9.0f)),
+                now - juce::RelativeTime::seconds(90));
+
+    auto first = SceneBridge::beginStartupRecovery(dir);
+    REQUIRE(first.action == SceneBridge::StartupRecovery::Action::RestoreCrash);
+    const auto restored = SceneBridge::loadCrashedSession(dir);
+    REQUIRE(restored.scene.has_value());
+    CHECK(restored.scene->channels[0].gainDb == -3.0f);
+
+    // Completion closes the attempt; the backup is untouched by success.
+    const auto done = SceneBridge::finishRestoreAttempt(true, dir);
+    CHECK_FALSE(done.existsAsFile());
+    CHECK_FALSE(SceneBridge::hasRestoreAttemptMarker(dir));
+    REQUIRE(last.existsAsFile());
+    REQUIRE(backup.existsAsFile());
+
+    // Later work autosaves over last.json and the app crashes; that is a new
+    // crash and must still recover instead of setting the autosave aside.
+    writeFileAt(last, pluginrack::toJson(sessionDocument(4.0f)),
+                now - juce::RelativeTime::seconds(10));
+    auto later = SceneBridge::beginStartupRecovery(dir);
+    CHECK(later.action == SceneBridge::StartupRecovery::Action::RestoreCrash);
+    const auto laterRestored = SceneBridge::loadCrashedSession(dir);
+    REQUIRE(laterRestored.scene.has_value());
+    CHECK(laterRestored.scene->channels[0].gainDb == 4.0f);
+    SceneBridge::finishRestoreAttempt(true, dir);
+    dir.deleteRecursively();
+}
+
+TEST_CASE("crash recovery falls back to the backup and keeps its save identity") {
+    auto dir = makeTempScenesDir("backup-fallback");
+    const auto now = juce::Time::getCurrentTime();
+    writeFileAt(SceneBridge::getCleanExitMarkerFile(dir), "clean",
+                now - juce::RelativeTime::seconds(120));
+    auto last = dir.getChildFile("last.json");
+    writeFileAt(last, "damaged", now - juce::RelativeTime::seconds(60));
+    auto backup = dir.getChildFile("last.json.bak");
+    auto backupDoc = sessionDocument(-6.0f);
+    backupDoc.sourceSave = "Mix A";
+    writeFileAt(backup, pluginrack::toJson(backupDoc), now - juce::RelativeTime::seconds(50));
+    writeFileAt(dir.getChildFile("Mix A.json"), pluginrack::toJson(sessionDocument(-1.0f)),
+                now - juce::RelativeTime::seconds(200));
+
+    auto plan = SceneBridge::beginStartupRecovery(dir);
+    REQUIRE(plan.action == SceneBridge::StartupRecovery::Action::RestoreCrash);
+    const auto restored = SceneBridge::loadCrashedSession(dir);
+    REQUIRE(restored.scene.has_value());
+    CHECK(restored.scene->channels[0].gainDb == -6.0f);
+    CHECK(restored.sourceSave == "Mix A");
+    SceneBridge::finishRestoreAttempt(true, dir);
+    CHECK_FALSE(SceneBridge::hasRestoreAttemptMarker(dir));
+    REQUIRE(backup.existsAsFile());
+    dir.deleteRecursively();
+}
+
+TEST_CASE("undo restores the previous save identity and snapshots for named and unnamed sessions") {
+    SceneBridge::SessionUndoSlot slot;
+    pluginrack::Scene rig = oneChannelSession();
+    rig.channels[0].gainDb = 3.0f;
+
+    SceneBridge::SessionUndo named;
+    named.scene = rig;
+    named.saveName = "Mix A";
+    named.scenes.push_back(oneChannelSession());
+    named.scenes[0].name = "Default";
+    pluginrack::Scene verse = oneChannelSession();
+    verse.name = "Verse";
+    verse.channels[0].gainDb = -6.0f;
+    named.scenes.push_back(verse);
+    named.activeScene = 1;
+    named.defaultScene = 0;
+    named.namedSaveDirty = true;
+    slot.commit(std::move(named));
+
+    juce::String saveName = "Mix B";
+    std::vector<pluginrack::Scene> scenes(1);
+    int activeScene = 0;
+    int defaultScene = 0;
+    bool dirty = false;
+    SceneBridge::applySessionUndo(slot.snapshot(), saveName, scenes, activeScene, defaultScene,
+                                  dirty);
+    CHECK(saveName == "Mix A");
+    REQUIRE(scenes.size() == 2);
+    CHECK(scenes[0].name == "Default");
+    CHECK(scenes[1].name == "Verse");
+    CHECK(scenes[1].channels[0].gainDb == -6.0f);
+    CHECK(activeScene == 1);
+    CHECK(defaultScene == 0);
+    CHECK(dirty);
+
+    // An unnamed session comes back untitled with its Default snapshot, not
+    // under the save that was loaded over it.
+    SceneBridge::SessionUndo unnamed;
+    unnamed.scene = oneChannelSession();
+    unnamed.scenes.push_back(oneChannelSession());
+    unnamed.scenes[0].name = "Default";
+    unnamed.activeScene = 0;
+    unnamed.defaultScene = 0;
+    unnamed.namedSaveDirty = false;
+    slot.commit(std::move(unnamed));
+
+    saveName = "Mix B";
+    scenes.assign(1, pluginrack::Scene {});
+    activeScene = -1;
+    defaultScene = 2;
+    dirty = true;
+    SceneBridge::applySessionUndo(slot.snapshot(), saveName, scenes, activeScene, defaultScene,
+                                  dirty);
+    CHECK(saveName.isEmpty());
+    REQUIRE(scenes.size() == 1);
+    CHECK(scenes[0].name == "Default");
+    CHECK(activeScene == 0);
+    CHECK(defaultScene == 0);
+    CHECK_FALSE(dirty);
+}
+
+TEST_CASE("a cancelled restore keeps the previous undo target") {
+    SceneBridge::SessionUndoSlot slot;
+    REQUIRE_FALSE(slot.available());
+
+    SceneBridge::SessionUndo first;
+    first.scene = oneChannelSession();
+    first.saveName = "Mix A";
+    first.scenes.push_back(oneChannelSession());
+    first.scenes[0].name = "Default";
+    first.activeScene = 0;
+    slot.commit(std::move(first));
+    REQUIRE(slot.available());
+
+    SceneBridge::SessionUndo pending;
+    pending.scene = oneChannelSession();
+    pending.scene.channels[0].gainDb = 9.0f;
+    pending.saveName = "Mix B";
+    pending.scenes.push_back(pending.scene);
+    pending.scenes[0].name = "Default";
+
+    // Until the restore commits, the old undo entry stays active.
+    slot.beginRestore(pending);
+    CHECK(slot.available());
+    CHECK(slot.snapshot().saveName == "Mix A");
+
+    // Cancelled recall and a restore that cannot start both leave it intact.
+    CHECK_FALSE(slot.finishRestore("Scene recall cancelled."));
+    CHECK(slot.snapshot().saveName == "Mix A");
+    slot.beginRestore(pending);
+    slot.cancelRestore();
+    CHECK(slot.snapshot().saveName == "Mix A");
+
+    // A committed restore becomes the new undo target.
+    slot.beginRestore(pending);
+    CHECK(slot.finishRestore(""));
+    REQUIRE(slot.available());
+    CHECK(slot.snapshot().saveName == "Mix B");
+    CHECK(slot.snapshot().scene.channels[0].gainDb == 9.0f);
 }

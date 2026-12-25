@@ -1486,7 +1486,7 @@ void MainComponent::showMenu() {
     sceneMenu.addItem("Save Scene As...", !isController_, false, [this] { saveSceneAs(); });
     sceneMenu.addItem("Load Scene", !isController_, false, [this] { loadScene(true); });
     sceneMenu.addItem("Restore Scene Before Last Load",
-                      !isController_ && previousScene_.has_value(), false,
+                      !isController_ && sessionUndo_.available(), false,
                       [this] { undoLastLoad(); });
     sceneMenu.addItem("Open Scenes Folder", [this] {
         const auto dir = SceneBridge::getSceneFile().getParentDirectory();
@@ -2399,6 +2399,17 @@ void MainComponent::adoptLastDocument() {
     refreshSceneSelector();
 }
 
+SceneBridge::SessionUndo MainComponent::captureUndoState(pluginrack::Scene scene) const {
+    SceneBridge::SessionUndo undo;
+    undo.scene = std::move(scene);
+    undo.saveName = activeSaveName_;
+    undo.scenes = scenes_;
+    undo.activeScene = activeScene_;
+    undo.defaultScene = defaultScene_;
+    undo.namedSaveDirty = namedSaveDirty_;
+    return undo;
+}
+
 namespace {
 // A snapshot recalled from a save other than the active one brings that save's
 // strips, but it still must not move the user's audio devices. Copy the live
@@ -2494,7 +2505,7 @@ juce::String MainComponent::recallSceneAt(int index, std::function<void(const ju
         // Value-only recall: the same plugin instances stay alive, so delay and
         // reverb tails, editors and latency readings survive. This is the
         // common fader/pan/EQ/plugin-knob case and needs no staged restore.
-        previousScene_ = current;
+        sessionUndo_.commit(captureUndoState(current));
         const auto valueError = audioEngine.applySceneValues(target, current);
         activeScene_ = index;
         // The recalled mix is the new live state; if the process dies before
@@ -3020,29 +3031,34 @@ void MainComponent::undoLastLoad() {
         showError("Saves load on the main window.");
         return;
     }
-    if (!previousScene_.has_value() || refuseSaveWhileRestoring()) return;
-    const auto scene = *previousScene_;
+    if (!sessionUndo_.available() || refuseSaveWhileRestoring()) return;
+    const auto undo = sessionUndo_.snapshot();
     juce::Component::SafePointer<MainComponent> safe(this);
-    const auto error = applySceneAsync(scene, true, [safe](const juce::String& pluginErrors) {
+    const auto error = applySceneAsync(undo.scene, true, [safe, undo](const juce::String& pluginErrors) {
         if (safe == nullptr) return;
-        // The restored rig is the mix from before the last load, not a stored
-        // scene, so Save must not fold it back into the selected one.
-        safe->activeScene_ = -1;
+        if (pluginErrors.startsWith("Scene recall cancelled.")) return;
+        // The rig, save identity and snapshots come back together so Save
+        // targets the old save (or asks for a name when it was unnamed).
+        SceneBridge::applySessionUndo(undo, safe->activeSaveName_, safe->scenes_,
+                                      safe->activeScene_, safe->defaultScene_,
+                                      safe->namedSaveDirty_);
+        // The autosave must follow the restored rig for crash recovery even
+        // when the restored state itself was clean on disk.
+        safe->sceneChangedSinceSave_ = true;
+        safe->autosaveDueSinceMs_ = juce::Time::getMillisecondCounterHiRes();
+        safe->lastSceneChangeMs_ = safe->autosaveDueSinceMs_;
+        // Do not chain undos: this was a correction, not a new load to undo.
+        safe->sessionUndo_.clear();
         safe->refreshSceneSelector();
+        safe->router.refreshSavesView();
         if (pluginErrors.isEmpty()) return;
         safe->showError("The previous scene was restored, but some plugins could not be loaded:\n"
                         + pluginErrors);
     });
     if (error.isNotEmpty()) {
-        // applySceneAsync captures the live rig before it swaps; a failed
-        // start must not throw away the undo we were about to use.
-        previousScene_ = scene;
+        // applySceneAsync cancelled its pending capture, so the undo entry
+        // stays available after a restore that could not start.
         showError(error);
-    } else {
-        // Do not chain undos: this was a correction, not a new load to undo.
-        previousScene_.reset();
-        sceneChangedSinceSave_ = true;
-        namedSaveDirty_ = true;
     }
 }
 
@@ -3059,21 +3075,23 @@ void MainComponent::loadScene(bool showMissingMessage) {
         return;
     }
     const auto defaultName = SceneBridge::getDefaultSaveName();
-    if (defaultName.isNotEmpty()) adoptDocumentForName(defaultName);
-    else adoptLastDocument();
     juce::Component::SafePointer<MainComponent> safe(this);
-    const auto startError = applySceneAsync(*saved, true, [safe](const juce::String& pluginErrors) {
+    // Adopt the loaded document only after the rig is replaced, so the undo
+    // capture still sees the save identity and snapshots being left behind.
+    const auto startError = applySceneAsync(*saved, true,
+                                            [safe, defaultName](const juce::String& pluginErrors) {
         if (safe == nullptr) return;
+        if (defaultName.isNotEmpty()) {
+            // The startup scene becomes the active save, so Save overwrites it.
+            safe->activeSaveName_ = defaultName;
+            safe->adoptDocumentForName(defaultName);
+            safe->namedSaveDirty_ = false;
+        } else {
+            safe->adoptLastDocument();
+        }
         if (pluginErrors.isNotEmpty()) {
             safe->showError("The scene was loaded, but some plugins could not be restored:\n"
                             + pluginErrors);
-        } else {
-            // The startup scene becomes the active save, so Save overwrites it.
-            const auto defaultName = SceneBridge::getDefaultSaveName();
-            if (defaultName.isNotEmpty()) {
-                safe->activeSaveName_ = defaultName;
-                safe->namedSaveDirty_ = false;
-            }
         }
         safe->refreshSceneSelector();
     });
@@ -3083,7 +3101,8 @@ void MainComponent::loadScene(bool showMissingMessage) {
 juce::String MainComponent::applySceneAsync(const pluginrack::Scene& scene, bool openDevicesNow,
                                             std::function<void(const juce::String&)> onFinished,
                                             bool keepClockRunning,
-                                            const pluginrack::Scene* liveScene) {
+                                            const pluginrack::Scene* liveScene,
+                                            bool captureUndo) {
     // The engine instantiates one insert per message-loop turn; this call only
     // validates and starts the staged build. Editors are released from the
     // pre-commit hook, right before the strips swap. sceneLoading_ keeps
@@ -3094,20 +3113,24 @@ juce::String MainComponent::applySceneAsync(const pluginrack::Scene& scene, bool
         sceneLoading_.store(false);
         return "Audio is still starting up. Please try again in a moment.";
     }
-    // One-level undo: capture the rig being replaced before any strip is
-    // released. Startup has no rig yet, so it must not create a blank undo.
-    // A recall already captured it for the diff; reusing that snapshot keeps
-    // one plugin-state sweep per recall instead of three.
-    if (liveScene != nullptr)
-        previousScene_ = *liveScene;
-    else if (!audioEngine.getChannels().empty() || !audioEngine.getOutputs().empty())
-        previousScene_ = audioEngine.makeScene();
+    // One-level undo: capture the rig, save identity and snapshots being
+    // replaced before any strip is released. A recall already captured the
+    // rig for the diff; reusing it keeps one plugin-state sweep per recall.
+    // The snapshot only becomes the undo entry once the restore commits, so a
+    // cancelled restore or a failed start keeps the previous entry.
+    if (captureUndo) {
+        if (liveScene != nullptr)
+            sessionUndo_.beginRestore(captureUndoState(*liveScene));
+        else if (!audioEngine.getChannels().empty() || !audioEngine.getOutputs().empty())
+            sessionUndo_.beginRestore(captureUndoState(audioEngine.makeScene()));
+    }
     juce::Component::SafePointer<MainComponent> safe(this);
     const auto error = audioEngine.beginSceneRestore(
         scene, openDevicesNow,
         [safe, onFinished](juce::String pluginErrors) {
             if (safe != nullptr) {
                 safe->sceneLoading_.store(false);
+                safe->sessionUndo_.finishRestore(pluginErrors);
                 safe->refreshViews();
             }
             if (onFinished) onFinished(pluginErrors);
@@ -3118,6 +3141,7 @@ juce::String MainComponent::applySceneAsync(const pluginrack::Scene& scene, bool
         });
     if (error.isNotEmpty()) {
         sceneLoading_.store(false);
+        sessionUndo_.cancelRestore();
         return error;
     }
     return {};
@@ -3162,30 +3186,26 @@ void MainComponent::initialiseAudio() {
     // asking: the owner asked for restore-always, and a refused restore would
     // only ever lose the session they wanted back. A corrupt autosave is
     // reported by restoreCrashedSession itself.
-    if (SceneBridge::hasUncleanAutosave()) {
-        // A restore that began on the previous launch and never reached a clean
-        // exit may be what killed the app. Set the autosave aside once instead
-        // of restoring into the same crash every launch.
-        if (SceneBridge::hasRestoreAttemptMarker()) {
-            const auto quarantined = SceneBridge::quarantineCrashedAutosave();
-            SceneBridge::clearRestoreAttemptMarker();
-            SceneBridge::writeCleanExitMarker();
-            startNormalSession();
-            const juce::String where =
-                quarantined.existsAsFile()
-                    ? " (moved to " + quarantined.getFileName() + ")"
-                    : juce::String();
-            juce::AlertWindow::showMessageBoxAsync(
-                juce::MessageBoxIconType::WarningIcon, "Session set aside",
-                "Restoring the previous session did not reach a clean exit, so it "
-                "was set aside" + where +
-                    " instead of being restored again. PluginRack started a fresh "
-                    "session; the moved files stay in the scenes folder if you need "
-                    "them back.");
-            return;
-        }
-        SceneBridge::writeRestoreAttemptMarker();
-        SceneBridge::writeCleanExitMarker();
+    const auto recovery = SceneBridge::beginStartupRecovery();
+    if (recovery.action == SceneBridge::StartupRecovery::Action::SetAsideFailed) {
+        // A restore that began on the previous launch never completed, so the
+        // failing autosave was set aside (its backup stays) and the normal
+        // session starts instead of restoring into the same crash again.
+        startNormalSession();
+        const juce::String where =
+            recovery.quarantined.existsAsFile()
+                ? " (moved to " + recovery.quarantined.getFileName() + ")"
+                : juce::String();
+        juce::AlertWindow::showMessageBoxAsync(
+            juce::MessageBoxIconType::WarningIcon, "Session set aside",
+            "Restoring the previous session did not reach a clean exit, so it "
+            "was set aside" + where +
+                " instead of being restored again. PluginRack started the normal "
+                "startup session; the moved file stays in the scenes folder if "
+                "you need it back.");
+        return;
+    }
+    if (recovery.action == SceneBridge::StartupRecovery::Action::RestoreCrash) {
         restoreCrashedSession();
         return;
     }
@@ -3193,66 +3213,51 @@ void MainComponent::initialiseAudio() {
 }
 
 void MainComponent::restoreCrashedSession() {
-    juce::String error;
-    juce::String sourceSave;
-    auto crashedDocument = SceneBridge::loadDocumentLast(error);
-    if (crashedDocument.has_value() && !crashedDocument->sourceSave.empty()) {
-        sourceSave = juce::String::fromUTF8(crashedDocument->sourceSave.c_str());
-        if (!SceneBridge::getSaveFile(sourceSave).existsAsFile()) sourceSave.clear();
-    }
-    error.clear();
-    auto saved = SceneBridge::load(SceneBridge::getLastSceneFile(), error);
-    if (!saved.has_value() && crashedDocument.has_value()) {
-        // last.json can be damaged while the .bak or the document's scene list
-        // is still readable. Rebuild the scene the same way the normal loader
-        // does: the saved mix over the base, or the base alone when the
-        // document has no mix selected.
-        const int index = crashedDocument->activeScene;
-        if (index >= 0 && index < static_cast<int>(crashedDocument->scenes.size())) {
-            saved = pluginrack::applySceneMix(
-                crashedDocument->base,
-                crashedDocument->scenes[static_cast<std::size_t>(index)]);
-        } else {
-            saved = crashedDocument->base;
-        }
-        error.clear();
-    }
-    if (error.isNotEmpty()) {
-        showError(error);
+    const auto recovered = SceneBridge::loadCrashedSession();
+    if (recovered.error.isNotEmpty() || !recovered.scene.has_value()) {
+        // The attempt ended without a restored rig: close it and set the
+        // failing autosave aside so a relaunch does not retry it.
+        SceneBridge::finishRestoreAttempt(false);
+        if (recovered.error.isNotEmpty()) showError(recovered.error);
         audioEngine.openDefaultDevicesAsync();
-    } else if (saved.has_value()) {
+    } else {
         // Same staged restore the startup path uses: one plugin per
         // message-loop turn, devices open on the worker once it lands.
         adoptLastDocument();
         juce::Component::SafePointer<MainComponent> safe(this);
-        const auto startError = applySceneAsync(*saved, /*openDevicesNow=*/false,
-                                                [safe, sourceSave](const juce::String& pluginErrors) {
-            if (safe == nullptr) return;
-            if (pluginErrors.isNotEmpty())
-                safe->showError("The session was restored, but some plugins could not be restored:\n"
-                                + pluginErrors);
-            if (sourceSave.isNotEmpty()) {
-                // The crash autosave remembers which named save it came from;
-                // give that identity back so Snapshot and Save work again.
-                safe->activeSaveName_ = sourceSave;
-                safe->adoptDocumentForName(sourceSave);
-                safe->activeScene_ = -1;
-                safe->namedSaveDirty_ = true;
-                safe->refreshSceneSelector();
-                juce::AlertWindow::showMessageBoxAsync(
-                    juce::MessageBoxIconType::InfoIcon, "Session re-linked",
-                    "This recovered session is linked to the save \"" + sourceSave +
-                        "\". Save will update that save; take a snapshot to name the "
-                        "recovered mix.");
-            }
-            safe->audioEngine.openStripsDevicesAsync();
-        });
+        const auto sourceSave = recovered.sourceSave;
+        const auto startError = applySceneAsync(
+            *recovered.scene, /*openDevicesNow=*/false,
+            [safe, sourceSave](const juce::String& pluginErrors) {
+                if (safe == nullptr) return;
+                // The attempt is complete; a later crash is its own crash.
+                SceneBridge::finishRestoreAttempt(true);
+                if (pluginErrors.isNotEmpty())
+                    safe->showError(
+                        "The session was restored, but some plugins could not be restored:\n"
+                        + pluginErrors);
+                if (sourceSave.isNotEmpty()) {
+                    // The crash autosave remembers which named save it came from;
+                    // give that identity back so Snapshot and Save work again.
+                    safe->activeSaveName_ = sourceSave;
+                    safe->adoptDocumentForName(sourceSave);
+                    safe->activeScene_ = -1;
+                    safe->namedSaveDirty_ = true;
+                    safe->refreshSceneSelector();
+                    juce::AlertWindow::showMessageBoxAsync(
+                        juce::MessageBoxIconType::InfoIcon, "Session re-linked",
+                        "This recovered session is linked to the save \"" + sourceSave +
+                            "\". Save will update that save; take a snapshot to name the "
+                            "recovered mix.");
+                }
+                safe->audioEngine.openStripsDevicesAsync();
+            },
+            /*keepClockRunning=*/false, /*liveScene=*/nullptr, /*captureUndo=*/false);
         if (startError.isNotEmpty()) {
+            SceneBridge::finishRestoreAttempt(false);
             showError(startError);
             audioEngine.openDefaultDevicesAsync();
         }
-    } else {
-        audioEngine.openDefaultDevicesAsync();
     }
     // The restored crash session has no named save behind it, so Save must
     // ask for a name instead of claiming everything is written.
@@ -3292,7 +3297,10 @@ void MainComponent::startNormalSession() {
             if (defaultName.isNotEmpty()) safe->activeSaveName_ = defaultName;
             safe->refreshSceneSelector();
             safe->audioEngine.openStripsDevicesAsync();
-        });
+        },
+                                                /*keepClockRunning=*/false,
+                                                /*liveScene=*/nullptr,
+                                                /*captureUndo=*/false);
         if (startError.isNotEmpty()) {
             showError(startError);
             audioEngine.openDefaultDevicesAsync();

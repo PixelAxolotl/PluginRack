@@ -17,6 +17,7 @@
 #include "RecordView.h"
 #include "RackView.h"
 #include "SavesView.h"
+#include "SceneBridge.h"
 #include "SettingsView.h"
 #include "Theme.h"
 
@@ -405,9 +406,12 @@ private:
     void refreshSceneSelector();
     void adoptDocumentForName(const juce::String& name);
     void adoptLastDocument();
-    // Puts back the scene that was live before the most recent load or reset.
-    // One level only; it covers the "I loaded the wrong save" mistake without
-    // introducing a full undo stack in the middle of a live session.
+    // Captures the live rig together with the save identity, snapshots and
+    // dirty flag it belongs to, for the one-level undo slot.
+    SceneBridge::SessionUndo captureUndoState(pluginrack::Scene scene) const;
+    // Puts back the rig, save identity and snapshots from before the most
+    // recent load. One level only; it covers the "I loaded the wrong save"
+    // mistake without introducing a full undo stack during a live session.
     void undoLastLoad();
     // True while a staged restore owns the rig: a save then would capture the
     // half-replaced strips, so the caller shows the message and stops.
@@ -438,7 +442,8 @@ private:
     juce::String applySceneAsync(const pluginrack::Scene& scene, bool openDevicesNow,
                                  std::function<void(const juce::String&)> onFinished,
                                  bool keepClockRunning = false,
-                                 const pluginrack::Scene* liveScene = nullptr);
+                                 const pluginrack::Scene* liveScene = nullptr,
+                                 bool captureUndo = true);
     void showMenu();
     void showAudioErrors();
     void refreshViews(bool rebuildMixer = true);
@@ -461,8 +466,9 @@ private:
     // Name of the save the Save button overwrites. Set when a scene is
     // loaded or saved by name; empty means "untitled, ask for a name".
     juce::String activeSaveName_;
-    // The scene captured just before the last load/reset, for one-level undo.
-    std::optional<pluginrack::Scene> previousScene_;
+    // The rig and save identity captured just before the last load, for
+    // one-level undo.
+    SceneBridge::SessionUndoSlot sessionUndo_;
     // Set while the discard-changes confirmation is calling back into recall,
     // so the same prompt is not shown again.
     bool suppressRecallDirtyPrompt_ = false;
