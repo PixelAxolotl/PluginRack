@@ -1,6 +1,7 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -12,6 +13,7 @@
 
 #include "pluginrack/RecordingRecovery.h"
 #include "pluginrack/RecordingScanner.h"
+#include "pluginrack/StreamingWav.h"
 #include "pluginrack/WavReader.h"
 
 using namespace pluginrack;
@@ -120,6 +122,27 @@ std::vector<char> readBytes(const fs::path& path) {
                              std::istreambuf_iterator<char>());
 }
 
+void patchBytes(const fs::path& path, std::streamoff offset, const char* data, std::size_t size) {
+    std::fstream io(path, std::ios::binary | std::ios::in | std::ios::out);
+    REQUIRE(io);
+    io.seekp(offset);
+    io.write(data, static_cast<std::streamsize>(size));
+    REQUIRE(io.good());
+}
+
+void patchU32(const fs::path& path, std::streamoff offset, std::uint32_t value) {
+    std::vector<char> bytes;
+    put32(bytes, value);
+    patchBytes(path, offset, bytes.data(), bytes.size());
+}
+
+std::uint32_t u32At(const std::vector<char>& bytes, std::size_t pos) {
+    return static_cast<std::uint32_t>(static_cast<unsigned char>(bytes[pos])) |
+           (static_cast<std::uint32_t>(static_cast<unsigned char>(bytes[pos + 1])) << 8) |
+           (static_cast<std::uint32_t>(static_cast<unsigned char>(bytes[pos + 2])) << 16) |
+           (static_cast<std::uint32_t>(static_cast<unsigned char>(bytes[pos + 3])) << 24);
+}
+
 void checkWav(const fs::path& path, int channels, int rate, bool isFloat, int frames) {
     WavReader reader;
     std::string error;
@@ -197,6 +220,84 @@ TEST_CASE("recovery copies complete frames of interrupted parts and keeps source
     fs::remove_all(dir);
 }
 
+TEST_CASE("recovery copies complete frame bytes unchanged and writes final sizes and pad") {
+    const auto dir = recoveryDir("bytes");
+    const auto take = dir / "20261214_093005";
+    fs::create_directories(take);
+    const auto pcmPart = take / "Odd.wav.part";
+    writePart(pcmPart, 1, 48000, false, 3, 2); // 9 data bytes + 2 incomplete bytes
+    const auto pcmSource = readBytes(pcmPart);
+    const auto pcmParts = recoverInterruptedParts(dir);
+    const auto* pcm = findPart(pcmParts, "Odd.wav.part");
+    REQUIRE(pcm != nullptr);
+    REQUIRE(pcm->recovered);
+    REQUIRE(pcm->frames == 3);
+    const auto pcmOutput = readBytes(pcm->output);
+    REQUIRE(pcmOutput.size() == 44u + 9u + 1u);
+    REQUIRE(pcmOutput[0] == 'R');
+    REQUIRE(pcmOutput[8] == 'W');
+    REQUIRE(u32At(pcmOutput, 4) == 44u - 8u + 9u + 1u);
+    REQUIRE(u32At(pcmOutput, 40) == 9u);
+    REQUIRE(std::equal(pcmOutput.begin() + 44, pcmOutput.begin() + 53, pcmSource.begin() + 44));
+    REQUIRE(pcmOutput[53] == 0);
+    REQUIRE(readBytes(pcmPart) == pcmSource);
+    fs::remove_all(dir);
+    fs::create_directories(take);
+
+    const auto floatPart = take / "Float.wav.part";
+    writePart(floatPart, 2, 48000, true, 1);
+    const auto floatSource = readBytes(floatPart);
+    const auto floatParts = recoverInterruptedParts(dir);
+    const auto* flt = findPart(floatParts, "Float.wav.part");
+    REQUIRE(flt != nullptr);
+    REQUIRE(flt->recovered);
+    REQUIRE(flt->frames == 1);
+    const auto floatOutput = readBytes(flt->output);
+    REQUIRE(floatOutput.size() == 56u + 8u);
+    REQUIRE(u32At(floatOutput, 4) == 56u - 8u + 8u);
+    REQUIRE(u32At(floatOutput, 44) == 1u);
+    REQUIRE(u32At(floatOutput, 52) == 8u);
+    REQUIRE(std::equal(floatOutput.begin() + 56, floatOutput.end(), floatSource.begin() + 56));
+    REQUIRE(readBytes(floatPart) == floatSource);
+    fs::remove_all(dir);
+}
+
+TEST_CASE("recovery refuses a live part held open by the recorder") {
+    const auto dir = recoveryDir("live");
+    const auto take = dir / "20261214_093005";
+    fs::create_directories(take);
+    StreamingWavWriter writer;
+    REQUIRE(writer.open((take / "Live.wav").string(), 1, 48000, WavSampleFormat::Pcm24));
+    std::vector<float> data(480, 0.25f);
+    REQUIRE(writer.append(data));
+    const auto part = take / "Live.wav.part";
+    const auto before = readBytes(part);
+    const auto keepWav = take / "Live_recovered.wav";
+    const auto keepPart = take / "Live_recovered.wav.part";
+    std::ofstream(keepWav, std::ios::binary) << "existing recovered wav";
+    std::ofstream(keepPart, std::ios::binary) << "existing recovered part";
+    const auto keepWavBefore = readBytes(keepWav);
+    const auto keepPartBefore = readBytes(keepPart);
+
+    const auto parts = recoverInterruptedParts(dir);
+    REQUIRE(parts.size() == 2); // the live part and the existing .wav.part candidate
+    const auto* live = findPart(parts, "Live.wav.part");
+    REQUIRE(live != nullptr);
+    REQUIRE_FALSE(live->recovered);
+    REQUIRE(live->output.empty());
+    REQUIRE_FALSE(live->error.empty());
+    REQUIRE_FALSE(fs::exists(take / "Live_recovered_2.wav"));
+    REQUIRE(readBytes(part) == before);
+    REQUIRE(readBytes(keepWav) == keepWavBefore);
+    REQUIRE(readBytes(keepPart) == keepPartBefore);
+    for (const auto& entry : fs::directory_iterator(take)) {
+        REQUIRE(entry.path().extension() != ".tmp");
+    }
+    REQUIRE(writer.finalize());
+    REQUIRE(fs::exists(take / "Live.wav"));
+    fs::remove_all(dir);
+}
+
 TEST_CASE("recovery rejects invalid headers and parts without a complete frame") {
     const auto dir = recoveryDir("invalid");
     const auto take = dir / "20261214_093005";
@@ -210,6 +311,15 @@ TEST_CASE("recovery rejects invalid headers and parts without a complete frame")
     writeBadHeader(take / "BadAlign.wav.part", 1, 2, 2, 24, 24);
     writeBadHeader(take / "Extensible.wav.part", 0xFFFE, 2, 6, 24, 24);
 
+    writePart(take / "BadRiff.wav.part", 1, 48000, false, 2);
+    patchU32(take / "BadRiff.wav.part", 4, 0);
+    writePart(take / "BadFmtSize.wav.part", 1, 48000, false, 2);
+    patchU32(take / "BadFmtSize.wav.part", 16, 18);
+    writePart(take / "BadFact.wav.part", 1, 48000, true, 1);
+    patchBytes(take / "BadFact.wav.part", 36, "junk", 4);
+    writePart(take / "BadDataSize.wav.part", 1, 48000, false, 2);
+    patchU32(take / "BadDataSize.wav.part", 40, 3);
+
     std::vector<std::pair<std::string, std::vector<char>>> before;
     for (const auto& entry : fs::directory_iterator(take)) {
         before.emplace_back(entry.path().filename().string(), readBytes(entry.path()));
@@ -217,7 +327,7 @@ TEST_CASE("recovery rejects invalid headers and parts without a complete frame")
     const std::size_t countBefore = fileCount(take);
 
     const auto parts = recoverInterruptedParts(dir);
-    REQUIRE(parts.size() == 7);
+    REQUIRE(parts.size() == countBefore);
     for (const auto& part : parts) {
         REQUIRE_FALSE(part.recovered);
         REQUIRE(part.output.empty());

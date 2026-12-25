@@ -47,6 +47,8 @@ public:
     void refreshTakes();
     // The controller window shares the engine but never persists settings.
     void setSettingsEditable(bool editable);
+    // True while the background recovery worker is copying interrupted parts.
+    bool isRecovering() const noexcept { return recovering; }
 
     void resized() override;
     void paint(juce::Graphics& g) override;

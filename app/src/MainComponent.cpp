@@ -939,6 +939,10 @@ MainComponent::MainComponent(AudioEngine* shared, bool controller)
                 showError("A recording file could not be finalized. Check free disk space.");
             return;
         }
+        if (recordView.isRecovering()) {
+            showError("Wait for WAV recovery to finish before recording.");
+            return;
+        }
         const auto started = audioEngine.startRecording();
         if (!started.ok) showError(started.error);
     };

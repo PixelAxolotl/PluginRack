@@ -614,6 +614,7 @@ void RecordView::tickSlow() {
 
 void RecordView::updateRecordButton() {
     const bool recording = audioEngine.isRecording();
+    recordButton.setEnabled(recording || !recovering);
     recordButton.setButtonText(recording ? juce::String::fromUTF8("\xe2\x97\x8f Stop") : "Record");
     recordButton.setColour(juce::TextButton::textColourOffId,
                            recording ? theme::red() : theme::text());
@@ -769,25 +770,29 @@ void RecordView::onScanFinished(std::vector<pluginrack::RecordedTake> result) {
 
 void RecordView::updateRecoverButton() {
     const bool hasFolder = audioEngine.getRecordFolder().isNotEmpty();
-    recoverButton.setEnabled(hasFolder && !recovering);
-    recoverButton.setTooltip(
-        recovering ? juce::String("Recovering interrupted WAV parts...")
-                   : juce::String("Create new playable WAV copies from interrupted .wav.part "
-                                  "files. Originals are kept and the active take is skipped."));
+    const bool recording = audioEngine.isRecording();
+    recoverButton.setEnabled(hasFolder && !recovering && !recording);
+    if (recovering)
+        recoverButton.setTooltip("Recovering interrupted WAV parts...");
+    else if (recording)
+        recoverButton.setTooltip("Stop recording before recovering interrupted WAV parts.");
+    else
+        recoverButton.setTooltip("Create new playable WAV copies from interrupted .wav.part "
+                                 "files. Originals are kept and the active take is skipped.");
 }
 
 void RecordView::startRecover() {
-    if (recovering) return;
+    if (recovering || audioEngine.isRecording()) return;
     const auto folder = audioEngine.getRecordFolder();
     if (folder.isEmpty()) return;
-    const auto active = audioEngine.isRecording() ? audioEngine.getLastTakeFolder() : juce::File();
     recovering = true;
     updateRecoverButton();
+    updateRecordButton();
     takesStatusLabel.setText("Recovering unfinished parts...", juce::dontSendNotification);
     juce::Component::SafePointer<RecordView> safe(this);
     recoverThread.reset(); // a finished thread from the previous recovery
     recoverThread = std::make_unique<RecoverThread>(
-        juce::File(folder), active,
+        juce::File(folder), juce::File(),
         [safe](std::vector<pluginrack::RecoveredPart> result) {
             auto shared =
                 std::make_shared<std::vector<pluginrack::RecoveredPart>>(std::move(result));
@@ -800,6 +805,7 @@ void RecordView::startRecover() {
 void RecordView::onRecoverFinished(std::vector<pluginrack::RecoveredPart> parts) {
     recovering = false;
     updateRecoverButton();
+    updateRecordButton();
     int recovered = 0;
     juce::StringArray skipped;
     for (const auto& part : parts) {
