@@ -137,3 +137,12 @@ TEST_CASE("quitting before a crash restore lands is not a clean exit") {
     CHECK(safeMode::exitCountsAsClean(Phase::Normal, false));
     CHECK(safeMode::exitCountsAsClean(Phase::NormalAfterRecovery, false));
 }
+
+TEST_CASE("recovery markers stay untouched until startup has made a decision") {
+    using Phase = safeMode::RecoveryPhase;
+    CHECK(safeMode::blocksRecoveryWrites(Phase::StartupPending, false));
+    CHECK(safeMode::blocksRecoveryWrites(Phase::DecisionPending, false));
+    CHECK_FALSE(safeMode::blocksRecoveryWrites(Phase::Recovering, false));
+    CHECK_FALSE(safeMode::blocksRecoveryWrites(Phase::Normal, false));
+    CHECK_FALSE(safeMode::blocksRecoveryWrites(Phase::NormalAfterRecovery, false));
+}

@@ -2190,10 +2190,11 @@ public:
             if (!mainComponent->blocksSessionWrites()) mainComponent->saveSceneOnExit();
             else juce::Logger::writeToLog("exit autosave skipped: session is read-only or recovery is pending");
         }
+        // Without a main window (--list-devices, headless diagnostics) this run
+        // never looked at the previous session, so it must not vouch for it.
         const bool writeRecoveryMarkers =
-            mainComponent != nullptr ? !mainComponent->blocksRecoveryWrites()
-                                     : safeMode::allowsRecoveryWrites();
-        const bool cleanExit = mainComponent == nullptr || mainComponent->exitCountsAsClean();
+            mainComponent != nullptr && !mainComponent->blocksRecoveryWrites();
+        const bool cleanExit = mainComponent != nullptr && mainComponent->exitCountsAsClean();
         if (auto* settings = properties.getUserSettings())
             settings->saveIfNeeded();
         // Destroying a plugin is plugin code, and some VST3s (Native
@@ -2220,7 +2221,7 @@ public:
             SceneBridge::clearRestoreAttemptMarker();
         } else {
             juce::Logger::writeToLog(
-                "recovery markers left untouched: safe mode or recovery decision pending");
+                "recovery markers left untouched: safe mode or no recovery decision made");
         }
 #if JUCE_WINDOWS
         ::TerminateProcess(::GetCurrentProcess(), 0);

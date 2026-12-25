@@ -148,10 +148,11 @@ inline constexpr bool blocksSessionWrites(RecoveryPhase phase, bool safeModeEnab
     return defersPluginScan(phase, safeModeEnabled);
 }
 
-// Recovery markers, quarantine and notes are left untouched in safe mode and
-// while the safe-mode decision is pending.
+// Recovery markers, quarantine and notes are left untouched in safe mode, before
+// startup has looked at them, and while the safe-mode decision is pending.
 inline constexpr bool blocksRecoveryWrites(RecoveryPhase phase, bool safeModeEnabled) noexcept {
     return safeModeEnabled || phase == RecoveryPhase::SafeMode
+           || phase == RecoveryPhase::StartupPending
            || phase == RecoveryPhase::DecisionPending;
 }
 
