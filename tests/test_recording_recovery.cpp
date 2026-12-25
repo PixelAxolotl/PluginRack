@@ -262,14 +262,13 @@ TEST_CASE("recovery copies complete frame bytes unchanged and writes final sizes
     fs::remove_all(dir);
 }
 
-#ifdef _WIN32
 TEST_CASE("recovery refuses a live part held open by the recorder") {
     const auto dir = recoveryDir("live");
     const auto take = dir / "20261214_093005";
     fs::create_directories(take);
     StreamingWavWriter writer;
     REQUIRE(writer.open((take / "Live.wav").string(), 1, 48000, WavSampleFormat::Pcm24));
-    std::vector<float> data(480, 0.25f);
+    std::vector<float> data(48000, 0.25f);
     REQUIRE(writer.append(data));
     const auto part = take / "Live.wav.part";
     const auto before = readBytes(part);
@@ -298,7 +297,6 @@ TEST_CASE("recovery refuses a live part held open by the recorder") {
     REQUIRE(fs::exists(take / "Live.wav"));
     fs::remove_all(dir);
 }
-#endif
 
 TEST_CASE("recovery rejects invalid headers and parts without a complete frame") {
     const auto dir = recoveryDir("invalid");

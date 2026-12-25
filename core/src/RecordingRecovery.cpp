@@ -20,6 +20,7 @@
 #else
 #include <cerrno>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -114,6 +115,11 @@ public:
         const int fd = ::open(file.c_str(), O_RDONLY);
         if (fd < 0) {
             error = "cannot open file";
+            return false;
+        }
+        if (::flock(fd, LOCK_SH | LOCK_NB) != 0) {
+            ::close(fd);
+            error = "recording still in use";
             return false;
         }
         struct stat status {};
