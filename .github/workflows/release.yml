@@ -1,0 +1,163 @@
+name: Release
+
+# Tag pushes only. This workflow builds, signs and uploads the assets to a
+# DRAFT GitHub release; publishing stays a manual step on GitHub so nothing
+# goes public automatically. Signing waits for the protected release-signing
+# environment (required reviewers, signing secrets), and an existing release
+# is never edited or replaced.
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: seanmiddleditch/gha-setup-ninja@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Cache pinned JUCE and VST3 SDK
+        id: sdk
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/JUCE
+            ${{ runner.temp }}/vst3sdk
+          key: juce-454fe891acc8204f99f4ef1e3a28c84b1a4da145-vst3-3cdf9ca5d1f5b1b21e0a86832aa4abe55607bd96-${{ runner.os }}
+      - name: Fetch pinned JUCE and VST3 SDK
+        if: steps.sdk.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $juce = Join-Path $env:RUNNER_TEMP 'JUCE'
+          $vst3 = Join-Path $env:RUNNER_TEMP 'vst3sdk'
+          git clone --filter=blob:none https://github.com/juce-framework/JUCE.git $juce
+          git -C $juce checkout 454fe891acc8204f99f4ef1e3a28c84b1a4da145
+          git clone --recurse-submodules https://github.com/steinbergmedia/vst3sdk.git $vst3
+          git -C $vst3 checkout 3cdf9ca5d1f5b1b21e0a86832aa4abe55607bd96
+          git -C $vst3 submodule update --init --recursive
+      - name: Verify pinned checkouts
+        shell: pwsh
+        run: |
+          $juce = Join-Path $env:RUNNER_TEMP 'JUCE'
+          $vst3 = Join-Path $env:RUNNER_TEMP 'vst3sdk'
+          $checks = @(
+            @{ Path = $juce; Commit = '454fe891acc8204f99f4ef1e3a28c84b1a4da145' },
+            @{ Path = $vst3; Commit = '3cdf9ca5d1f5b1b21e0a86832aa4abe55607bd96' }
+          )
+          foreach ($check in $checks) {
+            $head = (git -C $check.Path rev-parse HEAD).Trim()
+            if ($head -ne $check.Commit) {
+              throw "$($check.Path) is at $head, expected $($check.Commit)"
+            }
+          }
+          "JUCE_DIR=$juce" >> $env:GITHUB_ENV
+          "VST3_SDK_DIR=$vst3" >> $env:GITHUB_ENV
+      - name: Configure app
+        run: >
+          cmake -B build/release -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DPLUGINRACK_BUILD_APP=ON
+          -DPLUGINRACK_BUILD_APP_TESTS=ON
+          -DJUCE_DIR="$env:JUCE_DIR"
+          -DVST3_SDK_DIR="$env:VST3_SDK_DIR"
+      - name: Build app and app tests
+        run: cmake --build build/release --parallel 4 --target pluginrack_app pluginrack_app_tests
+      - name: Run app tests
+        run: ctest --test-dir build/release --output-on-failure --no-tests=error --timeout 300 -R pluginrack_app_tests
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-release
+          path: build/release/app/pluginrack_app_artefacts/Release
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: windows-2022
+    # Protected environment: required reviewers plus PLUGINRACK_SIGNING_PFX_BASE64
+    # and PLUGINRACK_SIGNING_PFX_PASSWORD. No other job can read them.
+    environment: release-signing
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: app-release
+          path: build/release/app/pluginrack_app_artefacts/Release
+      - name: Prepare output
+        shell: pwsh
+        run: New-Item -ItemType Directory -Force dist | Out-Null
+      - name: Generate the SBOM
+        uses: anchore/sbom-action@v0
+        with:
+          path: ./
+          format: cyclonedx-json
+          output-file: dist/sbom.cyclonedx.json
+          upload-artifact: false
+          upload-release-assets: false
+      - name: Decode the signing certificate
+        shell: pwsh
+        env:
+          SIGNING_PFX_BASE64: ${{ secrets.PLUGINRACK_SIGNING_PFX_BASE64 }}
+        run: |
+          if (-not $env:SIGNING_PFX_BASE64) {
+            throw "PLUGINRACK_SIGNING_PFX_BASE64 is not configured in the release-signing environment"
+          }
+          $pfx = Join-Path $env:RUNNER_TEMP "pluginrack-signing.pfx"
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:SIGNING_PFX_BASE64))
+          "PLUGINRACK_SIGNING_PFX=$pfx" >> $env:GITHUB_ENV
+      - name: Install Inno Setup
+        run: choco install innosetup --no-progress -y
+      - name: Package, sign and checksum
+        shell: pwsh
+        env:
+          PLUGINRACK_SIGN_CERT_PASSWORD: ${{ secrets.PLUGINRACK_SIGNING_PFX_PASSWORD }}
+        run: >
+          ./tools/packaging/package.ps1
+          -Version "$env:GITHUB_REF_NAME"
+          -Release -Sign -Installer
+          -Certificate "$env:PLUGINRACK_SIGNING_PFX"
+          -BuildDir build/release/app/pluginrack_app_artefacts/Release
+          -OutputDir dist
+      - name: Remove the signing certificate
+        if: always()
+        shell: pwsh
+        run: |
+          if ($env:PLUGINRACK_SIGNING_PFX) {
+            Remove-Item -LiteralPath $env:PLUGINRACK_SIGNING_PFX -Force -ErrorAction SilentlyContinue
+          }
+      - name: Refuse to replace an existing release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view $env:GITHUB_REF_NAME *> $null
+          if ($LASTEXITCODE -eq 0) {
+            throw "Release $env:GITHUB_REF_NAME already exists. This workflow never edits or replaces an existing release."
+          }
+      - name: Create draft release with assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $version = $tag -replace '^v', ''
+          $assets = Get-ChildItem dist -File |
+            Where-Object { $_.Name -ne 'release-notes.md' } |
+            ForEach-Object { $_.FullName }
+          $releaseArgs = @('release', 'create', $tag, '--draft', '--verify-tag',
+                           '--title', "PluginRack $version",
+                           '--notes-file', 'dist/release-notes.md')
+          if ($version -match '-') { $releaseArgs += '--prerelease' }
+          gh @releaseArgs @assets
+          gh release view $tag --json isDraft,isPrerelease

@@ -38,6 +38,9 @@ jobs:
           path: ./
           format: cyclonedx-json
           output-file: sbom.cyclonedx.json
+          # The release workflow runs on the same tag push and owns the
+          # release assets; CI must not race it by attaching the SBOM.
+          upload-release-assets: false
       - uses: actions/upload-artifact@v4
         with:
           name: sbom
@@ -166,3 +169,14 @@ jobs:
         run: >
           ctest --test-dir build/app --output-on-failure --no-tests=error --timeout 300
           -R "pluginrack_ui_host|pluginrack_child_sidechain|pluginrack_child_latency|pluginrack_child_parameters"
+
+  # The packaging scripts decide what ships, so their checks run on every
+  # change instead of only on a release tag. No build is needed: the checks
+  # create synthetic app and runtime inputs.
+  packaging:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate packaging scripts
+        shell: pwsh
+        run: ./tools/packaging/test-package.ps1
