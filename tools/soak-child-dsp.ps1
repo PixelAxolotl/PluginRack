@@ -51,6 +51,11 @@ $markerPath = Join-Path $scenesDir "clean-exit.txt"
 $logDir = Join-Path $AppDataDir "logs"
 $logPath = Join-Path $logDir "PluginRack.log"
 
+New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
+$resultsCsv = Join-Path $OutDir "soak-results.csv"
+$summaryJson = Join-Path $OutDir "soak-summary.json"
+$planJson = Join-Path $OutDir "soak-plan.json"
+
 if ($Runs -lt 1) { throw "Runs must be at least 1 (got $Runs)" }
 if ($LoadSeconds -lt 0 -or $SoakSeconds -lt 0) {
     throw "LoadSeconds and SoakSeconds must not be negative"
@@ -58,7 +63,6 @@ if ($LoadSeconds -lt 0 -or $SoakSeconds -lt 0) {
 if ($ReadyTimeoutSeconds -lt 1) { throw "ReadyTimeoutSeconds must be at least 1" }
 if ($MaxFailures -lt 0) { throw "MaxFailures must not be negative" }
 if (-not (Test-Path -LiteralPath $Exe)) { throw "Executable not found: $Exe" }
-New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
 
 if ($DryRun) {
     $plan = [pscustomobject]@{
@@ -80,11 +84,17 @@ if ($DryRun) {
         estimatedMinutes = [math]::Round((($LoadSeconds + $SoakSeconds + 2) * $Runs) / 60.0, 2)
         generated        = (Get-Date).ToString("s")
     }
-    $plan | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $OutDir "soak-plan.json")
+    $plan | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $planJson
     Write-Output ("DRY RUN: {0} runs x ({1}s load + {2}s soak), exe={3}, profile={4}, out={5}" -f `
         $Runs, $LoadSeconds, $SoakSeconds, $Exe, $AppDataDir, $OutDir)
     exit 0
 }
+
+# Never leave a previous pass's outputs beside a run that dies before writing.
+Get-ChildItem -LiteralPath $OutDir -File -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -in @("soak-results.csv", "soak-summary.json", "soak-plan.json") -or
+                   $_.Name -match '^run\d{2,}-log\.txt$' } |
+    ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force }
 
 function Assert-NoRunningApp {
     $running = @(Get-Process -Name "PluginRack" -ErrorAction SilentlyContinue)
@@ -123,6 +133,10 @@ Get-ChildItem -LiteralPath $logDir -Filter "crash-*.txt" -ErrorAction SilentlyCo
 
 $results = New-Object System.Collections.Generic.List[object]
 $failures = 0
+$currentProcess = $null
+$activeRun = 0
+$status = "aborted"
+$abortReason = ""
 
 # The app chooses its soak profile from this environment; the harness restores
 # whatever the shell had afterwards.
@@ -133,6 +147,7 @@ $previousDiagnostics = [Environment]::GetEnvironmentVariable("PLUGINRACK_ENABLE_
 
 try {
     for ($run = 1; $run -le $Runs; $run++) {
+        $activeRun = $run
         $offset = Get-LogLength
         $runStartUtc = [DateTime]::UtcNow
         $started = Get-Date
@@ -141,14 +156,14 @@ try {
 
         $startArgs = @{ FilePath = $Exe; PassThru = $true; WindowStyle = 'Minimized' }
         if ($AppArgs.Count -gt 0) { $startArgs.ArgumentList = $AppArgs }
-        $process = Start-Process @startArgs
-        $ready = Wait-ForWindow -Process $process -Started $started
+        $currentProcess = Start-Process @startArgs
+        $ready = Wait-ForWindow -Process $currentProcess -Started $started
         $readyMs = [int]((Get-Date) - $started).TotalMilliseconds
 
         $outcome = "ok"
         $exitCode = $null
         if (-not $ready) {
-            if ($process.HasExited) {
+            if ($currentProcess.HasExited) {
                 $outcome = "exited-during-load"
             } else {
                 $outcome = "never-ready"
@@ -156,16 +171,16 @@ try {
         } else {
             Start-Sleep -Seconds $LoadSeconds
             $readyMs = [int]((Get-Date) - $started).TotalMilliseconds
-            if ($process.HasExited) {
+            if ($currentProcess.HasExited) {
                 $outcome = "exited-during-load"
             } else {
                 Start-Sleep -Seconds $SoakSeconds
-                if ($process.HasExited) {
+                if ($currentProcess.HasExited) {
                     $outcome = "exited-during-soak"
                 } else {
                     # Real shutdown path: exit autosave, plugin teardown, marker.
-                    $process.CloseMainWindow() | Out-Null
-                    if (-not $process.WaitForExit(20000)) {
+                    $currentProcess.CloseMainWindow() | Out-Null
+                    if (-not $currentProcess.WaitForExit(20000)) {
                         $outcome = "close-timeout"
                     }
                 }
@@ -173,18 +188,21 @@ try {
         }
 
         # A run that never became ready must not keep running into the next one.
-        if (-not $process.HasExited) {
+        if (-not $currentProcess.HasExited) {
             if ($outcome -eq "ok") { $outcome = "close-timeout" }
             try {
-                $process.Kill()
-                $process.WaitForExit(10000) | Out-Null
+                $currentProcess.Kill()
             } catch {
-                # It exited between the check and the kill; the exit code below
-                # is still read.
+                if (-not $currentProcess.HasExited) { throw }
+            }
+            if (-not $currentProcess.WaitForExit(10000)) {
+                throw ("run {0}: child process {1} still running after kill; aborting" -f `
+                    $run, $currentProcess.Id)
             }
         }
-        if ($process.HasExited) { $exitCode = $process.ExitCode }
-        $process.Dispose()
+        if ($currentProcess.HasExited) { $exitCode = $currentProcess.ExitCode }
+        $currentProcess.Dispose()
+        $currentProcess = $null
         if ($outcome -eq "ok" -and $null -ne $exitCode -and $exitCode -ne 0) {
             $outcome = "nonzero-exit"
         }
@@ -211,7 +229,6 @@ try {
 
         if ($newCrashes.Count -gt 0) { $outcome = "crash-log" }
         if ($outcome -ne "ok") {
-            $failures++
             $runLog = Join-Path $OutDir ("run{0:D2}-log.txt" -f $run)
             if (Test-Path -LiteralPath $logPath) {
                 $stream = [System.IO.File]::Open($logPath, 'Open', 'Read', 'ReadWrite')
@@ -224,6 +241,7 @@ try {
                 }
                 finally { $stream.Dispose() }
             }
+            $failures++
         }
 
         $result = [pscustomobject]@{
@@ -246,29 +264,65 @@ try {
         }
         Start-Sleep -Seconds 2
     }
+    $status = "completed"
+}
+catch {
+    $abortReason = $_.Exception.Message
+    throw
 }
 finally {
+    if ($null -ne $currentProcess) {
+        try {
+            if (-not $currentProcess.HasExited) {
+                try { $currentProcess.Kill() } catch {
+                    if (-not $currentProcess.HasExited) { throw }
+                }
+                if (-not $currentProcess.WaitForExit(10000) -and -not $abortReason) {
+                    $abortReason = "run ${activeRun}: child process $($currentProcess.Id) still running after kill; aborting"
+                }
+            }
+        } catch {
+            if (-not $abortReason) { $abortReason = $_.Exception.Message }
+        }
+        try { $currentProcess.Dispose() } catch { }
+        $currentProcess = $null
+    }
     [Environment]::SetEnvironmentVariable("PLUGINRACK_SOAK_PROFILE", $previousProfile, "Process")
     [Environment]::SetEnvironmentVariable("PLUGINRACK_ENABLE_DIAGNOSTICS", $previousDiagnostics, "Process")
+
+    if ($results.Count -gt 0) {
+        $results | Export-Csv -LiteralPath $resultsCsv -NoTypeInformation
+    }
+    $completed = $results.Count
+    $okRuns = $completed - $failures
+    $aborted = $status -ne "completed"
+    $passed = (-not $aborted) -and ($failures -eq 0)
+    $summary = [pscustomobject]@{
+        status = $status
+        passed = $passed
+        aborted = $aborted
+        abortReason = $abortReason
+        abortedRun = if ($aborted) { $activeRun } else { $null }
+        plannedRuns = $Runs
+        completedRuns = $completed
+        okRuns = $okRuns
+        failures = $failures
+        skippedRuns = $Runs - $completed
+        soakSeconds = $SoakSeconds
+        loadSeconds = $LoadSeconds
+        exe = $Exe
+        profile = $profileName
+        profileDir = $AppDataDir
+        finished = (Get-Date).ToString("s")
+    }
+    $summary | ConvertTo-Json | Set-Content -LiteralPath $summaryJson
+    if ($aborted) {
+        Write-Output ("SOAK RESULT: ABORTED in run {0} ({1}); {2}/{3} runs ok, {4} failures" -f `
+            $activeRun, $abortReason, $okRuns, $Runs, $failures)
+    } else {
+        Write-Output ("SOAK RESULT: {0}/{1} runs ok ({2} completed, {3} failures, {4} skipped)" -f `
+            $okRuns, $Runs, $completed, $failures, ($Runs - $completed))
+    }
 }
 
-$results | Export-Csv -LiteralPath (Join-Path $OutDir "soak-results.csv") -NoTypeInformation
-$completed = $results.Count
-$okRuns = $completed - $failures
-$summary = [pscustomobject]@{
-    plannedRuns = $Runs
-    completedRuns = $completed
-    okRuns = $okRuns
-    failures = $failures
-    skippedRuns = $Runs - $completed
-    soakSeconds = $SoakSeconds
-    loadSeconds = $LoadSeconds
-    exe = $Exe
-    profile = $profileName
-    profileDir = $AppDataDir
-    finished = (Get-Date).ToString("s")
-}
-$summary | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $OutDir "soak-summary.json")
-Write-Output ("SOAK RESULT: {0}/{1} runs ok ({2} completed, {3} failures, {4} skipped)" -f `
-    $okRuns, $Runs, $completed, $failures, ($Runs - $completed))
-if ($failures -gt 0) { exit 1 }
+if ($aborted -or $failures -gt 0) { exit 1 }

@@ -27,21 +27,26 @@ exercise the soak harness itself, not PluginRack's audio path.
 | Negative duration | `-SoakSeconds -1 -DryRun` | threw `LoadSeconds and SoakSeconds must not be negative` |
 | Negative `-MaxFailures` | `-MaxFailures -2 -DryRun` | threw `MaxFailures must not be negative` |
 | Missing executable | `-Exe <tmp>\nope.exe -DryRun` | threw `Executable not found: ...` |
-| Failure reporting and fail-fast | `.\tools\soak-child-dsp.ps1 -Exe <stub-fail.cmd> -Runs 2 -MaxFailures 1 -ReadyTimeoutSeconds 2 -LoadSeconds 0 -SoakSeconds 0` | run 1 `exited-during-load exit=3`; stopped after 1 failure; summary `completedRuns=1 failures=1 skippedRuns=1`; process exit 1 |
+| Failure reporting and fail-fast | `.\tools\soak-child-dsp.ps1 -Exe <stub-fail.cmd> -Runs 2 -MaxFailures 1 -ReadyTimeoutSeconds 2 -LoadSeconds 0 -SoakSeconds 0` | run 1 `exited-during-load exit=3`; stopped after 1 failure; summary `status=completed passed=false completedRuns=1 failures=1 skippedRuns=1`; process exit 1 |
+| Stale output and aborted run | a stale passing `soak-summary.json`/`soak-results.csv` in `-OutDir`, then a run whose failure-log read throws (`logs\PluginRack.log` is a directory) | stale CSV and summary were removed before the loop; a new summary was written from `finally` with `status=aborted passed=false aborted=true abortReason` and exit was nonzero; no stale pass was left |
 
 The stub runs prove the harness validates the profile, passes both variables to
 the child, restores them, refuses to launch over a running app, and classifies a
 dead child. They do not prove PluginRack's own shutdown path: no run reached a
 ready window, so the `ok` to `marker-missing`/`marker-stale` transition is
-implemented but unobserved here.
+implemented but unobserved here. The unkillable-child abort path (process still
+running after `Kill()` + `WaitForExit(10000)`) is implemented but also unobserved
+with a stub, because a stub of this user's is always killable.
 
 ## Automated checks in the repository
 
-Build first (the full build and copy is the release task's job):
+Build first (the full build and copy is the release task's job; `dev` is the
+configure/build/test preset whose tree is `build/dev`):
 
 ```powershell
-cmake --build build --config Release
-ctest --test-dir build -C Release --output-on-failure
+cmake --preset dev
+cmake --build --preset dev
+ctest --test-dir build/dev --output-on-failure
 ```
 
 | Area | Automated test(s) | Limit |
@@ -69,8 +74,9 @@ Seed the soak profile (the `PluginRack-soak-...` directory the dry run prints)
 with the mix under test before starting; the harness never reads or writes the
 live profile. Watch for a rising `readyMs`, `renderMisses`/underruns in the app
 log, memory growth and any crash file. Then confirm `soak-summary.json` has
-`failures=0` and the single `soak-results.csv` row is `ok` with
-`markerRefreshed=True`.
+`status="completed"`, `passed=true`, `failures=0` and the single
+`soak-results.csv` row is `ok` with `markerRefreshed=True`. A summary with
+`status="aborted"` is a harness failure, never a pass.
 
 Status: **not run** (needs the app and the reference rig for 24 h).
 
@@ -91,14 +97,30 @@ Use a save with representative scenes. The app's headless probe does one timed
 recall per launch after warming the save:
 
 ```powershell
+Remove-Item build\soak\recall-probe.log, build\soak\recall-failures.log -ErrorAction SilentlyContinue
 1..1000 | ForEach-Object {
-    .\PluginRack.exe --recall-probe "<save>" <sceneIndex> |
-        Select-String '^recall-probe:' |
-        Add-Content build\soak\recall-probe.log
+    $lines = & .\PluginRack.exe --recall-probe "<save>" <sceneIndex> 2>&1
+    $probeExit = $LASTEXITCODE
+    $probe = $lines | Select-String '^recall-probe:' | Select-Object -Last 1
+    $failed = ($probeExit -ne 0) -or
+              ($lines | Select-String 'could not start') -or
+              (-not $probe) -or
+              ($probe.Line -notmatch ' result=""\s*$')
+    if ($failed) {
+        "iteration $_ exit $probeExit" | Add-Content build\soak\recall-failures.log
+        $lines | Add-Content build\soak\recall-failures.log
+        throw "recall probe failed at iteration $_ (exit $probeExit)"
+    }
+    $probe.Line | Add-Content build\soak\recall-probe.log
 }
 ```
 
-Then check the log for 1,000 lines, no `result="` failure text, flat
+Every iteration requires exit code 0, no `recall-probe: could not start` line,
+and one `recall-probe:` line whose `result=""` is empty. `MainComponent.cpp`
+(`startRecallProbeIfRequested`, `finishRecallProbe`) quits on a start failure
+through `JUCEApplication::quit()`, which does not reliably set a failing exit
+code, so matching `result=""` is what catches it; a non-empty result or a
+missing line also fails. Then check the log has exactly 1,000 lines, flat
 `peakWorkingSetMb`, and `renderMisses`/underruns that do not grow. Repeat with
 `--staged-recall` and compare. As an interactive alternative, cycle the scenes in
 the UI and watch for a stuck spinner or an increasing recall time.
@@ -110,7 +132,7 @@ Status: **not run** (needs the app and a scene fixture). One-recall coverage:
 
 ```powershell
 1..100 | ForEach-Object {
-    ctest --test-dir build -C Release -R "pluginrack_child_fault" --output-on-failure
+    ctest --test-dir build/dev --output-on-failure -R "pluginrack_child_fault"
     if ($LASTEXITCODE -ne 0) { break }
 }
 ```
@@ -183,12 +205,18 @@ buffer, duration, log or screenshot).
 
 The current reader is exercised against every published schema generation by
 `test_scene_codec` ("every published schema generation loads at its own
-version") and the legacy fixtures in `tests/fixtures`. The representative
-1.2-2.3 fixture set, its backups before conversion and its observed results
-belong to the save-compatibility task; record them there and link the evidence
-here.
+version") and the legacy fixtures in `tests/fixtures`. Branch `release/rack-history`
+adds the labelled 1.2-2.3 fixtures under `tests/fixtures/history/` (schema 5 from
+v1.2.0 through v2.0.0, schema 8 from v2.1.0, schema 18 snapshots from v2.2.0,
+schema 19 from v2.3.0) and `tests/test_scene_history.cpp`, whose cases cover
+loading and upgrading each fixture in memory, restoring v2.2.0/v2.3.0 snapshots
+over the base session, and "a failed conversion reports an error and leaves the
+file untouched". That test checks conversion failure does not rewrite the
+fixture; a retained backup before conversion on a save path still needs its own
+recorded evidence when the branch is integrated.
 
-Status: **not run** in this worktree.
+Status: **not run** in this worktree; the history branch tests were not executed
+here.
 
 ## Recording results
 
@@ -200,6 +228,10 @@ Status: **not run** in this worktree.
   A 10-minute proxy is recorded as a proxy, not as the 24 h result.
 - A failure is recorded with its first bad run number and the log tail; the
   harness already writes per-run logs for failed runs.
+- Only a summary with `status="completed"` and `passed=true` is a pass. The
+  harness removes its own previous CSV/summary/plan/run-log files before the
+  loop and always rewrites the summary from `finally`; an exception leaves
+  `status="aborted"`, `passed=false` and the reason.
 
 ## Known limits
 
@@ -217,4 +249,6 @@ Status: **not run** in this worktree.
   part is implemented in the app, not by this script.
 - The harness never writes settings or the clean-exit marker. It only reads the
   marker and requires each run's to be newer than that run's start.
+- A run whose child will not exit after `Kill()` and `WaitForExit` aborts the
+  soak as a harness failure instead of launching another run.
 - No hardware result can be produced in a headless build environment.
