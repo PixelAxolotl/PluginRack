@@ -10,6 +10,7 @@
 #include <memory>
 #include <vector>
 
+#include <pluginrack/RecordingRecovery.h>
 #include <pluginrack/RecordingScanner.h>
 
 #include "AudioEngine.h"
@@ -46,6 +47,8 @@ public:
     void refreshTakes();
     // The controller window shares the engine but never persists settings.
     void setSettingsEditable(bool editable);
+    // True while the background recovery worker is copying interrupted parts.
+    bool isRecovering() const noexcept { return recovering; }
 
     void resized() override;
     void paint(juce::Graphics& g) override;
@@ -151,6 +154,21 @@ private:
         JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(ScanThread)
     };
 
+    class RecoverThread final : public juce::Thread {
+    public:
+        RecoverThread(juce::File folder, juce::File activeTake,
+                      std::function<void(std::vector<pluginrack::RecoveredPart>)> done);
+        ~RecoverThread() override;
+        void run() override;
+
+    private:
+        juce::File folder;
+        juce::File activeTake;
+        std::function<void(std::vector<pluginrack::RecoveredPart>)> done;
+        std::atomic<bool> cancel{false};
+        JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(RecoverThread)
+    };
+
     void timerCallback() override;
     void tickSlow();
     void rebuildArmChips();
@@ -164,6 +182,9 @@ private:
     void openPatchBay(const juce::File& takeFolder);
     void startScan();
     void onScanFinished(std::vector<pluginrack::RecordedTake> takes);
+    void startRecover();
+    void onRecoverFinished(std::vector<pluginrack::RecoveredPart> parts);
+    void updateRecoverButton();
     void applyPlayability();
     bool isTakeBusy(const juce::File& takeFolder) const;
     void promptRenameTake(const juce::File& takeFolder);
@@ -205,6 +226,7 @@ private:
 
     // Takes list.
     juce::TextButton refreshButton{"Refresh"};
+    juce::TextButton recoverButton{"Recover unfinished"};
     juce::Label takesStatusLabel;
     juce::Viewport takeViewport;
     juce::Component takeContent;
@@ -213,8 +235,10 @@ private:
     std::vector<FileRowRef> fileRows;
     juce::StringArray expandedTakes;
     std::unique_ptr<ScanThread> scanThread;
+    std::unique_ptr<RecoverThread> recoverThread;
     bool scanQueued = false;
     bool scanRunning = false;
+    bool recovering = false;
     bool scannedOnce = false;
     juce::String scannedFolder;
 

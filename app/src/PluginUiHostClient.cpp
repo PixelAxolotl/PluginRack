@@ -1,5 +1,7 @@
 #include "PluginUiHostClient.h"
 
+#include "SafeMode.h"
+
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -79,6 +81,10 @@ bool PluginUiHostClient::beginStart(const juce::File& file, int uniqueId,
                                     const juce::String& stateBase64, void* parentHwnd,
                                     int timeoutMs, juce::String& error) {
     error.clear();
+    if (!safeMode::allowsPluginEditor()) {
+        error = safeMode::kEditorBlockedMessage;
+        return false;
+    }
     close();
     starting_ = false;
     pendingStateBase64_.clear();

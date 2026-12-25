@@ -113,6 +113,7 @@ target_sources(pluginrack_app PRIVATE
     src/RecordView.h
     src/SceneBridge.cpp
     src/SceneBridge.h
+    src/SafeMode.h
     src/SideChainBar.cpp
     src/SideChainBar.h
     src/SettingsView.cpp
@@ -221,6 +222,7 @@ if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
         NEEDS_WEB_BROWSER FALSE
         NEEDS_CURL FALSE)
     juce_generate_juce_header(pluginrack_app_tests)
+    target_compile_definitions(pluginrack_app_tests PRIVATE PLUGINRACK_ISOLATED_TESTS=1)
 
     target_sources(pluginrack_app_tests PRIVATE
         tests/test_analyzer_tap.cpp
@@ -241,6 +243,7 @@ if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
         tests/test_level_meter.cpp
         tests/test_parameter_metadata.cpp
         tests/test_staged_commit.cpp
+        tests/test_safe_mode.cpp
         tests/test_wasapi_loopback_decode.cpp
         tests/test_theme.cpp
         src/AudioEngine.cpp
@@ -257,6 +260,7 @@ if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
         src/PluginUiHostClient.cpp
         src/RestrictedHost.cpp
         src/PluginLibrary.cpp
+        src/SafeMode.h
         src/WasapiLoopbackCapture.cpp
         src/WindowsEndpointFormat.cpp
         src/LevelMeter.cpp
@@ -443,6 +447,9 @@ if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
                      --test-ui-host-audio "${fault_plugin_bundle}")
     set_tests_properties(pluginrack_ui_host_audio
                          PROPERTIES TIMEOUT 60 LABELS "fault-containment")
+    get_property(app_tests DIRECTORY PROPERTY TESTS)
+    list(FILTER app_tests INCLUDE REGEX "^pluginrack_(child_|ui_host_)")
+    set_tests_properties(${app_tests} PROPERTIES ENVIRONMENT "PLUGINRACK_ISOLATED_TESTS=1")
 elseif(PLUGINRACK_BUILD_APP_TESTS)
     message(WARNING "PLUGINRACK_BUILD_APP_TESTS ignored: Catch2 is not available")
 endif()

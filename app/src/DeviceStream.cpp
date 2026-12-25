@@ -1155,6 +1155,7 @@ juce::String InputCapture::applyBufferSize(int newSize) {
     }
     int actual = 0;
     if (testDriverStub_.has_value()) {
+        if (testDriverStub_->onRestart) testDriverStub_->onRestart();
         actual = testDriverStub_->afterRestart;
     } else {
         juce::String setupError;
@@ -1655,6 +1656,7 @@ juce::String OutputPlayback::applyBufferSize(int newSize) {
         ? targetFillFrames.load(std::memory_order_relaxed) / current : 0;
     int actual = 0;
     if (testDriverStub_.has_value()) {
+        if (testDriverStub_->onRestart) testDriverStub_->onRestart();
         actual = testDriverStub_->afterRestart;
     } else {
         juce::String setupError;
@@ -1679,6 +1681,12 @@ juce::String OutputPlayback::applyBufferSize(int newSize) {
         juce::Logger::writeToLog("device: in-place output buffer kept "
             + juce::String(actual) + ", wanted " + juce::String(newSize));
         return "The device kept its current buffer size.";
+    }
+    if (testDriverStub_.has_value()) {
+        // audioDeviceAboutToStart normally does this during the restart.
+        bufferSize.store(actual, std::memory_order_relaxed);
+        latencySamples.store(deviceOutputLatency.load(std::memory_order_relaxed) + actual,
+                             std::memory_order_relaxed);
     }
     // audioDeviceAboutToStart already moved bufferSize/latency onto the new
     // size; refit the fill target to the same block depth.
