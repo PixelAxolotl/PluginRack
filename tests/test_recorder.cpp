@@ -243,6 +243,47 @@ TEST_CASE("streaming WAV enforces a small size limit without partial appends") {
     fs::remove_all(dir);
 }
 
+TEST_CASE("streaming WAV refuses to clobber an existing .part or destination") {
+    const auto dir = tempDir("wavclobber");
+    const fs::path tempBlocker = dir / "a.wav.part";
+    {
+        std::ofstream out(tempBlocker, std::ios::binary);
+        out << "existing part";
+    }
+    {
+        StreamingWavWriter w;
+        REQUIRE_FALSE(w.open((dir / "a.wav").string(), 1, 48000, WavSampleFormat::Pcm24));
+        REQUIRE_FALSE(w.lastError().empty());
+    }
+    REQUIRE(fs::file_size(tempBlocker) == 13u);
+    {
+        std::ifstream in(tempBlocker, std::ios::binary);
+        std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        REQUIRE(text == "existing part");
+    }
+
+    const fs::path lateDestination = dir / "late.wav";
+    {
+        StreamingWavWriter w;
+        REQUIRE(w.open(lateDestination.string(), 1, 48000, WavSampleFormat::Pcm24));
+        const auto in = ramp(4);
+        REQUIRE(w.append(in));
+        {
+            std::ofstream out(lateDestination, std::ios::binary);
+            out << "original";
+        }
+        REQUIRE_FALSE(w.finalize());
+        REQUIRE_FALSE(w.lastError().empty());
+    }
+    {
+        std::ifstream in(lateDestination, std::ios::binary);
+        std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        REQUIRE(text == "original");
+    }
+    REQUIRE(fs::exists(dir / "late.wav.part"));
+    fs::remove_all(dir);
+}
+
 TEST_CASE("unfinalized writer finalizes on destruction") {
     const auto dir = tempDir("dtor");
     {
@@ -561,6 +602,62 @@ TEST_CASE("rollover failures are reported and leave readable earlier parts") {
     REQUIRE(b2.samples.size() == 5);
     REQUIRE(rec.trackBytesWritten(0) == 10u * 3u);
     REQUIRE(rec.trackBytesWritten(1) == 15u * 3u);
+    fs::remove_all(dir);
+}
+
+TEST_CASE("rollover leaves an existing .part file untouched and fails the track") {
+    const auto dir = tempDir("rollpartclash");
+    MultiTrackRecorder rec;
+    const auto res = rec.start(dir.string(), {{RecordSourceKind::Channel, 1, "A", 1}},
+                               48000, 128, {}, 1700000000, 4.0, 30); // 10 frames per part
+    REQUIRE(res.ok);
+    const fs::path blocker = fs::path(res.folder) / "A_part2.wav.part";
+    {
+        std::ofstream out(blocker, std::ios::binary);
+        out << "keep this part";
+    }
+    std::vector<float> block(15, 0.25f);
+    rec.pushBlock(RecordSourceKind::Channel, 1, block.data(), nullptr, 15);
+    REQUIRE_FALSE(rec.stop());
+    REQUIRE(rec.hadDiskError());
+    REQUIRE(rec.trackFailed(0));
+    REQUIRE(rec.lastError().find("A_part2") != std::string::npos);
+    {
+        std::ifstream in(blocker, std::ios::binary);
+        std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        REQUIRE(text == "keep this part");
+    }
+    REQUIRE_FALSE(fs::exists(fs::path(res.folder) / "A_part2.wav"));
+    const WavData a1 = readWav(fs::path(res.folder) / "A.wav");
+    REQUIRE(a1.samples.size() == 10);
+    fs::remove_all(dir);
+}
+
+TEST_CASE("rollover leaves an existing WAV destination untouched and fails the track") {
+    const auto dir = tempDir("rollwavclash");
+    MultiTrackRecorder rec;
+    const auto res = rec.start(dir.string(), {{RecordSourceKind::Channel, 1, "A", 1}},
+                               48000, 128, {}, 1700000000, 4.0, 30); // 10 frames per part
+    REQUIRE(res.ok);
+    const fs::path blocker = fs::path(res.folder) / "A_part2.wav";
+    {
+        std::ofstream out(blocker, std::ios::binary);
+        out << "original wav";
+    }
+    std::vector<float> block(15, 0.25f);
+    rec.pushBlock(RecordSourceKind::Channel, 1, block.data(), nullptr, 15);
+    REQUIRE_FALSE(rec.stop());
+    REQUIRE(rec.hadDiskError());
+    REQUIRE(rec.trackFailed(0));
+    REQUIRE(rec.lastError().find("A_part2") != std::string::npos);
+    {
+        std::ifstream in(blocker, std::ios::binary);
+        std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        REQUIRE(text == "original wav");
+    }
+    REQUIRE_FALSE(fs::exists(fs::path(res.folder) / "A_part2.wav.part"));
+    const WavData a1 = readWav(fs::path(res.folder) / "A.wav");
+    REQUIRE(a1.samples.size() == 10);
     fs::remove_all(dir);
 }
 

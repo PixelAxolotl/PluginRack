@@ -83,7 +83,22 @@ bool StreamingWavWriter::open(const std::string& path, int numChannels, int samp
     format_ = format;
     frames_ = 0;
     maxDataBytes_ = std::min(maxDataBytes, kDefaultMaxDataBytes);
-    out_.open(utf8Path(tempPath_), std::ios::binary | std::ios::trunc);
+    const auto tempFs = utf8Path(tempPath_);
+    const auto destFs = utf8Path(path_);
+    std::error_code ec;
+    if (std::filesystem::exists(destFs, ec)) {
+        return fail("destination file already exists");
+    }
+    if (ec) {
+        return fail("cannot check destination path");
+    }
+    if (std::filesystem::exists(tempFs, ec)) {
+        return fail("temporary file already exists");
+    }
+    if (ec) {
+        return fail("cannot check temporary path");
+    }
+    out_.open(tempFs, std::ios::binary | std::ios::trunc);
     if (!out_) {
         return fail("cannot create file");
     }
@@ -155,8 +170,18 @@ bool StreamingWavWriter::finalize() {
     if (!ok) {
         return fail("cannot finalize WAV header");
     }
+    const auto tempFs = utf8Path(tempPath_);
+    const auto destFs = utf8Path(path_);
     std::error_code ec;
-    std::filesystem::rename(utf8Path(tempPath_), utf8Path(path_), ec);
+    if (std::filesystem::exists(destFs, ec)) {
+        error_ = "destination file already exists";
+        return false;
+    }
+    if (ec) {
+        error_ = "cannot check destination path";
+        return false;
+    }
+    std::filesystem::rename(tempFs, destFs, ec);
     if (ec) {
         error_ = "cannot rename temporary file: " + ec.message();
         return false;
