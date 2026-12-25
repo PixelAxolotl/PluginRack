@@ -254,19 +254,51 @@ MultiTrackRecorder::StartResult MultiTrackRecorder::start(
 #endif
     namespace fs = std::filesystem;
     std::error_code ec;
-    fs::path folder = utf8Path(baseFolder) / takeFolderName(local);
-    for (int n = 2; fs::exists(folder, ec); ++n) {
-        folder = utf8Path(baseFolder) / (takeFolderName(local) + "_" + std::to_string(n));
-    }
-    fs::create_directories(folder, ec);
+    const fs::path base = utf8Path(baseFolder);
+    fs::create_directories(base, ec);
     if (ec) {
-        result.error = "Cannot create " + utf8String(folder) + ": " + ec.message();
+        result.error = "Cannot create " + utf8String(base) + ": " + ec.message();
+        return result;
+    }
+    const std::string folderStem = takeFolderName(local);
+    fs::path folder;
+    bool created = false;
+    constexpr int kMaxFolderAttempts = 10000;
+    for (int n = 1; n <= kMaxFolderAttempts; ++n) {
+        const std::string name =
+            n == 1 ? folderStem : folderStem + "_" + std::to_string(n);
+        folder = base / utf8Path(name);
+        ec.clear();
+        if (fs::create_directory(folder, ec)) {
+            created = true;
+            break;
+        }
+        // Any existing entry is a name collision: try the next suffix.
+        std::error_code statusEc;
+        const auto status = fs::symlink_status(folder, statusEc);
+        if (!statusEc && fs::exists(status)) continue;
+        result.error = "Cannot create " + utf8String(folder);
+        if (ec) result.error += ": " + ec.message();
+        return result;
+    }
+    if (!created) {
+        result.error = "Cannot create a unique take folder in " + utf8String(base);
         return result;
     }
 
     std::vector<std::string> rawNames;
     for (const auto& s : specs) rawNames.push_back(s.name);
     std::vector<std::string> names = takeFileNames(rawNames);
+
+    std::vector<std::string> markedNames;
+    markedNames.reserve(names.size());
+    for (const auto& name : names) markedNames.push_back(name + ".wav");
+    if (!writeTakeMarker(folder, markedNames)) {
+        result.error = "Cannot write the take marker in " + utf8String(folder);
+        std::error_code cleanupEc;
+        fs::remove(folder, cleanupEc); // only our empty leaf; never recurse
+        return result;
+    }
 
     std::vector<std::unique_ptr<Track>> tracks;
     const int slots = std::max(
@@ -288,7 +320,6 @@ MultiTrackRecorder::StartResult MultiTrackRecorder::start(
                                 partBytes)) {
             result.error = "Cannot write " + path + reasonSuffix(track->writer);
             tracks.clear(); // writers finalize and leave empty files
-            fs::remove_all(folder, ec);
             return result;
         }
         track->currentPath = path;
