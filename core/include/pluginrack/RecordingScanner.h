@@ -37,14 +37,36 @@ struct RecordedTrack {
     bool partial = false; // still a ".part" file: being recorded or interrupted
 };
 
+// Name of the marker file written inside every take folder the app creates.
+// Its first line is a version line; each further line lists one final WAV
+// file name the app owns. Anything else in the folder makes it unverified.
+inline constexpr const char* kTakeMarkerFile = ".pluginrack-take";
+
+// Creates the marker for a new take folder with its final ".wav" file names.
+// Returns false when the folder is missing or the marker cannot be written.
+bool writeTakeMarker(const std::filesystem::path& takeFolder,
+                     const std::vector<std::string>& fileNames);
+
+// Adds one final ".wav" file name (for example a rollover part) to an
+// existing take's marker. Returns false if the marker is missing, invalid or
+// cannot be rewritten.
+bool registerTakeFileName(const std::filesystem::path& takeFolder,
+                          const std::string& fileName);
+
+// True when the folder has a valid marker, holds only the marker and its
+// registered WAV files (or their ".part" files), and has no subdirectories
+// or reparse points. Legacy or mixed folders return false.
+bool verifyTakeFolder(const std::filesystem::path& takeFolder);
+
 struct RecordedTake {
     std::filesystem::path folder;
     std::string name;        // folder name
     std::time_t startTime = 0; // from the folder name, else the folder's mtime
     std::vector<RecordedTrack> tracks; // sorted by name
     double seconds = 0.0;      // longest track
-    std::uint64_t sizeBytes = 0; // every file in the take folder
+    std::uint64_t sizeBytes = 0; // files in the take folder, marker excluded
     bool partial = false;      // any track is still a ".part" file
+    bool verified = false;     // created by the app and unchanged: editable
 };
 
 // "yyyymmdd_hhmmss" with an optional "_N" collision suffix, as written by
@@ -54,8 +76,10 @@ bool parseTakeFolderName(const std::string& name, std::tm& localTime);
 // Scans `baseFolder` for take folders: every direct sub-folder that holds at
 // least one ".wav" or ".wav.part" file. Unreadable files are listed with
 // info.valid=false rather than aborting the scan; unrelated folders are
-// skipped. Newest first (ties broken by folder name, descending). `cancel`
-// is polled between folders and files; a cancelled scan returns what it has.
+// skipped. Each take carries `verified` for app-created, unchanged folders;
+// legacy or mixed folders stay browsable with verified=false. Newest first
+// (ties broken by folder name, descending). `cancel` is polled between
+// folders and files; a cancelled scan returns what it has.
 // Blocking and filesystem-bound: call from a worker thread.
 std::vector<RecordedTake> scanRecordings(const std::filesystem::path& baseFolder,
                                          const std::atomic<bool>* cancel = nullptr);

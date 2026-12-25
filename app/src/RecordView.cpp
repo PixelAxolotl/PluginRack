@@ -204,11 +204,17 @@ RecordView::TakeRow::TakeRow(const pluginrack::RecordedTake& take, bool expanded
     deleteButton.setColour(juce::TextButton::textColourOffId, theme::red());
 
     setPlayable(playable);
+    const bool canModify = take.verified && !busy;
+    renameButton.setEnabled(canModify);
+    deleteButton.setEnabled(canModify);
     if (busy) {
-        renameButton.setEnabled(false);
-        deleteButton.setEnabled(false);
         renameButton.setTooltip("This take is still recording");
         deleteButton.setTooltip("This take is still recording");
+    } else if (!take.verified) {
+        const juce::String tip =
+            "Only takes created by PluginRack can be renamed or moved to the Recycle Bin";
+        renameButton.setTooltip(tip);
+        deleteButton.setTooltip(tip);
     }
 }
 
@@ -814,7 +820,7 @@ void RecordView::layoutTakeArea() {
 }
 
 void RecordView::promptRenameTake(const juce::File& takeFolder) {
-    if (isTakeBusy(takeFolder)) return;
+    if (isTakeBusy(takeFolder) || !pluginrack::verifyTakeFolder(toFsPath(takeFolder))) return;
     auto* w = new juce::AlertWindow("Rename Take",
                                     "New folder name for '" + takeFolder.getFileName() + "'.",
                                     juce::MessageBoxIconType::QuestionIcon);
@@ -833,6 +839,12 @@ void RecordView::promptRenameTake(const juce::File& takeFolder) {
                 juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon,
                                                        "PluginRack",
                                                        "That take is still recording.");
+            } else if (!pluginrack::verifyTakeFolder(toFsPath(takeFolder))) {
+                juce::AlertWindow::showMessageBoxAsync(
+                    juce::MessageBoxIconType::WarningIcon, "PluginRack",
+                    "This take folder changed or was not created by PluginRack. "
+                    "It was not renamed.");
+                safe->refreshTakes();
             } else if (target.exists()) {
                 juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon,
                                                        "PluginRack",
@@ -852,7 +864,7 @@ void RecordView::promptRenameTake(const juce::File& takeFolder) {
 }
 
 void RecordView::confirmDeleteTake(const juce::File& takeFolder, const juce::String& summary) {
-    if (isTakeBusy(takeFolder)) return;
+    if (isTakeBusy(takeFolder) || !pluginrack::verifyTakeFolder(toFsPath(takeFolder))) return;
     juce::Component::SafePointer<RecordView> safe(this);
     juce::AlertWindow::showOkCancelBox(
         juce::MessageBoxIconType::QuestionIcon, "PluginRack",
@@ -861,6 +873,14 @@ void RecordView::confirmDeleteTake(const juce::File& takeFolder, const juce::Str
         juce::ModalCallbackFunction::create([safe, takeFolder](int result) {
             if (result != 1 || safe == nullptr) return;
             if (safe->isTakeBusy(takeFolder)) return;
+            if (!pluginrack::verifyTakeFolder(toFsPath(takeFolder))) {
+                juce::AlertWindow::showMessageBoxAsync(
+                    juce::MessageBoxIconType::WarningIcon, "PluginRack",
+                    "This take folder changed or was not created by PluginRack. "
+                    "It was not moved to the Recycle Bin.");
+                safe->refreshTakes();
+                return;
+            }
             // Never a permanent delete: moveToTrash or nothing.
             if (!takeFolder.moveToTrash()) {
                 juce::AlertWindow::showMessageBoxAsync(

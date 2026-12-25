@@ -1,4 +1,5 @@
 #include "pluginrack/Recorder.h"
+#include "pluginrack/RecordingScanner.h"
 #include "pluginrack/Utf8Path.h"
 
 #include <algorithm>
@@ -215,6 +216,15 @@ MultiTrackRecorder::StartResult MultiTrackRecorder::start(
     std::vector<std::string> rawNames;
     for (const auto& s : specs) rawNames.push_back(s.name);
     std::vector<std::string> names = uniqueTrackNames(rawNames);
+
+    std::vector<std::string> markedNames;
+    markedNames.reserve(names.size());
+    for (const auto& name : names) markedNames.push_back(name + ".wav");
+    if (!writeTakeMarker(folder, markedNames)) {
+        result.error = "Cannot write the take marker in " + utf8String(folder);
+        fs::remove_all(folder, ec);
+        return result;
+    }
 
     std::vector<std::unique_ptr<Track>> tracks;
     const int slots = std::max(
