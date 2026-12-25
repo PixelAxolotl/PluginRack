@@ -7,6 +7,7 @@
 #include "EffectEdits.h"
 #include "MultibandCurveComponent.h"
 #include "NativeThumbnail.h"
+#include "SafeMode.h"
 
 namespace {
 constexpr int kSlotGap = 4;
@@ -2158,7 +2159,10 @@ void RackView::refreshEditor() {
         retirePrevious();
         // No GUI: there is nothing to dock or touch (the card still shows the
         // plugin's name and its bypass switch).
-        noEditorLabel.setText("This plugin has no editor", juce::dontSendNotification);
+        noEditorLabel.setText(safeMode::allowsPluginEditor()
+                                  ? "This plugin has no editor"
+                                  : "Plugin editors are disabled in safe mode",
+                              juce::dontSendNotification);
         noEditorLabel.setVisible(true);
         noEditorBypass.setVisible(true);
         noEditorBypass.setToggleState(focus->bypassed.get(), juce::dontSendNotification);
@@ -5258,6 +5262,7 @@ AudioEngine::InsertSlot* RackView::findInsertById(std::uint32_t id) const {
 }
 
 void RackView::queueChannelPrewarm() {
+    if (!safeMode::allowsPluginEditor()) return;
     const auto* inserts = currentInserts();
     if (inserts == nullptr) return;
     for (const auto& slot : *inserts) {
@@ -5274,6 +5279,7 @@ void RackView::queueChannelPrewarm() {
 }
 
 void RackView::pumpPrewarm() {
+    if (!safeMode::allowsPluginEditor()) return;
     const auto* inserts = currentInserts();
     const int budget = juce::jlimit(3, kPrewarmCeiling,
                                     inserts != nullptr

@@ -113,6 +113,7 @@ target_sources(pluginrack_app PRIVATE
     src/RecordView.h
     src/SceneBridge.cpp
     src/SceneBridge.h
+    src/SafeMode.h
     src/SideChainBar.cpp
     src/SideChainBar.h
     src/SettingsView.cpp
@@ -241,6 +242,7 @@ if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
         tests/test_level_meter.cpp
         tests/test_parameter_metadata.cpp
         tests/test_staged_commit.cpp
+        tests/test_safe_mode.cpp
         tests/test_wasapi_loopback_decode.cpp
         tests/test_theme.cpp
         src/AudioEngine.cpp
@@ -257,6 +259,7 @@ if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
         src/PluginUiHostClient.cpp
         src/RestrictedHost.cpp
         src/PluginLibrary.cpp
+        src/SafeMode.h
         src/WasapiLoopbackCapture.cpp
         src/WindowsEndpointFormat.cpp
         src/LevelMeter.cpp

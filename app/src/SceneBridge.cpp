@@ -1,6 +1,7 @@
 #include "SceneBridge.h"
 
 #include "AppPaths.h"
+#include "SafeMode.h"
 
 #include <algorithm>
 
@@ -305,6 +306,7 @@ juce::String SceneBridge::save(const pluginrack::Scene& scene) {
 }
 
 juce::String SceneBridge::save(const pluginrack::Scene& scene, const juce::File& file) {
+    if (!safeMode::allowsSessionWrites()) return safeMode::kWriteBlockedMessage;
     const auto validationError = firstValidationError(scene);
     if (validationError.isNotEmpty()) return validationError;
 
@@ -319,6 +321,7 @@ juce::String SceneBridge::save(const pluginrack::Scene& scene, const juce::File&
 }
 
 juce::String SceneBridge::saveNamed(const pluginrack::Scene& scene, const juce::String& name) {
+    if (!safeMode::allowsSessionWrites()) return safeMode::kWriteBlockedMessage;
     // "Mix" and "Mix.json" both sanitize to Mix.json, so the second save
     // would overwrite the first without a word.
     juce::String clean;
@@ -329,6 +332,7 @@ juce::String SceneBridge::saveNamed(const pluginrack::Scene& scene, const juce::
 
 juce::String SceneBridge::saveDocumentNamed(const pluginrack::SceneDocument& document,
                                             const juce::String& name) {
+    if (!safeMode::allowsSessionWrites()) return safeMode::kWriteBlockedMessage;
     juce::String clean;
     if (const auto error = validateSaveName(name, clean); error.isNotEmpty()) return error;
 
@@ -355,6 +359,7 @@ juce::String SceneBridge::saveDocumentNamed(const pluginrack::SceneDocument& doc
 }
 
 juce::String SceneBridge::saveDocumentLast(const pluginrack::SceneDocument& document) {
+    if (!safeMode::allowsSessionWrites()) return safeMode::kWriteBlockedMessage;
     juce::String json;
     if (const auto error = serializeDocumentForWrite(document, json); error.isNotEmpty())
         return error;
@@ -385,6 +390,7 @@ juce::String SceneBridge::saveDocumentLast(const pluginrack::SceneDocument& docu
 }
 
 juce::String SceneBridge::saveLast(const pluginrack::Scene& scene) {
+    if (!safeMode::allowsSessionWrites()) return safeMode::kWriteBlockedMessage;
     const auto validationError = firstValidationError(scene);
     if (validationError.isNotEmpty()) return validationError;
 
@@ -409,6 +415,7 @@ juce::String SceneBridge::saveLast(const pluginrack::Scene& scene) {
 }
 
 bool SceneBridge::deleteSave(const juce::String& name) {
+    if (!safeMode::allowsSessionWrites()) return false;
     const auto clean = sanitizeSaveName(name);
     if (clean.isEmpty() || isReservedSaveName(clean)) return false;
     const auto file = getSaveFile(clean);
@@ -426,6 +433,7 @@ bool SceneBridge::deleteSave(const juce::String& name) {
 }
 
 juce::String SceneBridge::renameSave(const juce::String& oldName, const juce::String& newName) {
+    if (!safeMode::allowsSessionWrites()) return safeMode::kWriteBlockedMessage;
     if (newName.trim().endsWithIgnoreCase(".json"))
         return "The .json extension is added automatically. Please choose a name without it.";
     const auto oldClean = sanitizeSaveName(oldName);
@@ -458,6 +466,7 @@ juce::String SceneBridge::getDefaultSaveName() {
 }
 
 void SceneBridge::setDefaultSaveName(const juce::String& name) {
+    if (!safeMode::allowsSessionWrites()) return;
     const auto dirResult = getScenesDirectory().createDirectory();
     if (dirResult.failed()) return;
     const auto file = getScenesDirectory().getChildFile("default_save.txt");
@@ -469,12 +478,14 @@ void SceneBridge::setDefaultSaveName(const juce::String& name) {
 }
 
 void SceneBridge::writeSaveFailureNote(const juce::String& error) {
+    if (!safeMode::allowsRecoveryWrites()) return;
     const auto directoryResult = getScenesDirectory().createDirectory();
     if (directoryResult.failed()) return;
     saveFailureNoteFile().replaceWithText(error.substring(0, 4096));
 }
 
 juce::String SceneBridge::takeSaveFailureNote() {
+    if (!safeMode::allowsRecoveryWrites()) return {};
     const auto file = saveFailureNoteFile();
     if (!file.existsAsFile()) return {};
     const auto note = file.loadFileAsString().trim();
@@ -487,6 +498,7 @@ juce::File SceneBridge::getCleanExitMarkerFile(const juce::File& scenesDirectory
 }
 
 void SceneBridge::writeCleanExitMarker(const juce::File& scenesDirectory) {
+    if (!safeMode::allowsRecoveryWrites()) return;
     const auto directoryResult = scenesDirectory.createDirectory();
     if (directoryResult.failed()) return;
     getCleanExitMarkerFile(scenesDirectory).replaceWithText(
@@ -510,12 +522,14 @@ juce::File SceneBridge::getRestoreAttemptMarkerFile(const juce::File& scenesDire
 }
 
 void SceneBridge::writeRestoreAttemptMarker(const juce::File& scenesDirectory) {
+    if (!safeMode::allowsRecoveryWrites()) return;
     const auto directoryResult = scenesDirectory.createDirectory();
     if (directoryResult.failed()) return;
     getRestoreAttemptMarkerFile(scenesDirectory).replaceWithText("restore in progress");
 }
 
 void SceneBridge::clearRestoreAttemptMarker(const juce::File& scenesDirectory) {
+    if (!safeMode::allowsRecoveryWrites()) return;
     getRestoreAttemptMarkerFile(scenesDirectory).deleteFile();
 }
 
@@ -524,6 +538,7 @@ bool SceneBridge::hasRestoreAttemptMarker(const juce::File& scenesDirectory) {
 }
 
 juce::File SceneBridge::quarantineCrashedAutosave(const juce::File& scenesDirectory) {
+    if (!safeMode::allowsRecoveryWrites()) return {};
     // Only the candidate the failed restore actually selected moves aside; a
     // backup left beside it stays available as the normal fallback.
     auto failing = recordedCandidate(scenesDirectory);
@@ -569,6 +584,7 @@ juce::File SceneBridge::quarantineCrashedAutosave(const juce::File& scenesDirect
 SceneBridge::StartupRecovery SceneBridge::beginStartupRecovery(
     const juce::File& scenesDirectory) {
     StartupRecovery plan;
+    if (!safeMode::allowsRecoveryWrites()) return plan;
     if (!hasUncleanAutosave(scenesDirectory)) {
         // Nothing to restore; clear markers whose autosave is already gone.
         clearRestoreAttemptMarker(scenesDirectory);
@@ -595,6 +611,7 @@ SceneBridge::StartupRecovery SceneBridge::beginStartupRecovery(
 }
 
 juce::File SceneBridge::finishRestoreAttempt(bool restored, const juce::File& scenesDirectory) {
+    if (!safeMode::allowsRecoveryWrites()) return {};
     if (restored) {
         // The attempt is complete; a later crash is a new crash, not this one.
         clearRestoreAttemptMarker(scenesDirectory);

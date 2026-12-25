@@ -2,6 +2,7 @@
 
 #include "AppPaths.h"
 #include "PluginPrepare.h"
+#include "SafeMode.h"
 #include "Theme.h"
 
 #include <pluginrack/SceneLimits.h>
@@ -384,6 +385,7 @@ int PluginHost::getLatencySamples() const {
 bool PluginHost::applyState(const juce::String& stateBase64, int timeoutMs,
                             juce::String& error) {
     error.clear();
+    if (!safeMode::allowsPluginLoad()) return true;
     if (stateBase64.isEmpty()) return true;
     if (auto host = childHost_.load(std::memory_order_acquire)) {
         if (!host->setState(stateBase64, timeoutMs, error)) return false;
@@ -497,6 +499,10 @@ void PluginHost::invalidateParameterInfoCache() {
 bool PluginHost::loadChildHost(const juce::File& file, int pluginUniqueId,
                                const juce::String& stateBase64, double sampleRate,
                                int bufferSize, int readyTimeoutMs, juce::String& error) {
+    if (!safeMode::allowsPluginLoad()) {
+        error = safeMode::kPluginBlockedMessage;
+        return false;
+    }
     stopChildHost();
     stopUiHost();
     invalidateParameterInfoCache();
@@ -522,6 +528,11 @@ bool PluginHost::loadChildHost(const juce::File& file, int pluginUniqueId,
 bool PluginHost::adoptChildHost(std::unique_ptr<PluginProcessHost> host,
                                 const juce::String& stateBase64, double sampleRate,
                                 int bufferSize, int timeoutMs, juce::String& error) {
+    if (!safeMode::allowsPluginLoad()) {
+        if (host != nullptr) host->killAndReap();
+        error = safeMode::kPluginBlockedMessage;
+        return false;
+    }
     if (host == nullptr) {
         error = "No child host was handed over.";
         return false;
@@ -589,6 +600,11 @@ bool PluginHost::adoptPreparedChildHost(std::unique_ptr<PluginProcessHost> host,
     // latency query, so this only publishes: no setState, no prepare, no
     // latencySamples. Anything blocking here stalls the message thread for up
     // to ~600 ms.
+    if (!safeMode::allowsPluginLoad()) {
+        if (host != nullptr) host->killAndReap();
+        error = safeMode::kPluginBlockedMessage;
+        return false;
+    }
     if (host == nullptr) {
         error = "No child host was handed over.";
         return false;
@@ -1007,6 +1023,11 @@ bool PluginHost::hasRemoteEditor() const {
 bool PluginHost::startUiHost(const juce::String& stateBase64, void* parentHwnd, int timeoutMs,
                              juce::String& error) {
     error.clear();
+    if (!safeMode::allowsPluginEditor()) {
+        error = safeMode::kEditorBlockedMessage;
+        remoteEditorError_ = error;
+        return false;
+    }
     if (remoteEditorRunning()) return true;
     if (!beginStartUiHost(stateBase64, parentHwnd, timeoutMs, error)) return false;
     for (;;) {
@@ -1020,6 +1041,11 @@ bool PluginHost::startUiHost(const juce::String& stateBase64, void* parentHwnd, 
 bool PluginHost::beginStartUiHost(const juce::String& stateBase64, void* parentHwnd,
                                   int timeoutMs, juce::String& error) {
     error.clear();
+    if (!safeMode::allowsPluginEditor()) {
+        error = safeMode::kEditorBlockedMessage;
+        remoteEditorError_ = error;
+        return false;
+    }
     if (remoteEditorRunning()) return true;
     // Retire any previous host first, then capture the generation: a
     // stopUiHost that lands while this start is pending (slot removed, timer
@@ -1082,6 +1108,11 @@ bool PluginHost::remoteEditorStarting() const {
 bool PluginHost::ensureUiHostStarted(const juce::String& stateBase64, void* parentHwnd,
                                      int timeoutMs, juce::String& error) {
     error.clear();
+    if (!safeMode::allowsPluginEditor()) {
+        error = safeMode::kEditorBlockedMessage;
+        remoteEditorError_ = error;
+        return false;
+    }
     if (remoteEditorRunning()) return true;
     if (remoteEditorStarting()) {
         // A preload is already loading this slot: reuse it instead of stopping
@@ -1112,6 +1143,10 @@ bool PluginHost::showEditorInBay(void* parentHwnd, int clientX, int clientY, int
     // Starts the UI host on demand: the first dock pays the 5 s load, later
     // docks reuse the running editor. The state is the live child state with
     // the last-known fallback, never a truncated or in-process blob.
+    if (!safeMode::allowsPluginEditor()) {
+        remoteEditorError_ = safeMode::kEditorBlockedMessage;
+        return false;
+    }
     if (remoteEditorStarting()) {
         // The process exists but is still loading: sending show now would time
         // out and kill it. The rack timer finishes the start and re-docks.
@@ -1208,6 +1243,7 @@ void PluginHost::closeEditorWindow(juce::DocumentWindow* window) {
 }
 
 void PluginHost::showEditor() {
+    if (!safeMode::allowsPluginEditor()) return;
     // A child-hosted slot (childHostEnabled) edits only through the rack bay:
     // hasRemoteEditor is true, the UI host refuses show without a parent, and
     // the slot holds no in-process editor to float.
@@ -1251,6 +1287,7 @@ void PluginHost::showEditor() {
 }
 
 juce::AudioProcessorEditor* PluginHost::createEditorForDock() {
+    if (!safeMode::allowsPluginEditor()) return nullptr;
     // Child-hosted slots (childHostEnabled) have no in-process editor to
     // dock: hasRemoteEditor is true and the rack already branches to the
     // remote bay, so null guards any stale caller. Slots without a child
@@ -1293,6 +1330,7 @@ void PluginHost::closeFloatingEditor() {
 
 juce::String PluginHost::loadPlugin(const juce::File& file, const juce::String& stateBase64,
                                     int pluginUniqueId) {
+    if (!safeMode::allowsPluginLoad()) return safeMode::kPluginBlockedMessage;
     double sampleRate = 0.0;
     int bufferSize = 0;
     {
@@ -1368,6 +1406,10 @@ bool isRemotePath(const juce::File& file) {
 juce::Array<juce::PluginDescription> PluginHost::scanFile(const juce::File& file,
                                                           juce::String& error) {
     juce::Array<juce::PluginDescription> descriptions;
+    if (!safeMode::allowsPluginLoad()) {
+        error = safeMode::kPluginBlockedMessage;
+        return descriptions;
+    }
 
     if (isRemotePath(file)) {
         error = "Network plugin paths are not supported.";
@@ -1404,6 +1446,12 @@ juce::Array<juce::PluginDescription> PluginHost::scanFile(const juce::File& file
     bool scanTimedOut = false;
     bool outputCapped = false;
     while (child.isRunning()) {
+        if (!safeMode::allowsPluginLoad()) {
+            child.kill();
+            child.waitForProcessToFinish(5000);
+            error = safeMode::kPluginBlockedMessage;
+            return descriptions;
+        }
         char chunk[4096];
         const int read = child.readProcessOutput(chunk, sizeof(chunk));
         if (read > 0) {
@@ -1461,6 +1509,10 @@ juce::Array<juce::PluginDescription> PluginHost::scanFile(const juce::File& file
 juce::Array<juce::PluginDescription> PluginHost::scanFileInProcess(const juce::File& file,
                                                                    juce::String& error) {
     juce::Array<juce::PluginDescription> descriptions;
+    if (!safeMode::allowsPluginLoad()) {
+        error = safeMode::kPluginBlockedMessage;
+        return descriptions;
+    }
 
     if (isRemotePath(file)) {
         error = "Network plugin paths are not supported.";
@@ -1507,6 +1559,10 @@ PluginHost::LoadedPlugin PluginHost::instantiate(const juce::PluginDescription& 
                                                  const juce::String& stateBase64) {
     LoadedPlugin loaded;
     loaded.path = file.getFullPathName();
+    if (!safeMode::allowsPluginLoad()) {
+        loaded.error = safeMode::kPluginBlockedMessage;
+        return loaded;
+    }
     // Never configure or prepare an instance at 0 Hz / 0 frames: a restore can
     // run before the clock device reports its format, and plugins that size
     // internal buffers in prepareToPlay then fault on the first real block.
@@ -1628,6 +1684,12 @@ PluginHost::LoadedPlugin PluginHost::instantiate(const juce::PluginDescription& 
 PluginHost::LoadedPlugin PluginHost::loadFromFile(const juce::File& file, double sampleRate,
                                                   int bufferSize, const juce::String& stateBase64,
                                                   int pluginUniqueId) {
+    if (!safeMode::allowsPluginLoad()) {
+        LoadedPlugin loaded;
+        loaded.path = file.getFullPathName();
+        loaded.error = safeMode::kPluginBlockedMessage;
+        return loaded;
+    }
     juce::String error;
     const auto descriptions = scanFile(file, error);
     if (descriptions.isEmpty()) {
