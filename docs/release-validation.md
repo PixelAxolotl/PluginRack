@@ -16,18 +16,24 @@ exercise the soak harness itself, not PluginRack's audio path.
 | Check | Command | Result |
 | --- | --- | --- |
 | Harness parses | `[Parser]::ParseFile` on `tools/soak-child-dsp.ps1` | `parse ok` |
-| Dry run, valid arguments | `.\tools\soak-child-dsp.ps1 -Exe <stub> -OutDir <tmp>\out -AppDataDir <tmp>\appdata -Runs 3 -LoadSeconds 1 -SoakSeconds 2 -DryRun` | exit 0, printed the plan, wrote `soak-plan.json`, did not create `<tmp>\appdata` |
-| Dry run leaves the profile alone | same with an existing `PluginRack.settings` in `<tmp>\appdata` | settings hash unchanged, no `scenes` or `logs` directory created |
+| Dry run, default profile | `.\tools\soak-child-dsp.ps1 -Exe <stub> -OutDir <tmp>\out -DryRun` | exit 0, `soak-plan.json` written; profile basename matched `PluginRack-soak-[0-9a-f]{32}` directly under `[IO.Path]::GetTempPath()`; no profile directory created |
+| Dry run, explicit profile | same with `-AppDataDir <temp>\PluginRack-soak-<32 hex>` | exit 0, the given profile was kept |
+| Rejected profiles | `-AppDataDir` set to the live profile, uppercase hex, a wrong prefix, 31 hex, or a nested directory | each threw: `must be named PluginRack-soak-<32 lowercase hex>` or `must be directly under <temp>` |
+| Profile reaches the child | `.cmd` stub echoing `%PLUGINRACK_SOAK_PROFILE%` and `%PLUGINRACK_ENABLE_DIAGNOSTICS%` | child saw the plan's basename and `1` |
+| Environment restored | same run with previous values set in the shell | `PLUGINRACK_SOAK_PROFILE` and `PLUGINRACK_ENABLE_DIAGNOSTICS` were back to their previous values afterwards |
+| Already-running guard | a process named `PluginRack` started from a copied stub, then a soak run | threw `PluginRack is already running (PID ...); close it before a soak` before launching |
+| Marker refresh is read | stub that writes `<profile>\scenes\clean-exit.txt`, and a run with a one-hour-old marker | CSV showed `markerRefreshed=True` for the fresh marker and `False` for the stale one |
 | Invalid `-Runs` | `-Runs 0 -DryRun` | threw `Runs must be at least 1 (got 0)` |
 | Negative duration | `-SoakSeconds -1 -DryRun` | threw `LoadSeconds and SoakSeconds must not be negative` |
 | Negative `-MaxFailures` | `-MaxFailures -2 -DryRun` | threw `MaxFailures must not be negative` |
 | Missing executable | `-Exe <tmp>\nope.exe -DryRun` | threw `Executable not found: ...` |
 | Failure reporting and fail-fast | `.\tools\soak-child-dsp.ps1 -Exe <stub-fail.cmd> -Runs 2 -MaxFailures 1 -ReadyTimeoutSeconds 2 -LoadSeconds 0 -SoakSeconds 0` | run 1 `exited-during-load exit=3`; stopped after 1 failure; summary `completedRuns=1 failures=1 skippedRuns=1`; process exit 1 |
 
-The failure check used a two-line `.cmd` stub that exits with code 3. It proves
-the harness classifies a dead child, stops at `-MaxFailures`, writes the CSV and
-JSON summary and returns a failing exit code. It does not prove PluginRack's own
-shutdown path.
+The stub runs prove the harness validates the profile, passes both variables to
+the child, restores them, refuses to launch over a running app, and classifies a
+dead child. They do not prove PluginRack's own shutdown path: no run reached a
+ready window, so the `ok` to `marker-missing`/`marker-stale` transition is
+implemented but unobserved here.
 
 ## Automated checks in the repository
 
@@ -44,7 +50,7 @@ ctest --test-dir build -C Release --output-on-failure
 | Recorder and WAV writes | `test_recorder`, `test_capture_cursor` | seconds of audio in memory, not an 8 h take on disk |
 | Recall and save identity | `test_scene_codec`, `test_scene_document`, `test_scene_validator`, `test_staged_commit` | one recall per case, not 1,000 in a row |
 | Render soak | `pluginrack_render_soak_unity-440`, `pluginrack_render_soak_soak-bus`, `pluginrack_render_soak_soak-chain` | 10 s headless renders |
-| Soak harness | `tools/soak-child-dsp.ps1 -DryRun` | validates arguments only; no audio path |
+| Soak harness | `tools/soak-child-dsp.ps1 -DryRun` | validates arguments and the temp profile only; no audio path |
 
 ## Stress targets
 
@@ -59,10 +65,12 @@ failure.
     -OutDir build\soak\mix-24h
 ```
 
-Run it on the reference rig with the mix under test restored at startup. Watch
-for a rising `readyMs`, `renderMisses`/underruns in the app log, memory growth and
-any crash file. Then confirm `soak-summary.json` has `failures=0` and
-`soak-results.csv` has one `ok` row.
+Seed the soak profile (the `PluginRack-soak-...` directory the dry run prints)
+with the mix under test before starting; the harness never reads or writes the
+live profile. Watch for a rising `readyMs`, `renderMisses`/underruns in the app
+log, memory growth and any crash file. Then confirm `soak-summary.json` has
+`failures=0` and the single `soak-results.csv` row is `ok` with
+`markerRefreshed=True`.
 
 Status: **not run** (needs the app and the reference rig for 24 h).
 
@@ -196,10 +204,17 @@ Status: **not run** in this worktree.
 ## Known limits
 
 - `tools/soak-child-dsp.ps1` launches the real app and opens real audio devices.
-  `-DryRun` only validates arguments; it exercises none of the audio path.
+  `-DryRun` only validates arguments and the profile; it exercises none of the
+  audio path.
 - The harness measures launch/ready/soak/close cycles. It does not record audio,
   cycle a physical device, or repeat recalls; those procedures above are manual
   or separate until a harness exists.
-- `-AppDataDir` keeps a harness check away from the real profile. A real stress
-  run should use the real profile so it restores the real rig.
+- The harness only accepts a `PluginRack-soak-<32 lowercase hex>` directory
+  directly under the system temp directory, and never the live profile. It sets
+  `PLUGINRACK_SOAK_PROFILE` (basename) and `PLUGINRACK_ENABLE_DIAGNOSTICS=1` for
+  the child and restores the previous values in `finally`. The app side must
+  resolve that basename under its temp directory and keep `closeToTray` off; that
+  part is implemented in the app, not by this script.
+- The harness never writes settings or the clean-exit marker. It only reads the
+  marker and requires each run's to be newer than that run's start.
 - No hardware result can be produced in a headless build environment.

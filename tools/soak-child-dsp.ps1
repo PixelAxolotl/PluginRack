@@ -10,8 +10,8 @@ param(
     [string]$OutDir = "",
     # Stop launching once this many runs have failed; 0 keeps going.
     [int]$MaxFailures = 0,
-    # Root that holds PluginRack.settings, scenes and logs. Override it to keep
-    # a harness check away from the real profile.
+    # Soak profile directory: <temp>\PluginRack-soak-<32 lowercase hex>.
+    # Empty creates a fresh one. The live profile is never accepted.
     [string]$AppDataDir = "",
     # Validate the arguments and write soak-plan.json without launching anything.
     [switch]$DryRun
@@ -22,8 +22,30 @@ $ErrorActionPreference = "Stop"
 $repoRoot = Split-Path -Parent $PSScriptRoot
 if (-not $Exe) { $Exe = Join-Path $repoRoot "PluginRack.exe" }
 if (-not $OutDir) { $OutDir = Join-Path $repoRoot "build\soak" }
-if (-not $AppDataDir) { $AppDataDir = Join-Path $env:APPDATA "PluginRack" }
-$settingsPath = Join-Path $AppDataDir "PluginRack.settings"
+
+$tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\', '/')
+$liveProfile = [IO.Path]::GetFullPath((Join-Path $env:APPDATA "PluginRack")).TrimEnd('\', '/')
+
+if (-not $AppDataDir) {
+    do {
+        $profileName = "PluginRack-soak-" + [guid]::NewGuid().ToString("N")
+        $AppDataDir = Join-Path $tempRoot $profileName
+    } while (Test-Path -LiteralPath $AppDataDir)
+} else {
+    $AppDataDir = [IO.Path]::GetFullPath($AppDataDir).TrimEnd('\', '/')
+    $profileName = Split-Path -Leaf $AppDataDir
+    $profileParent = (Split-Path -Parent $AppDataDir).TrimEnd('\', '/')
+    if ($profileName -cnotmatch '^PluginRack-soak-[0-9a-f]{32}$') {
+        throw "AppDataDir must be named PluginRack-soak-<32 lowercase hex>: $AppDataDir"
+    }
+    if (-not $profileParent.Equals($tempRoot, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "AppDataDir must be directly under $tempRoot (got $profileParent)"
+    }
+}
+if ($AppDataDir.Equals($liveProfile, [StringComparison]::OrdinalIgnoreCase)) {
+    throw "AppDataDir must not be the live profile: $liveProfile"
+}
+
 $scenesDir = Join-Path $AppDataDir "scenes"
 $markerPath = Join-Path $scenesDir "clean-exit.txt"
 $logDir = Join-Path $AppDataDir "logs"
@@ -35,14 +57,19 @@ if ($LoadSeconds -lt 0 -or $SoakSeconds -lt 0) {
 }
 if ($ReadyTimeoutSeconds -lt 1) { throw "ReadyTimeoutSeconds must be at least 1" }
 if ($MaxFailures -lt 0) { throw "MaxFailures must not be negative" }
-if (-not (Test-Path $Exe)) { throw "Executable not found: $Exe" }
+if (-not (Test-Path -LiteralPath $Exe)) { throw "Executable not found: $Exe" }
 New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
 
 if ($DryRun) {
     $plan = [pscustomobject]@{
         dryRun           = $true
         exe              = $Exe
-        appDataDir       = $AppDataDir
+        profile          = $profileName
+        profileDir       = $AppDataDir
+        profileEnv       = [pscustomobject]@{
+            PLUGINRACK_SOAK_PROFILE      = $profileName
+            PLUGINRACK_ENABLE_DIAGNOSTICS = "1"
+        }
         outDir           = $OutDir
         runs             = $Runs
         loadSeconds      = $LoadSeconds
@@ -54,34 +81,21 @@ if ($DryRun) {
         generated        = (Get-Date).ToString("s")
     }
     $plan | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $OutDir "soak-plan.json")
-    Write-Output ("DRY RUN: {0} runs x ({1}s load + {2}s soak), exe={3}, appData={4}, out={5}" -f `
+    Write-Output ("DRY RUN: {0} runs x ({1}s load + {2}s soak), exe={3}, profile={4}, out={5}" -f `
         $Runs, $LoadSeconds, $SoakSeconds, $Exe, $AppDataDir, $OutDir)
     exit 0
 }
 
-# The soak owns closeToTray for its duration so WM_CLOSE runs the real shutdown
-# path (and the exit autosave) instead of hiding the window to the tray.
-$settingsBackup = $null
-if (Test-Path $settingsPath) {
-    $settingsBackup = Get-Content -LiteralPath $settingsPath -Raw
-    $patched = $settingsBackup -replace 'name="closeToTray" val="[^"]*"', 'name="closeToTray" val="0"'
-    if ($patched -notmatch 'name="closeToTray"') {
-        $patched = $settingsBackup -replace '</PROPERTIES>', '  <VALUE name="closeToTray" val="0"/>' + "`r`n</PROPERTIES>"
+function Assert-NoRunningApp {
+    $running = @(Get-Process -Name "PluginRack" -ErrorAction SilentlyContinue)
+    if ($running.Count -gt 0) {
+        throw ("PluginRack is already running (PID {0}); close it before a soak" -f `
+            (($running | ForEach-Object { $_.Id }) -join ","))
     }
-    Set-Content -LiteralPath $settingsPath -Value $patched -NoNewline
 }
 
-# A stale autosave from an earlier session would raise the recovery prompt on
-# every launch and block the loop, so declare the pre-soak state clean once.
-New-Item -ItemType Directory -Path $scenesDir -Force | Out-Null
-Set-Content -LiteralPath $markerPath -Value ([string][DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())
-
-$crashBefore = @{}
-Get-ChildItem -LiteralPath $logDir -Filter "crash-*.txt" -ErrorAction SilentlyContinue |
-    ForEach-Object { $crashBefore[$_.FullName] = $true }
-
 function Get-LogLength {
-    if (Test-Path $logPath) { return (Get-Item -LiteralPath $logPath).Length }
+    if (Test-Path -LiteralPath $logPath) { return (Get-Item -LiteralPath $logPath).Length }
     return 0
 }
 
@@ -100,12 +114,27 @@ function Wait-ForWindow {
     return $false
 }
 
+Assert-NoRunningApp
+Write-Output ("profile: {0} ({1})" -f $profileName, $AppDataDir)
+
+$crashBefore = @{}
+Get-ChildItem -LiteralPath $logDir -Filter "crash-*.txt" -ErrorAction SilentlyContinue |
+    ForEach-Object { $crashBefore[$_.FullName] = $true }
+
 $results = New-Object System.Collections.Generic.List[object]
 $failures = 0
+
+# The app chooses its soak profile from this environment; the harness restores
+# whatever the shell had afterwards.
+$previousProfile = [Environment]::GetEnvironmentVariable("PLUGINRACK_SOAK_PROFILE", "Process")
+$previousDiagnostics = [Environment]::GetEnvironmentVariable("PLUGINRACK_ENABLE_DIAGNOSTICS", "Process")
+[Environment]::SetEnvironmentVariable("PLUGINRACK_SOAK_PROFILE", $profileName, "Process")
+[Environment]::SetEnvironmentVariable("PLUGINRACK_ENABLE_DIAGNOSTICS", "1", "Process")
 
 try {
     for ($run = 1; $run -le $Runs; $run++) {
         $offset = Get-LogLength
+        $runStartUtc = [DateTime]::UtcNow
         $started = Get-Date
         $line = "run {0:D2}/{1}: start {2:HH:mm:ss}" -f $run, $Runs, $started
         Write-Output $line
@@ -135,11 +164,9 @@ try {
                     $outcome = "exited-during-soak"
                 } else {
                     # Real shutdown path: exit autosave, plugin teardown, marker.
-                    $closed = $process.CloseMainWindow()
+                    $process.CloseMainWindow() | Out-Null
                     if (-not $process.WaitForExit(20000)) {
                         $outcome = "close-timeout"
-                        $process.Kill()
-                        $process.WaitForExit(10000) | Out-Null
                     }
                 }
             }
@@ -162,6 +189,18 @@ try {
             $outcome = "nonzero-exit"
         }
 
+        # A clean shutdown refreshes the marker. An old marker means the app
+        # closed without reaching its exit path, so the run is not a pass.
+        $markerUtc = $null
+        $markerRefreshed = $false
+        if (Test-Path -LiteralPath $markerPath) {
+            $markerUtc = (Get-Item -LiteralPath $markerPath).LastWriteTimeUtc
+            $markerRefreshed = $markerUtc -ge $runStartUtc
+        }
+        if ($outcome -eq "ok" -and -not $markerRefreshed) {
+            $outcome = if ($null -eq $markerUtc) { "marker-missing" } else { "marker-stale" }
+        }
+
         $newCrashes = @()
         Get-ChildItem -LiteralPath $logDir -Filter "crash-*.txt" -ErrorAction SilentlyContinue |
             Where-Object { -not $crashBefore.ContainsKey($_.FullName) } |
@@ -173,11 +212,8 @@ try {
         if ($newCrashes.Count -gt 0) { $outcome = "crash-log" }
         if ($outcome -ne "ok") {
             $failures++
-            # Leave a clean marker so the next launch is not stopped by the
-            # recovery prompt; the run's own evidence is in the crash file.
-            Set-Content -LiteralPath $markerPath -Value ([string][DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())
             $runLog = Join-Path $OutDir ("run{0:D2}-log.txt" -f $run)
-            if (Test-Path $logPath) {
+            if (Test-Path -LiteralPath $logPath) {
                 $stream = [System.IO.File]::Open($logPath, 'Open', 'Read', 'ReadWrite')
                 try {
                     $length = $stream.Length
@@ -196,11 +232,14 @@ try {
             readyMs = $readyMs
             durationSec = [int]((Get-Date) - $started).TotalSeconds
             exitCode = $exitCode
+            markerUtc = if ($null -ne $markerUtc) { $markerUtc.ToString("s") } else { "" }
+            markerRefreshed = $markerRefreshed
             newCrashes = ($newCrashes -join ",")
             started = $started.ToString("s")
         }
         $results.Add($result)
-        Write-Output ("run {0:D2}: {1} ready={2}ms exit={3} crashes={4}" -f $run, $outcome, $readyMs, $exitCode, ($newCrashes -join ","))
+        Write-Output ("run {0:D2}: {1} ready={2}ms exit={3} marker={4} crashes={5}" -f `
+            $run, $outcome, $readyMs, $exitCode, $markerRefreshed, ($newCrashes -join ","))
         if ($MaxFailures -gt 0 -and $failures -ge $MaxFailures) {
             Write-Output ("stopping after {0} failure(s): MaxFailures reached" -f $failures)
             break
@@ -209,9 +248,8 @@ try {
     }
 }
 finally {
-    if ($null -ne $settingsBackup) {
-        Set-Content -LiteralPath $settingsPath -Value $settingsBackup -NoNewline
-    }
+    [Environment]::SetEnvironmentVariable("PLUGINRACK_SOAK_PROFILE", $previousProfile, "Process")
+    [Environment]::SetEnvironmentVariable("PLUGINRACK_ENABLE_DIAGNOSTICS", $previousDiagnostics, "Process")
 }
 
 $results | Export-Csv -LiteralPath (Join-Path $OutDir "soak-results.csv") -NoTypeInformation
@@ -226,7 +264,8 @@ $summary = [pscustomobject]@{
     soakSeconds = $SoakSeconds
     loadSeconds = $LoadSeconds
     exe = $Exe
-    appDataDir = $AppDataDir
+    profile = $profileName
+    profileDir = $AppDataDir
     finished = (Get-Date).ToString("s")
 }
 $summary | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $OutDir "soak-summary.json")
