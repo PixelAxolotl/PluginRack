@@ -498,6 +498,60 @@ inline juce::Rectangle<int> appDisplayArea() {
     return {};
 }
 
+// Requested size shrunk to a work area (placeWindowOverApp's margin).
+inline juce::Point<int> fitSizeToDisplay(int width, int height, juce::Rectangle<int> display) {
+    if (display.isEmpty()) return { width, height };
+    return { juce::jmin(width, juce::jmax(160, display.getWidth() - 24)),
+             juce::jmin(height, juce::jmax(120, display.getHeight() - 24)) };
+}
+
+// Bounds shrunk to the work area, then slid fully inside it.
+inline juce::Rectangle<int> constrainToDisplayArea(juce::Rectangle<int> desired,
+                                                   juce::Rectangle<int> display) {
+    if (display.isEmpty() || desired.isEmpty()) return desired;
+    return juce::Rectangle<int>(desired.getX(), desired.getY(),
+                                juce::jmin(desired.getWidth(), display.getWidth()),
+                                juce::jmin(desired.getHeight(), display.getHeight()))
+        .constrainedWithin(display);
+}
+
+// Reachable from this display iff the title strip is fully on-screen
+// vertically and title/body show at least the fit-size floors.
+inline bool boundsRemainAccessible(juce::Rectangle<int> bounds, juce::Rectangle<int> display) {
+    if (bounds.isEmpty() || display.isEmpty()) return false;
+    constexpr int kTitleBarH = 32;
+    const auto visible = bounds.getIntersection(display);
+    const auto titleBar = bounds.withHeight(juce::jmin(kTitleBarH, bounds.getHeight()));
+    const auto visibleTitleBar = titleBar.getIntersection(display);
+    return visibleTitleBar.getHeight() == titleBar.getHeight()
+        && visibleTitleBar.getWidth() >= 160
+        && visible.getWidth() >= 160
+        && visible.getHeight() >= 120;
+}
+
+// Bounds accepted by any display stay put (a spanning title may sit on the
+// smaller-overlap screen); stranded bounds recover to the fallback display.
+inline juce::Rectangle<int> recoverBoundsToDisplays(juce::Rectangle<int> desired,
+                                                    const std::vector<juce::Rectangle<int>>& displays,
+                                                    juce::Rectangle<int> fallbackDisplay) {
+    if (desired.isEmpty()) return desired;
+    for (const auto& display : displays)
+        if (boundsRemainAccessible(desired, display)) return desired;
+    const auto target = fallbackDisplay.isEmpty()
+                            ? (displays.empty() ? juce::Rectangle<int>{} : displays.front())
+                            : fallbackDisplay;
+    return constrainToDisplayArea(desired, target);
+}
+
+inline juce::Rectangle<int> constrainToVisibleDisplay(juce::Rectangle<int> desired) {
+    auto& displays = juce::Desktop::getInstance().getDisplays();
+    std::vector<juce::Rectangle<int>> areas;
+    areas.reserve(static_cast<size_t>(displays.displays.size()));
+    for (const auto& display : displays.displays)
+        areas.push_back(display.userBounds.toNearestInt());
+    return recoverBoundsToDisplays(desired, areas, appDisplayArea());
+}
+
 // Where a floating window should be centred: over the app window when it is
 // visible, clipped to its display so the window cannot open off-screen.
 inline juce::Rectangle<int> floatingWindowArea() {
@@ -521,9 +575,8 @@ inline void placeWindowOverApp(juce::TopLevelWindow& window, int width, int heig
         return;
     }
 
-    const int w = juce::jmin(width, juce::jmax(160, display.getWidth() - 24));
-    const int h = juce::jmin(height, juce::jmax(120, display.getHeight() - 24));
-    const auto bounds = juce::Rectangle<int>(w, h)
+    const auto size = fitSizeToDisplay(width, height, display);
+    const auto bounds = juce::Rectangle<int>(size.x, size.y)
                             .withCentre(anchor.getCentre()
                                         + juce::Point<int>(offsetX, offsetY));
     window.setBounds(bounds.constrainedWithin(display));

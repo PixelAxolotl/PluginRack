@@ -1,7 +1,7 @@
 #pragma once
 
 #include <cstdint>
-#include <fstream>
+#include <cstdio>
 #include <span>
 #include <string>
 #include <vector>
@@ -43,7 +43,7 @@ private:
     bool writeHeader(std::uint64_t dataBytes);
     bool fail(const char* message);
 
-    std::ofstream out_;
+    std::FILE* out_ = nullptr;
     std::string path_;
     std::string tempPath_;
     std::vector<char> bytes_;

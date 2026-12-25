@@ -12,6 +12,7 @@
 #include <JuceHeader.h>
 
 #include "SceneBridge.h"
+#include "AppPaths.h"
 
 #include <pluginrack/SceneDocument.h>
 #include <pluginrack/SceneLimits.h>
@@ -40,6 +41,27 @@ juce::File writeTempFile(const std::string& name, const std::string& text) {
 }
 
 } // namespace
+
+TEST_CASE("app tests keep scene and crash files out of the user's PluginRack folder") {
+    const auto live = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
+                          .getChildFile("PluginRack");
+    REQUIRE(appPaths::dataRoot() != live);
+    REQUIRE_FALSE(appPaths::dataRoot().isAChildOf(live));
+    REQUIRE(appPaths::file("logs").isAChildOf(appPaths::dataRoot()));
+}
+
+TEST_CASE("soak profiles must be single generated names under temp") {
+    const juce::String id = "PluginRack-soak-0123456789abcdef0123456789abcdef";
+    REQUIRE(appPaths::validSoakProfile(id));
+    REQUIRE_FALSE(appPaths::validSoakProfile("../" + id));
+    REQUIRE_FALSE(appPaths::validSoakProfile("PluginRack"));
+    REQUIRE_FALSE(appPaths::validSoakProfile(id.dropLastCharacters(1) + "/"));
+    juce::PropertiesFile::Options options;
+    options.applicationName = "PluginRack";
+    options.filenameSuffix = ".settings";
+    options.folderName = appPaths::dataRoot().getFullPathName();
+    REQUIRE(options.getDefaultFile() == appPaths::file("PluginRack.settings"));
+}
 
 TEST_CASE("a saved session loads back through validation") {
     pluginrack::SceneDocument document;
