@@ -90,12 +90,6 @@ if ($DryRun) {
     exit 0
 }
 
-# Never leave a previous pass's outputs beside a run that dies before writing.
-Get-ChildItem -LiteralPath $OutDir -File -ErrorAction SilentlyContinue |
-    Where-Object { $_.Name -in @("soak-results.csv", "soak-summary.json", "soak-plan.json") -or
-                   $_.Name -match '^run\d{2,}-log\.txt$' } |
-    ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force }
-
 function Assert-NoRunningApp {
     $running = @(Get-Process -Name "PluginRack" -ErrorAction SilentlyContinue)
     if ($running.Count -gt 0) {
@@ -125,6 +119,13 @@ function Wait-ForWindow {
 }
 
 Assert-NoRunningApp
+
+# Never leave a previous pass's outputs beside a run that dies before writing.
+Get-ChildItem -LiteralPath $OutDir -File -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -in @("soak-results.csv", "soak-summary.json", "soak-plan.json") -or
+                   $_.Name -match '^run\d{2,}-log\.txt$' } |
+    ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force }
+
 Write-Output ("profile: {0} ({1})" -f $profileName, $AppDataDir)
 
 $crashBefore = @{}

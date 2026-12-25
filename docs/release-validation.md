@@ -66,13 +66,18 @@ failure.
 ### 24 h mixing
 
 ```powershell
+$soakProfile = Join-Path ([IO.Path]::GetTempPath()) ("PluginRack-soak-" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path (Join-Path $soakProfile "scenes") | Out-Null
+# Copy the mix under test in as the autosave the app opens at startup.
+Copy-Item -LiteralPath <mix.json> -Destination (Join-Path $soakProfile "scenes\last.json") -ErrorAction Stop
 .\tools\soak-child-dsp.ps1 -Runs 1 -LoadSeconds 30 -SoakSeconds 86400 -MaxFailures 1 `
-    -OutDir build\soak\mix-24h
+    -AppDataDir $soakProfile -OutDir build\soak\mix-24h
 ```
 
-Seed the soak profile (the `PluginRack-soak-...` directory the dry run prints)
-with the mix under test before starting; the harness never reads or writes the
-live profile. Watch for a rising `readyMs`, `renderMisses`/underruns in the app
+Always pass `-AppDataDir`: without it every invocation, dry runs included, makes
+a new empty profile, and the soak would pass on the default rig instead of the
+mix. Check that the window shows the mix before leaving it. The harness never
+reads or writes the live profile. Watch for a rising `readyMs`, `renderMisses`/underruns in the app
 log, memory growth and any crash file. Then confirm `soak-summary.json` has
 `status="completed"`, `passed=true`, `failures=0` and the single
 `soak-results.csv` row is `ok` with `markerRefreshed=True`. A summary with
