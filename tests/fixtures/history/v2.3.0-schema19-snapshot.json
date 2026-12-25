@@ -1,0 +1,172 @@
+{
+  "_fixture": "Synthetic. Modelled on v2.3.0-beta (scene schema 19, document schema 18): plugin state capture markers, typed chain taps, bus routing and a snapshot. No user data.",
+  "schemaVersion": 18,
+  "name": "v2.3.0 snapshot session",
+  "defaultScene": 0,
+  "activeScene": 0,
+  "base": {
+    "schemaVersion": 19,
+    "name": "Studio B",
+    "sampleRate": 44100,
+    "bufferFrames": 128,
+    "channels": [
+      {
+        "id": 1,
+        "name": "Vox",
+        "layout": "Mono",
+        "gainDb": 0.0,
+        "muted": false,
+        "inserts": [
+          {
+            "id": 11,
+            "pluginPath": "C:/Program Files/Common Files/VST3/EQ.vst3",
+            "pluginName": "EQ",
+            "bypassed": false,
+            "pluginStateRef": "548342907893c29b",
+            "pluginStateStale": true,
+            "pluginStateCapturedAtMs": 1700000000000
+          }
+        ],
+        "effects": [],
+        "chain": [{ "type": "Insert", "id": 11 }],
+        "eqEnabled": false,
+        "eqBands": [],
+        "eqDelayMs": 0.0,
+        "eqPhaseFlip": false,
+        "colourHue": 10.0,
+        "eqRtaOffsetDb": 0.0,
+        "eqRtaWeighting": 0,
+        "sourceKind": "Hardware",
+        "sourceDeviceId": "asio-input-1",
+        "inputChannels": [0],
+        "trimDb": 0.0,
+        "pan": 0.0,
+        "soloed": false
+      },
+      {
+        "id": 2,
+        "name": "Guitar",
+        "layout": "Stereo",
+        "gainDb": -2.0,
+        "muted": false,
+        "inserts": [
+          {
+            "id": 21,
+            "pluginPath": "C:/Program Files/Common Files/VST3/Amp.vst3",
+            "pluginName": "Amp",
+            "bypassed": false,
+            "pluginStateUnavailable": true
+          }
+        ],
+        "effects": [],
+        "chain": [{ "type": "Insert", "id": 21 }],
+        "eqEnabled": false,
+        "eqBands": [],
+        "eqDelayMs": 0.0,
+        "eqPhaseFlip": false,
+        "colourHue": 120.0,
+        "eqRtaOffsetDb": 0.0,
+        "eqRtaWeighting": 0,
+        "sourceKind": "Hardware",
+        "sourceDeviceId": "asio-input-2",
+        "inputChannels": [2, 3],
+        "trimDb": 0.0,
+        "pan": 0.0,
+        "soloed": false
+      }
+    ],
+    "outputs": [
+      {
+        "id": 1,
+        "name": "Main",
+        "layout": "Stereo",
+        "gainDb": -3.0,
+        "muted": false,
+        "inserts": [],
+        "effects": [],
+        "chain": [],
+        "eqEnabled": false,
+        "eqBands": [],
+        "eqDelayMs": 0.0,
+        "eqPhaseFlip": false,
+        "colourHue": 0.0,
+        "eqRtaOffsetDb": 0.0,
+        "eqRtaWeighting": 0,
+        "kind": "Physical",
+        "deviceId": "asio-output-1",
+        "flipped": false,
+        "firstChannel": 0
+      }
+    ],
+    "buses": [
+      { "id": 2, "name": "Guitar bus", "layout": "Stereo", "gainDb": -4.0, "muted": false, "inserts": [], "effects": [], "chain": [], "eqEnabled": false, "eqBands": [], "eqDelayMs": 0.0, "eqPhaseFlip": false, "eqRtaOffsetDb": 0.0, "eqRtaWeighting": 0, "trimDb": 0.0 }
+    ],
+    "routes": [
+      { "channelId": 1, "outputId": 1, "sendGainDb": -2.0, "sendGainDbR": -3.0, "tap": { "item": 11, "type": "Insert" } }
+    ],
+    "busSends": [
+      { "channelId": 2, "busId": 2, "sendGainDb": -5.0, "sendGainDbR": -6.0 }
+    ],
+    "busRoutes": [
+      { "busId": 2, "outputId": 1, "sendGainDb": -7.0, "sendGainDbR": -8.0 }
+    ],
+    "audio": {
+      "inputBuffer": 128,
+      "outputBuffer": 128,
+      "latencyTuningOptIn": false,
+      "lowLatencyInput": true,
+      "preferExclusive": false,
+      "lowLatencyOutputs": true,
+      "minimalClockFifo": false,
+      "fullDuplexInput": false,
+      "autoReloadDevices": false,
+      "watchedDevices": [],
+      "rackThumbnailFps": 15
+    }
+  },
+  "scenes": [
+    {
+      "schemaVersion": 19,
+      "name": "Default",
+      "channels": [
+        {
+          "id": 1,
+          "name": "Vox",
+          "layout": "Mono",
+          "gainDb": -6.0,
+          "muted": false,
+          "inserts": [
+            {
+              "id": 11,
+              "pluginPath": "C:/Program Files/Common Files/VST3/EQ.vst3",
+              "pluginName": "EQ",
+              "bypassed": true,
+              "pluginStateRef": "548342907893c29b",
+              "pluginStateStale": true,
+              "pluginStateCapturedAtMs": 1700000000000
+            }
+          ],
+          "effects": [],
+          "chain": [{ "type": "Insert", "id": 11 }],
+          "eqEnabled": false,
+          "eqBands": [],
+          "eqDelayMs": 0.0,
+          "eqPhaseFlip": false,
+          "eqRtaOffsetDb": 0.0,
+          "eqRtaWeighting": 0,
+          "trimDb": 0.0,
+          "pan": 0.0,
+          "soloed": false
+        }
+      ],
+      "outputs": [{ "id": 1, "name": "Main", "layout": "Stereo", "gainDb": -5.0, "muted": false, "inserts": [], "effects": [], "chain": [], "eqEnabled": false, "eqBands": [], "eqDelayMs": 0.0, "eqPhaseFlip": false, "eqRtaOffsetDb": 0.0, "eqRtaWeighting": 0, "flipped": false }],
+      "buses": [{ "id": 2, "name": "Guitar bus", "layout": "Stereo", "gainDb": -8.0, "muted": false, "inserts": [], "effects": [], "chain": [], "eqEnabled": false, "eqBands": [], "eqDelayMs": 0.0, "eqPhaseFlip": false, "eqRtaOffsetDb": 0.0, "eqRtaWeighting": 0, "trimDb": 0.0 }],
+      "routes": [{ "channelId": 1, "outputId": 1, "sendGainDb": -4.0 }],
+      "busSends": [{ "channelId": 2, "busId": 2, "sendGainDb": -8.0 }],
+      "busRoutes": [{ "busId": 2, "outputId": 1, "sendGainDb": -9.0 }]
+    }
+  ],
+  "pluginStates": {
+    "548342907893c29b": "AAECAwQFBgcICQ=="
+  }
+}

@@ -24,8 +24,13 @@
 #include "SceneBridge.h"
 #include "AppPaths.h"
 
+#include <pluginrack/SceneCodec.h>
 #include <pluginrack/SceneDocument.h>
 #include <pluginrack/SceneLimits.h>
+
+#if JUCE_WINDOWS
+ #include <windows.h>
+#endif
 
 namespace {
 
@@ -89,6 +94,58 @@ struct LockedFile {
         if (handle != INVALID_HANDLE_VALUE) ::CloseHandle(handle);
     }
     bool ok() const { return handle != INVALID_HANDLE_VALUE; }
+};
+#endif
+
+pluginrack::SceneDocument oneChannelDocument(float gainDb) {
+    pluginrack::SceneDocument document;
+    document.base = oneChannelSession();
+    document.base.channels[0].gainDb = gainDb;
+    return document;
+}
+
+enum class DocumentSaveKind { named, last };
+
+juce::File documentSaveFile(DocumentSaveKind kind) {
+    return kind == DocumentSaveKind::named
+        ? SceneBridge::getSaveFile("history_retention")
+        : SceneBridge::getScenesDirectory().getChildFile("last.json");
+}
+
+juce::String saveDocument(DocumentSaveKind kind,
+                          const pluginrack::SceneDocument& document) {
+    return kind == DocumentSaveKind::named
+        ? SceneBridge::saveDocumentNamed(document, "history_retention")
+        : SceneBridge::saveDocumentLast(document);
+}
+
+struct ScopedDocumentSaveFiles {
+    explicit ScopedDocumentSaveFiles(DocumentSaveKind kind)
+        : primary(documentSaveFile(kind)) {
+        primary.getParentDirectory().createDirectory();
+        clear();
+    }
+    ~ScopedDocumentSaveFiles() { clear(); }
+
+    void clear() const {
+        for (const auto& entry : primary.getParentDirectory().findChildFiles(
+                 juce::File::findFilesAndDirectories, false, primary.getFileName() + "*"))
+            entry.deleteRecursively();
+    }
+
+    juce::File primary;
+};
+
+#if JUCE_WINDOWS
+struct DenyShareFileHandle {
+    explicit DenyShareFileHandle(const juce::File& file)
+        : handle(CreateFileW(file.getFullPathName().toWideCharPointer(), GENERIC_READ, 0,
+                             nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)) {}
+    ~DenyShareFileHandle() {
+        if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
+    }
+    bool isOpen() const { return handle != INVALID_HANDLE_VALUE; }
+    HANDLE handle = INVALID_HANDLE_VALUE;
 };
 #endif
 
@@ -668,4 +725,153 @@ TEST_CASE("a cancelled restore keeps the previous undo target") {
     REQUIRE(slot.available());
     CHECK(slot.snapshot().saveName == "Mix B");
     CHECK(slot.snapshot().scene.channels[0].gainDb == 9.0f);
+}
+
+TEST_CASE("overwriting a save keeps one generation of the original") {
+    const auto original = oneChannelSession();
+    auto file = writeTempFile("scene_bridge_retain_valid", pluginrack::toJson(original));
+    auto backup = file.getSiblingFile(file.getFileName() + ".bak");
+    backup.deleteFile();
+
+    auto changed = original;
+    changed.channels[0].gainDb = 3.0f;
+    CHECK(SceneBridge::save(changed, file).isEmpty());
+
+    REQUIRE(backup.existsAsFile());
+    CHECK(backup.loadFileAsString() == juce::String(pluginrack::toJson(original)));
+    file.deleteFile();
+    backup.deleteFile();
+}
+
+TEST_CASE("an unreadable save is set aside before it is overwritten") {
+    // Parses as a document but fails validation (no channels), so the old
+    // content would previously have been overwritten with no copy at all.
+    const std::string broken = R"({"schemaVersion":18,"base":{"channels":[]}})";
+    auto file = writeTempFile("scene_bridge_retain_broken", broken);
+    auto readable = file.getSiblingFile(file.getFileName() + ".bak");
+    auto unreadable = file.getSiblingFile(file.getFileName() + ".unreadable.bak");
+    readable.deleteFile();
+    unreadable.deleteFile();
+
+    CHECK(SceneBridge::save(oneChannelSession(), file).isEmpty());
+
+    REQUIRE(unreadable.existsAsFile());
+    CHECK(unreadable.loadFileAsString() == juce::String(broken));
+    CHECK_FALSE(readable.existsAsFile());
+    file.deleteFile();
+    unreadable.deleteFile();
+}
+
+TEST_CASE("document saves rotate a readable generation before overwriting") {
+    auto check = [](DocumentSaveKind kind) {
+        ScopedDocumentSaveFiles files(kind);
+        const auto original = oneChannelDocument(-3.0f);
+        const auto changed = oneChannelDocument(3.0f);
+        REQUIRE(saveDocument(kind, original).isEmpty());
+        CHECK(saveDocument(kind, changed).isEmpty());
+
+        const auto backup =
+            files.primary.getSiblingFile(files.primary.getFileName() + ".bak");
+        REQUIRE(backup.existsAsFile());
+        CHECK(backup.loadFileAsString() == juce::String(pluginrack::toJson(original)));
+        CHECK(files.primary.loadFileAsString() ==
+              juce::String(pluginrack::toJson(changed)));
+    };
+    SECTION("named") { check(DocumentSaveKind::named); }
+    SECTION("autosave") { check(DocumentSaveKind::last); }
+}
+
+TEST_CASE("document saves keep unreadable originals under free numbered backups") {
+    const std::string firstBroken =
+        R"({"schemaVersion":18,"base":{"channels":[]},"broken":1})";
+    const std::string secondBroken =
+        R"({"schemaVersion":18,"base":{"channels":[]},"broken":2})";
+    auto check = [&](DocumentSaveKind kind) {
+        ScopedDocumentSaveFiles files(kind);
+        REQUIRE(files.primary.replaceWithText(firstBroken));
+        const auto saved = oneChannelDocument(1.0f);
+        CHECK(saveDocument(kind, saved).isEmpty());
+
+        const auto firstBackup =
+            files.primary.getSiblingFile(files.primary.getFileName() + ".unreadable.bak");
+        REQUIRE(firstBackup.existsAsFile());
+        CHECK(firstBackup.loadFileAsString() == juce::String(firstBroken));
+        CHECK(files.primary.loadFileAsString() == juce::String(pluginrack::toJson(saved)));
+
+        REQUIRE(files.primary.replaceWithText(secondBroken));
+        const auto savedAgain = oneChannelDocument(2.0f);
+        CHECK(saveDocument(kind, savedAgain).isEmpty());
+
+        const auto secondBackup =
+            files.primary.getSiblingFile(files.primary.getFileName() + ".unreadable.2.bak");
+        REQUIRE(secondBackup.existsAsFile());
+        CHECK(firstBackup.loadFileAsString() == juce::String(firstBroken));
+        CHECK(secondBackup.loadFileAsString() == juce::String(secondBroken));
+        CHECK(files.primary.loadFileAsString() ==
+              juce::String(pluginrack::toJson(savedAgain)));
+    };
+    SECTION("named") { check(DocumentSaveKind::named); }
+    SECTION("autosave") { check(DocumentSaveKind::last); }
+}
+
+TEST_CASE("a failed readable rotation keeps the old backup and still saves") {
+#if JUCE_WINDOWS
+    auto check = [](DocumentSaveKind kind) {
+        ScopedDocumentSaveFiles files(kind);
+        const auto first = oneChannelDocument(-3.0f);
+        const auto second = oneChannelDocument(0.0f);
+        const auto third = oneChannelDocument(3.0f);
+        REQUIRE(saveDocument(kind, first).isEmpty());
+        REQUIRE(saveDocument(kind, second).isEmpty());
+        const auto backup =
+            files.primary.getSiblingFile(files.primary.getFileName() + ".bak");
+        REQUIRE(backup.existsAsFile());
+
+        juce::String error;
+        {
+            DenyShareFileHandle lock(backup);
+            REQUIRE(lock.isOpen());
+            error = saveDocument(kind, third);
+        }
+        CHECK(error.isEmpty());
+        CHECK(backup.loadFileAsString() == juce::String(pluginrack::toJson(first)));
+        CHECK(files.primary.loadFileAsString() == juce::String(pluginrack::toJson(third)));
+        CHECK(files.primary.getParentDirectory()
+                  .findChildFiles(juce::File::findFiles, false,
+                                  files.primary.getFileName() + ".retain-*")
+                  .isEmpty());
+    };
+    SECTION("named") { check(DocumentSaveKind::named); }
+    SECTION("autosave") { check(DocumentSaveKind::last); }
+#endif
+}
+
+TEST_CASE("an unreadable original that cannot be retained refuses the save") {
+#if JUCE_WINDOWS
+    const std::string broken =
+        R"({"schemaVersion":18,"base":{"channels":[]},"broken":1})";
+    auto check = [&](DocumentSaveKind kind) {
+        ScopedDocumentSaveFiles files(kind);
+        REQUIRE(files.primary.replaceWithText(broken));
+
+        juce::String error;
+        {
+            DenyShareFileHandle lock(files.primary);
+            REQUIRE(lock.isOpen());
+            error = saveDocument(kind, oneChannelDocument(1.0f));
+        }
+        CHECK(error.containsIgnoreCase("retained"));
+        CHECK(files.primary.loadFileAsString() == juce::String(broken));
+        const auto directory = files.primary.getParentDirectory();
+        CHECK_FALSE(directory
+                        .getChildFile(files.primary.getFileName() + ".unreadable.bak")
+                        .exists());
+        CHECK(directory
+                  .findChildFiles(juce::File::findFiles, false,
+                                  files.primary.getFileName() + ".retain-*")
+                  .isEmpty());
+    };
+    SECTION("named") { check(DocumentSaveKind::named); }
+    SECTION("autosave") { check(DocumentSaveKind::last); }
+#endif
 }
