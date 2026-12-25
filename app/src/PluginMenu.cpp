@@ -1,6 +1,7 @@
 #include "PluginMenu.h"
 
 #include "PluginLibrary.h"
+#include "SafeMode.h"
 
 #include <algorithm>
 #include <iterator>
@@ -356,6 +357,10 @@ void buildAddPluginMenu(juce::PopupMenu& menu,
     }
     if (onBuiltIn) menu.addSubMenu("Built-In effects", builtInMenu);
 
+    if (!safeMode::allowsPluginScan()) {
+        menu.addItem("Plugins disabled in safe mode (this session only)", false, false, nullptr);
+        return;
+    }
     addScanProgressRow(menu);
     addPluginBranches(menu, PluginLibrary::getInstance().getPlugins(), onChoose);
     addActionRows(menu, anchor, onChoose, onBuiltIn);
@@ -371,7 +376,7 @@ void showAddPluginMenu(juce::Component& anchor, std::function<void(const juce::F
     // First click after launch: the cache is loaded, but a library that was
     // never scanned still needs one so the menu has something to show.
     bool startedFirstScan = false;
-    if (!library.hasScanned() && !library.isScanning()) {
+    if (safeMode::allowsPluginScan() && !library.hasScanned() && !library.isScanning()) {
         library.beginBackgroundScan();
         startedFirstScan = true;
     }

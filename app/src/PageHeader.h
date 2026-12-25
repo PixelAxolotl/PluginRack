@@ -25,9 +25,11 @@ public:
         titleLabel.setText(text, juce::dontSendNotification);
     }
 
-    void setStatus(const juce::String& text, juce::Colour colour = theme::dim()) {
+    void setStatus(const juce::String& text, juce::Colour colour = theme::dim(),
+                   const juce::String& tooltip = {}) {
         statusLabel.setText(text, juce::dontSendNotification);
         statusLabel.setColour(juce::Label::textColourId, colour);
+        statusLabel.setTooltip(tooltip);
     }
 
     void resized() override {

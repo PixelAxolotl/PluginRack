@@ -23,6 +23,8 @@ public:
     void rescan(const juce::File& onlyFolder = {});
     // Blocking. Returns the number of descriptions found; --list-plugins only.
     int scanBlocking(const juce::File& onlyFolder = {});
+    // Drops queued and in-flight scan work when the session switches to safe mode.
+    void cancelScan();
 
     bool isScanning() const;
     // True once a scan finished in this session, so the menu does not restart

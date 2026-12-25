@@ -2,6 +2,7 @@
 
 #include "ParameterMetadata.h"
 #include "RealtimeThread.h"
+#include "SafeMode.h"
 
 #include <pluginrack/SceneLimits.h>
 
@@ -33,6 +34,10 @@ PluginProcessHost::~PluginProcessHost() {
 
 bool PluginProcessHost::start(const juce::File& file, int pluginUniqueId, double sampleRate,
                               int blockSize, juce::String& error) {
+    if (!safeMode::allowsPluginLoad()) {
+        error = safeMode::kPluginBlockedMessage;
+        return false;
+    }
     static std::atomic<bool> tokenNoticeLogged{false};
     if (!tokenNoticeLogged.exchange(true, std::memory_order_relaxed)) {
         juce::Logger::writeToLog("plugin: child hosts run with the normal user token "

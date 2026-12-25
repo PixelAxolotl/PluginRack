@@ -123,6 +123,8 @@ PatchesView::PatchesView(AudioEngine& engine) : audioEngine(engine) {
     setOpaque(true);
     canvasContent.setOpaque(true);
     addAndMakeVisible(header);
+    addAndMakeVisible(warningBar);
+    warningBar.setVisible(false);
     canvasViewport.setViewedComponent(&canvasContent, false);
     canvasViewport.setScrollBarsShown(true, false);
     addAndMakeVisible(canvasViewport);
@@ -134,6 +136,7 @@ void PatchesView::paint(juce::Graphics& g) {
 
 void PatchesView::lookAndFeelChanged() {
     if (isVisible()) rebuild();
+    warningBar.repaint();
     repaint();
 }
 
@@ -1313,8 +1316,20 @@ void PatchesView::resized() {
     auto area = getLocalBounds().reduced(theme::ui::kPagePad);
     header.setBounds(area.removeFromTop(theme::ui::kHeaderH));
     area.removeFromTop(theme::ui::kHeaderGap);
+    if (warningBar.isVisible()) {
+        warningBar.setBounds(area.removeFromTop(warningBar.preferredHeight()));
+        area.removeFromTop(theme::ui::kRowGap);
+    }
     canvasViewport.setBounds(area);
     updateLayout();
+}
+
+void PatchesView::refreshWarnings(const pluginrack::SafetyWarnings& warnings) {
+    const bool changed = warningBar.setWarnings(warnings);
+    const bool show = !warnings.empty();
+    const bool visibleChanged = warningBar.isVisible() != show;
+    if (visibleChanged) warningBar.setVisible(show);
+    if (visibleChanged || (changed && show)) resized();
 }
 
 void PatchesView::rebuild() {

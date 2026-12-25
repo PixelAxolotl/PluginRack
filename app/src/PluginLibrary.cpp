@@ -2,6 +2,7 @@
 
 #include "AppPaths.h"
 #include "PluginHost.h"
+#include "SafeMode.h"
 
 #include <algorithm>
 
@@ -149,6 +150,7 @@ int PluginLibrary::getNumPlugins() const {
 }
 
 juce::String PluginLibrary::getStatusText() const {
+    if (!safeMode::allowsPluginScan()) return "Safe mode: plugin scanning is disabled";
     if (scanning.load()) {
         juce::String name;
         {
@@ -171,6 +173,7 @@ juce::Array<juce::File> PluginLibrary::getExtraFolders() const {
 }
 
 void PluginLibrary::addExtraFolder(const juce::File& folder) {
+    if (!safeMode::allowsPluginScan()) return;
     if (!folder.isDirectory()) return;
     {
         const juce::ScopedLock lock(listLock);
@@ -237,6 +240,7 @@ void PluginLibrary::ensureCacheLoaded() {
 }
 
 void PluginLibrary::saveCache() {
+    if (!safeMode::allowsPluginScan()) return;
     juce::Array<juce::PluginDescription> pluginCopy;
     {
         const juce::ScopedLock lock(listLock);
@@ -258,6 +262,7 @@ void PluginLibrary::runScan(const juce::File& onlyFolder, bool clearAll, bool fo
     // here - after this point the copy, not `alive` through a potentially
     // dead `this`, is the only read of it - and re-check before every member
     // touch that can follow a slow call.
+    if (!safeMode::allowsPluginScan()) return;
     const auto keepAlive = alive;
 
     juce::Array<juce::File> folders;
@@ -284,7 +289,7 @@ void PluginLibrary::runScan(const juce::File& onlyFolder, bool clearAll, bool fo
     progressDone = 0;
 
     for (int index = 0; index < bundles.size(); ++index) {
-        if (!keepAlive->load()) return;
+        if (!keepAlive->load() || !safeMode::allowsPluginScan()) return;
         if (auto* job = juce::ThreadPoolJob::getCurrentThreadPoolJob())
             if (job->shouldExit()) return;
 
@@ -344,6 +349,7 @@ void PluginLibrary::runScan(const juce::File& onlyFolder, bool clearAll, bool fo
 }
 
 void PluginLibrary::startScan(const juce::File& onlyFolder, bool clearAll, bool force) {
+    if (!safeMode::allowsPluginScan()) return;
     if (scanning.exchange(true)) {
         rescanQueued = true;
         return;
@@ -375,19 +381,33 @@ void PluginLibrary::startScan(const juce::File& onlyFolder, bool clearAll, bool 
 }
 
 void PluginLibrary::beginBackgroundScan() {
+    if (!safeMode::allowsPluginScan()) return;
     ensureCacheLoaded();
     startScan({}, false, false);
 }
 
 void PluginLibrary::rescan(const juce::File& onlyFolder) {
+    if (!safeMode::allowsPluginScan()) return;
     ensureCacheLoaded();
     startScan(onlyFolder, onlyFolder == juce::File(), true);
 }
 
 int PluginLibrary::scanBlocking(const juce::File& onlyFolder) {
+    if (!safeMode::allowsPluginScan()) return getNumPlugins();
     ensureCacheLoaded();
     scanning = true;
     runScan(onlyFolder, onlyFolder == juce::File(), true);
     scanning = false;
     return getNumPlugins();
+}
+
+void PluginLibrary::cancelScan() {
+    rescanQueued = false;
+    progressDone = 0;
+    progressTotal = 0;
+    {
+        const juce::ScopedLock lock(progressLock);
+        progressName.clear();
+    }
+    scanning = false;
 }

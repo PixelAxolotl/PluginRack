@@ -88,6 +88,7 @@ AudioEngine::RecordTrackStatus AudioEngine::takeRecordTrackStatus(int track) {
     status.peak = recorder_.takeTrackPeak(track);
     status.bytesWritten = recorder_.trackBytesWritten(track);
     status.droppedFrames = recorder_.droppedFrames(track);
+    status.failed = recorder_.trackFailed(track);
     return status;
 }
 

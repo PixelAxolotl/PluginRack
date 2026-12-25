@@ -6,6 +6,7 @@
 #include "CrashContext.h"
 #include "DeviceBackend.h"
 #include "DeviceNames.h"
+#include "SafeMode.h"
 #include "Theme.h"
 
 #include <pluginrack/AsioDeviceMatch.h>
@@ -789,7 +790,7 @@ void AudioEngine::pushSilenceToOutputsLocked(int frames) {
     }
 }
 
-OutputPlayback* AudioEngine::retireOutputLocked(std::unique_ptr<OutputPlayback> playback) {
+OutputPlayback* AudioEngine::retireOutputLocked(std::shared_ptr<OutputPlayback> playback) {
     auto* raw = playback.get();
     retiredOutputs_.push_back(
         {std::move(playback), renderEpoch_, juce::Time::getMillisecondCounter()});
@@ -797,7 +798,7 @@ OutputPlayback* AudioEngine::retireOutputLocked(std::unique_ptr<OutputPlayback> 
 }
 
 void AudioEngine::reclaimRetiredOutputs() {
-    std::vector<std::unique_ptr<OutputPlayback>> reclaimed;
+    std::vector<std::shared_ptr<OutputPlayback>> reclaimed;
     {
         const juce::ScopedLock lock(stateLock);
         const auto nowMs = juce::Time::getMillisecondCounter();
@@ -2714,6 +2715,10 @@ bool AudioEngine::startChildInsert(const juce::File& file, int pluginUniqueId, d
                                     const juce::String& stateBase64,
                                     std::unique_ptr<PluginProcessHost>& out, int& latencySamples,
                                     juce::String& error) {
+    if (!safeMode::allowsPluginLoad()) {
+        error = safeMode::kPluginBlockedMessage;
+        return false;
+    }
     // Worker thread only, and static: no `this` (the engine may be gone before
     // this returns; the caller checks the alive token). start() spawns the
     // child and waitReady() blocks for the seconds a large VST3 takes to
@@ -2751,6 +2756,10 @@ bool AudioEngine::startChildInsert(const juce::File& file, int pluginUniqueId, d
 
 void AudioEngine::addPluginAsync(std::uint32_t channelId, const juce::File& file,
                                  int pluginUniqueId, std::function<void(juce::String)> done) {
+    if (!safeMode::allowsPluginLoad()) {
+        done(safeMode::kPluginBlockedMessage);
+        return;
+    }
     // Snapshot the play format under the lock: the worker prepares the child
     // for exactly this pair, and the install below refuses to publish when
     // the live pair has moved on meanwhile.
@@ -3977,6 +3986,10 @@ pluginrack::Tap AudioEngine::getSendDestTap(std::uint32_t channelId, std::uint32
 }
 
 bool AudioEngine::reloadInsert(std::uint32_t channelId, std::uint32_t insertId) {
+    if (!safeMode::allowsPluginLoad()) {
+        juce::Logger::writeToLog("safe mode: plugin reload skipped");
+        return false;
+    }
     if (!getChildProcessDsp()) return false;
 
     // The old child is detached under stateLock and reaped only after the lock
@@ -4046,6 +4059,10 @@ bool AudioEngine::reloadInsert(std::uint32_t channelId, std::uint32_t insertId) 
 
 void AudioEngine::addOutputPluginAsync(std::uint32_t outputId, const juce::File& file,
                                        int pluginUniqueId, std::function<void(juce::String)> done) {
+    if (!safeMode::allowsPluginLoad()) {
+        done(safeMode::kPluginBlockedMessage);
+        return;
+    }
     // Snapshot the play format under the lock: the worker prepares the child
     // for exactly this pair, and the install below refuses to publish when
     // the live pair has moved on meanwhile.
@@ -5676,9 +5693,11 @@ juce::String AudioEngine::prepareSceneRestore(const pluginrack::Scene& scene, bo
             insert->pluginHost.prepareToPlay(sampleRate, bufferSize);
             // Instantiation is staged: the timer loads one insert per turn, so
             // a slow plugin stalls one short turn instead of the whole restore.
-            job.pending.push_back({insert.get(), channel->name,
-                                   juce::String(savedInsert.pluginState),
-                                   savedInsert.pluginUniqueId});
+            // Safe mode keeps the slot and blob without queuing any plugin load.
+            if (safeMode::allowsPluginLoad())
+                job.pending.push_back({insert.get(), channel->name,
+                                       juce::String(savedInsert.pluginState),
+                                       savedInsert.pluginUniqueId});
             maxInsertId = juce::jmax(maxInsertId, insert->id + 1);
             channel->inserts.push_back(std::move(insert));
             if (std::none_of(channel->chain.begin(), channel->chain.end(),
@@ -5799,9 +5818,10 @@ juce::String AudioEngine::prepareSceneRestore(const pluginrack::Scene& scene, bo
             insert->pluginHost.prepareToPlay(sampleRate, bufferSize);
             // Instantiation is staged: the timer loads one insert per turn, so
             // a slow plugin stalls one short turn instead of the whole restore.
-            job.pending.push_back({insert.get(), output->name,
-                                   juce::String(savedInsert.pluginState),
-                                   savedInsert.pluginUniqueId});
+            if (safeMode::allowsPluginLoad())
+                job.pending.push_back({insert.get(), output->name,
+                                       juce::String(savedInsert.pluginState),
+                                       savedInsert.pluginUniqueId});
             maxInsertId = juce::jmax(maxInsertId, insert->id + 1);
             output->inserts.push_back(std::move(insert));
             if (std::none_of(output->chain.begin(), output->chain.end(),
@@ -5912,9 +5932,10 @@ juce::String AudioEngine::prepareSceneRestore(const pluginrack::Scene& scene, bo
             insert->crashLabel = audioengine_detail::makeCrashLabel(bus->name, insert->id, insert->pluginName,
                                                 insert->pluginPath);
             insert->pluginHost.prepareToPlay(sampleRate, bufferSize);
-            job.pending.push_back({insert.get(), bus->name,
-                                   juce::String(savedInsert.pluginState),
-                                   savedInsert.pluginUniqueId});
+            if (safeMode::allowsPluginLoad())
+                job.pending.push_back({insert.get(), bus->name,
+                                       juce::String(savedInsert.pluginState),
+                                       savedInsert.pluginUniqueId});
             maxInsertId = juce::jmax(maxInsertId, insert->id + 1);
             bus->inserts.push_back(std::move(insert));
             if (std::none_of(bus->chain.begin(), bus->chain.end(),

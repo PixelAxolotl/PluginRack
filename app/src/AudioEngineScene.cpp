@@ -827,7 +827,7 @@ std::uint32_t AudioEngine::carryOverSceneDevicesLocked(
         int firstChannel = 0;
         juce::String deviceType;
         std::uint32_t oldId = 0;
-        std::unique_ptr<OutputPlayback> playback;
+        std::shared_ptr<OutputPlayback> playback;
     };
     std::vector<PooledPlayback> pool;
     for (auto& o : oldOutputs) {
