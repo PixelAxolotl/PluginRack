@@ -26,10 +26,11 @@ TEST_CASE("startup recovery transitions gate scans and writes explicitly") {
     CHECK(phase == Phase::StartupPending);
     CHECK(safeMode::defersPluginScan(phase, false));
     CHECK(safeMode::blocksSessionWrites(phase, false));
-    CHECK(safeMode::allowsRecoveryWrites(phase, false));
+    CHECK_FALSE(safeMode::allowsRecoveryWrites(phase, false));
 
     phase = safeMode::resolveStartup(phase);
     CHECK(phase == Phase::Normal);
+    CHECK(safeMode::allowsRecoveryWrites(phase, false));
     CHECK(safeMode::allowsPluginScan(phase, false));
     CHECK_FALSE(safeMode::blocksSessionWrites(phase, false));
 
