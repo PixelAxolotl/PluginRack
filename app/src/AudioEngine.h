@@ -2123,6 +2123,13 @@ private:
     std::vector<std::unique_ptr<BusSend>> busSends;
     std::vector<std::unique_ptr<BusRoute>> busRoutes;
     std::vector<std::unique_ptr<BusBusSend>> busBusSends;
+    // Message-thread-only cache for captureWarningSnapshot(), keyed by the
+    // structural revision, lock-free clip latches and resolved default output.
+    mutable pluginrack::WarningSnapshot warningCache_;
+    mutable juce::String warningCacheDefaultOutput_;
+    mutable std::uint64_t warningCacheRevision_ = 0;
+    mutable std::uint64_t warningCacheClipHash_ = 0;
+    mutable bool warningCacheValid_ = false;
     // Topological bus build order (indices into buses). Rebuilt with the
     // latency plan; render walks it so a bus-bus feed lands before the
     // destination bus runs its chain.
