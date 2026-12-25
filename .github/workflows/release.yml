@@ -20,6 +20,8 @@ concurrency:
 jobs:
   build:
     runs-on: windows-2022
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
       - uses: seanmiddleditch/gha-setup-ninja@v4
@@ -88,14 +90,69 @@ jobs:
         run: .\build\release\tests\pluginrack_tests.exe
       - name: Run app tests
         run: ctest --test-dir build/release --output-on-failure --no-tests=error --timeout 300 -R pluginrack_app_tests
+      - name: Run child fault-containment tests
+        run: ctest --test-dir build/release --output-on-failure --no-tests=error --timeout 300 -R pluginrack_child_fault
+      - name: Run isolated editor and side-chain containment tests
+        run: >
+          ctest --test-dir build/release --output-on-failure --no-tests=error --timeout 300
+          -R "pluginrack_ui_host|pluginrack_child_sidechain|pluginrack_child_latency|pluginrack_child_parameters"
+      - name: Generate the SBOM
+        uses: anchore/sbom-action@v0
+        with:
+          path: ./
+          format: cyclonedx-json
+          output-file: sbom.cyclonedx.json
+          upload-artifact: false
+          upload-release-assets: false
       - uses: actions/upload-artifact@v4
         with:
           name: app-release
           path: build/release/app/pluginrack_app_artefacts/Release
           if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sbom-release
+          path: sbom.cyclonedx.json
+          if-no-files-found: error
+
+  sanitizers:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      ASAN_OPTIONS: detect_leaks=0:abort_on_error=1:alloc_dealloc_mismatch=0
+      UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install clang and ninja
+        run: sudo apt-get update && sudo apt-get install -y clang ninja-build
+      - uses: ./.github/actions/core-ci
+        with:
+          build-dir: build/sanitizers
+          build-type: RelWithDebInfo
+          configure-args: >-
+            -G Ninja
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all"
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+        env:
+          CC: clang
+          CXX: clang++
+
+  trivy:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dependency advisory scan (Trivy)
+        uses: aquasecurity/trivy-action@v0.24.0
+        with:
+          scan-type: fs
+          ignore-unfixed: true
+          severity: HIGH,CRITICAL
 
   release:
-    needs: build
+    needs: [build, sanitizers, trivy]
     runs-on: windows-2022
     # Protected environment: required reviewers plus PLUGINRACK_SIGNING_PFX_BASE64
     # and PLUGINRACK_SIGNING_PFX_PASSWORD. No other job can read them.
@@ -111,16 +168,12 @@ jobs:
       - name: Prepare output
         shell: pwsh
         run: New-Item -ItemType Directory -Force dist | Out-Null
+      - uses: actions/download-artifact@v4
+        with:
+          name: sbom-release
+          path: dist
       - name: Install Inno Setup
         run: choco install innosetup --no-progress -y
-      - name: Generate the SBOM
-        uses: anchore/sbom-action@v0
-        with:
-          path: ./
-          format: cyclonedx-json
-          output-file: dist/sbom.cyclonedx.json
-          upload-artifact: false
-          upload-release-assets: false
       - name: Decode the signing certificate
         shell: pwsh
         env:
@@ -141,6 +194,7 @@ jobs:
           -Version "$env:GITHUB_REF_NAME"
           -Release -Sign -Installer
           -Certificate "$env:PLUGINRACK_SIGNING_PFX"
+          -ThumbprintLog "$env:RUNNER_TEMP\pluginrack-signing-thumbprints.txt"
           -SBOM dist/sbom.cyclonedx.json
           -BuildDir build/release/app/pluginrack_app_artefacts/Release
           -OutputDir dist
@@ -148,6 +202,21 @@ jobs:
         if: always()
         shell: pwsh
         run: |
+          $thumbprintLog = Join-Path $env:RUNNER_TEMP "pluginrack-signing-thumbprints.txt"
+          if (Test-Path -LiteralPath $thumbprintLog) {
+            foreach ($line in Get-Content -LiteralPath $thumbprintLog) {
+              $thumbprint = $line.Trim()
+              if ($thumbprint -notmatch '^[0-9A-Fa-f]{40}$') { continue }
+              $certPath = "Cert:\CurrentUser\My\$thumbprint"
+              if (Test-Path -LiteralPath $certPath) {
+                Remove-Item -LiteralPath $certPath -Force -ErrorAction SilentlyContinue
+              }
+              if (Test-Path -LiteralPath $certPath) {
+                throw "Could not remove signing certificate $thumbprint from Cert:\CurrentUser\My"
+              }
+            }
+            Remove-Item -LiteralPath $thumbprintLog -Force
+          }
           $pfx = Join-Path $env:RUNNER_TEMP "pluginrack-signing.pfx"
           if (Test-Path -LiteralPath $pfx) {
             Remove-Item -LiteralPath $pfx -Force

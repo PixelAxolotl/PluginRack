@@ -10,3 +10,5 @@
 *.jpeg binary
 *.zip binary
 *.ico binary
+# Verbatim GNU GPLv3 text must keep its exact bytes and SHA-256
+GPL-3.0.txt -text

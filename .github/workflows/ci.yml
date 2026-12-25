@@ -175,6 +175,8 @@ jobs:
   # Inno Setup against a synthetic redistributable.
   packaging:
     runs-on: windows-2022
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
       - name: Install Inno Setup

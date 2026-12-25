@@ -20,6 +20,10 @@
   #error RuntimeInstaller define is required
 #endif
 
+#if VER < EncodeVer(6,3)
+  #error Inno Setup 6.3 or newer is required to build the installer
+#endif
+
 #define AppName "PluginRack"
 #define AppExeName "PluginRack.exe"
 #define AppPublisher "the PluginRack authors"
@@ -72,28 +76,34 @@ Filename: "{tmp}\vc_redist.x64.exe"; Parameters: "/install /quiet /norestart"; S
 Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent
 
 [Code]
-function NeedsVCRuntime: Boolean;
+function FileNeedsUpdate(const InstalledPath: String; const BundledPath: String): Boolean;
 var
   InstalledVersion, BundledVersion: Int64;
 begin
-  Result := not (FileExists(ExpandConstant('{sys}\vcruntime140.dll')) and
-                 FileExists(ExpandConstant('{sys}\vcruntime140_1.dll')) and
-                 FileExists(ExpandConstant('{sys}\msvcp140.dll')));
-  if Result then
-  begin
-    Exit;
-  end;
-
-  // Compare the installed system runtime with the DLLs installed beside the exe.
-  if not GetPackedVersion(ExpandConstant('{sys}\vcruntime140.dll'), InstalledVersion) then
+  if not FileExists(InstalledPath) then
   begin
     Result := True;
     Exit;
   end;
-  if not GetPackedVersion(ExpandConstant('{app}\vcruntime140.dll'), BundledVersion) then
+  if not GetPackedVersion(InstalledPath, InstalledVersion) then
+  begin
+    Result := True;
+    Exit;
+  end;
+  if not GetPackedVersion(BundledPath, BundledVersion) then
   begin
     Result := True;
     Exit;
   end;
   Result := ComparePackedVersion(InstalledVersion, BundledVersion) < 0;
+end;
+
+function NeedsVCRuntime: Boolean;
+begin
+  // Run the redistributable when any runtime DLL is missing or older than the
+  // copy installed beside the exe.
+  Result :=
+    FileNeedsUpdate(ExpandConstant('{sys}\vcruntime140.dll'), ExpandConstant('{app}\vcruntime140.dll')) or
+    FileNeedsUpdate(ExpandConstant('{sys}\vcruntime140_1.dll'), ExpandConstant('{app}\vcruntime140_1.dll')) or
+    FileNeedsUpdate(ExpandConstant('{sys}\msvcp140.dll'), ExpandConstant('{app}\msvcp140.dll'));
 end;

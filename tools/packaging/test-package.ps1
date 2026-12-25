@@ -126,7 +126,8 @@ function New-PeFixture {
         [string]$Version,
         [string]$PdbPath,
         [byte[]]$PdbGuid,
-        [uint32]$PdbAge
+        [uint32]$PdbAge,
+        [string[]]$DisplayMarkers = @()
     )
     $parts = $Version.Split('.')
     $major = [int]$parts[0]; $minor = [int]$parts[1]; $build = [int]$parts[2]
@@ -183,6 +184,15 @@ function New-PeFixture {
     Set-U32 $section 0x814 ([uint32]0x2900)
     Set-U32 $section 0x818 ([uint32]0xD00)
     [Array]::Copy($rsds, 0, $section, 0x900, $rsds.Length)
+
+    $markerOffset = 0xA00
+    foreach ($markerValue in @($DisplayMarkers)) {
+        if (-not $markerValue) { continue }
+        $markerBytes = [Text.Encoding]::ASCII.GetBytes("PLUGINRACK_DISPLAY_VERSION=$markerValue" + [char]0)
+        if (($markerOffset + $markerBytes.Length) -gt $section.Length) { throw "Synthetic display marker does not fit" }
+        [Array]::Copy($markerBytes, 0, $section, $markerOffset, $markerBytes.Length)
+        $markerOffset += 0x40
+    }
 
     $file = New-Object byte[] 0x1400
     $file[0] = 0x4D; $file[1] = 0x5A
@@ -256,6 +266,26 @@ function New-PdbFixture {
     [IO.File]::WriteAllBytes($Path, $file)
 }
 
+function New-TestApp {
+    param(
+        [string]$Path,
+        [string]$Version,
+        [string[]]$Markers = @(),
+        [switch]$NoPdb,
+        [switch]$MismatchedPdb,
+        [uint32]$PdbAge = 5
+    )
+    New-Item -ItemType Directory -Force -Path $Path | Out-Null
+    $guid = [guid]::NewGuid().ToByteArray()
+    $pdbPath = Join-Path $Path "PluginRack.pdb"
+    if (-not $NoPdb) {
+        $pdbGuid = $guid
+        if ($MismatchedPdb) { $pdbGuid = [guid]::NewGuid().ToByteArray() }
+        New-PdbFixture -Path $pdbPath -Guid $pdbGuid -Age $PdbAge
+    }
+    New-PeFixture -Path (Join-Path $Path "PluginRack.exe") -Version $Version -PdbPath $pdbPath -PdbGuid $guid -PdbAge $PdbAge -DisplayMarkers $Markers
+}
+
 function Get-ChecksumMap {
     param([string]$ChecksumPath)
     $map = @{}
@@ -293,30 +323,24 @@ try {
     $testVersion = "$projectVersion-beta.1"
 
     # ---- Synthetic inputs ------------------------------------------------
-    $appDir = Join-Path $work "app"
-    New-Item -ItemType Directory -Path $appDir | Out-Null
-    $mainGuid = [guid]::NewGuid().ToByteArray()
-    $mainAge = [uint32]5
-    $mainPdb = Join-Path $appDir "PluginRack.pdb"
-    $mainExe = Join-Path $appDir "PluginRack.exe"
-    New-PdbFixture -Path $mainPdb -Guid $mainGuid -Age $mainAge
-    New-PeFixture -Path $mainExe -Version $projectVersion -PdbPath $mainPdb -PdbGuid $mainGuid -PdbAge $mainAge
-
+    $stableApp = Join-Path $work "app-stable"
+    New-TestApp -Path $stableApp -Version $projectVersion -Markers @($projectVersion)
+    $betaApp = Join-Path $work "app-beta"
+    New-TestApp -Path $betaApp -Version $projectVersion -Markers @($testVersion)
     $wrongVersionApp = Join-Path $work "app-wrong-version"
-    New-Item -ItemType Directory -Path $wrongVersionApp | Out-Null
-    $wrongGuid = [guid]::NewGuid().ToByteArray()
-    New-PdbFixture -Path (Join-Path $wrongVersionApp "PluginRack.pdb") -Guid $wrongGuid -Age 7
-    New-PeFixture -Path (Join-Path $wrongVersionApp "PluginRack.exe") -Version $wrongNumeric -PdbPath (Join-Path $wrongVersionApp "PluginRack.pdb") -PdbGuid $wrongGuid -PdbAge 7
-
+    New-TestApp -Path $wrongVersionApp -Version $wrongNumeric -Markers @($wrongNumeric)
+    $privatePartApp = Join-Path $work "app-private-part"
+    New-TestApp -Path $privatePartApp -Version "$projectVersion.1" -Markers @($projectVersion)
     $pdbMismatchApp = Join-Path $work "app-pdb-mismatch"
-    New-Item -ItemType Directory -Path $pdbMismatchApp | Out-Null
-    $otherGuid = [guid]::NewGuid().ToByteArray()
-    New-PdbFixture -Path (Join-Path $pdbMismatchApp "PluginRack.pdb") -Guid $otherGuid -Age 9
-    New-PeFixture -Path (Join-Path $pdbMismatchApp "PluginRack.exe") -Version $projectVersion -PdbPath (Join-Path $pdbMismatchApp "PluginRack.pdb") -PdbGuid $mainGuid -PdbAge 9
-
+    New-TestApp -Path $pdbMismatchApp -Version $projectVersion -Markers @($projectVersion) -MismatchedPdb
     $noPdbApp = Join-Path $work "app-no-pdb"
-    New-Item -ItemType Directory -Path $noPdbApp | Out-Null
-    New-PeFixture -Path (Join-Path $noPdbApp "PluginRack.exe") -Version $projectVersion -PdbPath $mainPdb -PdbGuid $mainGuid -PdbAge $mainAge
+    New-TestApp -Path $noPdbApp -Version $projectVersion -Markers @($projectVersion) -NoPdb
+    $missingMarkerApp = Join-Path $work "app-missing-marker"
+    New-TestApp -Path $missingMarkerApp -Version $projectVersion
+    $differentMarkerApp = Join-Path $work "app-different-marker"
+    New-TestApp -Path $differentMarkerApp -Version $projectVersion -Markers @("9.9.9")
+    $duplicateMarkerApp = Join-Path $work "app-duplicate-marker"
+    New-TestApp -Path $duplicateMarkerApp -Version $projectVersion -Markers @($projectVersion, $projectVersion)
 
     $fakeRuntime = Join-Path $work "runtime"
     New-Item -ItemType Directory -Path $fakeRuntime | Out-Null
@@ -338,13 +362,20 @@ try {
     $notesWithoutVersion = Join-Path $work "release-notes-without-version.md"
     Write-Utf8 -Path $notesWithoutVersion -Text "# Notes`n`nReleased @DATE@."
 
+    $gplText = [IO.File]::ReadAllText((Join-Path $repoRoot "GPL-3.0.txt"))
+    $tamperedGpl = Join-Path $work "GPL-3.0-tampered.txt"
+    Write-Utf8 -Path $tamperedGpl -Text ($gplText + "`nextra line")
+
     $dummyCertificate = Join-Path $work "dummy.pfx"
     Set-Content -LiteralPath $dummyCertificate -Value "not a certificate"
     $missingPasswordEnv = "PLUGINRACK_TEST_SIGN_PASSWORD_" + [guid]::NewGuid().ToString("N")
     $fakeRedist = Join-Path $work "vc_redist.x64.exe"
     Set-Content -LiteralPath $fakeRedist -Value "MZ synthetic redistributable"
+    $oldInnoCompiler = Join-Path $work "old-iscc.exe"
+    New-PeFixture -Path $oldInnoCompiler -Version "6.2.0" -PdbPath "iscc.pdb" -PdbGuid ([guid]::NewGuid().ToByteArray()) -PdbAge 1
 
-    $base = @{ BuildDir = $appDir; RuntimeDir = $fakeRuntime }
+    $base = @{ BuildDir = $stableApp; RuntimeDir = $fakeRuntime }
+    $baseBeta = @{ BuildDir = $betaApp; RuntimeDir = $fakeRuntime }
     $missing = Join-Path $work "does-not-exist"
 
     # ---- Rejections ------------------------------------------------------
@@ -357,17 +388,35 @@ try {
     Assert-Fails "rejects a version-resource mismatch" "version resource is" {
         & $packageScript -BuildDir $wrongVersionApp -RuntimeDir $fakeRuntime -Version $testVersion -OutputDir (Join-Path $work "case-resource-mismatch")
     }
+    Assert-Fails "rejects a non-zero FilePrivatePart" "version resource is" {
+        & $packageScript -BuildDir $privatePartApp -RuntimeDir $fakeRuntime -Version $projectVersion -OutputDir (Join-Path $work "case-private-part")
+    }
+    Assert-Fails "rejects a missing display-version marker" "has no PLUGINRACK_DISPLAY_VERSION marker" {
+        & $packageScript -BuildDir $missingMarkerApp -RuntimeDir $fakeRuntime -Version $projectVersion -OutputDir (Join-Path $work "case-no-marker")
+    }
+    Assert-Fails "rejects a different display-version marker" "display-version marker is" {
+        & $packageScript -BuildDir $differentMarkerApp -RuntimeDir $fakeRuntime -Version $projectVersion -OutputDir (Join-Path $work "case-different-marker")
+    }
+    Assert-Fails "rejects duplicate display-version markers" "exactly one is required" {
+        & $packageScript -BuildDir $duplicateMarkerApp -RuntimeDir $fakeRuntime -Version $projectVersion -OutputDir (Join-Path $work "case-duplicate-marker")
+    }
+    Assert-Fails "rejects a stable binary for a pre-release package" "display-version marker is" {
+        & $packageScript @base -Version $testVersion -OutputDir (Join-Path $work "case-stable-for-beta")
+    }
+    Assert-Fails "rejects a pre-release binary for a stable package" "display-version marker is" {
+        & $packageScript @baseBeta -Version $projectVersion -OutputDir (Join-Path $work "case-beta-for-stable")
+    }
     Assert-Fails "rejects a missing PDB" "Symbols not found" {
-        & $packageScript -BuildDir $noPdbApp -RuntimeDir $fakeRuntime -OutputDir (Join-Path $work "case-no-pdb")
+        & $packageScript -BuildDir $noPdbApp -RuntimeDir $fakeRuntime -Version $projectVersion -OutputDir (Join-Path $work "case-no-pdb")
     }
     Assert-Fails "rejects a PDB from another build" "does not match" {
-        & $packageScript -BuildDir $pdbMismatchApp -RuntimeDir $fakeRuntime -OutputDir (Join-Path $work "case-pdb-mismatch")
+        & $packageScript -BuildDir $pdbMismatchApp -RuntimeDir $fakeRuntime -Version $projectVersion -OutputDir (Join-Path $work "case-pdb-mismatch")
     }
     Assert-Fails "rejects a missing runtime directory" "Microsoft Visual C++ runtime directory not found" {
-        & $packageScript -BuildDir $appDir -RuntimeDir (Join-Path $work "no-runtime") -OutputDir (Join-Path $work "case-no-runtime")
+        & $packageScript -BuildDir $stableApp -RuntimeDir (Join-Path $work "no-runtime") -OutputDir (Join-Path $work "case-no-runtime")
     }
     Assert-Fails "rejects an incomplete runtime" "msvcp140.dll is missing" {
-        & $packageScript -BuildDir $appDir -RuntimeDir $incompleteRuntime -OutputDir (Join-Path $work "case-incomplete-runtime")
+        & $packageScript -BuildDir $stableApp -RuntimeDir $incompleteRuntime -OutputDir (Join-Path $work "case-incomplete-runtime")
     }
     Assert-Fails "rejects a missing notice" "Redistribution notice not found" {
         & $packageScript @base -NoticePath (Join-Path $missing "NOTICE") -OutputDir (Join-Path $work "case-no-notice")
@@ -381,6 +430,12 @@ try {
     Assert-Fails "rejects a missing license" "License file not found" {
         & $packageScript @base -LicensePath (Join-Path $missing "LICENSE") -OutputDir (Join-Path $work "case-no-license")
     }
+    Assert-Fails "rejects a missing GPL-3.0.txt" "GPL-3.0.txt not found" {
+        & $packageScript @base -GplLicensePath (Join-Path $missing "GPL-3.0.txt") -OutputDir (Join-Path $work "case-no-gpl")
+    }
+    Assert-Fails "rejects a modified GPL-3.0.txt" "not the official GNU GPLv3 text" {
+        & $packageScript @base -GplLicensePath $tamperedGpl -OutputDir (Join-Path $work "case-bad-gpl")
+    }
     Assert-Fails "rejects missing third-party license texts" "Third-party license texts not found" {
         & $packageScript @base -ThirdPartyLicensesPath (Join-Path $missing "THIRD-PARTY-LICENSES.txt") -OutputDir (Join-Path $work "case-no-third-party")
     }
@@ -388,10 +443,10 @@ try {
         & $packageScript @base -ReleaseNotesTemplate $notesWithoutVersion -OutputDir (Join-Path $work "case-notes")
     }
     Assert-Fails "rejects an unsigned release" "Refusing to package a release unsigned" {
-        & $packageScript @base -Version $testVersion -Release -OutputDir (Join-Path $work "case-unsigned-release")
+        & $packageScript @baseBeta -Version $testVersion -Release -OutputDir (Join-Path $work "case-unsigned-release")
     }
     Assert-Fails "rejects a signed release without the installer" "needs the x64 installer" {
-        & $packageScript @base -Version $testVersion -Release -Sign -OutputDir (Join-Path $work "case-release-no-installer")
+        & $packageScript @baseBeta -Version $testVersion -Release -Sign -OutputDir (Join-Path $work "case-release-no-installer")
     }
     Assert-Fails "rejects -Sign without a certificate" "no certificate was provided" {
         & $packageScript @base -Sign -OutputDir (Join-Path $work "case-sign-no-cert")
@@ -405,6 +460,9 @@ try {
     Assert-Fails "rejects an installer without the runtime redistributable" "redistributable not found" {
         & $packageScript @base -Installer -RuntimeInstaller (Join-Path $missing "vc_redist.x64.exe") -OutputDir (Join-Path $work "case-no-redist")
     }
+    Assert-Fails "rejects Inno Setup older than 6.3" "Inno Setup 6.3 or newer is required" {
+        & $packageScript @baseBeta -Version $testVersion -Installer -RuntimeInstaller $fakeRedist -InnoSetupCompiler $oldInnoCompiler -OutputDir (Join-Path $work "case-old-inno")
+    }
 
     # ---- Success path (pre-release, with an SBOM and a leftover in dist) ---
     $out = Join-Path $work "success"
@@ -412,7 +470,7 @@ try {
     $sbom = Join-Path $out "sbom.cyclonedx.json"
     Set-Content -LiteralPath $sbom -Value '{"bomFormat":"CycloneDX"}'
     Set-Content -LiteralPath (Join-Path $out "leftover-from-old-dist.txt") -Value "must not be checksummed"
-    & $packageScript @base -Version $testVersion -SBOM $sbom -OutputDir $out
+    & $packageScript @baseBeta -Version $testVersion -SBOM $sbom -OutputDir $out
 
     $portableZip = Join-Path $out "PluginRack-$testVersion-win64-portable.zip"
     $symbolsZip = Join-Path $out "PluginRack-$testVersion-win64-symbols.zip"
@@ -422,9 +480,12 @@ try {
 
     $expanded = Join-Path $work "expanded-portable"
     Expand-Archive -LiteralPath $portableZip -DestinationPath $expanded
-    foreach ($name in "PluginRack.exe", "NOTICE", "LICENSE", "THIRD-PARTY-LICENSES.txt", "README.txt", "release-notes.md", "vcruntime140.dll", "msvcp140.dll") {
+    foreach ($name in "PluginRack.exe", "NOTICE", "LICENSE", "GPL-3.0.txt", "THIRD-PARTY-LICENSES.txt", "README.txt", "release-notes.md", "vcruntime140.dll", "msvcp140.dll") {
         Assert-True "portable archive contains $name" (Test-Path -LiteralPath (Join-Path $expanded $name) -PathType Leaf)
     }
+    $officialGplSha256 = "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+    Assert-True "repository GPL-3.0.txt is the official GNU GPLv3 text" ((Get-FileHash -LiteralPath (Join-Path $repoRoot "GPL-3.0.txt") -Algorithm SHA256).Hash.ToLowerInvariant() -eq $officialGplSha256)
+    Assert-True "portable archive ships the verbatim GPL-3.0.txt" ((Test-Path -LiteralPath (Join-Path $expanded "GPL-3.0.txt") -PathType Leaf) -and ((Get-FileHash -LiteralPath (Join-Path $expanded "GPL-3.0.txt") -Algorithm SHA256).Hash.ToLowerInvariant() -eq $officialGplSha256))
     Assert-True "portable archive excludes the symbols" (-not (Test-Path -LiteralPath (Join-Path $expanded "PluginRack.pdb")))
 
     $expandedSymbols = Join-Path $work "expanded-symbols"
@@ -446,17 +507,25 @@ try {
     # ---- Installer recipe checks -----------------------------------------
     $issText = Get-Content -LiteralPath (Join-Path $PSScriptRoot "PluginRack.iss") -Raw
     Assert-True "installer recipe uses x64compatible" (($issText -match 'ArchitecturesAllowed=x64compatible') -and ($issText -match 'ArchitecturesInstallIn64BitMode=x64compatible'))
-    Assert-True "installer recipe compares installed and bundled runtime versions" (($issText -match 'GetPackedVersion') -and ($issText -match 'ComparePackedVersion'))
+    Assert-True "installer recipe requires Inno Setup 6.3" ($issText -match 'VER < EncodeVer\(6,3\)')
+    Assert-True "installer recipe compares all three runtime DLLs" (
+        ($issText -match 'GetPackedVersion') -and ($issText -match 'ComparePackedVersion') -and
+        ($issText -match 'FileNeedsUpdate\(ExpandConstant\(''\{sys\}\\vcruntime140\.dll''\)') -and
+        ($issText -match 'FileNeedsUpdate\(ExpandConstant\(''\{sys\}\\vcruntime140_1\.dll''\)') -and
+        ($issText -match 'FileNeedsUpdate\(ExpandConstant\(''\{sys\}\\msvcp140\.dll''\)'))
+    $thirdPartyText = Get-Content -LiteralPath (Join-Path $PSScriptRoot "third-party-licenses.txt") -Raw
+    Assert-True "third-party license texts reference GPL-3.0.txt" ($thirdPartyText -match 'GPL-3\.0\.txt')
 
     if ($Installer) {
         $outInstaller = Join-Path $work "installer"
         New-Item -ItemType Directory -Path $outInstaller | Out-Null
         Set-Content -LiteralPath (Join-Path $outInstaller "leftover-from-old-dist.txt") -Value "must not be checksummed"
-        & $packageScript @base -Version $testVersion -Installer -RuntimeInstaller $fakeRedist -OutputDir $outInstaller
+        & $packageScript @baseBeta -Version $testVersion -Installer -RuntimeInstaller $fakeRedist -OutputDir $outInstaller
         $setup = Join-Path $outInstaller "PluginRack-$testVersion-win64-setup.exe"
         Assert-True "compiles the installer with Inno Setup" (Test-Path -LiteralPath $setup -PathType Leaf) $setup
         $setupHead = [IO.File]::ReadAllBytes($setup)
         Assert-True "installer is a PE executable" ($setupHead.Length -gt 2 -and $setupHead[0] -eq 0x4D -and $setupHead[1] -eq 0x5A)
+        Assert-True "installer staging contains GPL-3.0.txt" (Test-Path -LiteralPath (Join-Path $outInstaller "PluginRack-$testVersion-win64-portable\GPL-3.0.txt") -PathType Leaf)
         Assert-True "installer checksums cover the three planned artifacts" (Test-ChecksumFile -ChecksumPath (Join-Path $outInstaller "SHA256SUMS.txt") -Directory $outInstaller -ExpectedNames @("PluginRack-$testVersion-win64-portable.zip", "PluginRack-$testVersion-win64-symbols.zip", "PluginRack-$testVersion-win64-setup.exe"))
     }
 }

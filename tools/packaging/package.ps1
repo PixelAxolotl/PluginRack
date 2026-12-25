@@ -26,6 +26,7 @@ param(
     [string]$RuntimeInstaller,
     [string]$NoticePath,
     [string]$LicensePath,
+    [string]$GplLicensePath,
     [string]$ThirdPartyLicensesPath,
     [string]$ReleaseNotesTemplate,
     [string]$SBOM,
@@ -33,6 +34,7 @@ param(
     [string]$SignTool,
     [string]$Certificate,
     [string]$CertificatePasswordEnv = "PLUGINRACK_SIGN_CERT_PASSWORD",
+    [string]$ThumbprintLog,
     [string]$TimestampUrl = "http://timestamp.digicert.com",
     [switch]$Installer,
     [switch]$Sign,
@@ -50,8 +52,11 @@ if (-not $BuildDir) { $BuildDir = Join-Path $repoRoot "build\dev\app\pluginrack_
 if (-not $OutputDir) { $OutputDir = Join-Path $repoRoot "dist" }
 if (-not $NoticePath) { $NoticePath = Join-Path $repoRoot "NOTICE" }
 if (-not $LicensePath) { $LicensePath = Join-Path $repoRoot "LICENSE" }
+if (-not $GplLicensePath) { $GplLicensePath = Join-Path $repoRoot "GPL-3.0.txt" }
 if (-not $ThirdPartyLicensesPath) { $ThirdPartyLicensesPath = Join-Path $PSScriptRoot "third-party-licenses.txt" }
 if (-not $ReleaseNotesTemplate) { $ReleaseNotesTemplate = Join-Path $PSScriptRoot "release-notes.md" }
+if (-not $ThumbprintLog) { $ThumbprintLog = Join-Path ([IO.Path]::GetTempPath()) "pluginrack-signing-thumbprints.txt" }
+$officialGplSha256 = "3972DC9744F6499F0F9B2DBF76696F2AE7AD8AF9B23DDE66D6AF86C9DFB36986"
 
 function Write-TextFile {
     param([string]$Path, [string]$Text)
@@ -220,7 +225,34 @@ function Get-ExeVersionResource {
     if ([string]::IsNullOrWhiteSpace($info.FileVersion)) {
         throw "Executable $Path has no version resource"
     }
-    return "$($info.FileMajorPart).$($info.FileMinorPart).$($info.FileBuildPart)"
+    return "$($info.FileMajorPart).$($info.FileMinorPart).$($info.FileBuildPart).$($info.FilePrivatePart)"
+}
+
+function Get-DisplayVersionMarker {
+    param([string]$ExecutablePath)
+    $bytes = [IO.File]::ReadAllBytes($ExecutablePath)
+    $text = [Text.Encoding]::GetEncoding(28591).GetString($bytes)
+    $prefix = "PLUGINRACK_DISPLAY_VERSION="
+    $values = @()
+    $index = 0
+    while ($true) {
+        $found = $text.IndexOf($prefix, $index, [StringComparison]::Ordinal)
+        if ($found -lt 0) { break }
+        $valueStart = $found + $prefix.Length
+        $terminator = $text.IndexOf([char]0, $valueStart)
+        if ($terminator -lt 0) {
+            throw "PLUGINRACK_DISPLAY_VERSION marker in $ExecutablePath has no terminator"
+        }
+        $values += $text.Substring($valueStart, $terminator - $valueStart)
+        $index = $found + 1
+    }
+    if ($values.Count -eq 0) {
+        throw "Executable $ExecutablePath has no PLUGINRACK_DISPLAY_VERSION marker"
+    }
+    if ($values.Count -gt 1) {
+        throw "Executable $ExecutablePath has $($values.Count) PLUGINRACK_DISPLAY_VERSION markers; exactly one is required"
+    }
+    return $values[0]
 }
 
 function Find-VcRedistRoot {
@@ -272,33 +304,77 @@ function Resolve-InnoCompiler {
         (Join-Path $env:ProgramFiles "Inno Setup 6\ISCC.exe")
     )
     foreach ($candidate in $candidates) {
-        if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) { return $candidate }
+        if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+            $versionInfo = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($candidate)
+            $major = $versionInfo.FileMajorPart
+            $minor = $versionInfo.FileMinorPart
+            if ($major -lt 6 -or ($major -eq 6 -and $minor -lt 3)) {
+                throw "Inno Setup 6.3 or newer is required to build the installer; found $major.$minor at $candidate."
+            }
+            return $candidate
+        }
     }
-    throw "Inno Setup 6 compiler (ISCC.exe) was not found. Install Inno Setup or pass -InnoSetupCompiler."
+    throw "Inno Setup 6 compiler (ISCC.exe) was not found. Install Inno Setup 6.3 or newer or pass -InnoSetupCompiler."
 }
 
 function Import-SigningCertificate {
     $certificatePassword = [Environment]::GetEnvironmentVariable($CertificatePasswordEnv)
-    $securePassword = ConvertTo-SecureString -String $certificatePassword -AsPlainText -Force
+    $securePassword = $null
     $before = @{}
     foreach ($existing in Get-ChildItem -Path Cert:\CurrentUser\My) { $before[$existing.Thumbprint] = $true }
-    $imported = @(Import-PfxCertificate -FilePath $Certificate -CertStoreLocation Cert:\CurrentUser\My -Password $securePassword)
-    $script:ImportedSigningThumbprints = @(
-        $imported | Where-Object { -not $before.ContainsKey($_.Thumbprint) } | ForEach-Object { $_.Thumbprint }
+    try {
+        $securePassword = ConvertTo-SecureString -String $certificatePassword -AsPlainText -Force
+        $imported = @(Import-PfxCertificate -FilePath $Certificate -CertStoreLocation Cert:\CurrentUser\My -Password $securePassword)
+    } finally {
+        [Environment]::SetEnvironmentVariable($CertificatePasswordEnv, $null, 'Process')
+        if ($CertificatePasswordEnv -ne "PLUGINRACK_SIGN_CERT_PASSWORD") {
+            [Environment]::SetEnvironmentVariable("PLUGINRACK_SIGN_CERT_PASSWORD", $null, 'Process')
+        }
+        $certificatePassword = $null
+        $securePassword = $null
+    }
+    $newThumbprints = @(
+        Get-ChildItem -Path Cert:\CurrentUser\My |
+            Where-Object { -not $before.ContainsKey($_.Thumbprint) } |
+            ForEach-Object { $_.Thumbprint }
     )
+    if ($newThumbprints.Count -eq 0) {
+        throw "Importing $Certificate did not add a new certificate to Cert:\CurrentUser\My."
+    }
+    $script:ImportedSigningThumbprints = $newThumbprints
+    $logPath = $ThumbprintLog
+    if (-not [IO.Path]::IsPathRooted($logPath)) { $logPath = Join-Path (Get-Location).Path $logPath }
+    $logDirectory = Split-Path -Parent $logPath
+    if ($logDirectory -and -not (Test-Path -LiteralPath $logDirectory)) {
+        New-Item -ItemType Directory -Force -Path $logDirectory | Out-Null
+    }
+    Set-Content -LiteralPath $logPath -Value $newThumbprints -Encoding ASCII
     $leaf = $imported | Where-Object { $_.HasPrivateKey } | Select-Object -First 1
     if (-not $leaf) { throw "Signing certificate $Certificate has no private key." }
     return $leaf.Thumbprint
 }
 
 function Remove-ImportedSigningCertificates {
+    $errors = @()
+    $remaining = @()
     foreach ($thumbprint in @($script:ImportedSigningThumbprints)) {
         $certPath = "Cert:\CurrentUser\My\$thumbprint"
-        if (Test-Path -LiteralPath $certPath) {
-            Remove-Item -LiteralPath $certPath -Force -ErrorAction Stop
+        try {
+            if (Test-Path -LiteralPath $certPath) {
+                Remove-Item -LiteralPath $certPath -Force -ErrorAction Stop
+            }
+        } catch {
+            $errors += "could not remove $thumbprint ($($_.Exception.Message))"
         }
+        if (Test-Path -LiteralPath $certPath) { $remaining += $thumbprint }
     }
     $script:ImportedSigningThumbprints = @()
+    if ($errors.Count -gt 0 -or $remaining.Count -gt 0) {
+        $details = @()
+        if ($errors.Count -gt 0) { $details += ($errors -join '; ') }
+        if ($remaining.Count -gt 0) { $details += "still present in Cert:\CurrentUser\My: $($remaining -join ', ')" }
+        throw "Signing certificate cleanup failed: $($details -join '; ')"
+    }
 }
 
 function Invoke-SignFile {
@@ -340,8 +416,13 @@ if (-not (Test-Path -LiteralPath $symbols -PathType Leaf)) {
 }
 
 $exeVersion = Get-ExeVersionResource -Path $executable
-if ($exeVersion -ne $numericVersion) {
-    throw "Executable version resource is '$exeVersion' but the requested version is '$Version'. Rebuild the app for this version."
+$expectedResourceVersion = "$numericVersion.0"
+if ($exeVersion -ne $expectedResourceVersion) {
+    throw "Executable version resource is '$exeVersion' but the requested version is '$Version' (expected '$expectedResourceVersion'). Rebuild the app for this version."
+}
+$displayMarker = Get-DisplayVersionMarker -ExecutablePath $executable
+if ($displayMarker -cne $Version) {
+    throw "Executable display-version marker is '$displayMarker' but the requested version is '$Version'. Rebuild the app for this version."
 }
 
 try {
@@ -395,6 +476,13 @@ foreach ($component in @("JUCE", "VST3 SDK", "ASIO SDK", "nlohmann/json", "Visua
 }
 if (-not (Test-Path -LiteralPath $LicensePath -PathType Leaf)) {
     throw "License file not found at $LicensePath"
+}
+if (-not (Test-Path -LiteralPath $GplLicensePath -PathType Leaf)) {
+    throw "GPL-3.0.txt not found at $GplLicensePath"
+}
+$gplHash = (Get-FileHash -LiteralPath $GplLicensePath -Algorithm SHA256).Hash.ToUpperInvariant()
+if ($gplHash -ne $officialGplSha256) {
+    throw "GPL-3.0.txt at $GplLicensePath is not the official GNU GPLv3 text (SHA-256 $gplHash)"
 }
 if (-not (Test-Path -LiteralPath $ThirdPartyLicensesPath -PathType Leaf)) {
     throw "Third-party license texts not found at $ThirdPartyLicensesPath"
@@ -462,6 +550,7 @@ try {
     Get-ChildItem -LiteralPath $RuntimeDir -Filter "*.dll" -File |
         ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $stagingDir }
     Copy-Item -LiteralPath $LicensePath -Destination (Join-Path $stagingDir "LICENSE")
+    Copy-Item -LiteralPath $GplLicensePath -Destination (Join-Path $stagingDir "GPL-3.0.txt")
     Copy-Item -LiteralPath $NoticePath -Destination (Join-Path $stagingDir "NOTICE")
     Copy-Item -LiteralPath $ThirdPartyLicensesPath -Destination (Join-Path $stagingDir "THIRD-PARTY-LICENSES.txt")
 
@@ -546,10 +635,6 @@ PluginRack is free software under the GNU Affero General Public License v3.
 }
 finally {
     if ($script:ImportedSigningThumbprints.Count -gt 0) {
-        try {
-            Remove-ImportedSigningCertificates
-        } catch {
-            Write-Warning "Temporary signing certificate cleanup failed: $($_.Exception.Message)"
-        }
+        Remove-ImportedSigningCertificates
     }
 }

@@ -56,6 +56,9 @@ Please refer to the Steinberg ASIO usage guidelines for the use of ASIO, ASIO lo
 compatible logos.
 //----------------------------------------------------------------------------------
 
+The GNU General Public License, version 3 (the ASIO SDK's alternative licence)
+ships verbatim as GPL-3.0.txt beside this file.
+
 VST3 SDK
 --------
 MIT License
