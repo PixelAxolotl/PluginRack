@@ -351,6 +351,83 @@ TEST_CASE("resampled output does not depend on how the reads are blocked") {
     CHECK(std::memcmp(a.data(), c.data(), a.size() * sizeof(float)) == 0);
 }
 
+TEST_CASE("split WAV parts play as one continuous track") {
+    TempDir dir;
+    const int aFrames = 1200, bFrames = 900, cFrames = 700;
+    const int total = aFrames + bFrames + cFrames;
+    const std::vector<float> a = makeSignal(aFrames, 1, rampSample);
+    const std::vector<float> b = makeSignal(bFrames, 1, [](int i, int c) {
+        return rampSample(i + 1200, c);
+    });
+    const std::vector<float> c = makeSignal(cFrames, 1, [](int i, int c) {
+        return rampSample(i + 2100, c);
+    });
+    std::vector<float> expected;
+    expected.insert(expected.end(), a.begin(), a.end());
+    expected.insert(expected.end(), b.begin(), b.end());
+    expected.insert(expected.end(), c.begin(), c.end());
+    REQUIRE(writeStreaming(dir.file("Take.wav"), a, 1, 48000, WavSampleFormat::Float32));
+    REQUIRE(writeStreaming(dir.file("Take_part2.wav"), b, 1, 48000, WavSampleFormat::Float32));
+    REQUIRE(writeStreaming(dir.file("Take_part3.wav"), c, 1, 48000, WavSampleFormat::Float32));
+
+    WavFileStream stream;
+    REQUIRE(stream.open(dir.file("Take.wav"), 48000.0));
+    CHECK(stream.lengthFrames() == static_cast<std::uint64_t>(total));
+    std::vector<float> l(static_cast<std::size_t>(total));
+    std::vector<float> r(static_cast<std::size_t>(total));
+    int got = 0;
+    while (got < total) {
+        const int n = stream.read(l.data() + got, r.data() + got, 333);
+        if (n <= 0) break;
+        got += n;
+    }
+    REQUIRE(got == total);
+    for (int i = 0; i < total; ++i) {
+        REQUIRE(l[static_cast<std::size_t>(i)] == expected[static_cast<std::size_t>(i)]);
+        REQUIRE(r[static_cast<std::size_t>(i)] == expected[static_cast<std::size_t>(i)]);
+    }
+
+    // Selecting a later part resolves to the same logical sequence.
+    WavFileStream fromPart;
+    REQUIRE(fromPart.open(dir.file("Take_part2.wav"), 48000.0));
+    CHECK(fromPart.lengthFrames() == static_cast<std::uint64_t>(total));
+
+    // Resampling fetches across part boundaries too.
+    WavFileStream resampled;
+    REQUIRE(resampled.open(dir.file("Take.wav"), 44100.0));
+    CHECK(resampled.lengthFrames() ==
+          static_cast<std::uint64_t>(std::floor(static_cast<double>(total) / (48000.0 / 44100.0))));
+    std::uint64_t resampledFrames = 0;
+    std::vector<float> rl(512), rr(512);
+    for (;;) {
+        const int n = resampled.read(rl.data(), rr.data(), 512);
+        if (n <= 0) break;
+        resampledFrames += static_cast<std::uint64_t>(n);
+    }
+    CHECK(resampledFrames == resampled.lengthFrames());
+
+    FilePlayer player;
+    REQUIRE(player.open(dir.file("Take.wav"), 48000, 256));
+    CHECK(player.lengthFrames() == static_cast<std::uint64_t>(total));
+    player.play();
+    const Pulled pulled = pullPaced(player, total, 256);
+    for (int i = 0; i < total; ++i) {
+        REQUIRE(pulled.left[static_cast<std::size_t>(i)] == expected[static_cast<std::size_t>(i)]);
+    }
+    CHECK(player.underrunCount() == 0);
+}
+
+TEST_CASE("a differently formatted sibling is not merged as a rollover part") {
+    TempDir dir;
+    REQUIRE(writeStreaming(dir.file("Take.wav"), makeSignal(1000, 1, rampSample), 1, 48000,
+                           WavSampleFormat::Float32));
+    REQUIRE(writeStreaming(dir.file("Take_part2.wav"), makeSignal(500, 2, rampSample), 2, 48000,
+                           WavSampleFormat::Float32));
+    WavFileStream stream;
+    REQUIRE(stream.open(dir.file("Take.wav"), 48000.0));
+    CHECK(stream.lengthFrames() == 1000u);
+}
+
 TEST_CASE("file player plays a file sample for sample at the engine rate") {
     TempDir dir;
     const int frames = 10000;

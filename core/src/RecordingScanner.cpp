@@ -6,6 +6,8 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <map>
+#include <set>
 #include <system_error>
 
 namespace pluginrack {
@@ -105,6 +107,27 @@ WavFileInfo readWavFileInfo(const fs::path& file) {
     return info;
 }
 
+std::string recordingPartStem(const std::string& base, int part) {
+    if (part <= 1) return base;
+    return base + "_part" + std::to_string(part);
+}
+
+bool parseRecordingPartStem(const std::string& stem, std::string& base, int& part) {
+    const std::size_t at = stem.rfind("_part");
+    if (at == std::string::npos || at == 0 || at + 5 >= stem.size()) return false;
+    const std::string digits = stem.substr(at + 5);
+    if (digits.size() > 9 || digits[0] == '0') return false;
+    int value = 0;
+    for (const char c : digits) {
+        if (c < '0' || c > '9') return false;
+        value = value * 10 + (c - '0');
+    }
+    if (value < 2) return false;
+    base = stem.substr(0, at);
+    part = value;
+    return true;
+}
+
 bool parseTakeFolderName(const std::string& name, std::tm& localTime) {
     if (name.size() < 15 || name[8] != '_') return false;
     for (std::size_t i = 0; i < 15; ++i) {
@@ -186,16 +209,58 @@ std::vector<RecordedTake> scanRecordings(const fs::path& baseFolder,
             track.sizeBytes = size;
             track.partial = isPart;
             track.info = readWavFileInfo(track.file);
-            if (track.info.valid) take.seconds = std::max(take.seconds, track.info.seconds());
             if (isPart) take.partial = true;
             take.tracks.push_back(std::move(track));
         }
         if (take.tracks.empty()) continue;
 
+        // A "_partN" suffix is only a rollover part when the base file exists
+        // in the same take; otherwise it is an ordinary track name.
+        std::set<std::string> stems;
+        std::map<std::string, std::string> stemDisplay;
+        for (const auto& track : take.tracks) {
+            const std::string key = lowerAscii(track.name);
+            stems.insert(key);
+            stemDisplay.emplace(key, track.name);
+        }
+        for (auto& track : take.tracks) {
+            std::string base;
+            int part = 1;
+            if (parseRecordingPartStem(track.name, base, part) &&
+                stems.count(lowerAscii(base)) != 0) {
+                track.baseName = stemDisplay[lowerAscii(base)];
+                track.part = part;
+            } else {
+                track.baseName = track.name;
+                track.part = 1;
+            }
+        }
         std::sort(take.tracks.begin(), take.tracks.end(),
                   [](const RecordedTrack& a, const RecordedTrack& b) {
+                      const std::string aBase = lowerAscii(a.baseName);
+                      const std::string bBase = lowerAscii(b.baseName);
+                      if (aBase != bBase) return aBase < bBase;
+                      if (a.part != b.part) return a.part < b.part;
                       return lowerAscii(a.name) < lowerAscii(b.name);
                   });
+        take.trackCount = 0;
+        for (std::size_t begin = 0; begin < take.tracks.size();) {
+            const std::string base = lowerAscii(take.tracks[begin].baseName);
+            std::size_t groupEnd = begin;
+            double logicalSeconds = 0.0;
+            int maxPart = 1;
+            while (groupEnd < take.tracks.size() &&
+                   lowerAscii(take.tracks[groupEnd].baseName) == base) {
+                const auto& track = take.tracks[groupEnd];
+                if (track.info.valid) logicalSeconds += track.info.seconds();
+                maxPart = std::max(maxPart, track.part);
+                ++groupEnd;
+            }
+            for (std::size_t i = begin; i < groupEnd; ++i) take.tracks[i].partCount = maxPart;
+            take.seconds = std::max(take.seconds, logicalSeconds);
+            ++take.trackCount;
+            begin = groupEnd;
+        }
         std::tm parsed{};
         if (parseTakeFolderName(take.name, parsed)) {
             take.startTime = std::mktime(&parsed);

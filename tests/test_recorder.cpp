@@ -1,6 +1,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_approx.hpp>
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -206,6 +207,123 @@ TEST_CASE("streaming WAV odd-sized 24-bit mono data is padded and float is exact
     fs::remove_all(dir);
 }
 
+TEST_CASE("streaming WAV enforces a small size limit without partial appends") {
+    const auto dir = tempDir("wavlimit");
+    const auto path = (dir / "lim.wav").string();
+    {
+        StreamingWavWriter w;
+        REQUIRE(w.open(path, 1, 48000, WavSampleFormat::Pcm24, 30));
+        const auto first = ramp(6);
+        const auto second = ramp(4);
+        REQUIRE(w.append(first));
+        REQUIRE(w.append(second));
+        const float extra[] = {0.25f};
+        REQUIRE_FALSE(w.append(extra));
+        REQUIRE_FALSE(w.lastError().empty());
+        REQUIRE(w.framesWritten() == 10);
+        REQUIRE(w.finalize());
+    }
+    const WavData r = readWav(path);
+    REQUIRE(r.dataBytes == 30);
+    REQUIRE(r.samples.size() == 10);
+
+    const auto floatPath = (dir / "limf.wav").string();
+    {
+        StreamingWavWriter w;
+        REQUIRE(w.open(floatPath, 1, 48000, WavSampleFormat::Float32, 8));
+        const std::vector<float> tooBig(3, 0.5f); // 12 bytes > 8
+        REQUIRE_FALSE(w.append(tooBig));
+        REQUIRE(w.framesWritten() == 0);
+        const std::vector<float> fits(2, 0.5f); // 8 bytes
+        REQUIRE(w.append(fits));
+        REQUIRE(w.finalize());
+    }
+    const WavData r2 = readWav(floatPath);
+    REQUIRE(r2.dataBytes == 8);
+    REQUIRE(r2.samples.size() == 2);
+    fs::remove_all(dir);
+}
+
+TEST_CASE("streaming WAV refuses to clobber an existing .part or destination") {
+    const auto dir = tempDir("wavclobber");
+    const fs::path tempBlocker = dir / "a.wav.part";
+    {
+        std::ofstream out(tempBlocker, std::ios::binary);
+        out << "existing part";
+    }
+    {
+        StreamingWavWriter w;
+        REQUIRE_FALSE(w.open((dir / "a.wav").string(), 1, 48000, WavSampleFormat::Pcm24));
+        REQUIRE_FALSE(w.lastError().empty());
+    }
+    REQUIRE(fs::file_size(tempBlocker) == 13u);
+    {
+        std::ifstream in(tempBlocker, std::ios::binary);
+        std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        REQUIRE(text == "existing part");
+    }
+
+    const fs::path lateDestination = dir / "late.wav";
+    {
+        StreamingWavWriter w;
+        REQUIRE(w.open(lateDestination.string(), 1, 48000, WavSampleFormat::Pcm24));
+        const auto in = ramp(4);
+        REQUIRE(w.append(in));
+        {
+            std::ofstream out(lateDestination, std::ios::binary);
+            out << "original";
+        }
+        REQUIRE_FALSE(w.finalize());
+        REQUIRE_FALSE(w.lastError().empty());
+    }
+    {
+        std::ifstream in(lateDestination, std::ios::binary);
+        std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        REQUIRE(text == "original");
+    }
+    REQUIRE(fs::exists(dir / "late.wav.part"));
+    fs::remove_all(dir);
+}
+
+TEST_CASE("concurrent streaming writers cannot both create the same path") {
+    const auto dir = tempDir("wavrace");
+    for (int round = 0; round < 16; ++round) {
+        const auto path = (dir / ("race" + std::to_string(round) + ".wav")).string();
+        std::atomic<int> ready{0};
+        std::atomic<bool> go{false};
+        std::atomic<int> attempted{0};
+        std::atomic<int> opened{0};
+        std::atomic<bool> failed{false};
+        std::vector<std::thread> threads;
+        for (int t = 0; t < 2; ++t) {
+            threads.emplace_back([&, t] {
+                StreamingWavWriter w;
+                ready.fetch_add(1);
+                while (!go.load()) std::this_thread::yield();
+                const bool won = w.open(path, 1, 48000, WavSampleFormat::Float32);
+                if (won) opened.fetch_add(1);
+                attempted.fetch_add(1);
+                while (attempted.load() < 2) std::this_thread::yield();
+                if (!won) return;
+                const std::vector<float> data(16, t == 0 ? 0.25f : -0.25f);
+                if (!w.append(data) || !w.finalize()) failed.store(true);
+            });
+        }
+        while (ready.load() < 2) std::this_thread::yield();
+        go.store(true);
+        for (auto& thread : threads) thread.join();
+        REQUIRE(opened.load() == 1);
+        REQUIRE_FALSE(failed.load());
+        const WavData r = readWav(path);
+        REQUIRE(r.samples.size() == 16u);
+        for (const float s : r.samples) {
+            REQUIRE((s == Catch::Approx(0.25f).margin(1e-6) ||
+                     s == Catch::Approx(-0.25f).margin(1e-6)));
+        }
+    }
+    fs::remove_all(dir);
+}
+
 TEST_CASE("unfinalized writer finalizes on destruction") {
     const auto dir = tempDir("dtor");
     {
@@ -342,6 +460,261 @@ TEST_CASE("overflowing rings keep tracks aligned with silence and report drops")
     REQUIRE(zeros <= rec.droppedFrames(0) + 0u);
     REQUIRE(zeros + (total - zeros) == total);
     REQUIRE(rec.droppedFrames() == rec.droppedFrames(0) + rec.droppedFrames(1));
+    fs::remove_all(dir);
+}
+
+TEST_CASE("recorder rolls all tracks over on a common frame boundary") {
+    const auto dir = tempDir("roll");
+    MultiTrackRecorder rec;
+    std::vector<RecordTrackSpec> specs = {
+        {RecordSourceKind::Channel, 1, "Mono", 1},
+        {RecordSourceKind::Channel, 2, "Stereo", 2},
+    };
+    // 384 bytes is 64 stereo 24-bit frames, the limiting track.
+    const std::uint64_t limit = 384;
+    const auto res = rec.start(dir.string(), specs, 48000, 128,
+                               {WavSampleFormat::Pcm24, RecordTapPoint::PreFader},
+                               1700000000, 4.0, limit);
+    REQUIRE(res.ok);
+    const int total = 300;
+    std::vector<float> mono(static_cast<std::size_t>(total));
+    std::vector<float> left(static_cast<std::size_t>(total));
+    std::vector<float> right(static_cast<std::size_t>(total));
+    for (int i = 0; i < total; ++i) {
+        mono[static_cast<std::size_t>(i)] = 0.001f * static_cast<float>(i + 1);
+        left[static_cast<std::size_t>(i)] = -0.001f * static_cast<float>(i + 1);
+        right[static_cast<std::size_t>(i)] = 0.0005f * static_cast<float>(i + 1);
+    }
+    for (int offset = 0; offset < total; offset += 60) {
+        rec.pushBlock(RecordSourceKind::Channel, 1, mono.data() + offset, nullptr, 60);
+        rec.pushBlock(RecordSourceKind::Channel, 2, left.data() + offset, right.data() + offset, 60);
+    }
+    REQUIRE(rec.stop());
+    REQUIRE_FALSE(rec.hadDiskError());
+    REQUIRE(rec.lastError().empty());
+    REQUIRE(rec.droppedFrames() == 0);
+    REQUIRE(rec.elapsedFrames() == static_cast<std::uint64_t>(total));
+    REQUIRE(rec.trackBytesWritten(0) == static_cast<std::uint64_t>(total) * 3u);
+    REQUIRE(rec.trackBytesWritten(1) == static_cast<std::uint64_t>(total) * 2u * 3u);
+
+    const int expected[5] = {64, 64, 64, 64, 44};
+    for (int part = 1; part <= 5; ++part) {
+        const std::string suffix = part == 1 ? std::string() : "_part" + std::to_string(part);
+        const WavData mw = readWav(fs::path(res.folder) / ("Mono" + suffix + ".wav"));
+        const WavData sw = readWav(fs::path(res.folder) / ("Stereo" + suffix + ".wav"));
+        const int frames = expected[part - 1];
+        REQUIRE(mw.samples.size() == static_cast<std::size_t>(frames));
+        REQUIRE(sw.samples.size() == static_cast<std::size_t>(frames) * 2u);
+        REQUIRE(mw.dataBytes == static_cast<std::uint32_t>(frames * 3));
+        REQUIRE(sw.dataBytes == static_cast<std::uint32_t>(frames * 2 * 3));
+        const int first = (part - 1) * 64;
+        for (int i = 0; i < frames; ++i) {
+            const int at = first + i;
+            REQUIRE(mw.samples[static_cast<std::size_t>(i)] ==
+                    Catch::Approx(mono[static_cast<std::size_t>(at)]).margin(1.0 / 8388607.0));
+            REQUIRE(sw.samples[static_cast<std::size_t>(i * 2)] ==
+                    Catch::Approx(left[static_cast<std::size_t>(at)]).margin(1.0 / 8388607.0));
+            REQUIRE(sw.samples[static_cast<std::size_t>(i * 2 + 1)] ==
+                    Catch::Approx(right[static_cast<std::size_t>(at)]).margin(1.0 / 8388607.0));
+        }
+    }
+    std::size_t files = 0;
+    for (const auto& e : fs::directory_iterator(res.folder)) { (void)e; ++files; }
+    REQUIRE(files == 10u);
+    fs::remove_all(dir);
+}
+
+TEST_CASE("rollover part names do not collide with another track's name") {
+    const auto dir = tempDir("rollname");
+    MultiTrackRecorder rec;
+    std::vector<RecordTrackSpec> specs = {
+        {RecordSourceKind::Channel, 1, "Kick", 1},
+        {RecordSourceKind::Channel, 2, "Kick_part2", 1},
+    };
+    const auto res = rec.start(dir.string(), specs, 48000, 128,
+                               {WavSampleFormat::Pcm24, RecordTapPoint::PreFader},
+                               1700000000, 4.0, 30); // 10 frames per part
+    REQUIRE(res.ok);
+    const auto names = rec.trackFileNames();
+    REQUIRE(names.size() == 2);
+    REQUIRE(names[0] == "Kick");
+    REQUIRE(names[1] != "Kick_part2");
+    std::vector<float> block(15, 0.25f);
+    rec.pushBlock(RecordSourceKind::Channel, 1, block.data(), nullptr, 15);
+    rec.pushBlock(RecordSourceKind::Channel, 2, block.data(), nullptr, 15);
+    REQUIRE(rec.stop());
+    const WavData k1 = readWav(fs::path(res.folder) / "Kick.wav");
+    const WavData k2 = readWav(fs::path(res.folder) / "Kick_part2.wav");
+    REQUIRE(k1.samples.size() == 10);
+    REQUIRE(k2.samples.size() == 5);
+    const WavData b1 = readWav(fs::path(res.folder) / (names[1] + ".wav"));
+    const WavData b2 = readWav(fs::path(res.folder) / (names[1] + "_part2.wav"));
+    REQUIRE(b1.samples.size() == 10);
+    REQUIRE(b2.samples.size() == 5);
+    std::size_t files = 0;
+    for (const auto& e : fs::directory_iterator(res.folder)) { (void)e; ++files; }
+    REQUIRE(files == 4u);
+    fs::remove_all(dir);
+}
+
+TEST_CASE("rollover through dropped-frame gaps keeps every part aligned") {
+    const auto dir = tempDir("rollgap");
+    MultiTrackRecorder rec;
+    std::vector<RecordTrackSpec> specs = {
+        {RecordSourceKind::Channel, 1, "Mono", 1},
+        {RecordSourceKind::Channel, 2, "Stereo", 2},
+    };
+    const auto res = rec.start(dir.string(), specs, 48000, 64,
+                               {WavSampleFormat::Float32, RecordTapPoint::PreFader},
+                               1700000000, 0.0, 65536); // 8192 stereo float frames
+    REQUIRE(res.ok);
+    const int blockFrames = 64;
+    std::vector<float> mono(blockFrames, 0.5f);
+    std::vector<float> left(blockFrames, -0.25f);
+    std::vector<float> right(blockFrames, 0.25f);
+    int blocks = 0;
+    while (rec.droppedFrames() == 0 && blocks < 5000) {
+        rec.pushBlock(RecordSourceKind::Channel, 1, mono.data(), nullptr, blockFrames);
+        rec.pushBlock(RecordSourceKind::Channel, 2, left.data(), right.data(), blockFrames);
+        ++blocks;
+    }
+    REQUIRE(rec.droppedFrames() > 0);
+    while (blocks < 300) {
+        rec.pushBlock(RecordSourceKind::Channel, 1, mono.data(), nullptr, blockFrames);
+        rec.pushBlock(RecordSourceKind::Channel, 2, left.data(), right.data(), blockFrames);
+        ++blocks;
+    }
+    REQUIRE(rec.stop());
+    REQUIRE_FALSE(rec.hadDiskError());
+    const std::uint64_t total = static_cast<std::uint64_t>(blocks) * blockFrames;
+    std::uint64_t monoFrames = 0;
+    std::uint64_t stereoFrames = 0;
+    std::uint64_t zeros = 0;
+    int part = 1;
+    for (;; ++part) {
+        const std::string suffix = part == 1 ? std::string() : "_part" + std::to_string(part);
+        const fs::path mPath = fs::path(res.folder) / ("Mono" + suffix + ".wav");
+        const fs::path sPath = fs::path(res.folder) / ("Stereo" + suffix + ".wav");
+        if (!fs::exists(mPath)) break;
+        REQUIRE(fs::exists(sPath));
+        const WavData mw = readWav(mPath);
+        const WavData sw = readWav(sPath);
+        const std::uint64_t frames = mw.samples.size();
+        REQUIRE(frames <= 8192u);
+        REQUIRE(sw.samples.size() == frames * 2u);
+        for (const float s : mw.samples) if (std::fabs(s) < 1e-6f) ++zeros;
+        monoFrames += frames;
+        stereoFrames += frames;
+    }
+    REQUIRE(monoFrames == total);
+    REQUIRE(stereoFrames == total);
+    REQUIRE(zeros == rec.droppedFrames(0));
+    REQUIRE(rec.trackBytesWritten(0) == total * 4u);
+    REQUIRE(rec.trackBytesWritten(1) == total * 2u * 4u);
+    fs::remove_all(dir);
+}
+
+TEST_CASE("rollover failures are reported and leave readable earlier parts") {
+    const auto dir = tempDir("rollerr");
+    MultiTrackRecorder rec;
+    std::vector<RecordTrackSpec> specs = {
+        {RecordSourceKind::Channel, 1, "A", 1},
+        {RecordSourceKind::Channel, 2, "B", 1},
+    };
+    const auto res = rec.start(dir.string(), specs, 48000, 128, {}, 1700000000, 4.0, 30);
+    REQUIRE(res.ok);
+    REQUIRE(fs::create_directories(fs::path(res.folder) / "A_part2.wav.part"));
+    std::vector<float> block(10, 0.25f);
+    rec.pushBlock(RecordSourceKind::Channel, 1, block.data(), nullptr, 10);
+    rec.pushBlock(RecordSourceKind::Channel, 2, block.data(), nullptr, 10);
+    rec.pushBlock(RecordSourceKind::Channel, 1, block.data(), nullptr, 5);
+    rec.pushBlock(RecordSourceKind::Channel, 2, block.data(), nullptr, 5);
+    REQUIRE_FALSE(rec.stop());
+    REQUIRE(rec.hadDiskError());
+    REQUIRE(rec.trackFailed(0));
+    REQUIRE_FALSE(rec.trackFailed(1));
+    REQUIRE(rec.lastError().find("A_part2") != std::string::npos);
+    const WavData a1 = readWav(fs::path(res.folder) / "A.wav");
+    REQUIRE(a1.samples.size() == 10);
+    const WavData b1 = readWav(fs::path(res.folder) / "B.wav");
+    const WavData b2 = readWav(fs::path(res.folder) / "B_part2.wav");
+    REQUIRE(b1.samples.size() == 10);
+    REQUIRE(b2.samples.size() == 5);
+    REQUIRE(rec.trackBytesWritten(0) == 10u * 3u);
+    REQUIRE(rec.trackBytesWritten(1) == 15u * 3u);
+    fs::remove_all(dir);
+}
+
+TEST_CASE("rollover leaves an existing .part file untouched and fails the track") {
+    const auto dir = tempDir("rollpartclash");
+    MultiTrackRecorder rec;
+    const auto res = rec.start(dir.string(), {{RecordSourceKind::Channel, 1, "A", 1}},
+                               48000, 128, {}, 1700000000, 4.0, 30); // 10 frames per part
+    REQUIRE(res.ok);
+    const fs::path blocker = fs::path(res.folder) / "A_part2.wav.part";
+    {
+        std::ofstream out(blocker, std::ios::binary);
+        out << "keep this part";
+    }
+    std::vector<float> block(15, 0.25f);
+    rec.pushBlock(RecordSourceKind::Channel, 1, block.data(), nullptr, 15);
+    REQUIRE_FALSE(rec.stop());
+    REQUIRE(rec.hadDiskError());
+    REQUIRE(rec.trackFailed(0));
+    REQUIRE(rec.lastError().find("A_part2") != std::string::npos);
+    {
+        std::ifstream in(blocker, std::ios::binary);
+        std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        REQUIRE(text == "keep this part");
+    }
+    REQUIRE_FALSE(fs::exists(fs::path(res.folder) / "A_part2.wav"));
+    const WavData a1 = readWav(fs::path(res.folder) / "A.wav");
+    REQUIRE(a1.samples.size() == 10);
+    fs::remove_all(dir);
+}
+
+TEST_CASE("rollover leaves an existing WAV destination untouched and fails the track") {
+    const auto dir = tempDir("rollwavclash");
+    MultiTrackRecorder rec;
+    const auto res = rec.start(dir.string(), {{RecordSourceKind::Channel, 1, "A", 1}},
+                               48000, 128, {}, 1700000000, 4.0, 30); // 10 frames per part
+    REQUIRE(res.ok);
+    const fs::path blocker = fs::path(res.folder) / "A_part2.wav";
+    {
+        std::ofstream out(blocker, std::ios::binary);
+        out << "original wav";
+    }
+    std::vector<float> block(15, 0.25f);
+    rec.pushBlock(RecordSourceKind::Channel, 1, block.data(), nullptr, 15);
+    REQUIRE_FALSE(rec.stop());
+    REQUIRE(rec.hadDiskError());
+    REQUIRE(rec.trackFailed(0));
+    REQUIRE(rec.lastError().find("A_part2") != std::string::npos);
+    {
+        std::ifstream in(blocker, std::ios::binary);
+        std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        REQUIRE(text == "original wav");
+    }
+    REQUIRE_FALSE(fs::exists(fs::path(res.folder) / "A_part2.wav.part"));
+    const WavData a1 = readWav(fs::path(res.folder) / "A.wav");
+    REQUIRE(a1.samples.size() == 10);
+    fs::remove_all(dir);
+}
+
+TEST_CASE("a failed finalize keeps the unfinished file and reports the real error") {
+    const auto dir = tempDir("finerr");
+    MultiTrackRecorder rec;
+    const auto res = rec.start(dir.string(), {{RecordSourceKind::Channel, 1, "A", 1}},
+                               48000, 128, {}, 1700000000);
+    REQUIRE(res.ok);
+    std::vector<float> block(4, 0.25f);
+    rec.pushBlock(RecordSourceKind::Channel, 1, block.data(), nullptr, 4);
+    REQUIRE(fs::create_directories(fs::path(res.folder) / "A.wav"));
+    REQUIRE_FALSE(rec.stop());
+    REQUIRE(rec.hadDiskError());
+    REQUIRE(rec.trackFailed(0));
+    REQUIRE(rec.lastError().find("A.wav") != std::string::npos);
+    REQUIRE(fs::exists(fs::path(res.folder) / "A.wav.part"));
     fs::remove_all(dir);
 }
 

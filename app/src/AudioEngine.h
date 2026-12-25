@@ -898,6 +898,7 @@ public:
     double getRecordElapsedSeconds() const;
     std::uint64_t getRecordDroppedFrames() const { return recorder_.droppedFrames(); }
     bool getRecordDiskError() const { return recorder_.hadDiskError(); }
+    juce::String getRecordLastError() const { return juce::String(recorder_.lastError()); }
     // Set when a device reload or rate change ended the take; cleared by read.
     bool takeRecordInterruptedFlag() { return recordInterrupted_.exchange(false); }
     // Armed strips for the disk-usage estimate shown before recording.
@@ -936,6 +937,7 @@ public:
         float peak = 0.0f;           // 0..1 since the previous call
         std::uint64_t bytesWritten = 0;
         std::uint64_t droppedFrames = 0;
+        bool failed = false;         // a write or rollover failed for this track
     };
     // Reading the status resets the track's peak, so one view should poll it.
     RecordTrackStatus takeRecordTrackStatus(int track);

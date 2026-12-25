@@ -50,6 +50,15 @@ juce::String trackMeta(const pluginrack::RecordedTrack& track) {
     return text;
 }
 
+juce::String trackLabel(const pluginrack::RecordedTrack& track) {
+    const std::string& base = track.baseName.empty() ? track.name : track.baseName;
+    juce::String label = juce::String::fromUTF8(base.c_str());
+    if (track.partCount > 1) {
+        label += " - part " + juce::String(track.part) + " of " + juce::String(track.partCount);
+    }
+    return label;
+}
+
 } // namespace
 
 // ---- LevelBar ------------------------------------------------------------
@@ -123,10 +132,12 @@ void RecordView::TrackRow::update(const AudioEngine::RecordTrackStatus& status,
     timeLabel.setText(clockText(elapsedSeconds), juce::dontSendNotification);
     bytesLabel.setText(sizeText(status.bytesWritten), juce::dontSendNotification);
     const bool dropped = status.droppedFrames > 0;
-    dropsLabel.setText(dropped ? juce::String((juce::int64) status.droppedFrames) + " dropped"
-                               : juce::String("0 dropped"),
+    dropsLabel.setText(status.failed ? juce::String("write error")
+                                     : dropped ? juce::String((juce::int64) status.droppedFrames) + " dropped"
+                                               : juce::String("0 dropped"),
                        juce::dontSendNotification);
-    dropsLabel.setColour(juce::Label::textColourId, dropped ? theme::amber() : theme::dim());
+    dropsLabel.setColour(juce::Label::textColourId,
+                         status.failed ? theme::red() : (dropped ? theme::amber() : theme::dim()));
 }
 
 void RecordView::TrackRow::resized() {
@@ -168,10 +179,15 @@ RecordView::TakeRow::TakeRow(const pluginrack::RecordedTake& take, bool expanded
     nameLabel.setInterceptsMouseClicks(false, false);
     addAndMakeVisible(nameLabel);
 
+    const int trackCount = take.trackCount > 0 ? static_cast<int>(take.trackCount)
+                                               : static_cast<int>(take.tracks.size());
     juce::String meta = juce::String(pluginrack::formatTakeLength(take.seconds)) + " - "
-                        + juce::String(static_cast<int>(take.tracks.size()))
-                        + (take.tracks.size() == 1 ? " track - " : " tracks - ")
-                        + sizeText(take.sizeBytes);
+                        + juce::String(trackCount)
+                        + (trackCount == 1 ? " track" : " tracks");
+    if (take.tracks.size() > static_cast<std::size_t>(trackCount)) {
+        meta += " - " + juce::String(static_cast<int>(take.tracks.size())) + " parts";
+    }
+    meta += " - " + sizeText(take.sizeBytes);
     if (take.partial) meta += " - unfinished";
     metaLabel.setText(meta, juce::dontSendNotification);
     metaLabel.setFont(theme::ui::captionFont());
@@ -253,7 +269,7 @@ void RecordView::TakeRow::lookAndFeelChanged() {
 // ---- FileRow -------------------------------------------------------------
 
 RecordView::FileRow::FileRow(const pluginrack::RecordedTrack& track, bool playable) {
-    nameLabel.setText(juce::String::fromUTF8(track.name.c_str()), juce::dontSendNotification);
+    nameLabel.setText(trackLabel(track), juce::dontSendNotification);
     nameLabel.setTooltip(toJuceFile(track.file).getFullPathName());
     nameLabel.setFont(theme::ui::bodyFont());
     nameLabel.setColour(juce::Label::textColourId, theme::text());
@@ -589,13 +605,28 @@ void RecordView::updateStatus() {
         const bool diskError = audioEngine.getRecordDiskError();
         juce::String text = "Recording " + juce::String(audioEngine.getRecordTrackCount())
                             + (audioEngine.getRecordTrackCount() == 1 ? " track" : " tracks");
-        if (diskError) text = "DISK ERROR - " + text;
-        else if (dropped > 0) text += " - " + juce::String((juce::int64) dropped) + " frames dropped";
-        header.setStatus(text, diskError || dropped > 0 ? theme::amber() : theme::red());
+        if (diskError) {
+            const auto error = audioEngine.getRecordLastError();
+            text = "WRITE ERROR - " + text;
+            header.setStatus(text, theme::amber(),
+                             error.isNotEmpty() ? "Recording error: " + error
+                                                : juce::String("A recording file could not be written."));
+        } else if (dropped > 0) {
+            text += " - " + juce::String((juce::int64) dropped) + " frames dropped";
+            header.setStatus(text, theme::amber());
+        } else {
+            header.setStatus(text, theme::red());
+        }
         timeLabel.setColour(juce::Label::textColourId, theme::red());
         return;
     }
     timeLabel.setColour(juce::Label::textColourId, theme::dim());
+    if (audioEngine.getRecordDiskError()) {
+        const auto error = audioEngine.getRecordLastError();
+        header.setStatus(error.isNotEmpty() ? "Last take failed - " + error : "Last take failed",
+                         theme::amber(), error);
+        return;
+    }
     const auto armed = audioEngine.getArmedTrackSpecs();
     if (armed.empty()) {
         header.setStatus("No tracks armed");
@@ -755,8 +786,10 @@ void RecordView::rebuildTakeRows() {
         const bool expanded = expandedTakes.contains(folder.getFullPathName());
         auto row = std::make_unique<TakeRow>(take, expanded, static_cast<bool>(onPlayTake),
                                              isTakeBusy(folder));
+        const int trackCount = take.trackCount > 0 ? static_cast<int>(take.trackCount)
+                                                   : static_cast<int>(take.tracks.size());
         const auto summary = juce::String::fromUTF8(take.name.c_str()) + " ("
-                             + juce::String(static_cast<int>(take.tracks.size())) + " tracks, "
+                             + juce::String(trackCount) + " tracks, "
                              + sizeText(take.sizeBytes) + ")";
         row->onToggleExpand = [this, folder] {
             const auto key = folder.getFullPathName();

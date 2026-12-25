@@ -1,4 +1,5 @@
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/catch_approx.hpp>
 
 #include <atomic>
 #include <chrono>
@@ -150,6 +151,77 @@ TEST_CASE("scanRecordings lists takes newest first with tracks, length and size"
     REQUIRE(t.sizeBytes == fs::file_size(fresh / "Kick.wav") + fs::file_size(fresh / "snare.wav"));
     REQUIRE(t.tracks[1].info.channels == 1);
     REQUIRE(t.tracks[1].sizeBytes == fs::file_size(fresh / "snare.wav"));
+    fs::remove_all(dir);
+}
+
+TEST_CASE("scanRecordings orders split parts as one logical track with summed length") {
+    const auto dir = scanDir("parts");
+    const fs::path take = dir / "20261214_120000";
+    fs::create_directories(take);
+    writeWav(take / "Kick.wav", 1, 48000, WavSampleFormat::Pcm24, 1000);
+    writeWav(take / "Kick_part2.wav", 1, 48000, WavSampleFormat::Pcm24, 1000);
+    writeWav(take / "Kick_part3.wav", 1, 48000, WavSampleFormat::Pcm24, 500);
+    writeWav(take / "Vox.wav", 2, 48000, WavSampleFormat::Pcm24, 2000);
+    writeWav(take / "Solo_part2.wav", 1, 48000, WavSampleFormat::Pcm24, 700);
+    const auto takes = scanRecordings(dir);
+    REQUIRE(takes.size() == 1);
+    const auto& t = takes[0];
+    REQUIRE(t.trackCount == 3); // Kick, Solo_part2, Vox
+    REQUIRE(t.tracks.size() == 5);
+    REQUIRE(t.tracks[0].baseName == "Kick");
+    REQUIRE(t.tracks[0].name == "Kick");
+    REQUIRE(t.tracks[0].part == 1);
+    REQUIRE(t.tracks[0].partCount == 3);
+    REQUIRE(t.tracks[1].baseName == "Kick");
+    REQUIRE(t.tracks[1].name == "Kick_part2");
+    REQUIRE(t.tracks[1].part == 2);
+    REQUIRE(t.tracks[1].partCount == 3);
+    REQUIRE(t.tracks[2].baseName == "Kick");
+    REQUIRE(t.tracks[2].name == "Kick_part3");
+    REQUIRE(t.tracks[2].part == 3);
+    REQUIRE(t.tracks[3].name == "Solo_part2");
+    REQUIRE(t.tracks[3].baseName == "Solo_part2");
+    REQUIRE(t.tracks[3].part == 1);
+    REQUIRE(t.tracks[3].partCount == 1);
+    REQUIRE(t.tracks[4].baseName == "Vox");
+    REQUIRE(t.tracks[4].part == 1);
+    REQUIRE(t.tracks[4].partCount == 1);
+    REQUIRE(t.seconds == Catch::Approx(2500.0 / 48000.0));
+    fs::remove_all(dir);
+}
+
+TEST_CASE("a rolled-over take scans back with ordered equal-length parts") {
+    const auto dir = scanDir("rollscan");
+    MultiTrackRecorder rec;
+    std::vector<RecordTrackSpec> specs = {
+        {RecordSourceKind::Channel, 1, "Mono", 1},
+        {RecordSourceKind::Channel, 2, "Stereo", 2},
+    };
+    const auto res = rec.start(dir.string(), specs, 48000, 256, {}, 1700000000, 4.0, 384);
+    REQUIRE(res.ok);
+    std::vector<float> mono(150, 0.25f);
+    std::vector<float> left(150, 0.5f);
+    std::vector<float> right(150, -0.5f);
+    rec.pushBlock(RecordSourceKind::Channel, 1, mono.data(), nullptr, 150);
+    rec.pushBlock(RecordSourceKind::Channel, 2, left.data(), right.data(), 150);
+    REQUIRE(rec.stop());
+    const auto takes = scanRecordings(dir);
+    REQUIRE(takes.size() == 1);
+    REQUIRE(takes[0].trackCount == 2);
+    REQUIRE(takes[0].tracks.size() == 6);
+    REQUIRE(takes[0].tracks[0].baseName == "Mono");
+    REQUIRE(takes[0].tracks[0].part == 1);
+    REQUIRE(takes[0].tracks[0].partCount == 3);
+    REQUIRE(takes[0].tracks[0].info.frames == 64);
+    REQUIRE(takes[0].tracks[1].name == "Mono_part2");
+    REQUIRE(takes[0].tracks[1].info.frames == 64);
+    REQUIRE(takes[0].tracks[2].name == "Mono_part3");
+    REQUIRE(takes[0].tracks[2].info.frames == 22);
+    REQUIRE(takes[0].tracks[3].baseName == "Stereo");
+    REQUIRE(takes[0].tracks[3].part == 1);
+    REQUIRE(takes[0].tracks[3].info.frames == 64);
+    REQUIRE(takes[0].tracks[5].info.frames == 22);
+    REQUIRE(takes[0].seconds == Catch::Approx(150.0 / 48000.0));
     fs::remove_all(dir);
 }
 

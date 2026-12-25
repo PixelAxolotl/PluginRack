@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <ctime>
 #include <filesystem>
@@ -31,7 +32,10 @@ WavFileInfo readWavFileInfo(const std::filesystem::path& file);
 
 struct RecordedTrack {
     std::filesystem::path file;
-    std::string name;     // file name without ".wav" / ".wav.part"
+    std::string name;      // file name without ".wav" / ".wav.part"
+    std::string baseName;  // logical track name, without the part suffix
+    int part = 1;          // 1-based part number; 1 when not split
+    int partCount = 1;     // parts belonging to the same logical track
     WavFileInfo info;
     std::uint64_t sizeBytes = 0;
     bool partial = false; // still a ".part" file: being recorded or interrupted
@@ -41,11 +45,19 @@ struct RecordedTake {
     std::filesystem::path folder;
     std::string name;        // folder name
     std::time_t startTime = 0; // from the folder name, else the folder's mtime
-    std::vector<RecordedTrack> tracks; // sorted by name
-    double seconds = 0.0;      // longest track
+    std::vector<RecordedTrack> tracks; // sorted by logical track, then part
+    double seconds = 0.0;      // longest logical track (parts summed)
     std::uint64_t sizeBytes = 0; // every file in the take folder
     bool partial = false;      // any track is still a ".part" file
+    std::size_t trackCount = 0; // distinct logical tracks
 };
+
+// "Kick" + 1 -> "Kick"; "Kick" + 2 -> "Kick_part2". Part 1 keeps the
+// ordinary file name; later parts split at a common frame boundary.
+std::string recordingPartStem(const std::string& base, int part);
+// Splits "<base>_part<N>" (N >= 2) into base and part. Returns false for
+// ordinary stems.
+bool parseRecordingPartStem(const std::string& stem, std::string& base, int& part);
 
 // "yyyymmdd_hhmmss" with an optional "_N" collision suffix, as written by
 // takeFolderName(). Returns false for any other name.
