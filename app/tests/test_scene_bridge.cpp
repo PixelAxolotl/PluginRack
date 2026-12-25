@@ -11,6 +11,16 @@
 
 #include <JuceHeader.h>
 
+#if JUCE_WINDOWS
+ #ifndef NOMINMAX
+  #define NOMINMAX
+ #endif
+ #ifndef WIN32_LEAN_AND_MEAN
+  #define WIN32_LEAN_AND_MEAN
+ #endif
+ #include <windows.h>
+#endif
+
 #include "SceneBridge.h"
 
 #include <pluginrack/SceneDocument.h>
@@ -62,6 +72,22 @@ void writeFileAt(const juce::File& file, const std::string& text, juce::Time whe
     REQUIRE(file.replaceWithText(text));
     REQUIRE(file.setLastModificationTime(when));
 }
+
+#if JUCE_WINDOWS
+// Denies sharing while alive so both move and copy of the file fail.
+struct LockedFile {
+    HANDLE handle = INVALID_HANDLE_VALUE;
+    explicit LockedFile(const juce::File& file) {
+        handle = ::CreateFileW(file.getFullPathName().toWideCharPointer(),
+                               GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                               FILE_ATTRIBUTE_NORMAL, nullptr);
+    }
+    ~LockedFile() {
+        if (handle != INVALID_HANDLE_VALUE) ::CloseHandle(handle);
+    }
+    bool ok() const { return handle != INVALID_HANDLE_VALUE; }
+};
+#endif
 
 } // namespace
 
@@ -288,6 +314,142 @@ TEST_CASE("crash recovery falls back to the backup and keeps its save identity")
     CHECK_FALSE(SceneBridge::hasRestoreAttemptMarker(dir));
     REQUIRE(backup.existsAsFile());
     dir.deleteRecursively();
+}
+
+TEST_CASE("quarantine moves the selected backup after a corrupt primary, not an unrelated file") {
+    auto dir = makeTempScenesDir("quarantine-selected-backup");
+    const auto now = juce::Time::getCurrentTime();
+    writeFileAt(SceneBridge::getCleanExitMarkerFile(dir), "clean",
+                now - juce::RelativeTime::seconds(120));
+    auto last = dir.getChildFile("last.json");
+    writeFileAt(last, "damaged", now - juce::RelativeTime::seconds(60));
+    auto backup = dir.getChildFile("last.json.bak");
+    writeFileAt(backup, pluginrack::toJson(sessionDocument(-6.0f)),
+                now - juce::RelativeTime::seconds(50));
+
+    auto plan = SceneBridge::beginStartupRecovery(dir);
+    REQUIRE(plan.action == SceneBridge::StartupRecovery::Action::RestoreCrash);
+    const auto restored = SceneBridge::loadCrashedSession(dir);
+    REQUIRE(restored.scene.has_value());
+    CHECK(restored.scene->channels[0].gainDb == -6.0f);
+
+    // The backup supplied the restored session, so a failed restore sets the
+    // backup aside and leaves the damaged primary for its own set-aside.
+    const auto setAside = SceneBridge::finishRestoreAttempt(false, dir);
+    REQUIRE(setAside.existsAsFile());
+    CHECK(setAside.getFileName().endsWith("-last.json.bak"));
+    CHECK_FALSE(backup.existsAsFile());
+    CHECK(last.existsAsFile());
+
+    // The damaged primary is set aside on the next failed recovery; the moved
+    // backup copy stays recoverable.
+    auto second = SceneBridge::beginStartupRecovery(dir);
+    REQUIRE(second.action == SceneBridge::StartupRecovery::Action::RestoreCrash);
+    const auto failed = SceneBridge::loadCrashedSession(dir);
+    CHECK_FALSE(failed.scene.has_value());
+    const auto secondSetAside = SceneBridge::finishRestoreAttempt(false, dir);
+    REQUIRE(secondSetAside.existsAsFile());
+    CHECK(secondSetAside.getFileName().endsWith("-last.json"));
+    CHECK_FALSE(last.existsAsFile());
+    CHECK(setAside.existsAsFile());
+    CHECK(dir.findChildFiles(juce::File::findFiles, false, "last-crashed-*").size() == 2);
+    dir.deleteRecursively();
+}
+
+TEST_CASE("quarantine ignores unsafe recorded names and only trusts autosave candidates") {
+    auto dir = makeTempScenesDir("quarantine-marker-safety");
+    auto last = dir.getChildFile("last.json");
+    auto backup = dir.getChildFile("last.json.bak");
+    writeFileAt(last, "primary", juce::Time::getCurrentTime());
+    writeFileAt(backup, "backup", juce::Time::getCurrentTime());
+
+    // A marker naming anything outside the candidate list is ignored.
+    REQUIRE(dir.getChildFile("restore-candidate.txt").replaceWithText("../last.json.bak"));
+    const auto fallback = SceneBridge::quarantineCrashedAutosave(dir);
+    REQUIRE(fallback.existsAsFile());
+    CHECK(fallback.getFileName().endsWith("-last.json"));
+    CHECK_FALSE(last.existsAsFile());
+    REQUIRE(backup.existsAsFile());
+    CHECK(backup.loadFileAsString().toStdString() == "backup");
+
+    // A valid recorded candidate is the one moved; its neighbour is untouched.
+    writeFileAt(last, "primary", juce::Time::getCurrentTime());
+    REQUIRE(dir.getChildFile("restore-candidate.txt").replaceWithText("last.json.bak"));
+    const auto selected = SceneBridge::quarantineCrashedAutosave(dir);
+    REQUIRE(selected.existsAsFile());
+    CHECK(selected.getFileName().endsWith("-last.json.bak"));
+    CHECK(last.existsAsFile());
+    CHECK_FALSE(backup.existsAsFile());
+    dir.deleteRecursively();
+}
+
+TEST_CASE("a failed quarantine keeps the attempt open and never normal-loads the failing autosave") {
+#if JUCE_WINDOWS
+    auto dir = makeTempScenesDir("quarantine-failure");
+    const auto now = juce::Time::getCurrentTime();
+    writeFileAt(SceneBridge::getCleanExitMarkerFile(dir), "clean",
+                now - juce::RelativeTime::seconds(120));
+    auto last = dir.getChildFile("last.json");
+    writeFileAt(last, pluginrack::toJson(sessionDocument(-3.0f)),
+                now - juce::RelativeTime::seconds(60));
+    auto backup = dir.getChildFile("last.json.bak");
+    writeFileAt(backup, pluginrack::toJson(sessionDocument(-9.0f)),
+                now - juce::RelativeTime::seconds(200));
+
+    auto plan = SceneBridge::beginStartupRecovery(dir);
+    REQUIRE(plan.action == SceneBridge::StartupRecovery::Action::RestoreCrash);
+    const auto restored = SceneBridge::loadCrashedSession(dir);
+    REQUIRE(restored.scene.has_value());
+    CHECK(restored.scene->channels[0].gainDb == -3.0f);
+
+    {
+        LockedFile lock(last);
+        REQUIRE(lock.ok());
+        const auto quarantined = SceneBridge::finishRestoreAttempt(false, dir);
+        CHECK_FALSE(quarantined.existsAsFile());
+        CHECK(last.existsAsFile());
+        REQUIRE(backup.existsAsFile());
+        CHECK(SceneBridge::hasRestoreAttemptMarker(dir));
+
+        // The blocked primary is skipped by both normal loaders; the backup
+        // remains the fallback.
+        juce::String error;
+        const auto scene = SceneBridge::loadLast(error, dir);
+        REQUIRE(scene.has_value());
+        CHECK(scene->channels[0].gainDb == -9.0f);
+        const auto document = SceneBridge::loadDocumentLast(error, dir);
+        REQUIRE(document.has_value());
+        REQUIRE(document->scenes.size() == 1);
+        CHECK(document->scenes[0].channels[0].gainDb == -9.0f);
+
+        // The next launch stays in set-aside and never retries the restore.
+        const auto blockedPlan = SceneBridge::beginStartupRecovery(dir);
+        CHECK(blockedPlan.action == SceneBridge::StartupRecovery::Action::SetAsideFailed);
+        CHECK_FALSE(blockedPlan.quarantined.existsAsFile());
+        CHECK(last.existsAsFile());
+        REQUIRE(backup.existsAsFile());
+        CHECK(SceneBridge::hasRestoreAttemptMarker(dir));
+        const auto stillNormal = SceneBridge::loadLast(error, dir);
+        REQUIRE(stillNormal.has_value());
+        CHECK(stillNormal->channels[0].gainDb == -9.0f);
+    }
+
+    // Once the file can be moved, the set-aside completes and closes the attempt.
+    const auto recoveredPlan = SceneBridge::beginStartupRecovery(dir);
+    CHECK(recoveredPlan.action == SceneBridge::StartupRecovery::Action::SetAsideFailed);
+    REQUIRE(recoveredPlan.quarantined.existsAsFile());
+    CHECK(recoveredPlan.quarantined.getFileName().endsWith("-last.json"));
+    CHECK_FALSE(last.existsAsFile());
+    REQUIRE(backup.existsAsFile());
+    CHECK_FALSE(SceneBridge::hasRestoreAttemptMarker(dir));
+    const auto next = SceneBridge::beginStartupRecovery(dir);
+    CHECK(next.action == SceneBridge::StartupRecovery::Action::StartNormal);
+    juce::String error;
+    const auto backupScene = SceneBridge::loadLast(error, dir);
+    REQUIRE(backupScene.has_value());
+    CHECK(backupScene->channels[0].gainDb == -9.0f);
+    dir.deleteRecursively();
+#endif
 }
 
 TEST_CASE("undo restores the previous save identity and snapshots for named and unnamed sessions") {

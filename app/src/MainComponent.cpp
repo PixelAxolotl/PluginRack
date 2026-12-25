@@ -3081,12 +3081,19 @@ void MainComponent::loadScene(bool showMissingMessage) {
     const auto startError = applySceneAsync(*saved, true,
                                             [safe, defaultName](const juce::String& pluginErrors) {
         if (safe == nullptr) return;
+        // A cancelled restore keeps the previous rig, identity and snapshots.
+        if (pluginErrors.startsWith("Scene recall cancelled.")) return;
         if (defaultName.isNotEmpty()) {
             // The startup scene becomes the active save, so Save overwrites it.
             safe->activeSaveName_ = defaultName;
             safe->adoptDocumentForName(defaultName);
             safe->namedSaveDirty_ = false;
         } else {
+            // An unnamed load must drop the old save identity and dirty flag
+            // before adopting the autosave document, or Save would retarget
+            // the save that was just left.
+            safe->activeSaveName_.clear();
+            safe->namedSaveDirty_ = false;
             safe->adoptLastDocument();
         }
         if (pluginErrors.isNotEmpty()) {

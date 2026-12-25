@@ -2,6 +2,8 @@
 
 #include "AppPaths.h"
 
+#include <algorithm>
+
 #include <pluginrack/SceneCodec.h>
 #include <pluginrack/SceneDocument.h>
 #include <pluginrack/SceneLimits.h>
@@ -19,6 +21,58 @@ std::vector<juce::File> lastSceneCandidates(const juce::File& dir) {
         dir.getChildFile("previous.json"),
         dir.getChildFile("lastscene.json")
     };
+}
+
+juce::File restoreCandidateMarkerFile(const juce::File& dir) {
+    return dir.getChildFile("restore-candidate.txt");
+}
+
+// Only a candidate file name is ever trusted back from disk; anything else in
+// the marker is ignored rather than treated as a path.
+std::optional<juce::File> recordedCandidate(const juce::File& dir) {
+    const auto marker = restoreCandidateMarkerFile(dir);
+    if (!marker.existsAsFile()) return std::nullopt;
+    const auto name = marker.loadFileAsString().trim();
+    for (const auto& candidate : lastSceneCandidates(dir)) {
+        if (candidate.getFileName() == name) return candidate;
+    }
+    return std::nullopt;
+}
+
+void recordCandidate(const juce::File& dir, const juce::File& file) {
+    const auto name = file.getFileName();
+    for (const auto& candidate : lastSceneCandidates(dir)) {
+        if (candidate.getFileName() == name) {
+            restoreCandidateMarkerFile(dir).replaceWithText(name);
+            return;
+        }
+    }
+}
+
+void clearRecordedCandidate(const juce::File& dir) {
+    restoreCandidateMarkerFile(dir).deleteFile();
+}
+
+// A failed restore keeps the attempt marker and its candidate recorded when
+// the file could not be moved aside; normal loading then leaves it alone.
+std::optional<juce::File> blockedCandidate(const juce::File& dir) {
+    if (!SceneBridge::hasRestoreAttemptMarker(dir)) return std::nullopt;
+    const auto recorded = recordedCandidate(dir);
+    if (!recorded.has_value() || !recorded->existsAsFile()) return std::nullopt;
+    return recorded;
+}
+
+std::vector<juce::File> loadableLastCandidates(const juce::File& dir) {
+    auto candidates = lastSceneCandidates(dir);
+    const auto blocked = blockedCandidate(dir);
+    if (!blocked.has_value()) return candidates;
+    candidates.erase(std::remove_if(candidates.begin(), candidates.end(),
+                                    [&blocked](const juce::File& file) {
+                                        return file.getFullPathName()
+                                               == blocked->getFullPathName();
+                                    }),
+                     candidates.end());
+    return candidates;
 }
 
 juce::File saveFailureNoteFile() {
@@ -104,6 +158,29 @@ std::optional<pluginrack::Scene> loadValidatedScene(const juce::File& file,
             document->base, document->scenes[static_cast<std::size_t>(document->activeScene)]);
     }
     return std::move(document->base);
+}
+
+std::optional<pluginrack::SceneDocument> loadDocumentFromFiles(
+    const std::vector<juce::File>& files, juce::String& errorMessage, juce::File* sourceFile) {
+    errorMessage.clear();
+    juce::String firstError;
+    bool anyExisting = false;
+    for (const auto& file : files) {
+        if (!file.existsAsFile()) continue;
+        anyExisting = true;
+        juce::String fileError;
+        auto document = loadValidatedDocument(file, fileError, true);
+        if (!document.has_value()) {
+            // Keep looking: a corrupt last.json must not stop the older
+            // autosave next to it from restoring the session.
+            if (firstError.isEmpty()) firstError = fileError;
+            continue;
+        }
+        if (sourceFile != nullptr) *sourceFile = file;
+        return document;
+    }
+    if (anyExisting && firstError.isNotEmpty()) errorMessage = firstError;
+    return std::nullopt;
 }
 
 bool isReservedSaveName(const juce::String& name) {
@@ -291,6 +368,9 @@ juce::String SceneBridge::saveDocumentLast(const pluginrack::SceneDocument& docu
     }
     if (!file.replaceWithText(json))
         return "Could not write the scene to " + file.getFullPathName();
+    // A fresh autosave replaces any earlier failed attempt and its candidate.
+    clearRestoreAttemptMarker(getScenesDirectory());
+    clearRecordedCandidate(getScenesDirectory());
     return {};
 }
 
@@ -434,24 +514,42 @@ bool SceneBridge::hasRestoreAttemptMarker(const juce::File& scenesDirectory) {
 }
 
 juce::File SceneBridge::quarantineCrashedAutosave(const juce::File& scenesDirectory) {
-    // Only the candidate the failed restore would pick moves aside; a backup
-    // or older generation left beside it stays available as the fallback.
-    const auto last = getLastSceneFile(scenesDirectory);
-    if (!last.existsAsFile()) return {};
+    // Only the candidate the failed restore actually selected moves aside; a
+    // backup left beside it stays available as the normal fallback.
+    auto failing = recordedCandidate(scenesDirectory);
+    if (!failing.has_value()) {
+        const auto first = getLastSceneFile(scenesDirectory);
+        if (!first.existsAsFile()) {
+            clearRecordedCandidate(scenesDirectory);
+            return {};
+        }
+        failing = first;
+        recordCandidate(scenesDirectory, first);
+    }
+    if (!failing->existsAsFile()) {
+        clearRecordedCandidate(scenesDirectory);
+        return {};
+    }
     const auto stamp = juce::String(juce::Time::currentTimeMillis());
     juce::File target;
     int attempt = 0;
     do {
         const auto suffix = attempt == 0 ? juce::String() : "-" + juce::String(attempt + 1);
         target = scenesDirectory.getChildFile(
-            "last-crashed-" + stamp + suffix + "-" + last.getFileName());
+            "last-crashed-" + stamp + suffix + "-" + failing->getFileName());
         ++attempt;
     } while (target.existsAsFile() && attempt < 1000);
-    if (last.moveFileTo(target)) return target;
-    if (last.copyFileTo(target)) {
-        last.deleteFile();
+    if (failing->moveFileTo(target)) {
+        clearRecordedCandidate(scenesDirectory);
         return target;
     }
+    if (failing->copyFileTo(target)) {
+        failing->deleteFile();
+        clearRecordedCandidate(scenesDirectory);
+        return target;
+    }
+    // Move and copy both failed: keep the file and its recorded name so a
+    // normal load skips it and the preserved attempt marker prevents a retry.
     return {};
 }
 
@@ -459,8 +557,9 @@ SceneBridge::StartupRecovery SceneBridge::beginStartupRecovery(
     const juce::File& scenesDirectory) {
     StartupRecovery plan;
     if (!hasUncleanAutosave(scenesDirectory)) {
-        // Nothing to restore; clear a marker whose autosave is already gone.
+        // Nothing to restore; clear markers whose autosave is already gone.
         clearRestoreAttemptMarker(scenesDirectory);
+        clearRecordedCandidate(scenesDirectory);
         return plan;
     }
     if (hasRestoreAttemptMarker(scenesDirectory)) {
@@ -469,10 +568,15 @@ SceneBridge::StartupRecovery SceneBridge::beginStartupRecovery(
         // autosave (its backup stays) instead of restoring it into a loop.
         plan.action = StartupRecovery::Action::SetAsideFailed;
         plan.quarantined = quarantineCrashedAutosave(scenesDirectory);
-        clearRestoreAttemptMarker(scenesDirectory);
+        const auto remaining = recordedCandidate(scenesDirectory);
+        if (!remaining.has_value() || !remaining->existsAsFile()) {
+            clearRestoreAttemptMarker(scenesDirectory);
+            clearRecordedCandidate(scenesDirectory);
+        }
         return plan;
     }
     writeRestoreAttemptMarker(scenesDirectory);
+    clearRecordedCandidate(scenesDirectory);
     plan.action = StartupRecovery::Action::RestoreCrash;
     return plan;
 }
@@ -481,27 +585,47 @@ juce::File SceneBridge::finishRestoreAttempt(bool restored, const juce::File& sc
     if (restored) {
         // The attempt is complete; a later crash is a new crash, not this one.
         clearRestoreAttemptMarker(scenesDirectory);
+        clearRecordedCandidate(scenesDirectory);
         return {};
     }
-    // The attempt ended without a restored rig: close it so a later crash is
-    // not blamed on this autosave, and move the failing candidate aside so
-    // the next launch does not try it again.
+    // The attempt ended without a restored rig: close it and move the failing
+    // candidate aside so the next launch does not try it again.
+    auto failing = recordedCandidate(scenesDirectory);
+    if (!failing.has_value()) {
+        const auto first = getLastSceneFile(scenesDirectory);
+        if (first.existsAsFile()) {
+            failing = first;
+            recordCandidate(scenesDirectory, first);
+        }
+    }
     const auto quarantined = quarantineCrashedAutosave(scenesDirectory);
+    if (failing.has_value() && failing->existsAsFile()) {
+        // Move and copy both failed: keep the attempt marker and recorded
+        // candidate so the next launch neither retries the restore nor
+        // normal-loads the failing file.
+        return {};
+    }
     clearRestoreAttemptMarker(scenesDirectory);
+    clearRecordedCandidate(scenesDirectory);
     return quarantined;
 }
 
 SceneBridge::CrashRestore SceneBridge::loadCrashedSession(const juce::File& scenesDirectory) {
     CrashRestore result;
+    juce::File documentSource;
     juce::String error;
-    auto crashedDocument = loadDocumentLast(error, scenesDirectory);
+    auto crashedDocument =
+        loadDocumentFromFiles(lastSceneCandidates(scenesDirectory), error, &documentSource);
     if (crashedDocument.has_value() && !crashedDocument->sourceSave.empty()) {
         result.sourceSave = juce::String::fromUTF8(crashedDocument->sourceSave.c_str());
         if (!saveFileIn(scenesDirectory, result.sourceSave).existsAsFile())
             result.sourceSave.clear();
     }
+    const auto first = getLastSceneFile(scenesDirectory);
+    const bool firstExists = first.existsAsFile();
+    juce::File selected = firstExists ? first : juce::File();
     error.clear();
-    auto saved = load(getLastSceneFile(scenesDirectory), error);
+    auto saved = load(first, error);
     if (!saved.has_value() && crashedDocument.has_value()) {
         // last.json can be damaged while the .bak or the document's scene list
         // is still readable. Rebuild the scene the same way the normal loader
@@ -515,7 +639,13 @@ SceneBridge::CrashRestore SceneBridge::loadCrashedSession(const juce::File& scen
         } else {
             saved = crashedDocument->base;
         }
+        selected = documentSource;
         error.clear();
+    }
+    if (selected.getFullPathName().isNotEmpty() && selected.existsAsFile()) {
+        recordCandidate(scenesDirectory, selected);
+    } else {
+        clearRecordedCandidate(scenesDirectory);
     }
     result.scene = std::move(saved);
     if (!result.scene.has_value()) result.error = error;
@@ -587,7 +717,7 @@ std::optional<pluginrack::Scene> SceneBridge::loadLast(juce::String& errorMessag
     errorMessage.clear();
     juce::String firstError;
     bool anyExisting = false;
-    for (const auto& file : lastSceneCandidates(scenesDirectory)) {
+    for (const auto& file : loadableLastCandidates(scenesDirectory)) {
         if (!file.existsAsFile()) continue;
         anyExisting = true;
         juce::String fileError;
@@ -635,24 +765,7 @@ std::optional<pluginrack::SceneDocument> SceneBridge::loadDocumentNamed(
 
 std::optional<pluginrack::SceneDocument> SceneBridge::loadDocumentLast(
     juce::String& errorMessage, const juce::File& scenesDirectory) {
-    errorMessage.clear();
-    juce::String firstError;
-    bool anyExisting = false;
-    for (const auto& file : lastSceneCandidates(scenesDirectory)) {
-        if (!file.existsAsFile()) continue;
-        anyExisting = true;
-        juce::String fileError;
-        auto document = loadValidatedDocument(file, fileError, true);
-        if (!document.has_value()) {
-            // Keep looking: a corrupt last.json must not stop the older
-            // autosave next to it from restoring the session.
-            if (firstError.isEmpty()) firstError = fileError;
-            continue;
-        }
-        return document;
-    }
-    if (anyExisting && firstError.isNotEmpty()) errorMessage = firstError;
-    return std::nullopt;
+    return loadDocumentFromFiles(loadableLastCandidates(scenesDirectory), errorMessage, nullptr);
 }
 
 std::optional<pluginrack::SceneDocument> SceneBridge::loadDocumentDefaultOrLast(
