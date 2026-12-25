@@ -10,6 +10,7 @@
 
 #include "AudioEngine.h"
 #include <pluginrack/SceneDocument.h>
+#include "GettingStarted.h"
 #include "SafeMode.h"
 #include "SecondWindowPolicy.h"
 #include "IoView.h"
@@ -480,7 +481,14 @@ private:
     void exportDiagnostics();
     void checkForUpdates();
     void pollUpdateCheck();
-
+    // Help submenu, kept out of showMenu so each support action can add its
+    // own entries where it lives.
+    juce::PopupMenu buildHelpMenu();
+    void showGuide(guide::Topic topic, bool firstRun = false);
+    void maybeShowFirstRunGuide();
+    // Loads a muted example rig after confirmation, through the same staged
+    // restore (and one-level undo) a save load uses.
+    void loadExampleRig(const guide::ExampleRig& example);
     void showAudioErrors();
     void refreshViews(bool rebuildMixer = true);
     // Releases both windows' docked editors and effect windows. Must run
@@ -508,6 +516,11 @@ private:
     // The rig and save identity captured just before the last load, for
     // one-level undo.
     SceneBridge::SessionUndoSlot sessionUndo_;
+    // The guide window, owned per MainComponent so the controller's copy
+    // cannot reuse the main window's guide (or its example policy).
+    std::unique_ptr<juce::DocumentWindow> guideWindow_;
+    // The first-run check has an answer for this session (shown or suppressed).
+    bool firstRunGuideResolved_ = false;
     // Set while the discard-changes confirmation is calling back into recall,
     // so the same prompt is not shown again.
     bool suppressRecallDirtyPrompt_ = false;
