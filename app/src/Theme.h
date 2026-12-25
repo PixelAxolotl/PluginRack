@@ -517,19 +517,37 @@ inline juce::Rectangle<int> constrainToDisplayArea(juce::Rectangle<int> desired,
         .constrainedWithin(display);
 }
 
-// Work area of the display holding bounds, or the app's display when no
-// visible display intersects them (their display was unplugged).
-inline juce::Rectangle<int> displayAreaForBounds(juce::Rectangle<int> bounds) {
-    auto& displays = juce::Desktop::getInstance().getDisplays();
-    if (auto* display = displays.getDisplayForRect(bounds.toFloat())) {
-        const auto area = display->userBounds.toNearestInt();
-        if (!area.getIntersection(bounds).isEmpty()) return area;
-    }
-    return appDisplayArea();
+// Reachable from this display: the title-bar strip (top 32 px) fully visible
+// vertically with at least the fit-size floors of title/body showing, so a
+// spanning window can be dragged back instead of being collapsed onto one
+// display on every focus.
+inline bool boundsRemainAccessible(juce::Rectangle<int> bounds, juce::Rectangle<int> display) {
+    if (bounds.isEmpty() || display.isEmpty()) return false;
+    constexpr int kTitleBarH = 32;
+    const auto visible = bounds.getIntersection(display);
+    const auto titleBar = bounds.withHeight(juce::jmin(kTitleBarH, bounds.getHeight()));
+    const auto visibleTitleBar = titleBar.getIntersection(display);
+    return visibleTitleBar.getHeight() == titleBar.getHeight()
+        && visibleTitleBar.getWidth() >= 160
+        && visible.getWidth() >= 160
+        && visible.getHeight() >= 120;
+}
+
+// Reachable bounds unchanged; stranded bounds (clipped title bar, sliver, or
+// no intersection after a display was unplugged) recovered to the fallback.
+inline juce::Rectangle<int> recoverBoundsToDisplay(juce::Rectangle<int> desired,
+                                                   juce::Rectangle<int> display,
+                                                   juce::Rectangle<int> fallbackDisplay) {
+    if (desired.isEmpty() || boundsRemainAccessible(desired, display)) return desired;
+    return constrainToDisplayArea(desired, fallbackDisplay.isEmpty() ? display : fallbackDisplay);
 }
 
 inline juce::Rectangle<int> constrainToVisibleDisplay(juce::Rectangle<int> desired) {
-    return constrainToDisplayArea(desired, displayAreaForBounds(desired));
+    auto& displays = juce::Desktop::getInstance().getDisplays();
+    juce::Rectangle<int> display;
+    if (auto* found = displays.getDisplayForRect(desired.toFloat()))
+        display = found->userBounds.toNearestInt();
+    return recoverBoundsToDisplay(desired, display, appDisplayArea());
 }
 
 // Where a floating window should be centred: over the app window when it is

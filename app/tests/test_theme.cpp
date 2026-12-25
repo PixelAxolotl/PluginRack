@@ -258,3 +258,62 @@ TEST_CASE("fitSizeToDisplay shrinks preferred and minimum sizes to smaller work 
     REQUIRE(noDisplay.x == 1600);
     REQUIRE(noDisplay.y == 900);
 }
+
+TEST_CASE("boundsRemainAccessible accepts spanning windows with a reachable title bar", "[theme]") {
+    const juce::Rectangle<int> left(0, 0, 1920, 1040);
+    const juce::Rectangle<int> right(1920, 0, 1920, 1080);
+
+    // Spans the seam: 420 px of title bar/body on the left display, rest right.
+    const juce::Rectangle<int> spanning(1500, 100, 1200, 900);
+    REQUIRE(theme::ui::boundsRemainAccessible(spanning, left));
+    REQUIRE(theme::ui::boundsRemainAccessible(spanning, right));
+
+    // Exactly the 160 px title/body floor on this display still counts.
+    REQUIRE(theme::ui::boundsRemainAccessible(juce::Rectangle<int>(1760, 100, 1200, 900), left));
+
+    // Title bar clipped above the work area: body shows, nothing to grab.
+    REQUIRE_FALSE(theme::ui::boundsRemainAccessible(juce::Rectangle<int>(100, -20, 1200, 800), left));
+
+    // Only a sliver of title bar/body on this display.
+    REQUIRE_FALSE(theme::ui::boundsRemainAccessible(juce::Rectangle<int>(1850, 100, 1200, 900), left));
+
+    // Wholly on a display that is gone: no intersection at all.
+    REQUIRE_FALSE(theme::ui::boundsRemainAccessible(juce::Rectangle<int>(4000, 100, 1200, 900), left));
+    REQUIRE_FALSE(theme::ui::boundsRemainAccessible(spanning, {}));
+}
+
+TEST_CASE("recoverBoundsToDisplay leaves spanning windows alone and rescues stranded ones", "[theme]") {
+    const juce::Rectangle<int> left(0, 0, 1920, 1040);
+    const juce::Rectangle<int> right(1920, 0, 1920, 1080);
+
+    // Regression guard: constrainToDisplayArea alone would collapse this onto
+    // the left display (x 1500 -> 720); recovery must leave it spanning.
+    const juce::Rectangle<int> spanning(1500, 100, 1200, 900);
+    const auto kept = theme::ui::recoverBoundsToDisplay(spanning, left, left);
+    REQUIRE(kept.getX() == 1500);
+    REQUIRE(kept.getY() == 100);
+    REQUIRE(kept.getWidth() == 1200);
+    REQUIRE(kept.getHeight() == 900);
+
+    // No intersection anywhere: rescued fully inside the fallback display.
+    const juce::Rectangle<int> stranded(5000, 50, 1000, 700);
+    const auto rescued = theme::ui::recoverBoundsToDisplay(stranded, left, right);
+    REQUIRE(rescued.getX() == 2840);
+    REQUIRE(rescued.getY() == 50);
+    REQUIRE(rescued.getWidth() == 1000);
+    REQUIRE(rescued.getHeight() == 700);
+    REQUIRE(rescued.getX() >= right.getX());
+    REQUIRE(rescued.getRight() <= right.getRight());
+    REQUIRE(rescued.getBottom() <= right.getBottom());
+
+    // Title-bar-clipped bounds are stranded too, even with body visible.
+    const auto clipped = theme::ui::recoverBoundsToDisplay(
+        juce::Rectangle<int>(100, -20, 1200, 800), left, left);
+    REQUIRE(clipped.getY() == 0);
+
+    // No fallback: constrain onto the bounds' own display.
+    const auto ontoLeft = theme::ui::recoverBoundsToDisplay(stranded, left, {});
+    REQUIRE(ontoLeft.getX() >= left.getX());
+    REQUIRE(ontoLeft.getRight() <= left.getRight());
+    REQUIRE(ontoLeft.getBottom() <= left.getBottom());
+}

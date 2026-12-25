@@ -275,10 +275,7 @@ public:
         content->settings().setActiveTheme(initialThemeId, initialThemeWarning, initialThemeIsWarning);
         setContentOwned(content, true);
         trayIcon_ = std::make_unique<TrayIcon>(
-            [this] {
-                setVisible(true);
-                toFront(true);
-            },
+            [this] { recoverAndShow(); },
             [] { juce::JUCEApplication::getInstance()->systemRequestedQuit(); });
         const auto minSize = theme::ui::fitSizeToDisplay(1180, 700, theme::ui::appDisplayArea());
         setResizeLimits(minSize.x, minSize.y, 10000, 10000);
@@ -307,6 +304,15 @@ public:
                                              : static_cast<size_t>(AppLogos::logo_dark_pngSize);
         if (const auto icon = juce::ImageFileFormat::loadFrom(data, size); icon.isValid())
             setIcon(icon);
+    }
+
+    // Tray/second-launch reopen: unminimise first, then rescue bounds
+    // stranded on a removed display before showing (spanning windows stay).
+    void recoverAndShow() {
+        if (isMinimised()) setMinimised(false);
+        setBounds(theme::ui::constrainToVisibleDisplay(getBounds()));
+        setVisible(true);
+        toFront(true);
     }
 
     void applyThemeVisuals() {
@@ -416,10 +422,9 @@ public:
         juce::ignoreUnused(commandLine);
         if (mainWindow == nullptr) return;
         // Show the session that already exists instead of doing nothing: the
-        // window may be minimised, or hidden in the tray.
-        mainWindow->setVisible(true);
-        if (mainWindow->isMinimised()) mainWindow->setMinimised(false);
-        mainWindow->toFront(true);
+        // window may be minimised, hidden in the tray, or stranded on a
+        // display that was removed while it was hidden.
+        mainWindow->recoverAndShow();
         juce::Logger::writeToLog("second launch: focused the running window");
     }
 
@@ -2098,9 +2103,9 @@ public:
         // Single controller: opening twice focuses the existing window.
         if (!second_window::canOpenSecond(secondWindow != nullptr)) {
             // The display it was on may have been unplugged while hidden.
-            if (!secondWindow->isMinimised())
-                secondWindow->setBounds(
-                    theme::ui::constrainToVisibleDisplay(secondWindow->getBounds()));
+            if (secondWindow->isMinimised()) secondWindow->setMinimised(false);
+            secondWindow->setBounds(
+                theme::ui::constrainToVisibleDisplay(secondWindow->getBounds()));
             secondWindow->setVisible(true);
             secondWindow->toFront(true);
             return;
