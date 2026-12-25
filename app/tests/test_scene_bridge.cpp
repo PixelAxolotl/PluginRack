@@ -109,3 +109,38 @@ TEST_CASE("save names reject Windows devices and excessive lengths") {
     CHECK(SceneBridge::checkSaveName(std::string(65, 'x'), clean).contains("64"));
     CHECK(SceneBridge::checkSaveName("", clean).isNotEmpty());
 }
+
+TEST_CASE("overwriting a save keeps one generation of the original") {
+    const auto original = oneChannelSession();
+    auto file = writeTempFile("scene_bridge_retain_valid", pluginrack::toJson(original));
+    auto backup = file.getSiblingFile(file.getFileName() + ".bak");
+    backup.deleteFile();
+
+    auto changed = original;
+    changed.channels[0].gainDb = 3.0f;
+    CHECK(SceneBridge::save(changed, file).isEmpty());
+
+    REQUIRE(backup.existsAsFile());
+    CHECK(backup.loadFileAsString() == juce::String(pluginrack::toJson(original)));
+    file.deleteFile();
+    backup.deleteFile();
+}
+
+TEST_CASE("an unreadable save is set aside before it is overwritten") {
+    // Parses as a document but fails validation (no channels), so the old
+    // content would previously have been overwritten with no copy at all.
+    const std::string broken = R"({"schemaVersion":18,"base":{"channels":[]}})";
+    auto file = writeTempFile("scene_bridge_retain_broken", broken);
+    auto readable = file.getSiblingFile(file.getFileName() + ".bak");
+    auto unreadable = file.getSiblingFile(file.getFileName() + ".unreadable.bak");
+    readable.deleteFile();
+    unreadable.deleteFile();
+
+    CHECK(SceneBridge::save(oneChannelSession(), file).isEmpty());
+
+    REQUIRE(unreadable.existsAsFile());
+    CHECK(unreadable.loadFileAsString() == juce::String(broken));
+    CHECK_FALSE(readable.existsAsFile());
+    file.deleteFile();
+    unreadable.deleteFile();
+}

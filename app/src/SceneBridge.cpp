@@ -146,6 +146,18 @@ bool isValidSaveName(const juce::String& name) {
         && !isWindowsReservedName(name);
 }
 
+// Keep one generation of a file that is about to be overwritten. A file that
+// still loads rotates to .bak; one that does not is kept as .unreadable.bak,
+// so a failed conversion can never destroy the only recoverable copy and a
+// corrupt file never displaces a good backup.
+void retainGeneration(const juce::File& file, bool readable) {
+    if (!file.existsAsFile()) return;
+    const auto backup = file.getSiblingFile(
+        file.getFileName() + (readable ? ".bak" : ".unreadable.bak"));
+    if (backup.existsAsFile()) backup.deleteFile();
+    juce::ignoreUnused(file.copyFileTo(backup));
+}
+
 // Validate a name the user is about to write under and return the cleaned
 // stem. Empty result string means the name was accepted.
 juce::String validateSaveName(const juce::String& name, juce::String& clean) {
@@ -222,6 +234,10 @@ juce::String SceneBridge::save(const pluginrack::Scene& scene, const juce::File&
     if (directoryResult.failed()) {
         return directoryResult.getErrorMessage();
     }
+    if (file.existsAsFile()) {
+        juce::String existingError;
+        retainGeneration(file, loadValidatedDocument(file, existingError, false).has_value());
+    }
     if (!file.replaceWithText(pluginrack::toJson(scene))) {
         return "Could not write the scene to " + file.getFullPathName();
     }
@@ -253,11 +269,7 @@ juce::String SceneBridge::saveDocumentNamed(const pluginrack::SceneDocument& doc
     // list is destructive and there is no trash UI yet.
     if (file.existsAsFile()) {
         juce::String existingError;
-        if (loadValidatedDocument(file, existingError, false).has_value()) {
-            const auto backup = file.getSiblingFile(file.getFileName() + ".bak");
-            if (backup.existsAsFile()) backup.deleteFile();
-            juce::ignoreUnused(file.copyFileTo(backup));
-        }
+        retainGeneration(file, loadValidatedDocument(file, existingError, false).has_value());
     }
     if (!file.replaceWithText(json))
         return "Could not write the save to " + file.getFullPathName();
@@ -276,15 +288,12 @@ juce::String SceneBridge::saveDocumentLast(const pluginrack::SceneDocument& docu
     const auto directoryResult = file.getParentDirectory().createDirectory();
     if (directoryResult.failed()) return directoryResult.getErrorMessage();
     if (file.existsAsFile()) {
-        // Rotate only a file that parses and validates. Copying a corrupt
-        // last.json over the good backup would destroy both generations.
+        // Rotate only a file that parses and validates into .bak. A file that
+        // does not is kept as .unreadable.bak instead: copying a corrupt
+        // last.json over the good backup would destroy both generations, and
+        // dropping it would lose the only copy.
         juce::String existingError;
-        if (loadValidatedDocument(file, existingError, true).has_value()) {
-            const auto backup = file.getSiblingFile("last.json.bak");
-            if (backup.existsAsFile()) backup.deleteFile();
-            // A failed backup must not stop the autosave itself.
-            juce::ignoreUnused(file.copyFileTo(backup));
-        }
+        retainGeneration(file, loadValidatedDocument(file, existingError, true).has_value());
     }
     if (!file.replaceWithText(json))
         return "Could not write the scene to " + file.getFullPathName();
