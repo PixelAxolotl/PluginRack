@@ -17,12 +17,10 @@ on:
 jobs:
   core:
     runs-on: windows-2022
-    # anchore/sbom-action attaches the generated SBOM to the GitHub release
-    # on tag pushes; with the repository's restrictive default token that
-    # call fails with "Resource not accessible by integration". The grant is
-    # scoped to this job (fork PR tokens stay read-only regardless).
+    # The SBOM is uploaded as a workflow artifact only. Release assets are
+    # owned by release.yml, so this job only needs read access to checkout.
     permissions:
-      contents: write
+      contents: read
     steps:
       - uses: actions/checkout@v4
       - uses: seanmiddleditch/gha-setup-ninja@v4
@@ -38,6 +36,10 @@ jobs:
           path: ./
           format: cyclonedx-json
           output-file: sbom.cyclonedx.json
+          # The workflow's next step uploads the file once. CI never attaches
+          # anything to a GitHub release; release.yml owns release assets.
+          upload-artifact: false
+          upload-release-assets: false
       - uses: actions/upload-artifact@v4
         with:
           name: sbom
@@ -166,3 +168,18 @@ jobs:
         run: >
           ctest --test-dir build/app --output-on-failure --no-tests=error --timeout 300
           -R "pluginrack_ui_host|pluginrack_child_sidechain|pluginrack_child_latency|pluginrack_child_parameters"
+
+  # The packaging scripts decide what ships, so their checks run on every
+  # change instead of only on a release tag. No build is needed: the checks
+  # create synthetic app and runtime inputs, and compile the installer with
+  # Inno Setup against a synthetic redistributable.
+  packaging:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Inno Setup
+        shell: pwsh
+        run: choco install innosetup --no-progress -y
+      - name: Validate packaging scripts and compile the installer
+        shell: pwsh
+        run: ./tools/packaging/test-package.ps1 -Installer

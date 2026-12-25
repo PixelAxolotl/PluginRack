@@ -1,5 +1,20 @@
 cmake_minimum_required(VERSION 3.28)
-project(PluginRack VERSION 2.3.0 LANGUAGES C CXX)
+project(PluginRack VERSION 2.4.0 LANGUAGES C CXX)
+
+# Optional pre-release suffix (for example "beta.1") appended to the displayed
+# version only. Numeric versions (PROJECT_VERSION, Windows file version
+# resources and installer binary version fields) stay numeric.
+set(PLUGINRACK_PRERELEASE "" CACHE STRING "Optional pre-release suffix for the displayed version")
+set(PLUGINRACK_DISPLAY_VERSION "${PROJECT_VERSION}")
+if(PLUGINRACK_PRERELEASE)
+    set(_pluginrack_suffix "${PLUGINRACK_PRERELEASE}")
+    string(REGEX REPLACE "^-+" "" _pluginrack_suffix "${_pluginrack_suffix}")
+    if(NOT _pluginrack_suffix MATCHES "^[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*$")
+        message(FATAL_ERROR
+            "PLUGINRACK_PRERELEASE '${PLUGINRACK_PRERELEASE}' is not a valid pre-release suffix")
+    endif()
+    set(PLUGINRACK_DISPLAY_VERSION "${PROJECT_VERSION}-${_pluginrack_suffix}")
+endif()
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 enable_testing()

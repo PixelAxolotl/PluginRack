@@ -380,7 +380,7 @@ private:
 class PluginRackApplication final : public juce::JUCEApplication {
 public:
     const juce::String getApplicationName() override { return "PluginRack"; }
-    const juce::String getApplicationVersion() override { return PLUGINRACK_VERSION; }
+    const juce::String getApplicationVersion() override { return PLUGINRACK_DISPLAY_VERSION; }
 
     // One GUI session per machine. Only the short-lived helper modes (plugin
     // scanner, restricted plugin host, reporting/list switches) stay outside
