@@ -1,11 +1,28 @@
 #include "pluginrack/FilePlayer.h"
+#include "pluginrack/RecordingScanner.h"
+#include "pluginrack/Utf8Path.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
+#include <system_error>
 
 namespace pluginrack {
+
+namespace {
+
+std::vector<std::string> wavSequencePaths(const std::string& path) {
+    std::vector<std::string> paths;
+    for (const auto& part : logicalTrackFiles(utf8Path(path))) {
+        paths.push_back(utf8String(part));
+    }
+    if (paths.empty()) paths.push_back(path);
+    return paths;
+}
+
+} // namespace
 
 // ---------------------------------------------------------------------------
 // WavFileStream
@@ -16,23 +33,52 @@ bool WavFileStream::open(const std::string& path, double outRate, std::string* e
         if (error != nullptr) *error = "invalid output rate";
         return false;
     }
-    if (!reader_.open(path, error)) {
+    for (const std::string& partPath : wavSequencePaths(path)) {
+        auto reader = std::make_unique<WavReader>();
+        std::string partError;
+        if (!reader->open(partPath, &partError)) {
+            if (parts_.empty()) {
+                if (error != nullptr) *error = partError;
+                close();
+                return false;
+            }
+            break;
+        }
+        const WavInfo& info = reader->info();
+        if (parts_.empty()) {
+            info_ = info;
+        } else if (info.numChannels != info_.numChannels ||
+                   info.sampleRate != info_.sampleRate ||
+                   info.bitsPerSample != info_.bitsPerSample || info.isFloat != info_.isFloat) {
+            break; // a same-named sibling in another format is a separate track
+        }
+        Part part;
+        part.start = totalSourceFrames_;
+        part.frames = info.numFrames;
+        part.reader = std::move(reader);
+        totalSourceFrames_ += part.frames;
+        parts_.push_back(std::move(part));
+    }
+    if (parts_.empty()) {
+        if (error != nullptr) *error = "cannot open file";
+        close();
         return false;
     }
-    const WavInfo& info = reader_.info();
-    const double fileRate = static_cast<double>(info.sampleRate);
+    const double fileRate = static_cast<double>(info_.sampleRate);
     passthrough_ = (fileRate == outRate);
     ratio_ = fileRate / outRate;
     length_ = passthrough_
-                  ? info.numFrames
+                  ? totalSourceFrames_
                   : static_cast<std::uint64_t>(
-                        std::floor(static_cast<double>(info.numFrames) / ratio_));
+                        std::floor(static_cast<double>(totalSourceFrames_) / ratio_));
     position_ = 0;
     return true;
 }
 
 void WavFileStream::close() {
-    reader_.close();
+    parts_.clear();
+    info_ = WavInfo{};
+    totalSourceFrames_ = 0;
     length_ = 0;
     position_ = 0;
 }
@@ -42,21 +88,34 @@ void WavFileStream::seek(std::uint64_t outFrame) noexcept {
 }
 
 int WavFileStream::read(float* left, float* right, int frames) {
-    if (!reader_.isOpen() || frames <= 0 || position_ >= length_) {
+    if (parts_.empty() || frames <= 0 || position_ >= length_) {
         return 0;
     }
     const int count = static_cast<int>(
         std::min<std::uint64_t>(static_cast<std::uint64_t>(frames), length_ - position_));
-    const WavInfo& info = reader_.info();
-    const std::size_t channels = static_cast<std::size_t>(info.numChannels);
-    const std::uint64_t fileFrames = info.numFrames;
+    const std::size_t channels = static_cast<std::size_t>(info_.numChannels);
 
     const auto fetch = [&](std::uint64_t first, std::size_t n) {
         raw_.assign(n * channels, 0.0f);
-        reader_.seek(first);
-        const std::size_t got = reader_.read(raw_.data(), n);
-        // A file shorter than its header says reads as silence for the rest.
-        for (std::size_t i = got * channels; i < raw_.size(); ++i) raw_[i] = 0.0f;
+        std::size_t done = 0;
+        while (done < n) {
+            const std::uint64_t src = first + done;
+            if (src >= totalSourceFrames_) break;
+            std::size_t partIndex = 0;
+            while (partIndex < parts_.size() &&
+                   src >= parts_[partIndex].start + parts_[partIndex].frames) {
+                ++partIndex;
+            }
+            if (partIndex >= parts_.size()) break;
+            const Part& part = parts_[partIndex];
+            const std::uint64_t offset = src - part.start;
+            const std::size_t want = static_cast<std::size_t>(
+                std::min<std::uint64_t>(n - done, part.frames - offset));
+            part.reader->seek(offset);
+            const std::size_t got = part.reader->read(raw_.data() + done * channels, want);
+            if (got == 0) break;
+            done += got;
+        }
     };
 
     if (passthrough_) {
@@ -73,7 +132,7 @@ int WavFileStream::read(float* left, float* right, int frames) {
     const auto sourceIndex = [&](std::uint64_t outFrame) {
         return static_cast<std::int64_t>(std::floor(static_cast<double>(outFrame) * ratio_));
     };
-    const std::int64_t last = static_cast<std::int64_t>(fileFrames) - 1;
+    const std::int64_t last = static_cast<std::int64_t>(totalSourceFrames_) - 1;
     const std::int64_t lo = std::clamp<std::int64_t>(sourceIndex(position_) - 1, 0, last);
     const std::int64_t hi = std::clamp<std::int64_t>(
         sourceIndex(position_ + static_cast<std::uint64_t>(count) - 1) + 2, 0, last);

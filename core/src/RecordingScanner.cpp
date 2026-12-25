@@ -1,4 +1,5 @@
 #include "pluginrack/RecordingScanner.h"
+#include "pluginrack/Utf8Path.h"
 
 #include <algorithm>
 #include <exception>
@@ -6,7 +7,20 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <map>
+#include <set>
 #include <system_error>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 namespace pluginrack {
 
@@ -39,6 +53,11 @@ bool isCancelled(const std::atomic<bool>* cancel) {
     return cancel != nullptr && cancel->load(std::memory_order_relaxed);
 }
 
+bool sameWavFormat(const WavFileInfo& a, const WavFileInfo& b) {
+    return a.valid && b.valid && a.channels == b.channels && a.sampleRate == b.sampleRate &&
+           a.bitsPerSample == b.bitsPerSample && a.isFloat == b.isFloat;
+}
+
 std::time_t fileTimeToTimeT(fs::file_time_type ft) {
     // Portable file_clock -> system_clock conversion (no clock_cast needed).
     const auto sys = std::chrono::system_clock::now() +
@@ -47,7 +66,226 @@ std::time_t fileTimeToTimeT(fs::file_time_type ft) {
     return std::chrono::system_clock::to_time_t(sys);
 }
 
+std::string utf8Name(const fs::path& p) {
+    const auto u = p.filename().u8string();
+    return std::string(reinterpret_cast<const char*>(u.data()), u.size());
+}
+
+bool isReparsePoint(const fs::path& p) {
+#ifdef _WIN32
+    const DWORD attrs = GetFileAttributesW(p.c_str());
+    if (attrs != INVALID_FILE_ATTRIBUTES) {
+        return (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    }
+#endif
+    std::error_code ec;
+    return fs::is_symlink(fs::symlink_status(p, ec));
+}
+
+bool isUsableFolder(const fs::path& folder) {
+    std::error_code ec;
+    const auto st = fs::symlink_status(folder, ec);
+    return !ec && fs::is_directory(st) && !isReparsePoint(folder);
+}
+
+constexpr const char* kTakeMarkerMagic = "pluginrack-take 1";
+
+bool validTakeFileName(const std::string& name) {
+    if (name.size() <= 4) return false;
+    if (!endsWith(lowerAscii(name), ".wav")) return false;
+    for (const unsigned char c : name) {
+        if (c < 0x20 || c == 0x7F || c == '/' || c == '\\') return false;
+    }
+    return true;
+}
+
+void stripCarriageReturn(std::string& line) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+}
+
+fs::path markerPath(const fs::path& takeFolder) {
+    return takeFolder / fs::path(kTakeMarkerFile);
+}
+
+bool readTakeMarker(const fs::path& takeFolder, std::vector<std::string>& names) {
+    names.clear();
+    const fs::path marker = markerPath(takeFolder);
+    std::error_code ec;
+    if (isReparsePoint(marker)) return false;
+    const auto st = fs::symlink_status(marker, ec);
+    if (ec || !fs::is_regular_file(st)) return false;
+    const auto size = fs::file_size(marker, ec);
+    if (ec || size > (1u << 20)) return false;
+    std::ifstream in(marker, std::ios::binary);
+    if (!in) return false;
+    std::string line;
+    if (!std::getline(in, line)) return false;
+    stripCarriageReturn(line);
+    if (line != kTakeMarkerMagic) return false;
+    std::set<std::string> seen;
+    while (std::getline(in, line)) {
+        stripCarriageReturn(line);
+        if (!validTakeFileName(line)) return false;
+        if (!seen.insert(lowerAscii(line)).second) return false;
+        names.push_back(line);
+    }
+    if (!in.eof()) return false;
+    return !names.empty();
+}
+
+std::string markerContent(const std::vector<std::string>& names) {
+    std::string text = kTakeMarkerMagic;
+    text += "\n";
+    for (const auto& name : names) {
+        text += name;
+        text += "\n";
+    }
+    return text;
+}
+
+// Creates `path` exclusively with the full contents. Any existing entry (file,
+// directory or link) is left untouched and reported as failure; a partially
+// written file we created is removed again.
+bool writeExclusiveFile(const fs::path& path, const std::string& content) {
+#ifdef _WIN32
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    bool ok = true;
+    const char* p = content.data();
+    std::size_t left = content.size();
+    while (ok && left > 0) {
+        const DWORD chunk = static_cast<DWORD>(std::min<std::size_t>(left, 1u << 20));
+        DWORD wrote = 0;
+        if (!WriteFile(h, p, chunk, &wrote, nullptr) || wrote != chunk) {
+            ok = false;
+        } else {
+            p += wrote;
+            left -= wrote;
+        }
+    }
+    if (ok && !FlushFileBuffers(h)) ok = false;
+    if (!CloseHandle(h)) ok = false;
+    if (!ok) {
+        std::error_code ec;
+        fs::remove(path, ec);
+    }
+    return ok;
+#else
+    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+    if (fd < 0) return false;
+    bool ok = true;
+    const char* p = content.data();
+    std::size_t left = content.size();
+    while (ok && left > 0) {
+        const ssize_t wrote = ::write(fd, p, left);
+        if (wrote < 0) {
+            if (errno != EINTR) ok = false;
+        } else if (wrote == 0) {
+            ok = false;
+        } else {
+            p += wrote;
+            left -= static_cast<std::size_t>(wrote);
+        }
+    }
+    if (::close(fd) != 0) ok = false;
+    if (!ok) {
+        std::error_code ec;
+        fs::remove(path, ec);
+    }
+    return ok;
+#endif
+}
+
+bool replaceFileAtomically(const fs::path& from, const fs::path& to) {
+#ifdef _WIN32
+    return MoveFileExW(from.c_str(), to.c_str(),
+                       MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+#else
+    return std::rename(from.c_str(), to.c_str()) == 0;
+#endif
+}
+
+bool replaceTakeMarker(const fs::path& takeFolder, const std::vector<std::string>& names) {
+    const fs::path temp = takeFolder / fs::path(std::string(kTakeMarkerFile) + ".tmp");
+    if (!writeExclusiveFile(temp, markerContent(names))) return false;
+    if (!replaceFileAtomically(temp, markerPath(takeFolder))) {
+        std::error_code ec;
+        fs::remove(temp, ec);
+        return false;
+    }
+    return true;
+}
+
 } // namespace
+
+bool writeTakeMarker(const fs::path& takeFolder, const std::vector<std::string>& fileNames) {
+    if (!isUsableFolder(takeFolder) || fileNames.empty()) return false;
+    std::set<std::string> seen;
+    for (const auto& name : fileNames) {
+        if (!validTakeFileName(name)) return false;
+        if (!seen.insert(lowerAscii(name)).second) return false;
+    }
+    return writeExclusiveFile(markerPath(takeFolder), markerContent(fileNames));
+}
+
+bool registerTakeFileName(const fs::path& takeFolder, const std::string& fileName) {
+    if (!isUsableFolder(takeFolder) || !validTakeFileName(fileName)) return false;
+    std::vector<std::string> names;
+    if (!readTakeMarker(takeFolder, names)) return false;
+    const std::string key = lowerAscii(fileName);
+    for (const auto& name : names) {
+        if (lowerAscii(name) == key) return true;
+    }
+    names.push_back(fileName);
+    return replaceTakeMarker(takeFolder, names);
+}
+
+bool readTakeManifest(const fs::path& takeFolder, std::vector<std::string>& fileNames) {
+    if (!isUsableFolder(takeFolder)) return false;
+    return readTakeMarker(takeFolder, fileNames);
+}
+
+bool verifyTakeFolder(const fs::path& takeFolder) {
+    if (!isUsableFolder(takeFolder)) return false;
+    std::vector<std::string> names;
+    if (!readTakeMarker(takeFolder, names)) return false;
+    std::set<std::string> expected;
+    for (const auto& name : names) expected.insert(lowerAscii(name));
+
+    bool sawMarker = false;
+    std::set<std::string> found;
+    std::error_code ec;
+    for (fs::directory_iterator it(takeFolder, fs::directory_options::skip_permission_denied, ec),
+         end;
+         !ec && it != end; it.increment(ec)) {
+        const fs::path entryPath = it->path();
+        if (isReparsePoint(entryPath)) return false;
+        std::error_code typeEc;
+        if (it->is_directory(typeEc) || typeEc) return false;
+        typeEc.clear();
+        if (!it->is_regular_file(typeEc) || typeEc) return false;
+        const std::string name = utf8Name(entryPath);
+        if (name == kTakeMarkerFile) {
+            sawMarker = true;
+            continue;
+        }
+        const std::string lowered = lowerAscii(name);
+        std::string finalName;
+        if (endsWith(lowered, ".wav.part")) {
+            finalName = name.substr(0, name.size() - 5);
+        } else if (endsWith(lowered, ".wav")) {
+            finalName = name;
+        } else {
+            return false;
+        }
+        const std::string key = lowerAscii(finalName);
+        if (expected.count(key) == 0) return false;
+        if (!found.insert(key).second) return false;
+    }
+    if (ec) return false;
+    return sawMarker && found.size() == expected.size();
+}
 
 WavFileInfo readWavFileInfo(const fs::path& file) {
     WavFileInfo info;
@@ -105,6 +343,79 @@ WavFileInfo readWavFileInfo(const fs::path& file) {
     return info;
 }
 
+std::string recordingPartStem(const std::string& base, int part) {
+    if (part <= 1) return base;
+    return base + "_part" + std::to_string(part);
+}
+
+bool parseRecordingPartStem(const std::string& stem, std::string& base, int& part) {
+    const std::size_t at = stem.rfind("_part");
+    if (at == std::string::npos || at == 0 || at + 5 >= stem.size()) return false;
+    const std::string digits = stem.substr(at + 5);
+    if (digits.size() > 9 || digits[0] == '0') return false;
+    int value = 0;
+    for (const char c : digits) {
+        if (c < '0' || c > '9') return false;
+        value = value * 10 + (c - '0');
+    }
+    if (value < 2) return false;
+    base = stem.substr(0, at);
+    part = value;
+    return true;
+}
+
+std::vector<fs::path> logicalTrackFiles(const fs::path& file) {
+    const std::vector<fs::path> standalone{file};
+    std::error_code ec;
+    if (file.empty() || !fs::is_regular_file(file, ec) || ec) return standalone;
+    const fs::path folder = file.parent_path();
+    std::vector<std::string> manifest;
+    if (!readTakeManifest(folder, manifest)) return standalone;
+    std::set<std::string> listed;
+    for (const auto& name : manifest) listed.insert(lowerAscii(name));
+
+    const std::string ext = utf8String(file.extension());
+    const std::string stem = utf8String(file.stem());
+    const auto isListed = [&](const std::string& candidateStem) {
+        return listed.count(lowerAscii(candidateStem + ext)) != 0;
+    };
+    if (!isListed(stem)) return standalone;
+
+    const WavFileInfo selectedInfo = readWavFileInfo(file);
+    std::string baseStem = stem;
+    int selectedPart = 1;
+    std::string parsedBase;
+    if (parseRecordingPartStem(stem, parsedBase, selectedPart)) {
+        const fs::path basePath = folder / utf8Path(recordingPartStem(parsedBase, 1) + ext);
+        std::error_code baseEc;
+        const bool baseReady = isListed(parsedBase) &&
+                               fs::is_regular_file(basePath, baseEc) && !baseEc &&
+                               sameWavFormat(readWavFileInfo(basePath), selectedInfo);
+        if (!baseReady) return standalone;
+        baseStem = parsedBase;
+    }
+
+    std::vector<fs::path> sequence;
+    bool reachedSelected = selectedPart <= 1;
+    for (int part = 1; part < 100000; ++part) {
+        const std::string candidateStem = recordingPartStem(baseStem, part);
+        if (!isListed(candidateStem)) break;
+        const fs::path candidate = folder / utf8Path(candidateStem + ext);
+        std::error_code candidateEc;
+        if (!fs::is_regular_file(candidate, candidateEc) || candidateEc) break;
+        if (part > 1 && !sameWavFormat(readWavFileInfo(candidate), selectedInfo)) break;
+        sequence.push_back(candidate);
+        if (part == selectedPart) reachedSelected = true;
+    }
+    if (!reachedSelected || sequence.empty()) return standalone;
+    return sequence;
+}
+
+fs::path canonicalTrackFile(const fs::path& file) {
+    const auto files = logicalTrackFiles(file);
+    return files.empty() ? file : files.front();
+}
+
 bool parseTakeFolderName(const std::string& name, std::tm& localTime) {
     if (name.size() < 15 || name[8] != '_') return false;
     for (std::size_t i = 0; i < 15; ++i) {
@@ -137,15 +448,6 @@ bool parseTakeFolderName(const std::string& name, std::tm& localTime) {
     return true;
 }
 
-namespace {
-// UTF-8 form of a path element. path::string() throws on Windows when the name
-// holds characters the ANSI code page cannot represent (e.g. Japanese file names).
-std::string utf8Name(const fs::path& p) {
-    const auto u = p.filename().u8string();
-    return std::string(reinterpret_cast<const char*>(u.data()), u.size());
-}
-}  // namespace
-
 std::vector<RecordedTake> scanRecordings(const fs::path& baseFolder,
                                          const std::atomic<bool>* cancel) {
     std::vector<RecordedTake> takes;
@@ -172,10 +474,11 @@ std::vector<RecordedTake> scanRecordings(const fs::path& baseFolder,
             if (isCancelled(cancel)) break;
             std::error_code fileEc;
             if (!f->is_regular_file(fileEc) || fileEc) continue;
+            const std::string fileName = utf8Name(f->path());
+            if (fileName == kTakeMarkerFile) continue;
             const std::uint64_t size = f->file_size(fileEc);
             if (fileEc) continue;
             take.sizeBytes += size;
-            const std::string fileName = utf8Name(f->path());
             const std::string lowered = lowerAscii(fileName);
             const bool isWav = endsWith(lowered, ".wav");
             const bool isPart = endsWith(lowered, ".wav.part");
@@ -186,16 +489,66 @@ std::vector<RecordedTake> scanRecordings(const fs::path& baseFolder,
             track.sizeBytes = size;
             track.partial = isPart;
             track.info = readWavFileInfo(track.file);
-            if (track.info.valid) take.seconds = std::max(take.seconds, track.info.seconds());
             if (isPart) take.partial = true;
             take.tracks.push_back(std::move(track));
         }
         if (take.tracks.empty()) continue;
 
+        // Group "_partN" only when the marker registers both files; legacy
+        // folders and unlisted files stay standalone.
+        std::vector<std::string> manifestNames;
+        std::set<std::string> manifest;
+        if (readTakeManifest(take.folder, manifestNames)) {
+            for (const auto& name : manifestNames) manifest.insert(lowerAscii(name));
+        }
+        const auto listedStem = [&](const std::string& stem) {
+            return manifest.count(lowerAscii(stem + ".wav")) != 0;
+        };
+        std::set<std::string> stems;
+        std::map<std::string, std::string> stemDisplay;
+        for (const auto& track : take.tracks) {
+            const std::string key = lowerAscii(track.name);
+            stems.insert(key);
+            stemDisplay.emplace(key, track.name);
+        }
+        for (auto& track : take.tracks) {
+            std::string base;
+            int part = 1;
+            if (listedStem(track.name) && parseRecordingPartStem(track.name, base, part) &&
+                listedStem(base) && stems.count(lowerAscii(base)) != 0) {
+                track.baseName = stemDisplay[lowerAscii(base)];
+                track.part = part;
+            } else {
+                track.baseName = track.name;
+                track.part = 1;
+            }
+        }
         std::sort(take.tracks.begin(), take.tracks.end(),
                   [](const RecordedTrack& a, const RecordedTrack& b) {
+                      const std::string aBase = lowerAscii(a.baseName);
+                      const std::string bBase = lowerAscii(b.baseName);
+                      if (aBase != bBase) return aBase < bBase;
+                      if (a.part != b.part) return a.part < b.part;
                       return lowerAscii(a.name) < lowerAscii(b.name);
                   });
+        take.trackCount = 0;
+        for (std::size_t begin = 0; begin < take.tracks.size();) {
+            const std::string base = lowerAscii(take.tracks[begin].baseName);
+            std::size_t groupEnd = begin;
+            double logicalSeconds = 0.0;
+            int maxPart = 1;
+            while (groupEnd < take.tracks.size() &&
+                   lowerAscii(take.tracks[groupEnd].baseName) == base) {
+                const auto& track = take.tracks[groupEnd];
+                if (track.info.valid) logicalSeconds += track.info.seconds();
+                maxPart = std::max(maxPart, track.part);
+                ++groupEnd;
+            }
+            for (std::size_t i = begin; i < groupEnd; ++i) take.tracks[i].partCount = maxPart;
+            take.seconds = std::max(take.seconds, logicalSeconds);
+            ++take.trackCount;
+            begin = groupEnd;
+        }
         std::tm parsed{};
         if (parseTakeFolderName(take.name, parsed)) {
             take.startTime = std::mktime(&parsed);
@@ -204,6 +557,7 @@ std::vector<RecordedTake> scanRecordings(const fs::path& baseFolder,
             const auto ft = fs::last_write_time(take.folder, timeEc);
             take.startTime = timeEc ? 0 : fileTimeToTimeT(ft);
         }
+        take.verified = verifyTakeFolder(take.folder);
         takes.push_back(std::move(take));
         } catch (const std::exception&) {
             // Skip a folder whose entries cannot be read; never abort the whole scan.

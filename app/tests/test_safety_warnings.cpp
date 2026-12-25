@@ -195,6 +195,17 @@ TEST_CASE("live warnings match the resolved Windows default named output",
     REQUIRE(contains(warnings.feedback[0], "Speakers"));
 }
 
+TEST_CASE("a device renamed without a revision bump still raises its warning", "[warnings]") {
+    EngineHarness harness(loopbackScene("Quiet Output"), 64);
+    auto& engine = harness.engine();
+    REQUIRE(evaluateLiveWarnings(engine, "Real Default").empty());
+    const auto revision = engine.getStructureRevision();
+    REQUIRE(engine.installTestOutputPlayback(1, nullptr, "Real Default", 64));
+    REQUIRE(engine.getStructureRevision() == revision);
+    juce::Thread::sleep(2100);
+    REQUIRE(evaluateLiveWarnings(engine, "Real Default").feedback.size() == 1);
+}
+
 TEST_CASE("live clipping warnings read the strip latches without touching gain",
           "[warnings]") {
     pluginrack::Scene scene;

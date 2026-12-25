@@ -119,10 +119,13 @@ inline int inputRingCapacity(int blockFrames, int capacityReserveFrames) {
 // production). `current` is the size the driver runs now, `afterRestart`
 // what it reports after the restart request, so the call site is testable
 // without hardware: a stub that keeps the old size must take the refusal
-// path, one that reports the new size the success path.
+// path, one that reports the new size the success path. `onRestart` runs
+// while the stub pretends to drive the restart, so tests can coordinate a
+// render against the blocked call.
 struct TestDriverStub {
     int current = 0;
     int afterRestart = 0;
+    std::function<void()> onRestart;
 };
 
 class InputCapture : public juce::AudioIODeviceCallback {
@@ -426,6 +429,15 @@ public:
     // Test seam, message thread only: stub the driver side of applyBufferSize
     // (see TestDriverStub). Unset in production.
     void setTestDriverStub(std::optional<TestDriverStub> stub) { testDriverStub_ = stub; }
+    // Test seam, message thread only: seed the open-state getters without a
+    // device so the engine's in-place buffer path can be driven in tests.
+    void setTestOpenState(double rate, int buffer, int channels, int firstChannel = 0) {
+        sampleRate.store(rate, std::memory_order_relaxed);
+        bufferSize.store(buffer, std::memory_order_relaxed);
+        currentNumOutputChannels.store(channels, std::memory_order_relaxed);
+        pairOffset_ = juce::jmax(0, firstChannel);
+        fullyClosed_.store(false, std::memory_order_relaxed);
+    }
     // Device channel pair this stream plays on, as a zero-based even offset:
     // 0 = device channels 1/2, 2 = 3/4. Installed before open() starts the
     // device callback (same rule as the render hook): the audio thread only

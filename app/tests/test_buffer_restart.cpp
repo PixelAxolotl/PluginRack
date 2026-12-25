@@ -9,7 +9,11 @@
 #include <JuceHeader.h>
 
 #include "AudioEngine.h"
+#include "DeviceNames.h"
 #include "DeviceStream.h"
+
+#include <atomic>
+#include <thread>
 
 TEST_CASE("an in-place buffer restart is refused unless the driver reports the requested size") {
     // Accepted: the driver reports exactly what was asked.
@@ -68,4 +72,50 @@ TEST_CASE("applyBufferSize accepts a driver that reports the new size") {
     OutputPlayback playback;
     playback.setTestDriverStub(TestDriverStub{480, 256});
     CHECK(playback.applyBufferSize(256).isEmpty());
+}
+
+TEST_CASE("an in-place output buffer restart keeps the live playback in its slot") {
+    const juce::String device = systemDefaultDeviceName();
+    auto playback = std::make_shared<OutputPlayback>();
+    playback->setTestOpenState(48000.0, 512, 2, 0);
+
+    std::atomic<bool> entered{false};
+    std::atomic<bool> release{false};
+    TestDriverStub stub;
+    stub.current = 512;
+    stub.afterRestart = 256;
+    stub.onRestart = [&] {
+        entered.store(true, std::memory_order_release);
+        while (!release.load(std::memory_order_acquire)) juce::Thread::sleep(1);
+    };
+    playback->setTestDriverStub(stub);
+
+    AudioEngine engine;
+    REQUIRE(engine.getOutputs().size() >= 1);
+    const std::uint32_t outputId = engine.getOutputs().front()->id;
+    REQUIRE(engine.installTestOutputPlayback(outputId, playback, device, 256));
+    const auto droppedBefore = playback->getOutputDroppedFrames();
+
+    juce::String error;
+    std::thread worker([&] { error = engine.setOutputDevice(outputId, device); });
+    for (int i = 0; i < 5000 && !entered.load(std::memory_order_acquire); ++i)
+        juce::Thread::sleep(1);
+    if (!entered.load(std::memory_order_acquire)) {
+        release.store(true, std::memory_order_release);
+        worker.join();
+        FAIL("buffer restart did not enter applyBufferSize");
+    }
+
+    // The slot keeps sharing ownership of the live stream while the restart
+    // blocks, and render() still pushes through it.
+    CHECK(engine.getOutputs().front()->output.get() == playback.get());
+    CHECK(playback.use_count() >= 2);
+    engine.render(256);
+    CHECK(playback->getOutputDroppedFrames() > droppedBefore);
+
+    release.store(true, std::memory_order_release);
+    worker.join();
+    CHECK(error.isEmpty());
+    CHECK(engine.getOutputs().front()->output.get() == playback.get());
+    CHECK(playback->getBufferSize() == 256);
 }

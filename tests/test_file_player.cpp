@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "pluginrack/FilePlayer.h"
+#include "pluginrack/RecordingScanner.h"
 #include "pluginrack/StreamingWav.h"
 #include "pluginrack/WavReader.h"
 #include "pluginrack/WavWriter.h"
@@ -349,6 +350,174 @@ TEST_CASE("resampled output does not depend on how the reads are blocked") {
     REQUIRE(a.size() == b.size());
     CHECK(std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0);
     CHECK(std::memcmp(a.data(), c.data(), a.size() * sizeof(float)) == 0);
+}
+
+TEST_CASE("split WAV parts play as one continuous track") {
+    TempDir dir;
+    const int aFrames = 1200, bFrames = 900, cFrames = 700;
+    const int total = aFrames + bFrames + cFrames;
+    const std::vector<float> a = makeSignal(aFrames, 1, rampSample);
+    const std::vector<float> b = makeSignal(bFrames, 1, [](int i, int c) {
+        return rampSample(i + 1200, c);
+    });
+    const std::vector<float> c = makeSignal(cFrames, 1, [](int i, int c) {
+        return rampSample(i + 2100, c);
+    });
+    std::vector<float> expected;
+    expected.insert(expected.end(), a.begin(), a.end());
+    expected.insert(expected.end(), b.begin(), b.end());
+    expected.insert(expected.end(), c.begin(), c.end());
+    REQUIRE(writeStreaming(dir.file("Take.wav"), a, 1, 48000, WavSampleFormat::Float32));
+    REQUIRE(writeStreaming(dir.file("Take_part2.wav"), b, 1, 48000, WavSampleFormat::Float32));
+    REQUIRE(writeStreaming(dir.file("Take_part3.wav"), c, 1, 48000, WavSampleFormat::Float32));
+    REQUIRE(writeTakeMarker(dir.path, {"Take.wav", "Take_part2.wav", "Take_part3.wav"}));
+
+    WavFileStream stream;
+    REQUIRE(stream.open(dir.file("Take.wav"), 48000.0));
+    CHECK(stream.lengthFrames() == static_cast<std::uint64_t>(total));
+    std::vector<float> l(static_cast<std::size_t>(total));
+    std::vector<float> r(static_cast<std::size_t>(total));
+    int got = 0;
+    while (got < total) {
+        const int n = stream.read(l.data() + got, r.data() + got, 333);
+        if (n <= 0) break;
+        got += n;
+    }
+    REQUIRE(got == total);
+    for (int i = 0; i < total; ++i) {
+        REQUIRE(l[static_cast<std::size_t>(i)] == expected[static_cast<std::size_t>(i)]);
+        REQUIRE(r[static_cast<std::size_t>(i)] == expected[static_cast<std::size_t>(i)]);
+    }
+
+    // Selecting a later part resolves to the same logical sequence.
+    WavFileStream fromPart;
+    REQUIRE(fromPart.open(dir.file("Take_part2.wav"), 48000.0));
+    CHECK(fromPart.lengthFrames() == static_cast<std::uint64_t>(total));
+    CHECK(pluginrack::canonicalTrackFile(dir.path / "Take_part2.wav") ==
+          dir.path / "Take.wav");
+
+    // Resampling fetches across part boundaries too.
+    WavFileStream resampled;
+    REQUIRE(resampled.open(dir.file("Take.wav"), 44100.0));
+    CHECK(resampled.lengthFrames() ==
+          static_cast<std::uint64_t>(std::floor(static_cast<double>(total) / (48000.0 / 44100.0))));
+    std::uint64_t resampledFrames = 0;
+    std::vector<float> rl(512), rr(512);
+    for (;;) {
+        const int n = resampled.read(rl.data(), rr.data(), 512);
+        if (n <= 0) break;
+        resampledFrames += static_cast<std::uint64_t>(n);
+    }
+    CHECK(resampledFrames == resampled.lengthFrames());
+
+    FilePlayer player;
+    REQUIRE(player.open(dir.file("Take.wav"), 48000, 256));
+    CHECK(player.lengthFrames() == static_cast<std::uint64_t>(total));
+    player.play();
+    const Pulled pulled = pullPaced(player, total, 256);
+    for (int i = 0; i < total; ++i) {
+        REQUIRE(pulled.left[static_cast<std::size_t>(i)] == expected[static_cast<std::size_t>(i)]);
+    }
+    CHECK(player.underrunCount() == 0);
+}
+
+TEST_CASE("a differently formatted sibling is not merged as a rollover part") {
+    TempDir dir;
+    REQUIRE(writeStreaming(dir.file("Take.wav"), makeSignal(1000, 1, rampSample), 1, 48000,
+                           WavSampleFormat::Float32));
+    REQUIRE(writeStreaming(dir.file("Take_part2.wav"), makeSignal(500, 2, rampSample), 2, 48000,
+                           WavSampleFormat::Float32));
+    REQUIRE(writeTakeMarker(dir.path, {"Take.wav", "Take_part2.wav"}));
+    WavFileStream stream;
+    REQUIRE(stream.open(dir.file("Take.wav"), 48000.0));
+    CHECK(stream.lengthFrames() == 1000u);
+
+    // A selected later part whose base is incompatible plays itself, never base.
+    WavFileStream selectedPart;
+    REQUIRE(selectedPart.open(dir.file("Take_part2.wav"), 48000.0));
+    CHECK(selectedPart.lengthFrames() == 500u);
+}
+
+TEST_CASE("legacy and unlisted files stay standalone instead of grouping by suffix") {
+    {
+        TempDir legacy;
+        REQUIRE(writeStreaming(legacy.file("Take.wav"), makeSignal(1200, 1, rampSample), 1,
+                               48000, WavSampleFormat::Float32));
+        REQUIRE(writeStreaming(legacy.file("Take_part2.wav"), makeSignal(900, 1, rampSample), 1,
+                               48000, WavSampleFormat::Float32));
+        WavFileStream base;
+        REQUIRE(base.open(legacy.file("Take.wav"), 48000.0));
+        CHECK(base.lengthFrames() == 1200u);
+        WavFileStream part;
+        REQUIRE(part.open(legacy.file("Take_part2.wav"), 48000.0));
+        CHECK(part.lengthFrames() == 900u);
+    }
+    {
+        TempDir marked;
+        REQUIRE(writeStreaming(marked.file("Take.wav"), makeSignal(1200, 1, rampSample), 1, 48000,
+                               WavSampleFormat::Float32));
+        REQUIRE(writeStreaming(marked.file("Take_part2.wav"), makeSignal(900, 1, rampSample), 1,
+                               48000, WavSampleFormat::Float32));
+        REQUIRE(writeStreaming(marked.file("Take_2.wav"), makeSignal(400, 1, rampSample), 1, 48000,
+                               WavSampleFormat::Float32));
+        REQUIRE(writeStreaming(marked.file("Take_part2_2.wav"), makeSignal(300, 1, rampSample), 1,
+                               48000, WavSampleFormat::Float32));
+        REQUIRE(writeStreaming(marked.file("Take_part3.wav"), makeSignal(200, 1, rampSample), 1,
+                               48000, WavSampleFormat::Float32));
+        REQUIRE(writeTakeMarker(marked.path,
+                                {"Take.wav", "Take_part2.wav", "Take_2.wav", "Take_part2_2.wav"}));
+        WavFileStream base;
+        REQUIRE(base.open(marked.file("Take.wav"), 48000.0));
+        CHECK(base.lengthFrames() == 2100u); // listed part 2 only; part 3 is unlisted
+        WavFileStream numbered;
+        REQUIRE(numbered.open(marked.file("Take_2.wav"), 48000.0));
+        CHECK(numbered.lengthFrames() == 400u);
+        WavFileStream disambiguated;
+        REQUIRE(disambiguated.open(marked.file("Take_part2_2.wav"), 48000.0));
+        CHECK(disambiguated.lengthFrames() == 300u);
+        WavFileStream unlistedPart;
+        REQUIRE(unlistedPart.open(marked.file("Take_part3.wav"), 48000.0));
+        CHECK(unlistedPart.lengthFrames() == 200u);
+    }
+    {
+        TempDir missingBase;
+        REQUIRE(writeStreaming(missingBase.file("Take_part2.wav"), makeSignal(900, 1, rampSample),
+                               1, 48000, WavSampleFormat::Float32));
+        REQUIRE(writeTakeMarker(missingBase.path, {"Take.wav", "Take_part2.wav"}));
+        WavFileStream part;
+        REQUIRE(part.open(missingBase.file("Take_part2.wav"), 48000.0));
+        CHECK(part.lengthFrames() == 900u);
+    }
+    {
+        TempDir unlistedBase;
+        REQUIRE(writeStreaming(unlistedBase.file("Take.wav"), makeSignal(1200, 1, rampSample), 1,
+                               48000, WavSampleFormat::Float32));
+        REQUIRE(writeStreaming(unlistedBase.file("Take_part2.wav"), makeSignal(900, 1, rampSample),
+                               1, 48000, WavSampleFormat::Float32));
+        REQUIRE(writeTakeMarker(unlistedBase.path, {"Take_part2.wav"}));
+        WavFileStream part;
+        REQUIRE(part.open(unlistedBase.file("Take_part2.wav"), 48000.0));
+        CHECK(part.lengthFrames() == 900u);
+    }
+}
+
+TEST_CASE("a later part with a missing earlier part plays itself instead of base") {
+    TempDir dir;
+    REQUIRE(writeStreaming(dir.file("Take.wav"), makeSignal(1200, 1, rampSample), 1, 48000,
+                           WavSampleFormat::Float32));
+    REQUIRE(writeStreaming(dir.file("Take_part3.wav"), makeSignal(700, 1, rampSample), 1, 48000,
+                           WavSampleFormat::Float32));
+    REQUIRE(writeTakeMarker(dir.path, {"Take.wav", "Take_part2.wav", "Take_part3.wav"}));
+    const fs::path basePath = dir.path / "Take.wav";
+    const fs::path part3Path = dir.path / "Take_part3.wav";
+    CHECK(pluginrack::canonicalTrackFile(basePath) == basePath);
+    CHECK(pluginrack::canonicalTrackFile(part3Path) == part3Path);
+    WavFileStream base;
+    REQUIRE(base.open(dir.file("Take.wav"), 48000.0));
+    CHECK(base.lengthFrames() == 1200u);
+    WavFileStream selected;
+    REQUIRE(selected.open(dir.file("Take_part3.wav"), 48000.0));
+    CHECK(selected.lengthFrames() == 700u);
 }
 
 TEST_CASE("file player plays a file sample for sample at the engine rate") {

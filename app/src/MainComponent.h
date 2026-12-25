@@ -10,6 +10,7 @@
 
 #include "AudioEngine.h"
 #include <pluginrack/SceneDocument.h>
+#include "SafeMode.h"
 #include "SecondWindowPolicy.h"
 #include "IoView.h"
 #include "MixerComponent.h"
@@ -17,6 +18,7 @@
 #include "RecordView.h"
 #include "RackView.h"
 #include "SavesView.h"
+#include "SceneBridge.h"
 #include "SettingsView.h"
 #include "Theme.h"
 
@@ -296,6 +298,18 @@ public:
     void feedDiagnosticsSignal(int numBins, double sampleRateHz);
     void saveSceneOnExit();
     void initialiseAudio();
+    // Safe mode is a one-session, process-local read-only recovery state:
+    // plugin scans/loads/editors and every session write are refused.
+    bool isSafeMode() const;
+    bool blocksSessionWrites() const;
+    bool blocksRecoveryWrites() const;
+    bool exitCountsAsClean() const;
+    void enableSafeModeForSession();
+    void startSafeModeSession(const juce::String& reason = {});
+    // On failed recovery: offer a safe-mode session, or run continueNormally.
+    void offerSafeModeAfterFailedRecovery(const juce::String& failure,
+                                          std::function<void()> startSafe,
+                                          std::function<void()> continueNormally);
     SettingsView& settings() { return router.getSettingsView(); }
     RecordView& recordTab() { return router.getRecordView(); }
     RackView& rack() { return router.getRackView(); }
@@ -414,13 +428,21 @@ private:
     void refreshSceneSelector();
     void adoptDocumentForName(const juce::String& name);
     void adoptLastDocument();
-    // Puts back the scene that was live before the most recent load or reset.
-    // One level only; it covers the "I loaded the wrong save" mistake without
-    // introducing a full undo stack in the middle of a live session.
+    // Captures the live rig together with the save identity, snapshots and
+    // dirty flag it belongs to, for the one-level undo slot.
+    SceneBridge::SessionUndo captureUndoState(pluginrack::Scene scene) const;
+    // Puts back the rig, save identity and snapshots from before the most
+    // recent load. One level only; it covers the "I loaded the wrong save"
+    // mistake without introducing a full undo stack during a live session.
     void undoLastLoad();
     // True while a staged restore owns the rig: a save then would capture the
     // half-replaced strips, so the caller shows the message and stops.
     bool refuseSaveWhileRestoring();
+    bool refuseWriteInSafeMode();
+    void queuePluginScan();
+    void flushPendingPluginScan();
+    void startPluginScan();
+    void showSafeModeReason(const juce::String& reason);
     // Debounced autosave: a cheap poll notices edits, then last.json is
     // written once, 30 seconds after the last edit, so a process that never
     // reaches shutdown() still leaves the session on disk.
@@ -447,7 +469,8 @@ private:
     juce::String applySceneAsync(const pluginrack::Scene& scene, bool openDevicesNow,
                                  std::function<void(const juce::String&)> onFinished,
                                  bool keepClockRunning = false,
-                                 const pluginrack::Scene* liveScene = nullptr);
+                                 const pluginrack::Scene* liveScene = nullptr,
+                                 bool captureUndo = true);
     void showMenu();
     void showAudioErrors();
     void refreshViews(bool rebuildMixer = true);
@@ -473,8 +496,9 @@ private:
     // Name of the save the Save button overwrites. Set when a scene is
     // loaded or saved by name; empty means "untitled, ask for a name".
     juce::String activeSaveName_;
-    // The scene captured just before the last load/reset, for one-level undo.
-    std::optional<pluginrack::Scene> previousScene_;
+    // The rig and save identity captured just before the last load, for
+    // one-level undo.
+    SceneBridge::SessionUndoSlot sessionUndo_;
     // Set while the discard-changes confirmation is calling back into recall,
     // so the same prompt is not shown again.
     bool suppressRecallDirtyPrompt_ = false;
@@ -552,6 +576,10 @@ private:
     bool audioInitQueued_ = false;
     // Same rule for the plugin scan: it spawns a child process per bundle.
     bool pluginScanQueued_ = false;
+    // Startup recovery and failed-recovery decision gate scans and writes
+    // explicitly; never inferred from file timestamps during paint re-entry.
+    safeMode::RecoveryPhase recoveryPhase_ = safeMode::RecoveryPhase::StartupPending;
+    safeMode::PendingPluginScan pendingPluginScan_;
     // Second-window (tablet controller) mode: shares the main window's
     // engine, never opens devices, never writes saves. Selection and current
     // view stay local because every view object is per-window.

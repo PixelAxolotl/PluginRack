@@ -638,7 +638,7 @@ public:
         // Device type the open selected ("Windows Audio", "ASIO", ...),
         // copied here so diagnostics never touch the playback object.
         juce::String outputDeviceType;
-        std::unique_ptr<OutputPlayback> output;
+        std::shared_ptr<OutputPlayback> output;
     };
 
     // A bus is a full strip fed by channel sends and routed to outputs. It
@@ -899,6 +899,7 @@ public:
     double getRecordElapsedSeconds() const;
     std::uint64_t getRecordDroppedFrames() const { return recorder_.droppedFrames(); }
     bool getRecordDiskError() const { return recorder_.hadDiskError(); }
+    juce::String getRecordLastError() const { return juce::String(recorder_.lastError()); }
     // Set when a device reload or rate change ended the take; cleared by read.
     bool takeRecordInterruptedFlag() { return recordInterrupted_.exchange(false); }
     // Armed strips for the disk-usage estimate shown before recording.
@@ -937,6 +938,7 @@ public:
         float peak = 0.0f;           // 0..1 since the previous call
         std::uint64_t bytesWritten = 0;
         std::uint64_t droppedFrames = 0;
+        bool failed = false;         // a write or rollover failed for this track
     };
     // Reading the status resets the track's peak, so one view should poll it.
     RecordTrackStatus takeRecordTrackStatus(int track);
@@ -1104,6 +1106,13 @@ public:
     // EngineHarness buffer readers.
     const juce::AudioBuffer<float>* channelSideChainKey(std::uint32_t channelId,
                                                         std::uint32_t insertId) const;
+    // Device-free app tests only: installs a playback as an output's live
+    // stream and records the requested output buffer size, so setOutputDevice
+    // drives the synchronous in-place buffer path without opening hardware.
+    bool installTestOutputPlayback(std::uint32_t outputId,
+                                   std::shared_ptr<OutputPlayback> playback,
+                                   const juce::String& deviceName,
+                                   int requestedBufferSize);
     // Arms the scene-swap fade render() applies to every output: the next
     // totalFrames samples ramp from silence. Non-positive clears it. Atomics
     // only: safe to call from any thread, including while render() runs.
@@ -2226,13 +2235,13 @@ private:
     // have rendered (so no render-miss call can still hold its pointer) and a
     // few seconds have passed (so a caller still holding it to close() is done).
     struct RetiredOutput {
-        std::unique_ptr<OutputPlayback> playback;
+        std::shared_ptr<OutputPlayback> playback;
         std::uint64_t epoch = 0;
         std::uint32_t retiredAtMs = 0;
     };
     std::vector<RetiredOutput> retiredOutputs_;
     // Requires stateLock. Returns the raw pointer the caller closes afterwards.
-    OutputPlayback* retireOutputLocked(std::unique_ptr<OutputPlayback> playback);
+    OutputPlayback* retireOutputLocked(std::shared_ptr<OutputPlayback> playback);
     // Message thread; takes stateLock briefly and destroys outside it.
     void reclaimRetiredOutputs();
     // Incremented once per rendered block; channels sharing an InputCapture
@@ -2243,6 +2252,10 @@ private:
     // to the first output in the strip list; the reclaim tick returns the clock
     // to this id, so a cosmetic reorder alone never moves the clock.
     std::uint32_t preferredClockOutputId = 0;
+    // Serialises the fallback clock's start and stop across the message thread
+    // and device workers. stopTimer() waits for a render that needs stateLock,
+    // so callers must never hold stateLock across this lock or stopTimer().
+    juce::CriticalSection internalClockLock_;
     std::unique_ptr<InternalClock> internalClock_;
     // Read by the UI to describe the fallback without touching the timer
     // object, which is created and stopped on opener/message threads.
