@@ -16,6 +16,7 @@
 #include "PluginUiHost.h"
 #include "PluginUiHostClient.h"
 #include "RestrictedHost.h"
+#include "SafeMode.h"
 #include "SceneBridge.h"
 #include "SliderTouch.h"
 #include "Theme.h"
@@ -258,6 +259,8 @@ public:
         : juce::DocumentWindow("PluginRack", theme::bg(), allButtons)
         , closeToTray_(closeToTray) {
         PluginUiHostClient::setKeepWarmAudioEnabled(liveWarmEditors);
+        if (safeMode::isEnabled())
+            setName("PluginRack - Safe Mode (this session)");
         setUsingNativeTitleBar(true);
         refreshWindowIcon();
         auto* content = new MainComponent();
@@ -438,6 +441,19 @@ public:
 
         juce::StringArray args;
         args.addTokens(commandLine, true);
+        const bool safeModeRequested = args.contains(safeMode::kSwitch);
+        safeMode::setEnabledForSession(safeModeRequested);
+        // Plugin helper processes must never run as part of a safe-mode session.
+        if (safeModeRequested
+            && (args.contains(pluginHostIpc::kHostSwitch)
+                || args.contains(pluginHostIpc::kScanSwitch)
+                || args.contains(pluginHostIpc::kUiHostSwitch))) {
+            std::cerr << "Safe mode disables plugin host and scanner processes.\n";
+            std::cerr.flush();
+            setApplicationReturnValue(3);
+            quit();
+            return;
+        }
 
         // Restricted plugin host (fault containment): a VST3 runs here with
         // reduced rights, never in the main app. Launched only by
@@ -488,6 +504,8 @@ public:
             pluginRackLogDirectory().getChildFile("PluginRack.log"), "PluginRack started");
         juce::Logger::setCurrentLogger(fileLogger.get());
         juce::Logger::writeToLog("initialise: " + commandLine);
+        if (safeMode::isEnabled())
+            juce::Logger::writeToLog(juce::String("safe mode: ") + safeMode::kStatusText);
         // PR-01 trust boundary: plugins run with the user's rights.
         juce::Logger::writeToLog("warning: VST3 plugins run with your user rights; "
                                  "only load plugins from publishers you trust");
@@ -2163,8 +2181,10 @@ public:
         if (mainWindow != nullptr) {
             if (auto* mainComponent = dynamic_cast<MainComponent*>(mainWindow->getContentComponent()))
                 mainComponent->engine().stopRecording(); // finalize take files on clean quit
-            if (auto* mainComponent = dynamic_cast<MainComponent*>(mainWindow->getContentComponent()))
-                mainComponent->saveSceneOnExit();
+            if (auto* mainComponent = dynamic_cast<MainComponent*>(mainWindow->getContentComponent())) {
+                if (safeMode::allowsSessionWrites()) mainComponent->saveSceneOnExit();
+                else juce::Logger::writeToLog("exit autosave skipped in safe mode");
+            }
         }
         if (auto* settings = properties.getUserSettings())
             settings->saveIfNeeded();

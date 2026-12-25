@@ -1,6 +1,7 @@
 #include "SceneBridge.h"
 
 #include "AppPaths.h"
+#include "SafeMode.h"
 
 #include <pluginrack/SceneCodec.h>
 #include <pluginrack/SceneDocument.h>
@@ -215,6 +216,7 @@ juce::String SceneBridge::save(const pluginrack::Scene& scene) {
 }
 
 juce::String SceneBridge::save(const pluginrack::Scene& scene, const juce::File& file) {
+    if (!safeMode::allowsSessionWrites()) return safeMode::kWriteBlockedMessage;
     const auto validationError = firstValidationError(scene);
     if (validationError.isNotEmpty()) return validationError;
 
@@ -229,6 +231,7 @@ juce::String SceneBridge::save(const pluginrack::Scene& scene, const juce::File&
 }
 
 juce::String SceneBridge::saveNamed(const pluginrack::Scene& scene, const juce::String& name) {
+    if (!safeMode::allowsSessionWrites()) return safeMode::kWriteBlockedMessage;
     // "Mix" and "Mix.json" both sanitize to Mix.json, so the second save
     // would overwrite the first without a word.
     juce::String clean;
@@ -239,6 +242,7 @@ juce::String SceneBridge::saveNamed(const pluginrack::Scene& scene, const juce::
 
 juce::String SceneBridge::saveDocumentNamed(const pluginrack::SceneDocument& document,
                                             const juce::String& name) {
+    if (!safeMode::allowsSessionWrites()) return safeMode::kWriteBlockedMessage;
     juce::String clean;
     if (const auto error = validateSaveName(name, clean); error.isNotEmpty()) return error;
 
@@ -265,6 +269,7 @@ juce::String SceneBridge::saveDocumentNamed(const pluginrack::SceneDocument& doc
 }
 
 juce::String SceneBridge::saveDocumentLast(const pluginrack::SceneDocument& document) {
+    if (!safeMode::allowsSessionWrites()) return safeMode::kWriteBlockedMessage;
     juce::String json;
     if (const auto error = serializeDocumentForWrite(document, json); error.isNotEmpty())
         return error;
@@ -292,6 +297,7 @@ juce::String SceneBridge::saveDocumentLast(const pluginrack::SceneDocument& docu
 }
 
 juce::String SceneBridge::saveLast(const pluginrack::Scene& scene) {
+    if (!safeMode::allowsSessionWrites()) return safeMode::kWriteBlockedMessage;
     const auto validationError = firstValidationError(scene);
     if (validationError.isNotEmpty()) return validationError;
 
@@ -316,6 +322,7 @@ juce::String SceneBridge::saveLast(const pluginrack::Scene& scene) {
 }
 
 bool SceneBridge::deleteSave(const juce::String& name) {
+    if (!safeMode::allowsSessionWrites()) return false;
     const auto clean = sanitizeSaveName(name);
     if (clean.isEmpty() || isReservedSaveName(clean)) return false;
     const auto file = getSaveFile(clean);
@@ -333,6 +340,7 @@ bool SceneBridge::deleteSave(const juce::String& name) {
 }
 
 juce::String SceneBridge::renameSave(const juce::String& oldName, const juce::String& newName) {
+    if (!safeMode::allowsSessionWrites()) return safeMode::kWriteBlockedMessage;
     if (newName.trim().endsWithIgnoreCase(".json"))
         return "The .json extension is added automatically. Please choose a name without it.";
     const auto oldClean = sanitizeSaveName(oldName);
@@ -365,6 +373,7 @@ juce::String SceneBridge::getDefaultSaveName() {
 }
 
 void SceneBridge::setDefaultSaveName(const juce::String& name) {
+    if (!safeMode::allowsSessionWrites()) return;
     const auto dirResult = getScenesDirectory().createDirectory();
     if (dirResult.failed()) return;
     const auto file = getScenesDirectory().getChildFile("default_save.txt");
@@ -376,6 +385,7 @@ void SceneBridge::setDefaultSaveName(const juce::String& name) {
 }
 
 void SceneBridge::writeSaveFailureNote(const juce::String& error) {
+    if (!safeMode::allowsSessionWrites()) return;
     const auto directoryResult = getScenesDirectory().createDirectory();
     if (directoryResult.failed()) return;
     saveFailureNoteFile().replaceWithText(error.substring(0, 4096));
