@@ -1,6 +1,9 @@
 #include "PatchView.h"
 
 #include <algorithm>
+#include <string>
+
+#include <pluginrack/RecordingScanner.h>
 
 namespace {
 
@@ -62,11 +65,40 @@ juce::Array<juce::File> recordedTakesWithSelection(juce::Array<juce::File> list,
     return list;
 }
 
+juce::String fileTitle(const juce::File& file) {
+    const auto stem = file.getFileNameWithoutExtension();
+    std::string base;
+    int part = 1;
+    if (pluginrack::parseRecordingPartStem(stem.toStdString(), base, part)) {
+        const juce::File first =
+            file.getSiblingFile(juce::String::fromUTF8(base.c_str()) + ".wav");
+        if (first.existsAsFile()) {
+            return juce::String::fromUTF8(base.c_str()) + " (part " + juce::String(part) + ")";
+        }
+    }
+    return stem;
+}
+
 juce::Array<juce::File> takeWavFiles(const juce::File& folder) {
     juce::Array<juce::File> files;
     if (folder == juce::File() || !folder.isDirectory()) return files;
     files = folder.findChildFiles(juce::File::findFiles, false, "*.wav");
     std::sort(files.begin(), files.end(), [](const juce::File& a, const juce::File& b) {
+        const auto aStem = a.getFileNameWithoutExtension();
+        const auto bStem = b.getFileNameWithoutExtension();
+        std::string aBase, bBase;
+        int aPart = 1, bPart = 1;
+        const bool aIsPart =
+            pluginrack::parseRecordingPartStem(aStem.toStdString(), aBase, aPart);
+        const bool bIsPart =
+            pluginrack::parseRecordingPartStem(bStem.toStdString(), bBase, bPart);
+        if (aIsPart && bIsPart) {
+            const int baseOrder =
+                juce::String::fromUTF8(aBase.c_str())
+                    .compareIgnoreCase(juce::String::fromUTF8(bBase.c_str()));
+            if (baseOrder != 0) return baseOrder < 0;
+            if (aPart != bPart) return aPart < bPart;
+        }
         return a.getFileName().compareIgnoreCase(b.getFileName()) < 0;
     });
     return files;
@@ -286,7 +318,7 @@ void PatchView::rebuild() {
         takeSignature = takeDiskSignature(takes, selectedTake, files);
         for (const auto& file : files) {
             Card card;
-            card.title = file.getFileNameWithoutExtension();
+            card.title = fileTitle(file);
             card.useHue = false;
             card.file = file;
             card.subtitle = "Not linked";

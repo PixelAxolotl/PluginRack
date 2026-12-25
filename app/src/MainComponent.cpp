@@ -8,6 +8,7 @@
 #include "PluginLibrary.h"
 #include "SceneBridge.h"
 
+#include <pluginrack/RecordingScanner.h>
 #include <pluginrack/SceneCodec.h>
 #include <pluginrack/SceneDiff.h>
 
@@ -18,6 +19,18 @@
 #endif
 
 namespace {
+juce::File canonicalTrackFile(const juce::File& wav) {
+    const auto stem = wav.getFileNameWithoutExtension();
+    std::string base;
+    int part = 1;
+    if (pluginrack::parseRecordingPartStem(stem.toStdString(), base, part)) {
+        const juce::File first =
+            wav.getSiblingFile(juce::String::fromUTF8(base.c_str()) + ".wav");
+        if (first.existsAsFile()) return first;
+    }
+    return wav;
+}
+
 // How long the scene must stay unchanged before the autosave writes it.
 // Debounced so a busy edit session produces one write, not one every 30 s.
 constexpr double kAutosaveIntervalMs = 30000.0;
@@ -935,8 +948,12 @@ MainComponent::MainComponent(AudioEngine* shared, bool controller)
     toolbar.onMenu = [this] { showMenu(); };
     toolbar.onRecordToggle = [this] {
         if (audioEngine.isRecording()) {
-            if (!audioEngine.stopRecording())
-                showError("A recording file could not be finalized. Check free disk space.");
+            if (!audioEngine.stopRecording()) {
+                const auto error = audioEngine.getRecordLastError();
+                showError(error.isNotEmpty()
+                              ? "Recording failed: " + error
+                              : "A recording file could not be finalized. Check free disk space.");
+            }
             return;
         }
         const auto started = audioEngine.startRecording();
@@ -953,7 +970,8 @@ MainComponent::MainComponent(AudioEngine* shared, bool controller)
     // Linking replaces that channel's input source until it is changed in the
     // channel's device menu.
     const auto linkTrack = [this](const juce::File& wav) {
-        const auto stem = wav.getFileNameWithoutExtension().toLowerCase();
+        const juce::File trackFile = canonicalTrackFile(wav);
+        const auto stem = trackFile.getFileNameWithoutExtension().toLowerCase();
         // A channel matches by the file name it records under (its patch name,
         // or the strip name) and by its strip name, for takes made before the
         // patch name was set. The patch bay (Record tab) links files explicitly.
@@ -964,8 +982,8 @@ MainComponent::MainComponent(AudioEngine* shared, bool controller)
         };
         // Exact names first. A "_2" suffix means the second strip recording
         // under that name, so two strips called alike each get their own file.
-        const auto link = [this, &wav](std::uint32_t id) {
-            const auto error = audioEngine.setChannelPlaybackFile(id, wav);
+        const auto link = [this, trackFile](std::uint32_t id) {
+            const auto error = audioEngine.setChannelPlaybackFile(id, trackFile);
             if (error.isNotEmpty()) showError(error);
             return error.isEmpty();
         };
@@ -997,8 +1015,13 @@ MainComponent::MainComponent(AudioEngine* shared, bool controller)
     };
     router.getRecordView().onPlayTake = [this, linkTrack](const juce::File& folder) {
         int linked = 0;
-        for (const auto& wav : folder.findChildFiles(juce::File::findFiles, false, "*.wav"))
-            if (linkTrack(wav)) ++linked;
+        juce::StringArray seen;
+        for (const auto& wav : folder.findChildFiles(juce::File::findFiles, false, "*.wav")) {
+            const auto trackFile = canonicalTrackFile(wav);
+            if (seen.contains(trackFile.getFullPathName())) continue;
+            seen.add(trackFile.getFullPathName());
+            if (linkTrack(trackFile)) ++linked;
+        }
         if (linked == 0) showError("No channel in this scene matches the tracks in that take.");
         else audioEngine.playAllLinked();
     };
@@ -1127,11 +1150,23 @@ void MainComponent::updateRecordReadout() {
         const auto dropped = audioEngine.getRecordDroppedFrames();
         const bool diskError = audioEngine.getRecordDiskError();
         juce::String tip = "Recording to " + audioEngine.getRecordFolder();
-        if (diskError) text = "DISK ERROR " + text;
-        else if (dropped > 0) text = "DROPS " + juce::String((juce::int64) dropped) + " " + text;
-        if (diskError || dropped > 0)
+        if (diskError) {
+            const auto error = audioEngine.getRecordLastError();
+            text = "WRITE ERROR " + text;
+            tip = error.isNotEmpty() ? "Recording error: " + error
+                                     : juce::String("A recording file could not be written.");
+        } else if (dropped > 0) {
+            text = "DROPS " + juce::String((juce::int64) dropped) + " " + text;
             tip = "Warning: the disk could not keep up. Dropped frames were written as silence.";
+        }
         toolbar.setRecordState(true, text, diskError || dropped > 0, tip);
+        return;
+    }
+    if (audioEngine.getRecordDiskError()) {
+        const auto error = audioEngine.getRecordLastError();
+        toolbar.setRecordState(false, "RECORD ERROR", true,
+                               error.isNotEmpty() ? "Last take: " + error
+                                                  : juce::String("The last take had a recording error."));
         return;
     }
     // Disk estimate shown before arming/starting.

@@ -27,11 +27,13 @@ namespace pluginrack {
 // live playback sample for sample. Not thread safe; allocates while reading.
 class WavFileStream {
 public:
+    // Opens a WAV and, when it is the first or a later part of a split track,
+    // every sibling part so the track plays as one continuous stream.
     bool open(const std::string& path, double outRate, std::string* error = nullptr);
     void close();
-    bool isOpen() const noexcept { return reader_.isOpen(); }
-    int fileRate() const noexcept { return reader_.info().sampleRate; }
-    int fileChannels() const noexcept { return reader_.info().numChannels; }
+    bool isOpen() const noexcept { return !parts_.empty(); }
+    int fileRate() const noexcept { return info_.sampleRate; }
+    int fileChannels() const noexcept { return info_.numChannels; }
     // Length in output-rate frames.
     std::uint64_t lengthFrames() const noexcept { return length_; }
     std::uint64_t position() const noexcept { return position_; }
@@ -40,9 +42,16 @@ public:
     int read(float* left, float* right, int frames);
 
 private:
-    WavReader reader_;
+    struct Part {
+        std::unique_ptr<WavReader> reader;
+        std::uint64_t start = 0; // source frame offset
+        std::uint64_t frames = 0;
+    };
+    std::vector<Part> parts_;
+    WavInfo info_;
     double ratio_ = 1.0; // file frames per output frame
     bool passthrough_ = true;
+    std::uint64_t totalSourceFrames_ = 0;
     std::uint64_t length_ = 0;
     std::uint64_t position_ = 0;
     std::vector<float> raw_;

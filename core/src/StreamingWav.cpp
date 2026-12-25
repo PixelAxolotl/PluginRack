@@ -1,6 +1,7 @@
 #include "pluginrack/StreamingWav.h"
 #include "pluginrack/Utf8Path.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -23,14 +24,17 @@ void put32(char* p, std::uint32_t v) {
     p[3] = static_cast<char>((v >> 24) & 0xFFu);
 }
 
-constexpr std::uint64_t kMaxDataBytes = 0xFFFFFFFFull - 64u;
-
 } // namespace
 
 StreamingWavWriter::~StreamingWavWriter() {
     if (open_) {
         finalize();
     }
+}
+
+bool StreamingWavWriter::fail(const char* message) {
+    error_ = message;
+    return false;
 }
 
 bool StreamingWavWriter::writeHeader(std::uint64_t dataBytes) {
@@ -67,9 +71,10 @@ bool StreamingWavWriter::writeHeader(std::uint64_t dataBytes) {
 }
 
 bool StreamingWavWriter::open(const std::string& path, int numChannels, int sampleRate,
-                              WavSampleFormat format) {
+                              WavSampleFormat format, std::uint64_t maxDataBytes) {
+    error_.clear();
     if (open_ || numChannels <= 0 || numChannels > 64 || sampleRate <= 0) {
-        return false;
+        return fail("invalid writer settings");
     }
     path_ = path;
     tempPath_ = path + ".part";
@@ -77,28 +82,32 @@ bool StreamingWavWriter::open(const std::string& path, int numChannels, int samp
     rate_ = sampleRate;
     format_ = format;
     frames_ = 0;
+    maxDataBytes_ = std::min(maxDataBytes, kDefaultMaxDataBytes);
     out_.open(utf8Path(tempPath_), std::ios::binary | std::ios::trunc);
     if (!out_) {
-        return false;
+        return fail("cannot create file");
     }
     open_ = true;
     if (!writeHeader(0)) {
         out_.close();
         open_ = false;
-        return false;
+        return fail("cannot write header");
     }
     return true;
 }
 
 bool StreamingWavWriter::append(std::span<const float> interleaved) {
-    if (!open_ || interleaved.size() % static_cast<std::size_t>(channels_) != 0) {
-        return false;
+    if (!open_) {
+        return fail("writer is not open");
+    }
+    if (interleaved.size() % static_cast<std::size_t>(channels_) != 0) {
+        return fail("sample count does not match channels");
     }
     const auto sampleBytes = static_cast<std::size_t>(bytesPerSample(format_));
     const std::uint64_t add = interleaved.size() * sampleBytes;
     const std::uint64_t have = frames_ * static_cast<std::uint64_t>(channels_) * sampleBytes;
-    if (have + add > kMaxDataBytes) {
-        return false;
+    if (add > maxDataBytes_ || have > maxDataBytes_ - add) {
+        return fail("would exceed the WAV size limit");
     }
     bytes_.resize(interleaved.size() * sampleBytes);
     char* p = bytes_.data();
@@ -121,15 +130,16 @@ bool StreamingWavWriter::append(std::span<const float> interleaved) {
     }
     out_.write(bytes_.data(), static_cast<std::streamsize>(bytes_.size()));
     if (!out_) {
-        return false;
+        return fail("write failed");
     }
     frames_ += interleaved.size() / static_cast<std::size_t>(channels_);
+    error_.clear();
     return true;
 }
 
 bool StreamingWavWriter::finalize() {
     if (!open_) {
-        return false;
+        return fail("writer is not open");
     }
     open_ = false;
     const auto dataBytes = frames_ * static_cast<std::uint64_t>(channels_) *
@@ -143,11 +153,16 @@ bool StreamingWavWriter::finalize() {
     out_.close();
     ok = ok && !out_.fail();
     if (!ok) {
-        return false;
+        return fail("cannot finalize WAV header");
     }
     std::error_code ec;
     std::filesystem::rename(utf8Path(tempPath_), utf8Path(path_), ec);
-    return !ec;
+    if (ec) {
+        error_ = "cannot rename temporary file: " + ec.message();
+        return false;
+    }
+    error_.clear();
+    return true;
 }
 
 } // namespace pluginrack

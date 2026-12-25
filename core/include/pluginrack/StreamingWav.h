@@ -22,14 +22,18 @@ public:
     StreamingWavWriter& operator=(const StreamingWavWriter&) = delete;
     ~StreamingWavWriter();
 
+    // Largest data chunk that still fits a RIFF uint32 size after the header.
+    static constexpr std::uint64_t kDefaultMaxDataBytes = 0xFFFFFFFFull - 64u;
+
     bool open(const std::string& path, int numChannels, int sampleRate,
-              WavSampleFormat format);
-    // Appends whole frames. Returns false on a write error or when the 4 GB
-    // RIFF limit would be exceeded; the file stays valid up to that point.
+              WavSampleFormat format, std::uint64_t maxDataBytes = kDefaultMaxDataBytes);
+    // Appends whole frames. Returns false on a write error or when maxDataBytes
+    // would be exceeded; the file stays valid up to that point.
     bool append(std::span<const float> interleaved);
     bool finalize();
     bool isOpen() const noexcept { return open_; }
     std::uint64_t framesWritten() const noexcept { return frames_; }
+    const std::string& lastError() const noexcept { return error_; }
 
     static int bytesPerSample(WavSampleFormat format) noexcept {
         return format == WavSampleFormat::Pcm24 ? 3 : 4;
@@ -37,12 +41,15 @@ public:
 
 private:
     bool writeHeader(std::uint64_t dataBytes);
+    bool fail(const char* message);
 
     std::ofstream out_;
     std::string path_;
     std::string tempPath_;
     std::vector<char> bytes_;
+    std::string error_;
     std::uint64_t frames_ = 0;
+    std::uint64_t maxDataBytes_ = kDefaultMaxDataBytes;
     int channels_ = 0;
     int rate_ = 0;
     WavSampleFormat format_ = WavSampleFormat::Pcm24;

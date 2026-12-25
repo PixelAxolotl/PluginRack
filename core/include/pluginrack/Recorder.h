@@ -4,6 +4,8 @@
 #include <cstdint>
 #include <ctime>
 #include <memory>
+#include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -102,7 +104,9 @@ public:
     // Ring memory is allocated here, never on the audio thread.
     StartResult start(const std::string& baseFolder, const std::vector<RecordTrackSpec>& tracks,
                       int sampleRate, int maxBlockFrames, const RecordFormat& format,
-                      std::time_t now, double ringSeconds = 4.0);
+                      std::time_t now, double ringSeconds = 4.0,
+                      std::uint64_t maxPartDataBytes =
+                          StreamingWavWriter::kDefaultMaxDataBytes);
     // Message thread. Drains the rings, finalizes and renames every file.
     // Returns false if any file failed to finalize. Safe to call when idle.
     bool stop();
@@ -122,6 +126,9 @@ public:
     std::uint64_t droppedFrames() const noexcept;
     std::uint64_t droppedFrames(int track) const noexcept;
     bool hadDiskError() const noexcept { return diskError_.load(std::memory_order_relaxed); }
+    bool trackFailed(int track) const noexcept;
+    // First write/finalize error of the current (or last) take, or empty.
+    std::string lastError() const;
     std::uint64_t elapsedFrames() const noexcept {
         return elapsed_.load(std::memory_order_relaxed);
     }
@@ -150,12 +157,22 @@ private:
         StreamingWavWriter writer;
         std::vector<float> scratch; // audio-thread interleave buffer
         std::vector<float> drain;   // writer-thread gap buffer
+        std::string baseName;
+        std::string currentPath;
+        int partNumber = 1;
+        std::uint64_t finalizedFrames = 0; // frames in earlier parts
         std::atomic<bool> failed{false};
         std::atomic<float> peak{0.0f};              // audio thread max, UI reset
-        std::atomic<std::uint64_t> framesWritten{0}; // writer thread, UI read
+        std::atomic<std::uint64_t> framesWritten{0}; // cumulative, writer thread -> UI
     };
     void writerLoop();
     bool drainOnce();
+    bool writeFrames(Track& track, const float* interleaved, std::uint64_t frames);
+    bool rollPart(Track& track);
+    void failTrack(Track& track, const std::string& message);
+    void recordError(const std::string& message);
+    void publishFrames(Track& track);
+    std::string allocatePartStem(const std::string& base, int part);
 
     std::atomic<State> state_{State::Idle};
     std::atomic<int> inPush_{0};
@@ -166,6 +183,10 @@ private:
     std::vector<std::string> fileNames_;
     std::thread thread_;
     std::string takeFolder_;
+    std::set<std::string> usedFileStems_;
+    mutable std::mutex errorMutex_;
+    std::string lastError_;
+    std::uint64_t framesPerPart_ = 0;
     int sampleRate_ = 48000;
     WavSampleFormat sampleFormat_ = WavSampleFormat::Pcm24;
     int maxFrames_ = 0;
