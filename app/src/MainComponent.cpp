@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <thread>
 #include <vector>
 
 #include "AppLogos.h"
@@ -10,6 +11,7 @@
 
 #include <pluginrack/SceneCodec.h>
 #include <pluginrack/SceneDiff.h>
+#include <pluginrack/Support.h>
 
 #include <iostream>
 
@@ -1699,7 +1701,154 @@ audioEngine.setOutputFeedbackSuppressors(outputId, pluginrack::defaultFeedbackSu
         menu.addSubMenu("Monitor output", monitorMenu);
     }
 
+    addSupportMenuItems(menu);
     menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(toolbar.getMenuTarget()));
+}
+
+void MainComponent::addSupportMenuItems(juce::PopupMenu& menu) {
+    menu.addSeparator();
+    menu.addSectionHeader("Support");
+    menu.addItem("Export Diagnostics...", [this] { exportDiagnostics(); });
+    menu.addItem("Check for Updates...", !updateCheckInFlight_.load(), false,
+                 [this] { checkForUpdates(); });
+}
+
+void MainComponent::exportDiagnostics() {
+    pluginrack::SupportCounters counters;
+    counters.appVersion = PLUGINRACK_VERSION;
+    counters.platform = juce::SystemStats::getOperatingSystemName().toStdString();
+
+    const auto latency = audioEngine.getLatencyReport();
+    counters.sampleRate = latency.sampleRate;
+    counters.inputBufferSize = latency.inputBufferSize;
+    counters.outputBufferSize = latency.outputBufferSize;
+    counters.inputLatencyMs = latency.inputDeviceMs;
+    counters.outputLatencyMs = latency.outputDeviceMs;
+    counters.pluginLatencyMs = latency.pluginMs;
+    counters.fifoMs = latency.fifoMs;
+    counters.totalLatencyMs = latency.totalMs;
+    counters.deviceUnderruns = latency.underruns;
+    counters.deviceOverruns = latency.overruns;
+
+    const auto fifo = audioEngine.getFifoDiagnostics();
+    counters.inputOverruns = fifo.inputOverruns;
+    counters.inputUnderruns = fifo.inputUnderruns;
+    counters.inputDroppedFrames = fifo.inputDroppedFrames;
+    counters.outputUnderruns = fifo.outputUnderruns;
+    counters.outputDroppedFrames = fifo.outputDroppedFrames;
+    counters.outputLowWatermarks = fifo.outputLowWatermarks;
+    counters.renderMisses = fifo.renderMisses;
+
+    const auto render = audioEngine.getRenderTelemetry();
+    counters.renderSamples = render.count;
+    counters.renderP50Ms = render.renderP50Ms;
+    counters.renderP95Ms = render.renderP95Ms;
+    counters.renderP99Ms = render.renderP99Ms;
+    counters.renderMaxMs = render.renderMaxMs;
+    counters.telemetryRenderMisses = render.renderMisses;
+    counters.oversizedBlocks = render.oversizedBlocks;
+    counters.partialRenders = render.partialRenders;
+    counters.nonFiniteScrubs = render.nonFiniteScrubs;
+
+    const auto noteHealth = [&counters](pluginrack::StreamHealth health) {
+        switch (health) {
+            case pluginrack::StreamHealth::Green: ++counters.streamsGreen; break;
+            case pluginrack::StreamHealth::Yellow: ++counters.streamsYellow; break;
+            case pluginrack::StreamHealth::Red: ++counters.streamsRed; break;
+        }
+    };
+    for (const auto& channel : audioEngine.getChannels()) {
+        ++counters.channels;
+        counters.inserts += static_cast<int>(channel->inserts.size());
+        noteHealth(audioEngine.getChannelHealth(channel->id));
+    }
+    for (const auto& output : audioEngine.getOutputs()) {
+        ++counters.outputs;
+        counters.inserts += static_cast<int>(output->inserts.size());
+        noteHealth(audioEngine.getOutputHealth(output->id));
+    }
+
+    const auto report = pluginrack::buildSupportReport(counters);
+    fileChooser = std::make_unique<juce::FileChooser>(
+        "Export Diagnostics",
+        juce::File::getSpecialLocation(juce::File::userDocumentsDirectory)
+            .getChildFile("PluginRack Diagnostics.txt"),
+        "*.txt");
+    juce::Component::SafePointer<MainComponent> safe(this);
+    fileChooser->launchAsync(
+        juce::FileBrowserComponent::saveMode
+            | juce::FileBrowserComponent::canSelectFiles
+            | juce::FileBrowserComponent::warnAboutOverwriting,
+        [safe, report](const juce::FileChooser& chooser) {
+            if (safe == nullptr) return;
+            const auto file = chooser.getResult();
+            if (file == juce::File{}) return;
+            if (!file.replaceWithText(juce::String(report))) {
+                safe->showError("Could not write the diagnostics file.");
+                return;
+            }
+            juce::AlertWindow::showMessageBoxAsync(
+                juce::MessageBoxIconType::InfoIcon, "Diagnostics exported",
+                "Saved to " + file.getFullPathName()
+                    + "\n\nThe report contains counters only: no audio, plugin state, logs or personal data.");
+        });
+}
+
+void MainComponent::checkForUpdates() {
+    if (updateCheckInFlight_.exchange(true)) return;
+    const juce::String current = PLUGINRACK_VERSION;
+    juce::Component::SafePointer<MainComponent> safe(this);
+    std::thread([safe, current] {
+        std::string json;
+        bool fetched = false;
+        {
+            juce::WebInputStream stream(juce::URL(pluginrack::kReleasesApiUrl), false);
+            stream.withConnectionTimeout(5000)
+                  .withNumRedirectsToFollow(2)
+                  .withExtraHeaders("User-Agent: PluginRack\r\nAccept: application/vnd.github+json");
+            if (stream.connect(nullptr) && stream.getStatusCode() == 200) {
+                constexpr int kMaxBytes = 512 * 1024;
+                char buffer[4096];
+                while (static_cast<int>(json.size()) < kMaxBytes) {
+                    const int bytes = stream.read(buffer, static_cast<int>(sizeof(buffer)));
+                    if (bytes <= 0) break;
+                    json.append(buffer, static_cast<std::size_t>(bytes));
+                }
+                fetched = true;
+            }
+        }
+        const auto release = fetched ? pluginrack::newestStableRelease(json)
+                                     : pluginrack::ReleaseInfo{};
+        juce::MessageManager::callAsync([safe, release, fetched, current] {
+            if (safe == nullptr) return;
+            safe->updateCheckInFlight_ = false;
+            if (!fetched) {
+                safe->showError("Could not check for updates. Check your internet connection or try again later.");
+                return;
+            }
+            if (!release.found) {
+                juce::AlertWindow::showMessageBoxAsync(
+                    juce::MessageBoxIconType::InfoIcon, "Check for Updates",
+                    "No stable release was found.");
+                return;
+            }
+            if (!pluginrack::isNewerVersion(release.tag, current.toStdString())) {
+                juce::AlertWindow::showMessageBoxAsync(
+                    juce::MessageBoxIconType::InfoIcon, "Check for Updates",
+                    "PluginRack " + current + " is up to date.");
+                return;
+            }
+            juce::AlertWindow::showOkCancelBox(
+                juce::MessageBoxIconType::InfoIcon, "Update available",
+                "PluginRack " + juce::String(release.tag) + " is available (you have "
+                    + current + ").\n\nNothing is downloaded or installed automatically.",
+                "Open Release Page", "Later", nullptr,
+                juce::ModalCallbackFunction::create([release](int result) {
+                    if (result == 1)
+                        (void) juce::URL(juce::String(release.url)).launchInDefaultBrowser();
+                }));
+        });
+    }).detach();
 }
 
 void MainComponent::showAudioErrors() {

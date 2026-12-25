@@ -440,6 +440,12 @@ private:
                                  bool keepClockRunning = false,
                                  const pluginrack::Scene* liveScene = nullptr);
     void showMenu();
+    // Support entries are their own helper so the first-run guide can be added
+    // or removed without touching the rest of the menu.
+    void addSupportMenuItems(juce::PopupMenu& menu);
+    void exportDiagnostics();
+    void checkForUpdates();
+
     void showAudioErrors();
     void refreshViews(bool rebuildMixer = true);
     // Releases both windows' docked editors and effect windows. Must run
@@ -476,6 +482,9 @@ private:
     int defaultScene_ = 0;
     double smoothedLatencyMs = -1.0;
     std::atomic<bool> sceneLoading_{false};
+    // One manual update check at a time; cleared when the background fetch
+    // reports back on the message thread.
+    std::atomic<bool> updateCheckInFlight_{false};
     // True only for a scene recall, not a full save load: Cancel in the
     // toolbar must not abort startup or a crash restore.
     std::atomic<bool> recallInProgress_{false};
