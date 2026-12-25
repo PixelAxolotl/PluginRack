@@ -3446,6 +3446,10 @@ void MainComponent::restoreCrashedSession() {
             [safe] { if (safe != nullptr) safe->startSafeModeSession(); },
             [safe] {
                 if (safe == nullptr) return;
+                // The dialog already reported the loss; a kept note would blame a later launch.
+                const auto note = SceneBridge::takeSaveFailureNote();
+                if (note.isNotEmpty())
+                    juce::Logger::writeToLog("previous exit autosave had failed: " + note);
                 safe->audioEngine.openDefaultDevicesAsync();
                 safe->flushPendingPluginScan();
             });
