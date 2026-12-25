@@ -1,0 +1,41 @@
+{
+  "_fixture": "Synthetic. A schema-18 document whose snapshot references a plugin state that is not in the table, so conversion fails after parsing. Used to prove the original file is retained. No user data.",
+  "schemaVersion": 18,
+  "name": "broken snapshot session",
+  "defaultScene": 0,
+  "activeScene": 0,
+  "base": {
+    "schemaVersion": 18,
+    "name": "Broken",
+    "sampleRate": 48000,
+    "bufferFrames": 256,
+    "channels": [{ "id": 1, "name": "Vox", "layout": "Mono", "inputChannels": [0] }],
+    "outputs": [{ "id": 1, "name": "Main", "layout": "Stereo" }],
+    "routes": [{ "channelId": 1, "outputId": 1 }]
+  },
+  "scenes": [
+    {
+      "schemaVersion": 18,
+      "name": "Default",
+      "channels": [
+        {
+          "id": 1,
+          "name": "Vox",
+          "layout": "Mono",
+          "inserts": [
+            {
+              "id": 11,
+              "pluginPath": "C:/Program Files/Common Files/VST3/EQ.vst3",
+              "pluginName": "EQ",
+              "pluginStateRef": "missing-state-key"
+            }
+          ],
+          "chain": [{ "type": "Insert", "id": 11 }]
+        }
+      ],
+      "outputs": [{ "id": 1, "name": "Main" }],
+      "routes": [{ "channelId": 1, "outputId": 1 }]
+    }
+  ],
+  "pluginStates": {}
+}
