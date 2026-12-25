@@ -27,6 +27,10 @@ juce::File restoreCandidateMarkerFile(const juce::File& dir) {
     return dir.getChildFile("restore-candidate.txt");
 }
 
+juce::File blockedCandidateMarkerFile(const juce::File& dir) {
+    return dir.getChildFile("restore-blocked.txt");
+}
+
 // Only a candidate file name is ever trusted back from disk; anything else in
 // the marker is ignored rather than treated as a path.
 std::optional<juce::File> recordedCandidate(const juce::File& dir) {
@@ -44,6 +48,7 @@ void recordCandidate(const juce::File& dir, const juce::File& file) {
     for (const auto& candidate : lastSceneCandidates(dir)) {
         if (candidate.getFileName() == name) {
             restoreCandidateMarkerFile(dir).replaceWithText(name);
+            blockedCandidateMarkerFile(dir).deleteFile();
             return;
         }
     }
@@ -51,12 +56,17 @@ void recordCandidate(const juce::File& dir, const juce::File& file) {
 
 void clearRecordedCandidate(const juce::File& dir) {
     restoreCandidateMarkerFile(dir).deleteFile();
+    blockedCandidateMarkerFile(dir).deleteFile();
 }
 
-// A failed restore keeps the attempt marker and its candidate recorded when
-// the file could not be moved aside; normal loading then leaves it alone.
+void markCandidateBlocked(const juce::File& dir) {
+    blockedCandidateMarkerFile(dir).replaceWithText("blocked");
+}
+
+// Blocking starts only after an attempted set-aside leaves the failing file
+// in place; a healthy restore still reads its selected candidate normally.
 std::optional<juce::File> blockedCandidate(const juce::File& dir) {
-    if (!SceneBridge::hasRestoreAttemptMarker(dir)) return std::nullopt;
+    if (!blockedCandidateMarkerFile(dir).existsAsFile()) return std::nullopt;
     const auto recorded = recordedCandidate(dir);
     if (!recorded.has_value() || !recorded->existsAsFile()) return std::nullopt;
     return recorded;
@@ -543,13 +553,16 @@ juce::File SceneBridge::quarantineCrashedAutosave(const juce::File& scenesDirect
         clearRecordedCandidate(scenesDirectory);
         return target;
     }
-    if (failing->copyFileTo(target)) {
-        failing->deleteFile();
+    if (failing->copyFileTo(target)
+        && failing->deleteFile()
+        && !failing->existsAsFile()) {
         clearRecordedCandidate(scenesDirectory);
         return target;
     }
-    // Move and copy both failed: keep the file and its recorded name so a
-    // normal load skips it and the preserved attempt marker prevents a retry.
+    // The source is still in place (move failed and copy either failed or
+    // could not delete it): keep its recorded name and mark it blocked so a
+    // normal load skips it until the set-aside actually removes the source.
+    markCandidateBlocked(scenesDirectory);
     return {};
 }
 

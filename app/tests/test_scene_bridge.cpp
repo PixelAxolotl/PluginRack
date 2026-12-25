@@ -74,13 +74,15 @@ void writeFileAt(const juce::File& file, const std::string& text, juce::Time whe
 }
 
 #if JUCE_WINDOWS
-// Denies sharing while alive so both move and copy of the file fail.
+// Default lock denies moving and copying; allowRead lets a copy read the
+// file while still denying its deletion/rename.
 struct LockedFile {
     HANDLE handle = INVALID_HANDLE_VALUE;
-    explicit LockedFile(const juce::File& file) {
-        handle = ::CreateFileW(file.getFullPathName().toWideCharPointer(),
-                               GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
-                               FILE_ATTRIBUTE_NORMAL, nullptr);
+    explicit LockedFile(const juce::File& file, bool allowRead = false) {
+        const DWORD access = allowRead ? GENERIC_READ : (GENERIC_READ | GENERIC_WRITE);
+        const DWORD share = allowRead ? FILE_SHARE_READ : 0;
+        handle = ::CreateFileW(file.getFullPathName().toWideCharPointer(), access, share,
+                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     }
     ~LockedFile() {
         if (handle != INVALID_HANDLE_VALUE) ::CloseHandle(handle);
@@ -314,6 +316,99 @@ TEST_CASE("crash recovery falls back to the backup and keeps its save identity")
     CHECK_FALSE(SceneBridge::hasRestoreAttemptMarker(dir));
     REQUIRE(backup.existsAsFile());
     dir.deleteRecursively();
+}
+
+TEST_CASE("a healthy restore attempt still loads its selected autosave document") {
+    auto dir = makeTempScenesDir("healthy-restore-document");
+    const auto now = juce::Time::getCurrentTime();
+    writeFileAt(SceneBridge::getCleanExitMarkerFile(dir), "clean",
+                now - juce::RelativeTime::seconds(120));
+    auto last = dir.getChildFile("last.json");
+    writeFileAt(last, pluginrack::toJson(sessionDocument(-3.0f)),
+                now - juce::RelativeTime::seconds(60));
+    auto backup = dir.getChildFile("last.json.bak");
+    writeFileAt(backup, pluginrack::toJson(sessionDocument(-9.0f)),
+                now - juce::RelativeTime::seconds(50));
+
+    auto plan = SceneBridge::beginStartupRecovery(dir);
+    REQUIRE(plan.action == SceneBridge::StartupRecovery::Action::RestoreCrash);
+    const auto restored = SceneBridge::loadCrashedSession(dir);
+    REQUIRE(restored.scene.has_value());
+    CHECK(restored.scene->channels[0].gainDb == -3.0f);
+
+    // The attempt is open and its candidate recorded, but the candidate is
+    // not blocked: the markup snapshots must come from the same autosave.
+    CHECK(SceneBridge::hasRestoreAttemptMarker(dir));
+    juce::String error;
+    const auto document = SceneBridge::loadDocumentLast(error, dir);
+    REQUIRE(document.has_value());
+    REQUIRE(document->scenes.size() == 1);
+    CHECK(document->scenes[0].channels[0].gainDb == -3.0f);
+    const auto scene = SceneBridge::loadLast(error, dir);
+    REQUIRE(scene.has_value());
+    CHECK(scene->channels[0].gainDb == -3.0f);
+    SceneBridge::finishRestoreAttempt(true, dir);
+    dir.deleteRecursively();
+}
+
+TEST_CASE("quarantine keeps the candidate when a copy is made but deleting the original fails") {
+#if JUCE_WINDOWS
+    auto dir = makeTempScenesDir("quarantine-copy-delete-fails");
+    const auto now = juce::Time::getCurrentTime();
+    writeFileAt(SceneBridge::getCleanExitMarkerFile(dir), "clean",
+                now - juce::RelativeTime::seconds(120));
+    auto last = dir.getChildFile("last.json");
+    writeFileAt(last, pluginrack::toJson(sessionDocument(-3.0f)),
+                now - juce::RelativeTime::seconds(60));
+    auto backup = dir.getChildFile("last.json.bak");
+    writeFileAt(backup, pluginrack::toJson(sessionDocument(-9.0f)),
+                now - juce::RelativeTime::seconds(200));
+
+    auto plan = SceneBridge::beginStartupRecovery(dir);
+    REQUIRE(plan.action == SceneBridge::StartupRecovery::Action::RestoreCrash);
+    const auto restored = SceneBridge::loadCrashedSession(dir);
+    REQUIRE(restored.scene.has_value());
+    CHECK(restored.scene->channels[0].gainDb == -3.0f);
+
+    {
+        LockedFile lock(last, /*allowRead=*/true);
+        REQUIRE(lock.ok());
+        const auto quarantined = SceneBridge::finishRestoreAttempt(false, dir);
+        CHECK_FALSE(quarantined.existsAsFile());
+        // A copy was written, but the source remains, so the candidate stays
+        // recorded and blocked instead of being cleared.
+        REQUIRE(last.existsAsFile());
+        CHECK(dir.findChildFiles(juce::File::findFiles, false, "last-crashed-*-last.json").size()
+              == 1);
+        CHECK(SceneBridge::hasRestoreAttemptMarker(dir));
+        REQUIRE(backup.existsAsFile());
+
+        juce::String error;
+        const auto scene = SceneBridge::loadLast(error, dir);
+        REQUIRE(scene.has_value());
+        CHECK(scene->channels[0].gainDb == -9.0f);
+        const auto document = SceneBridge::loadDocumentLast(error, dir);
+        REQUIRE(document.has_value());
+        REQUIRE(document->scenes.size() == 1);
+        CHECK(document->scenes[0].channels[0].gainDb == -9.0f);
+        const auto blockedPlan = SceneBridge::beginStartupRecovery(dir);
+        CHECK(blockedPlan.action == SceneBridge::StartupRecovery::Action::SetAsideFailed);
+        CHECK(last.existsAsFile());
+        CHECK(SceneBridge::hasRestoreAttemptMarker(dir));
+    }
+
+    // Once the original can be removed the set-aside succeeds and clears the
+    // attempt, leaving the backup in place.
+    const auto recoveredPlan = SceneBridge::beginStartupRecovery(dir);
+    CHECK(recoveredPlan.action == SceneBridge::StartupRecovery::Action::SetAsideFailed);
+    REQUIRE(recoveredPlan.quarantined.existsAsFile());
+    CHECK_FALSE(last.existsAsFile());
+    REQUIRE(backup.existsAsFile());
+    CHECK_FALSE(SceneBridge::hasRestoreAttemptMarker(dir));
+    const auto next = SceneBridge::beginStartupRecovery(dir);
+    CHECK(next.action == SceneBridge::StartupRecovery::Action::StartNormal);
+    dir.deleteRecursively();
+#endif
 }
 
 TEST_CASE("quarantine moves the selected backup after a corrupt primary, not an unrelated file") {
