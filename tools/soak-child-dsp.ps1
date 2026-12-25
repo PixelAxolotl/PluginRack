@@ -7,7 +7,14 @@ param(
     [int]$LoadSeconds = 24,
     [int]$ReadyTimeoutSeconds = 90,
     [string]$Exe = "",
-    [string]$OutDir = ""
+    [string]$OutDir = "",
+    # Stop launching once this many runs have failed; 0 keeps going.
+    [int]$MaxFailures = 0,
+    # Root that holds PluginRack.settings, scenes and logs. Override it to keep
+    # a harness check away from the real profile.
+    [string]$AppDataDir = "",
+    # Validate the arguments and write soak-plan.json without launching anything.
+    [switch]$DryRun
 )
 
 $ErrorActionPreference = "Stop"
@@ -15,15 +22,42 @@ $ErrorActionPreference = "Stop"
 $repoRoot = Split-Path -Parent $PSScriptRoot
 if (-not $Exe) { $Exe = Join-Path $repoRoot "PluginRack.exe" }
 if (-not $OutDir) { $OutDir = Join-Path $repoRoot "build\soak" }
-$appData = Join-Path $env:APPDATA "PluginRack"
-$settingsPath = Join-Path $appData "PluginRack.settings"
-$scenesDir = Join-Path $appData "scenes"
+if (-not $AppDataDir) { $AppDataDir = Join-Path $env:APPDATA "PluginRack" }
+$settingsPath = Join-Path $AppDataDir "PluginRack.settings"
+$scenesDir = Join-Path $AppDataDir "scenes"
 $markerPath = Join-Path $scenesDir "clean-exit.txt"
-$logDir = Join-Path $appData "logs"
+$logDir = Join-Path $AppDataDir "logs"
 $logPath = Join-Path $logDir "PluginRack.log"
 
+if ($Runs -lt 1) { throw "Runs must be at least 1 (got $Runs)" }
+if ($LoadSeconds -lt 0 -or $SoakSeconds -lt 0) {
+    throw "LoadSeconds and SoakSeconds must not be negative"
+}
+if ($ReadyTimeoutSeconds -lt 1) { throw "ReadyTimeoutSeconds must be at least 1" }
+if ($MaxFailures -lt 0) { throw "MaxFailures must not be negative" }
 if (-not (Test-Path $Exe)) { throw "Executable not found: $Exe" }
 New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
+
+if ($DryRun) {
+    $plan = [pscustomobject]@{
+        dryRun           = $true
+        exe              = $Exe
+        appDataDir       = $AppDataDir
+        outDir           = $OutDir
+        runs             = $Runs
+        loadSeconds      = $LoadSeconds
+        soakSeconds      = $SoakSeconds
+        readyTimeoutSec  = $ReadyTimeoutSeconds
+        maxFailures      = $MaxFailures
+        appArgs          = @($AppArgs)
+        estimatedMinutes = [math]::Round((($LoadSeconds + $SoakSeconds + 2) * $Runs) / 60.0, 2)
+        generated        = (Get-Date).ToString("s")
+    }
+    $plan | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $OutDir "soak-plan.json")
+    Write-Output ("DRY RUN: {0} runs x ({1}s load + {2}s soak), exe={3}, appData={4}, out={5}" -f `
+        $Runs, $LoadSeconds, $SoakSeconds, $Exe, $AppDataDir, $OutDir)
+    exit 0
+}
 
 # The soak owns closeToTray for its duration so WM_CLOSE runs the real shutdown
 # path (and the exit autosave) instead of hiding the window to the tray.
@@ -111,8 +145,22 @@ try {
             }
         }
 
+        # A run that never became ready must not keep running into the next one.
+        if (-not $process.HasExited) {
+            if ($outcome -eq "ok") { $outcome = "close-timeout" }
+            try {
+                $process.Kill()
+                $process.WaitForExit(10000) | Out-Null
+            } catch {
+                # It exited between the check and the kill; the exit code below
+                # is still read.
+            }
+        }
         if ($process.HasExited) { $exitCode = $process.ExitCode }
         $process.Dispose()
+        if ($outcome -eq "ok" -and $null -ne $exitCode -and $exitCode -ne 0) {
+            $outcome = "nonzero-exit"
+        }
 
         $newCrashes = @()
         Get-ChildItem -LiteralPath $logDir -Filter "crash-*.txt" -ErrorAction SilentlyContinue |
@@ -146,12 +194,17 @@ try {
             run = $run
             outcome = $outcome
             readyMs = $readyMs
+            durationSec = [int]((Get-Date) - $started).TotalSeconds
             exitCode = $exitCode
             newCrashes = ($newCrashes -join ",")
             started = $started.ToString("s")
         }
         $results.Add($result)
         Write-Output ("run {0:D2}: {1} ready={2}ms exit={3} crashes={4}" -f $run, $outcome, $readyMs, $exitCode, ($newCrashes -join ","))
+        if ($MaxFailures -gt 0 -and $failures -ge $MaxFailures) {
+            Write-Output ("stopping after {0} failure(s): MaxFailures reached" -f $failures)
+            break
+        }
         Start-Sleep -Seconds 2
     }
 }
@@ -162,13 +215,21 @@ finally {
 }
 
 $results | Export-Csv -LiteralPath (Join-Path $OutDir "soak-results.csv") -NoTypeInformation
+$completed = $results.Count
+$okRuns = $completed - $failures
 $summary = [pscustomobject]@{
-    runs = $Runs
+    plannedRuns = $Runs
+    completedRuns = $completed
+    okRuns = $okRuns
     failures = $failures
+    skippedRuns = $Runs - $completed
     soakSeconds = $SoakSeconds
+    loadSeconds = $LoadSeconds
     exe = $Exe
+    appDataDir = $AppDataDir
     finished = (Get-Date).ToString("s")
 }
 $summary | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $OutDir "soak-summary.json")
-Write-Output ("SOAK RESULT: {0}/{1} runs ok, {2} failures" -f ($Runs - $failures), $Runs, $failures)
+Write-Output ("SOAK RESULT: {0}/{1} runs ok ({2} completed, {3} failures, {4} skipped)" -f `
+    $okRuns, $Runs, $completed, $failures, ($Runs - $completed))
 if ($failures -gt 0) { exit 1 }
