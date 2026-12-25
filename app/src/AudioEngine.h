@@ -1103,6 +1103,13 @@ public:
     // EngineHarness buffer readers.
     const juce::AudioBuffer<float>* channelSideChainKey(std::uint32_t channelId,
                                                         std::uint32_t insertId) const;
+    // Device-free app tests only: installs a playback as an output's live
+    // stream and records the requested output buffer size, so setOutputDevice
+    // drives the synchronous in-place buffer path without opening hardware.
+    bool installTestOutputPlayback(std::uint32_t outputId,
+                                   std::shared_ptr<OutputPlayback> playback,
+                                   const juce::String& deviceName,
+                                   int requestedBufferSize);
     // Arms the scene-swap fade render() applies to every output: the next
     // totalFrames samples ramp from silence. Non-positive clears it. Atomics
     // only: safe to call from any thread, including while render() runs.
@@ -2228,6 +2235,10 @@ private:
     // to the first output in the strip list; the reclaim tick returns the clock
     // to this id, so a cosmetic reorder alone never moves the clock.
     std::uint32_t preferredClockOutputId = 0;
+    // Serialises the fallback clock's start and stop across the message thread
+    // and device workers. stopTimer() waits for a render that needs stateLock,
+    // so callers must never hold stateLock across this lock or stopTimer().
+    juce::CriticalSection internalClockLock_;
     std::unique_ptr<InternalClock> internalClock_;
     // Read by the UI to describe the fallback without touching the timer
     // object, which is created and stopped on opener/message threads.

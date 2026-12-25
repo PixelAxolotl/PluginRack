@@ -368,54 +368,8 @@ juce::String AudioEngine::setChannelInputDeviceImpl(std::uint32_t channelId, con
     if (bufferOnly != nullptr) {
         // Off stateLock: the restart hops to the message thread, which may
         // itself be waiting for it. Shared ownership keeps the capture alive
-        // while its channels keep reading it; elsewhere a bounded helper keeps
-        // a blocked driver from holding the probe past its deadline.
-        juce::String inPlaceErr;
-        if (juce::MessageManager::existsAndIsCurrentThread()) {
-            inPlaceErr = bufferOnly->applyBufferSize(fastRequested);
-        } else {
-            struct BufferRestartResult {
-                juce::String error;
-            };
-            auto restartResult = std::make_shared<BufferRestartResult>();
-            const int budget = deadline ? deadline->remainingMs() : kDeviceOpenTimeoutMs;
-            std::shared_ptr<std::atomic<bool>> restartDone;
-            const bool restartFinished = runBoundedOpen(
-                budget,
-                [bufferOnly, fastRequested, restartResult] {
-                    restartResult->error = bufferOnly->applyBufferSize(fastRequested);
-                },
-                &restartDone);
-            if (!restartFinished) {
-                if (deadline) {
-                    deadline->markTimedOut();
-                    deadline->fail();
-                }
-                // Publish nothing and release the capture from the routing so
-                // a later retry cannot race the helper still in the driver.
-                std::shared_ptr<InputCapture> released;
-                {
-                    const juce::ScopedLock sl(stateLock);
-                    const auto it = inputCaptures_.find(deviceName);
-                    if (it != inputCaptures_.end() && it->second.capture == bufferOnly) {
-                        released = std::move(it->second.capture);
-                        inputCaptures_.erase(it);
-                    }
-                    for (auto& c : channels) {
-                        if (c->input == bufferOnly) {
-                            c->input.reset();
-                            c->inputError = timedOut;
-                        }
-                    }
-                    if (channel != nullptr) channel->inputError = timedOut;
-                }
-                if (released == nullptr) released = std::move(bufferOnly);
-                else bufferOnly.reset();
-                releaseOffProbeThreadAfter(restartDone, std::move(released));
-                return timedOut;
-            }
-            inPlaceErr = restartResult->error;
-        }
+        // while its channels keep reading it.
+        const auto inPlaceErr = bufferOnly->applyBufferSize(fastRequested);
         if (inPlaceErr.isEmpty()) {
             auto modeName = audioengine_detail::deviceModeName(bufferOnly->getActiveDeviceType());
             const int availInputs = bufferOnly->availableInputCount();
@@ -442,8 +396,9 @@ juce::String AudioEngine::setChannelInputDeviceImpl(std::uint32_t channelId, con
             if (deadline) deadline->finish();
             return {};
         }
-        // Not this case after all: fall through to the full open below,
-        // which already holds the install gate.
+        // Not this case after all: drop the extra reference before the full
+        // open below so pruneUnusedCaptures sees the last owner.
+        bufferOnly.reset();
     }
 
     // No usable capture yet (or it is too narrow): open one sized for all
@@ -673,6 +628,20 @@ void AudioEngine::pruneUnusedCaptures(
             ++it;
         }
     }
+}
+
+bool AudioEngine::installTestOutputPlayback(std::uint32_t outputId,
+                                            std::shared_ptr<OutputPlayback> playback,
+                                            const juce::String& deviceName,
+                                            int requestedBufferSize) {
+    const juce::ScopedLock lock(stateLock);
+    Output* out = findOutput(outputId);
+    if (out == nullptr) return false;
+    out->output = std::move(playback);
+    out->outputDeviceName = deviceName;
+    out->outputError.clear();
+    requestedOutputBufferSize_ = requestedBufferSize;
+    return true;
 }
 
 juce::String AudioEngine::setOutputDevice(std::uint32_t outputId, const juce::String& deviceName) {
@@ -945,57 +914,16 @@ juce::String AudioEngine::setOutputDeviceImpl(std::uint32_t outputId, const juce
             // supervisor joins instead of cancelling.
             if (deadline && !deadline->beginInstall()) return timedOut;
             installWon = true;
-            // Keep the stream in the slot: render() pushes through the live
-            // outputs list, and the shared reference keeps it alive if a
-            // bounded restart outlives this probe.
+            // Keep the shared stream in the live slot across the synchronous
+            // restart; render() pushes through outputs while we are off-lock.
             bufferRestart = out->output;
         }
     }
     if (bufferRestart != nullptr) {
-        // Off stateLock. On the message thread the restart must run in place
-        // (its driver hop runs there); elsewhere a bounded helper keeps a
-        // blocked driver from holding the probe past its deadline.
-        juce::String inPlaceErr;
-        if (juce::MessageManager::existsAndIsCurrentThread()) {
-            inPlaceErr = bufferRestart->applyBufferSize(requestedOutputBufferSize_);
-        } else {
-            struct BufferRestartResult {
-                juce::String error;
-            };
-            auto restartResult = std::make_shared<BufferRestartResult>();
-            const int requestedSize = requestedOutputBufferSize_;
-            const int budget = deadline ? deadline->remainingMs() : kDeviceOpenTimeoutMs;
-            std::shared_ptr<std::atomic<bool>> restartDone;
-            const bool restartFinished = runBoundedOpen(
-                budget,
-                [bufferRestart, requestedSize, restartResult] {
-                    restartResult->error = bufferRestart->applyBufferSize(requestedSize);
-                },
-                &restartDone);
-            if (!restartFinished) {
-                if (deadline) {
-                    deadline->markTimedOut();
-                    deadline->fail();
-                }
-                // Publish nothing, clear the lock-free snapshot and detach the
-                // stream so a later retry cannot race the helper still in the
-                // driver; the shared references keep it alive until it returns.
-                std::shared_ptr<OutputPlayback> detached;
-                {
-                    const juce::ScopedLock sl(stateLock);
-                    if (out->output == bufferRestart) {
-                        detached = std::move(out->output);
-                        out->outputError = timedOut;
-                        publishRenderOutputsLocked();
-                    }
-                }
-                if (detached == nullptr) detached = std::move(bufferRestart);
-                bufferRestart.reset();
-                releaseOffProbeThreadAfter(restartDone, std::move(detached));
-                return timedOut;
-            }
-            inPlaceErr = restartResult->error;
-        }
+        // Off stateLock: the restart hops to the message thread, which may
+        // itself be waiting for it. The shared stream stays in the live slot
+        // so render() keeps pushing through the outputs list.
+        const auto inPlaceErr = bufferRestart->applyBufferSize(requestedOutputBufferSize_);
         if (inPlaceErr.isNotEmpty()) {
             // Not this case after all (growth, a refusal, a detached device):
             // fall through to the full open below, which detaches safely.
@@ -1727,15 +1655,24 @@ bool AudioEngine::maybeReclaimClock() {
 
 void AudioEngine::startInternalClock(int sampleRate) {
     if (sampleRate <= 0) sampleRate = 48000;
+    int block = 1;
+    {
+        const juce::ScopedLock lock(stateLock);
+        block = maxBlockFrames_ > 0 ? maxBlockFrames_ : juce::jmax(1, currentBufferSize);
+    }
+    const juce::ScopedLock clockLock(internalClockLock_);
+    // The destructor clears this before stopping; a worker that lost the race
+    // for the lock must not restart the timer after that stop.
+    if (!prepareAliveToken_->load(std::memory_order_acquire)) return;
     if (!internalClock_) {
         internalClock_ = std::make_unique<InternalClock>(*this);
     }
-    const int block = maxBlockFrames_ > 0 ? maxBlockFrames_ : juce::jmax(1, currentBufferSize);
     internalClock_->configure(block, static_cast<double>(sampleRate));
     internalClockActive_.store(true, std::memory_order_relaxed);
 }
 
 void AudioEngine::stopInternalClock() {
+    const juce::ScopedLock clockLock(internalClockLock_);
     if (internalClock_ != nullptr) internalClock_->stopTimer();
     internalClockActive_.store(false, std::memory_order_relaxed);
 }

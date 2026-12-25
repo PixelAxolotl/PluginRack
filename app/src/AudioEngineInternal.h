@@ -126,6 +126,9 @@ public:
     explicit InternalClock(AudioEngine& engine) : engine_(engine) {}
 
     void configure(int blockFrames, double sampleRate) {
+        // stopTimer() waits for an in-flight callback, so the cadence and
+        // anchor must not change while the timer can still invoke it.
+        stopTimer();
         blockFrames_ = juce::jmax(1, blockFrames);
         cadence_.configure(blockFrames_, sampleRate);
         lastTick_ = std::chrono::steady_clock::now();
