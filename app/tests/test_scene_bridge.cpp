@@ -50,6 +50,19 @@ TEST_CASE("app tests keep scene and crash files out of the user's PluginRack fol
     REQUIRE(appPaths::file("logs").isAChildOf(appPaths::dataRoot()));
 }
 
+TEST_CASE("soak profiles must be single generated names under temp") {
+    const juce::String id = "PluginRack-soak-0123456789abcdef0123456789abcdef";
+    REQUIRE(appPaths::validSoakProfile(id));
+    REQUIRE_FALSE(appPaths::validSoakProfile("../" + id));
+    REQUIRE_FALSE(appPaths::validSoakProfile("PluginRack"));
+    REQUIRE_FALSE(appPaths::validSoakProfile(id.dropLastCharacters(1) + "/"));
+    juce::PropertiesFile::Options options;
+    options.applicationName = "PluginRack";
+    options.filenameSuffix = ".settings";
+    options.folderName = appPaths::dataRoot().getFullPathName();
+    REQUIRE(options.getDefaultFile() == appPaths::file("PluginRack.settings"));
+}
+
 TEST_CASE("a saved session loads back through validation") {
     pluginrack::SceneDocument document;
     document.base = oneChannelSession();

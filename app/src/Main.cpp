@@ -682,10 +682,11 @@ public:
             juce::PropertiesFile::Options storageOptions;
             storageOptions.applicationName = "PluginRack";
             storageOptions.filenameSuffix = ".settings";
-            storageOptions.folderName = "PluginRack";
+            storageOptions.folderName = appPaths::dataRoot().getFullPathName();
             storageOptions.osxLibrarySubFolder = "Application Support";
             properties.setStorageParameters(storageOptions);
-            const bool closeToTray =
+            // The soak harness closes the window and waits for a real shutdown.
+            const bool closeToTray = appPaths::soakProfile().isEmpty() &&
                 properties.getUserSettings()->getBoolValue("closeToTray", true);
             const bool liveWarmEditors =
                 properties.getUserSettings()->getBoolValue("liveWarmEditors", false);
