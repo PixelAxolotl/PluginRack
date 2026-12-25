@@ -146,16 +146,79 @@ bool isValidSaveName(const juce::String& name) {
         && !isWindowsReservedName(name);
 }
 
-// Keep one generation of a file that is about to be overwritten. A file that
-// still loads rotates to .bak; one that does not is kept as .unreadable.bak,
-// so a failed conversion can never destroy the only recoverable copy and a
-// corrupt file never displaces a good backup.
-void retainGeneration(const juce::File& file, bool readable) {
-    if (!file.existsAsFile()) return;
-    const auto backup = file.getSiblingFile(
-        file.getFileName() + (readable ? ".bak" : ".unreadable.bak"));
-    if (backup.existsAsFile()) backup.deleteFile();
-    juce::ignoreUnused(file.copyFileTo(backup));
+bool sameFileContents(const juce::File& left, const juce::File& right) {
+    if (left.getSize() != right.getSize()) return false;
+    juce::MemoryBlock leftData, rightData;
+    return left.loadFileAsData(leftData) && right.loadFileAsData(rightData)
+        && leftData == rightData;
+}
+
+juce::String unreadableBackupName(const juce::File& file, int index) {
+    return file.getFileName()
+        + (index == 1 ? juce::String(".unreadable.bak")
+                      : ".unreadable." + juce::String(index) + ".bak");
+}
+
+// Keep one generation of a file that is about to be overwritten. The copy is
+// staged in a unique sibling and swapped in only after it verifies, so an old
+// backup survives a failed copy and an existing unreadable backup holding
+// different bytes is never replaced.
+juce::String retainGeneration(const juce::File& file, bool readable) {
+    if (!file.existsAsFile()) return {};
+    const auto temporary = file.getParentDirectory().getChildFile(
+        file.getFileName() + ".retain-" + juce::Uuid().toString() + ".tmp");
+    if (!file.copyFileTo(temporary)) {
+        temporary.deleteFile();
+        return "Could not copy \"" + file.getFullPathName() + "\" to a temporary backup.";
+    }
+
+    juce::File backup;
+    if (readable) {
+        backup = file.getSiblingFile(file.getFileName() + ".bak");
+    } else {
+        for (int index = 1; index <= 1000; ++index) {
+            const auto candidate = file.getSiblingFile(unreadableBackupName(file, index));
+            if (!candidate.exists()) {
+                backup = candidate;
+                break;
+            }
+            if (candidate.existsAsFile() && sameFileContents(file, candidate)) {
+                temporary.deleteFile();
+                juce::Logger::writeToLog("SceneBridge: retained " + candidate.getFullPathName());
+                return {};
+            }
+        }
+        if (backup == juce::File()) {
+            temporary.deleteFile();
+            return "Could not find a free unreadable backup name for \"" +
+                   file.getFullPathName() + "\".";
+        }
+    }
+
+    if (!temporary.replaceFileIn(backup)) {
+        temporary.deleteFile();
+        return "Could not store the backup at \"" + backup.getFullPathName() + "\".";
+    }
+    juce::Logger::writeToLog("SceneBridge: retained " + backup.getFullPathName());
+    return {};
+}
+
+// Retain the current generation before overwriting it. An unreadable original
+// has no other copy, so a retention failure refuses the save; for a readable
+// one the old backup stays in place and the save still proceeds.
+juce::String retainBeforeOverwrite(const juce::File& file, bool autosave) {
+    if (!file.existsAsFile()) return {};
+    juce::String existingError;
+    const bool readable =
+        loadValidatedDocument(file, existingError, autosave).has_value();
+    if (const auto error = retainGeneration(file, readable); error.isNotEmpty()) {
+        if (!readable) {
+            return "Could not save because the existing file could not be retained "
+                   "for recovery: " + error;
+        }
+        juce::Logger::writeToLog("SceneBridge: previous backup kept, rotation failed: " + error);
+    }
+    return {};
 }
 
 // Validate a name the user is about to write under and return the cleaned
@@ -234,10 +297,8 @@ juce::String SceneBridge::save(const pluginrack::Scene& scene, const juce::File&
     if (directoryResult.failed()) {
         return directoryResult.getErrorMessage();
     }
-    if (file.existsAsFile()) {
-        juce::String existingError;
-        retainGeneration(file, loadValidatedDocument(file, existingError, false).has_value());
-    }
+    if (const auto retainError = retainBeforeOverwrite(file, false); retainError.isNotEmpty())
+        return retainError;
     if (!file.replaceWithText(pluginrack::toJson(scene))) {
         return "Could not write the scene to " + file.getFullPathName();
     }
@@ -267,10 +328,8 @@ juce::String SceneBridge::saveDocumentNamed(const pluginrack::SceneDocument& doc
     if (directoryResult.failed()) return directoryResult.getErrorMessage();
     // One previous generation for a named save too. Overwriting a snapshot
     // list is destructive and there is no trash UI yet.
-    if (file.existsAsFile()) {
-        juce::String existingError;
-        retainGeneration(file, loadValidatedDocument(file, existingError, false).has_value());
-    }
+    if (const auto retainError = retainBeforeOverwrite(file, false); retainError.isNotEmpty())
+        return retainError;
     if (!file.replaceWithText(json))
         return "Could not write the save to " + file.getFullPathName();
     return {};
@@ -287,14 +346,8 @@ juce::String SceneBridge::saveDocumentLast(const pluginrack::SceneDocument& docu
     const auto file = lastSceneCandidates().front();
     const auto directoryResult = file.getParentDirectory().createDirectory();
     if (directoryResult.failed()) return directoryResult.getErrorMessage();
-    if (file.existsAsFile()) {
-        // Rotate only a file that parses and validates into .bak. A file that
-        // does not is kept as .unreadable.bak instead: copying a corrupt
-        // last.json over the good backup would destroy both generations, and
-        // dropping it would lose the only copy.
-        juce::String existingError;
-        retainGeneration(file, loadValidatedDocument(file, existingError, true).has_value());
-    }
+    if (const auto retainError = retainBeforeOverwrite(file, true); retainError.isNotEmpty())
+        return retainError;
     if (!file.replaceWithText(json))
         return "Could not write the scene to " + file.getFullPathName();
     return {};

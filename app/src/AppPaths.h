@@ -8,8 +8,19 @@
 namespace appPaths {
 
 inline juce::File dataRoot() {
-    return juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
-        .getChildFile("PluginRack");
+#if defined(PLUGINRACK_ISOLATED_TESTS)
+    constexpr bool isolated = true;
+#else
+    static const bool isolated =
+        juce::SystemStats::getEnvironmentVariable("PLUGINRACK_ENABLE_DIAGNOSTICS", {}) == "1" &&
+        juce::SystemStats::getEnvironmentVariable("PLUGINRACK_ISOLATED_TESTS", {}) == "1";
+#endif
+    static const auto root = isolated
+        ? juce::File::getSpecialLocation(juce::File::tempDirectory)
+              .getChildFile("PluginRack-tests-" + juce::Uuid().toString())
+        : juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
+              .getChildFile("PluginRack");
+    return root;
 }
 
 // A path under the data root, e.g. file("plugins/faults.json").
