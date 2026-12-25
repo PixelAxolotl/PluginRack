@@ -496,6 +496,11 @@ private:
     // The rig and save identity captured just before the last load, for
     // one-level undo.
     SceneBridge::SessionUndoSlot sessionUndo_;
+    // The guide window, owned per MainComponent so the controller's copy
+    // cannot reuse the main window's guide (or its example policy).
+    std::unique_ptr<juce::DocumentWindow> guideWindow_;
+    // The first-run check has an answer for this session (shown or suppressed).
+    bool firstRunGuideResolved_ = false;
     // Set while the discard-changes confirmation is calling back into recall,
     // so the same prompt is not shown again.
     bool suppressRecallDirtyPrompt_ = false;

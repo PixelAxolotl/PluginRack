@@ -1646,6 +1646,8 @@ void MainComponent::offerSafeModeAfterFailedRecovery(const juce::String& failure
             } else {
                 safe->recoveryPhase_ = safeMode::chooseNormalAfterDecision(safe->recoveryPhase_);
                 if (*normalStart) (*normalStart)();
+                // The first-run guide waited for this recovery decision.
+                safe->maybeShowFirstRunGuide();
             }
         }));
 }
@@ -1904,10 +1906,8 @@ public:
             onDismiss_ = nullptr;
             dismiss();
         }
-        juce::Component::SafePointer<GuideWindow> safe(this);
-        juce::MessageManager::callAsync([safe] {
-            if (safe != nullptr) delete safe.getComponent();
-        });
+        // The owner (MainComponent) drops this window after this returns.
+        setVisible(false);
     }
 
     bool keyPressed(const juce::KeyPress& key) override {
@@ -1923,18 +1923,16 @@ private:
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(GuideWindow)
 };
 
-// One guide at a time: Help reopens the open window on the requested topic.
-juce::Component::SafePointer<GuideWindow> openGuide;
-
 } // namespace
 
 void MainComponent::showGuide(guide::Topic topic, bool firstRun) {
-    if (openGuide != nullptr) {
-        openGuide->showTopic(topic);
+    if (guideWindow_ != nullptr) {
+        // One guide per window: Help reopens the open one on its topic.
+        static_cast<GuideWindow*>(guideWindow_.get())->showTopic(topic);
         return;
     }
     juce::Component::SafePointer<MainComponent> safe(this);
-    openGuide = new GuideWindow(
+    guideWindow_ = std::make_unique<GuideWindow>(
         topic, firstRun, !isController_,
         [safe](const guide::ExampleRig& example) {
             if (safe != nullptr) safe->loadExampleRig(example);
@@ -1943,24 +1941,42 @@ void MainComponent::showGuide(guide::Topic topic, bool firstRun) {
             if (safe != nullptr) safe->selectView(AppView::Settings);
         },
         [safe, firstRun] {
-            openGuide = nullptr;
-            if (!firstRun || safe == nullptr) return;
-            markFirstRunGuideSeen();
+            // Skipping and closing both count as seen; Help never touches it.
+            if (firstRun && safe != nullptr) markFirstRunGuideSeen();
+            // The window is owned here: drop it after this callback returns.
+            juce::MessageManager::callAsync([safe] {
+                if (safe != nullptr) safe->guideWindow_.reset();
+            });
         });
 }
 
 void MainComponent::maybeShowFirstRunGuide() {
-    if (isController_) return;
-    // Headless diagnostics have nobody to read a guide and would capture it
-    // into their output.
+    if (firstRunGuideResolved_ || isController_) return;
     const auto args = juce::JUCEApplicationBase::getCommandLineParameterArray();
-    if (headlessProbe_ || args.contains("--screenshot")) return;
-    guide::FirstRunGate gate;
-    gate.seen = firstRunGuideSeen();
-    gate.hasSession = SceneBridge::getLastSceneFile().existsAsFile()
-                      || !SceneBridge::getSaveNames().isEmpty();
-    if (!gate.shouldShow()) return;
-    showGuide(guide::Topic::GettingStarted, /*firstRun=*/true);
+    std::vector<std::string> switches;
+    switches.reserve(static_cast<std::size_t>(args.size()));
+    for (const auto& arg : args) switches.push_back(arg.toStdString());
+    const bool hasSession = SceneBridge::getLastSceneFile().existsAsFile()
+                            || !SceneBridge::getSaveNames().isEmpty();
+    switch (guide::firstRunDecision(firstRunGuideSeen(), hasSession,
+                                   guide::isDiagnosticRun(switches), isSafeMode(),
+                                   blocksSessionWrites())) {
+        case guide::FirstRunDecision::WaitForRecovery:
+            return; // retried when the recovery decision resolves
+        case guide::FirstRunDecision::SuppressExistingSession:
+            // Record it: an upgraded install must never be greeted later.
+            markFirstRunGuideSeen();
+            firstRunGuideResolved_ = true;
+            return;
+        case guide::FirstRunDecision::SuppressThisRun:
+        case guide::FirstRunDecision::AlreadySeen:
+            firstRunGuideResolved_ = true;
+            return;
+        case guide::FirstRunDecision::Show:
+            firstRunGuideResolved_ = true;
+            showGuide(guide::Topic::GettingStarted, /*firstRun=*/true);
+            return;
+    }
 }
 
 juce::PopupMenu MainComponent::buildHelpMenu() {
@@ -2960,10 +2976,19 @@ void carryLiveDevices(pluginrack::Scene& target, const pluginrack::Scene& live) 
 } // namespace
 
 void MainComponent::loadExampleRig(const guide::ExampleRig& example) {
-    const auto request =
-        guide::exampleRequest(isController_, audioEngine.isSceneRestoreActive());
+    const auto request = guide::exampleRequest(
+        isController_, blocksSessionWrites(), audioEngine.isSceneRestoreActive());
     if (request == guide::ExampleRequest::RefuseController) {
         showError("Example rigs load on the main window.");
+        return;
+    }
+    if (request == guide::ExampleRequest::RefuseWriteBlocked) {
+        // Chosen: refuse, because an example replaces the session and clears
+        // its save identity while autosave is disabled. It stays allowed
+        // whenever session writes are allowed.
+        showError(juce::String("Loading an example replaces this session, so it is "
+                               "disabled now. ")
+                  + safeMode::sessionWriteBlockedMessage(safeMode::isEnabled()));
         return;
     }
     if (request == guide::ExampleRequest::RefuseLoading) {
@@ -2975,19 +3000,31 @@ void MainComponent::loadExampleRig(const guide::ExampleRig& example) {
     auto target = example.scene;
     carryLiveDevices(target, audioEngine.makeScene(false));
     // An example always describes live inputs: a recorded track carried from
-    // the old session would turn "Mic" into a file player. A live input
-    // mapping that does not fit the example's layout would fail validation
-    // (mono strip widened to stereo), so fit it.
+    // the old session would turn "Mic" into a file player. A mapping that does
+    // not fit the example's layout, or asks for more inputs than the device
+    // exposes, would fail validation or leave the strip asking for silence.
     for (auto& channel : target.channels) {
         channel.sourceKind = pluginrack::SourceKind::Hardware;
         channel.playbackFile.clear();
         channel.playbackLoop = false;
+        const int available =
+            audioEngine.getChannelDeviceState(channel.id).availableInputs;
         if (channel.layout == pluginrack::ChannelLayout::Mono) {
-            if (channel.inputChannels.size() != 1) channel.inputChannels = {0};
-        } else if (channel.inputChannels.size() != 2
-                   || channel.inputChannels[0] == channel.inputChannels[1]) {
-            channel.inputChannels = {0, 1};
+            int input = channel.inputChannels.empty() ? 0 : channel.inputChannels[0];
+            if (available > 0) input = juce::jlimit(0, available - 1, input);
+            channel.inputChannels = {input};
+            continue;
         }
+        int a = channel.inputChannels.empty() ? 0 : channel.inputChannels[0];
+        int b = channel.inputChannels.size() > 1 ? channel.inputChannels[1] : 1;
+        if (available > 0) {
+            a = juce::jlimit(0, available - 1, a);
+            b = juce::jlimit(0, available - 1, b);
+        }
+        // A stereo strip still needs two distinct indexes; on a single-input
+        // device the second one stays silent and is reported missing.
+        if (a == b) b = a == 0 ? 1 : 0;
+        channel.inputChannels = {a, b};
     }
     if (const auto errors = pluginrack::validate(target); !errors.empty()) {
         showError("The example does not fit this rig: "
@@ -3000,9 +3037,8 @@ void MainComponent::loadExampleRig(const guide::ExampleRig& example) {
         "Load " + juce::String(example.name) + " example?",
         "This replaces the live rig with the example. Every output starts muted, "
         "so nothing is heard until you unmute one.\n\n"
-        "Your current rig stays available as one-level undo: Scene > Restore "
-        "Scene Before Last Load. The active save name is cleared so Save cannot "
-        "overwrite it.",
+        "Your current rig and save identity stay available as one-level undo: "
+        "Scene > Restore Scene Before Last Load.",
         "Load example", "Cancel", nullptr,
         juce::ModalCallbackFunction::create([safe, target](int confirmed) mutable {
             if (confirmed != 1 || safe == nullptr) return;
@@ -3011,14 +3047,19 @@ void MainComponent::loadExampleRig(const guide::ExampleRig& example) {
                 std::move(target), /*openDevicesNow=*/true,
                 [safe](const juce::String& pluginErrors) {
                     if (safe == nullptr) return;
+                    // Cancelled: the previous rig, identity, snapshots, dirty
+                    // state and undo entry are all left untouched.
+                    if (!guide::exampleReplacedRig(pluginErrors.toStdString())) return;
                     // An example is not a stored save: Save must ask for a name
-                    // instead of overwriting the one that was loaded.
+                    // instead of overwriting the one that was loaded. The undo
+                    // entry captured above still holds that identity.
                     safe->activeSaveName_.clear();
                     safe->scenes_.clear();
                     safe->activeScene_ = -1;
                     safe->defaultScene_ = 0;
-                    safe->namedSaveDirty_ = true;
+                    safe->namedSaveDirty_ = false;
                     safe->refreshSceneSelector();
+                    safe->router.refreshSavesView();
                     if (pluginErrors.isNotEmpty())
                         safe->showError("The example loaded, but some plugins could not "
                                         "be restored:\n" + pluginErrors);
@@ -3897,6 +3938,7 @@ void MainComponent::restoreCrashedSession() {
         }
     }
     timerCallback();
+    maybeShowFirstRunGuide();
 }
 
 void MainComponent::startNormalSession() {

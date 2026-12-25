@@ -7,19 +7,43 @@
 
 #include <pluginrack/SceneValidator.h>
 
-TEST_CASE("first-run guide shows once until dismissed", "[guide]") {
-  guide::FirstRunGate gate;
-  CHECK(gate.shouldShow());
-  gate.dismiss();
-  CHECK_FALSE(gate.shouldShow());
+TEST_CASE("first-run guide only greets a fresh install after startup", "[guide]") {
+  using guide::FirstRunDecision;
+  // Fresh install, startup resolved: show.
+  CHECK(guide::firstRunDecision(/*markerSeen=*/false, /*hasSession=*/false,
+                                /*diagnosticRun=*/false, /*safeMode=*/false,
+                                /*sessionWritesBlocked=*/false)
+        == FirstRunDecision::Show);
+  // Marker written: never again automatically.
+  CHECK(guide::firstRunDecision(true, false, false, false, false)
+        == FirstRunDecision::AlreadySeen);
+  // Returning user: suppress and let the caller record the marker.
+  CHECK(guide::firstRunDecision(false, true, false, false, false)
+        == FirstRunDecision::SuppressExistingSession);
+  // Diagnostic run or safe mode: suppress this run without a marker.
+  CHECK(guide::firstRunDecision(false, false, true, false, false)
+        == FirstRunDecision::SuppressThisRun);
+  CHECK(guide::firstRunDecision(false, false, false, true, false)
+        == FirstRunDecision::SuppressThisRun);
+  // Recovery or its safe-mode dialog is pending: retry once it resolves.
+  CHECK(guide::firstRunDecision(false, false, false, false, true)
+        == FirstRunDecision::WaitForRecovery);
 }
 
-TEST_CASE("first-run guide does not greet an existing session", "[guide]") {
-  guide::FirstRunGate returningUser;
-  returningUser.hasSession = true;
-  CHECK_FALSE(returningUser.shouldShow());
-  returningUser.dismiss();
-  CHECK_FALSE(returningUser.shouldShow());
+TEST_CASE("diagnostic switches never show the first-run guide", "[guide]") {
+  CHECK_FALSE(guide::isDiagnosticRun({}));
+  for (const char* flag : {"--screenshot", "--recall-probe", "--list-devices",
+                           "--list-plugins", "--scan-plugin", "--plugin-host",
+                           "--plugin-ui-host", "--clear-blocked-plugins",
+                           "--test-crash-report", "--test-add", "--test-load-save"}) {
+    INFO(flag);
+    CHECK(guide::isDiagnosticRun({flag}));
+  }
+  // Any future gated test switch is covered by the prefix.
+  CHECK(guide::isDiagnosticRun({"--test-something-new"}));
+  // Normal and safe-mode launches are not diagnostic runs.
+  CHECK_FALSE(guide::isDiagnosticRun({"--safe-mode"}));
+  CHECK_FALSE(guide::isDiagnosticRun({"--in-process-dsp", "--staged-recall"}));
 }
 
 TEST_CASE("every guide topic has a title and content", "[guide]") {
@@ -95,10 +119,23 @@ TEST_CASE("example rigs are valid and start silent", "[guide]") {
 
 TEST_CASE("examples always confirm and never overlap a restore", "[guide]") {
   using guide::ExampleRequest;
-  CHECK(guide::exampleRequest(/*isController=*/true, /*sceneLoading=*/false)
+  CHECK(guide::exampleRequest(/*isController=*/true, /*sessionWritesBlocked=*/false,
+                              /*sceneLoading=*/false)
         == ExampleRequest::RefuseController);
-  CHECK(guide::exampleRequest(true, true) == ExampleRequest::RefuseController);
-  CHECK(guide::exampleRequest(false, true) == ExampleRequest::RefuseLoading);
+  CHECK(guide::exampleRequest(true, true, true) == ExampleRequest::RefuseController);
+  // Safe mode and pending recovery block session writes: refuse with a reason.
+  CHECK(guide::exampleRequest(false, true, false) == ExampleRequest::RefuseWriteBlocked);
+  CHECK(guide::exampleRequest(false, true, true) == ExampleRequest::RefuseWriteBlocked);
+  CHECK(guide::exampleRequest(false, false, true) == ExampleRequest::RefuseLoading);
   // An idle main window still only gets a confirmation, never a direct load.
-  CHECK(guide::exampleRequest(false, false) == ExampleRequest::Confirm);
+  CHECK(guide::exampleRequest(false, false, false) == ExampleRequest::Confirm);
+}
+
+TEST_CASE("a cancelled example restore keeps the session identity", "[guide]") {
+  // Only a committed restore replaces the save identity; a cancel leaves the
+  // rig, snapshots, dirty state and undo entry alone (pinned by the
+  // SessionUndoSlot tests in the app suite).
+  CHECK_FALSE(guide::exampleReplacedRig("Scene recall cancelled."));
+  CHECK(guide::exampleReplacedRig("")); // committed
+  CHECK(guide::exampleReplacedRig("a plugin could not be restored")); // committed with errors
 }

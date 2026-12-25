@@ -33,16 +33,41 @@ inline const char* topicTitle(Topic topic) noexcept {
     return "";
 }
 
-// The first-run guide is skippable, and closing or skipping it counts as
-// seen so it never nags again. Help reopens it without touching this gate.
-// An existing session also suppresses it: users upgrading to a build with the
-// guide should not be greeted as new.
-struct FirstRunGate {
-    bool seen = false;
-    bool hasSession = false;
-    bool shouldShow() const noexcept { return !seen && !hasSession; }
-    void dismiss() noexcept { seen = true; }
+// What a first-run check should do. The guide is skippable, and closing or
+// skipping it writes the marker so it never nags again; Help reopens it
+// without touching the marker.
+enum class FirstRunDecision {
+    Show,                    // open the guide
+    AlreadySeen,             // marker exists: nothing to do
+    SuppressExistingSession, // returning user: write the marker, never greet
+    SuppressThisRun,         // diagnostic run or safe mode: no marker, no retry
+    WaitForRecovery          // startup recovery/decision pending: retry later
 };
+
+inline FirstRunDecision firstRunDecision(bool markerSeen, bool hasSession,
+                                         bool diagnosticRun, bool safeMode,
+                                         bool sessionWritesBlocked) {
+    if (markerSeen) return FirstRunDecision::AlreadySeen;
+    if (diagnosticRun || safeMode) return FirstRunDecision::SuppressThisRun;
+    if (sessionWritesBlocked) return FirstRunDecision::WaitForRecovery;
+    if (hasSession) return FirstRunDecision::SuppressExistingSession;
+    return FirstRunDecision::Show;
+}
+
+// Helper and test modes have no user to read a guide, and their output would
+// capture it. `--test-` covers every gated test switch; the rest are the
+// helper processes and list/screenshot modes from Main.cpp.
+inline bool isDiagnosticRun(const std::vector<std::string>& args) {
+    for (const auto& arg : args) {
+        if (arg.rfind("--test-", 0) == 0) return true;
+        if (arg == "--screenshot" || arg == "--recall-probe"
+            || arg == "--list-devices" || arg == "--list-plugins"
+            || arg == "--scan-plugin" || arg == "--plugin-host"
+            || arg == "--plugin-ui-host" || arg == "--clear-blocked-plugins")
+            return true;
+    }
+    return false;
+}
 
 inline const char* firstRunIntro() noexcept {
     return "First run: this is the short version. Skip it now and reopen it "
@@ -102,16 +127,19 @@ inline std::vector<Shortcut> shortcuts() {
     return {
         {"Tab / Shift+Tab", "Move focus between controls."},
         {"Arrow keys", "Move in lists and menus; adjust a focused slider or combo box."},
-        {"Enter", "Confirm a dialog, load the selected save, or activate the focused row."},
+        {"Enter", "Press the focused button, confirm a dialog, load the selected save, or activate the focused row."},
         {"Escape", "Cancel a dialog or close a menu."},
-        {"Space", "Press the focused button or activate the selected snapshot."},
+        {"Space", "Activate the selected snapshot on the Saves page."},
         {"F2", "Rename the selected save on the Saves page."},
         {"Delete / Backspace", "Delete the selected save on the Saves page (asks first)."},
         {"Double-click a strip", "Jump to that strip's Racks page."},
-        {"Double-click a knob", "Reset it to its default value."},
-        {"Right-click a strip header", "Rename the strip or change its colour."},
-        {"Right-click a plugin card", "Bypass, remove or reload that plugin."},
+        {"Double-click a knob", "Reset it to its default value when it has one."},
+        {"Right-click a strip's device button", "Rename the strip or change its colour."},
         {"Right-click a dial without a value box", "Type an exact value."},
+        {"Click a plugin card", "Open its editor."},
+        {"Double-click a Mixer plugin card", "Open the editor in the Racks bay."},
+        {"Drag a card's six-dot grip", "Reorder the insert chain."},
+        {"A card's bypass / remove buttons", "Bypass or remove that plugin."},
     };
 }
 
@@ -265,12 +293,24 @@ inline std::vector<ExampleRig> exampleRigs() {
 // What a request to open an example may do. There is deliberately no
 // "load now" answer: replacing the rig always asks first, and never overlaps a
 // scene restore. The restore keeps the replaced rig as one-level undo.
-enum class ExampleRequest { Confirm, RefuseController, RefuseLoading };
+// An example replaces the session and clears its save identity, so it is
+// refused while session writes are blocked (safe mode, recovery pending);
+// outside those it stays allowed.
+enum class ExampleRequest { Confirm, RefuseController, RefuseLoading, RefuseWriteBlocked };
 
-inline ExampleRequest exampleRequest(bool isController, bool sceneLoading) noexcept {
+inline ExampleRequest exampleRequest(bool isController, bool sessionWritesBlocked,
+                                     bool sceneLoading) noexcept {
     if (isController) return ExampleRequest::RefuseController;
+    if (sessionWritesBlocked) return ExampleRequest::RefuseWriteBlocked;
     if (sceneLoading) return ExampleRequest::RefuseLoading;
     return ExampleRequest::Confirm;
+}
+
+// Whether a finished restore really replaced the rig. A cancelled recall (the
+// engine's reason string) leaves the rig, save identity and undo untouched;
+// a committed restore may still report plugin errors.
+inline bool exampleReplacedRig(const std::string& restoreResult) {
+    return restoreResult.rfind("Scene recall cancelled.", 0) != 0;
 }
 
 } // namespace guide
