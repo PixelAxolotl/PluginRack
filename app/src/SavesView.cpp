@@ -552,6 +552,7 @@ void SavesView::rebuildRowComponents() {
             }
         };
         row->onRename = [this, name = entry.name, writesAllowed] {
+            if (!saveMutationsAllowed_) return;
             if (!writesAllowed) {
                 showSafeModeWriteBlocked();
                 return;
@@ -559,6 +560,7 @@ void SavesView::rebuildRowComponents() {
             promptRename(name);
         };
         row->onDelete = [this, name = entry.name, writesAllowed] {
+            if (!saveMutationsAllowed_) return;
             if (!writesAllowed) {
                 showSafeModeWriteBlocked();
                 return;

@@ -260,7 +260,7 @@ public:
         , closeToTray_(closeToTray) {
         PluginUiHostClient::setKeepWarmAudioEnabled(liveWarmEditors);
         if (safeMode::isEnabled())
-            setName("PluginRack - Safe Mode (this session)");
+            setName(safeMode::kWindowTitle);
         setUsingNativeTitleBar(true);
         refreshWindowIcon();
         auto* content = new MainComponent();
@@ -277,6 +277,8 @@ public:
         content->settings().onThemeChanged = std::move(onThemeChanged);
         content->settings().setActiveTheme(initialThemeId, initialThemeWarning, initialThemeIsWarning);
         setContentOwned(content, true);
+        if (safeMode::isEnabled())
+            setName(safeMode::kWindowTitle);
         trayIcon_ = std::make_unique<TrayIcon>(
             [this] {
                 setVisible(true);
@@ -441,7 +443,7 @@ public:
 
         juce::StringArray args;
         args.addTokens(commandLine, true);
-        const bool safeModeRequested = args.contains(safeMode::kSwitch);
+        const bool safeModeRequested = safeMode::commandLineRequestsSafeMode(commandLine.toRawUTF8());
         safeMode::setEnabledForSession(safeModeRequested);
         // Plugin helper processes must never run as part of a safe-mode session.
         if (safeModeRequested
@@ -2178,14 +2180,19 @@ public:
     void shutdown() override {
         juce::Logger::writeToLog("shutdown");
         saveControllerBounds();
-        if (mainWindow != nullptr) {
-            if (auto* mainComponent = dynamic_cast<MainComponent*>(mainWindow->getContentComponent()))
-                mainComponent->engine().stopRecording(); // finalize take files on clean quit
-            if (auto* mainComponent = dynamic_cast<MainComponent*>(mainWindow->getContentComponent())) {
-                if (safeMode::allowsSessionWrites()) mainComponent->saveSceneOnExit();
-                else juce::Logger::writeToLog("exit autosave skipped in safe mode");
-            }
+        MainComponent* mainComponent = mainWindow != nullptr
+                                           ? dynamic_cast<MainComponent*>(
+                                                 mainWindow->getContentComponent())
+                                           : nullptr;
+        if (mainComponent != nullptr)
+            mainComponent->engine().stopRecording(); // finalize take files on clean quit
+        if (mainComponent != nullptr) {
+            if (!mainComponent->blocksSessionWrites()) mainComponent->saveSceneOnExit();
+            else juce::Logger::writeToLog("exit autosave skipped: session is read-only or recovery is pending");
         }
+        const bool writeRecoveryMarkers =
+            mainComponent != nullptr ? !mainComponent->blocksRecoveryWrites()
+                                     : safeMode::allowsRecoveryWrites();
         if (auto* settings = properties.getUserSettings())
             settings->saveIfNeeded();
         // Destroying a plugin is plugin code, and some VST3s (Native
@@ -2205,9 +2212,15 @@ public:
         // kill skips it by definition, so a newer last-scene file on the next
         // launch means the exit was unclean. The restore-attempted marker is
         // cleared here too: a restore that survived to a clean exit is no
-        // longer a suspect.
-        SceneBridge::writeCleanExitMarker();
-        SceneBridge::clearRestoreAttemptMarker();
+        // longer a suspect. Safe mode and a pending recovery decision leave
+        // every marker untouched.
+        if (writeRecoveryMarkers) {
+            SceneBridge::writeCleanExitMarker();
+            SceneBridge::clearRestoreAttemptMarker();
+        } else {
+            juce::Logger::writeToLog(
+                "recovery markers left untouched: safe mode or recovery decision pending");
+        }
 #if JUCE_WINDOWS
         ::TerminateProcess(::GetCurrentProcess(), 0);
 #else

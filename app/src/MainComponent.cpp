@@ -804,10 +804,14 @@ MainComponent::MainComponent(AudioEngine* shared, bool controller)
     , isController_(controller) {
     setOpaque(true);
     const auto args = juce::JUCEApplication::getCommandLineParameterArray();
-    if (args.contains(safeMode::kSwitch) && !safeMode::isEnabled()) {
+    bool safeModeSwitch = false;
+    for (int i = 0; i < args.size() && !safeModeSwitch; ++i)
+        safeModeSwitch = safeMode::isStartupSwitchToken(args[i].toRawUTF8());
+    if (safeModeSwitch && !safeMode::isEnabled()) {
         safeMode::setEnabledForSession(true);
         juce::Logger::writeToLog(juce::String("safe mode: ") + safeMode::kStatusText);
     }
+    recoveryPhase_ = safeMode::initialRecoveryPhase(safeMode::isEnabled());
     // Render-fault containment is the default: an insert whose audio callback
     // faults or wedges in its child plays dry instead of ending the session.
     // Loading, editors and state capture still run in-process, but an external
@@ -1472,10 +1476,24 @@ void MainComponent::queueDeferredStartup() {
 }
 
 void MainComponent::queuePluginScan() {
-    if (pluginScanQueued_ || isController_ || !safeMode::allowsPluginScan()) return;
-    // A pending crash restore may fail into the safe-mode offer; do not scan
-    // until that decision is made.
-    if (SceneBridge::hasUncleanAutosave()) return;
+    if (pluginScanQueued_ || isController_) return;
+    if (pendingPluginScan_.request(recoveryPhase_, safeMode::isEnabled()))
+        startPluginScan();
+}
+
+void MainComponent::flushPendingPluginScan() {
+    if (pluginScanQueued_ || isController_) return;
+    if (pendingPluginScan_.advance(recoveryPhase_, safeMode::isEnabled())
+        || safeMode::allowsPluginScan(recoveryPhase_, safeMode::isEnabled())) {
+        startPluginScan();
+    }
+}
+
+void MainComponent::startPluginScan() {
+    if (pluginScanQueued_ || isController_
+        || !safeMode::allowsPluginScan(recoveryPhase_, safeMode::isEnabled())) {
+        return;
+    }
     pluginScanQueued_ = true;
     juce::MessageManager::callAsync([] {
         if (safeMode::allowsPluginScan())
@@ -1485,9 +1503,30 @@ void MainComponent::queuePluginScan() {
 
 bool MainComponent::isSafeMode() const { return safeMode::isEnabled(); }
 
+bool MainComponent::blocksSessionWrites() const {
+    return safeMode::blocksSessionWrites(recoveryPhase_, safeMode::isEnabled());
+}
+
+bool MainComponent::blocksRecoveryWrites() const {
+    return safeMode::blocksRecoveryWrites(recoveryPhase_, safeMode::isEnabled());
+}
+
+void MainComponent::showSafeModeReason(const juce::String& reason) {
+    juce::Logger::writeToLog("safe mode: " + reason);
+    if (headlessProbe_) return;
+    juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::InfoIcon, "Safe mode",
+                                           reason);
+}
+
 void MainComponent::enableSafeModeForSession() {
-    if (isController_ || safeMode::isEnabled()) return;
+    if (isController_) return;
+    const bool newlyEnabled = !safeMode::isEnabled();
     safeMode::setEnabledForSession(true);
+    recoveryPhase_ = safeMode::chooseSafeMode(recoveryPhase_);
+    pendingPluginScan_.cancel();
+    if (auto* window = findParentComponentOfClass<juce::DocumentWindow>())
+        window->setName(safeMode::kWindowTitle);
+    if (!newlyEnabled) return;
     PluginLibrary::getInstance().cancelScan();
     autosaveCaptureInFlight_ = false;
     sceneChangedSinceSave_ = false;
@@ -1498,37 +1537,28 @@ void MainComponent::enableSafeModeForSession() {
     timerCallback();
 }
 
-void MainComponent::startSafeModeSession() {
+void MainComponent::startSafeModeSession(const juce::String& reasonIn) {
     if (isController_) return;
     enableSafeModeForSession();
-    juce::String error;
-    auto saved = SceneBridge::loadDefaultOrLast(error);
-    if (saved.has_value()) {
-        const auto defaultName = SceneBridge::getDefaultSaveName();
-        if (defaultName.isNotEmpty()) adoptDocumentForName(defaultName);
-        else adoptLastDocument();
-        juce::Component::SafePointer<MainComponent> safe(this);
-        const auto startError = applySceneAsync(*saved, /*openDevicesNow=*/false,
-                                                [safe](const juce::String& pluginErrors) {
-            if (safe == nullptr) return;
-            if (pluginErrors.isNotEmpty())
-                juce::Logger::writeToLog("safe mode: scene restore reported: " + pluginErrors);
-            const auto defaultName = SceneBridge::getDefaultSaveName();
-            if (defaultName.isNotEmpty()) safe->activeSaveName_ = defaultName;
-            safe->refreshSceneSelector();
-            safe->audioEngine.openStripsDevicesAsync();
-        });
-        if (startError.isNotEmpty()) {
-            juce::Logger::writeToLog("safe mode: scene restore could not start: " + startError);
-            audioEngine.openDefaultDevicesAsync();
-        }
-    } else {
-        if (error.isNotEmpty())
-            juce::Logger::writeToLog("safe mode: no session loaded (" + error
-                                     + "); starting fresh");
-        audioEngine.openDefaultDevicesAsync();
-    }
+    const juce::String reason =
+        reasonIn.isNotEmpty()
+            ? reasonIn
+            : juce::String("Safe mode is active for this session. The failed session was "
+                           "not retried, previous-session recovery markers and notes were "
+                           "left untouched, and plugin scanning, plugin loading, editors "
+                           "and saving are disabled.");
+    scenes_.clear();
+    activeScene_ = -1;
+    defaultScene_ = 0;
+    activeSaveName_.clear();
+    sceneChangedSinceSave_ = false;
     namedSaveDirty_ = false;
+    pendingPluginScan_.cancel();
+    if (auto* window = findParentComponentOfClass<juce::DocumentWindow>())
+        window->setName(safeMode::kWindowTitle);
+    showSafeModeReason(reason);
+    audioEngine.openDefaultDevicesAsync();
+    refreshSceneSelector();
     timerCallback();
 }
 
@@ -1539,12 +1569,18 @@ void MainComponent::offerSafeModeAfterFailedRecovery(const juce::String& failure
         if (continueNormally) continueNormally();
         return;
     }
+    recoveryPhase_ = safeMode::recoveryFailed(recoveryPhase_);
     if (safeMode::isEnabled()) {
+        recoveryPhase_ = safeMode::chooseSafeMode(recoveryPhase_);
+        pendingPluginScan_.cancel();
+        if (auto* window = findParentComponentOfClass<juce::DocumentWindow>())
+            window->setName(safeMode::kWindowTitle);
         if (startSafe) startSafe();
         return;
     }
     if (headlessProbe_) {
         juce::Logger::writeToLog("failed recovery (safe mode offer skipped headless): " + failure);
+        recoveryPhase_ = safeMode::chooseNormalAfterDecision(recoveryPhase_);
         if (continueNormally) continueNormally();
         return;
     }
@@ -1561,8 +1597,9 @@ void MainComponent::offerSafeModeAfterFailedRecovery(const juce::String& failure
             if (confirmed == 1) {
                 safe->enableSafeModeForSession();
                 if (*safeStart) (*safeStart)();
-            } else if (*normalStart) {
-                (*normalStart)();
+            } else {
+                safe->recoveryPhase_ = safeMode::chooseNormalAfterDecision(safe->recoveryPhase_);
+                if (*normalStart) (*normalStart)();
             }
         }));
 }
@@ -1580,7 +1617,7 @@ void MainComponent::showMenu() {
     juce::PopupMenu sceneMenu;
     // Save/load entries are main-only: the controller recalls scenes but
     // never replaces the rig's identity (guarded in the functions too).
-    sceneMenu.addItem("Save Scene As...", !isController_ && !safeMode::isEnabled(), false,
+    sceneMenu.addItem("Save Scene As...", !isController_ && !blocksSessionWrites(), false,
                       [this] { saveSceneAs(); });
     sceneMenu.addItem("Load Scene", !isController_, false, [this] { loadScene(true); });
     sceneMenu.addItem("Restore Scene Before Last Load",
@@ -1830,8 +1867,8 @@ bool MainComponent::refuseSaveWhileRestoring() {
 }
 
 bool MainComponent::refuseWriteInSafeMode() {
-    if (safeMode::allowsSessionWrites()) return false;
-    showError(safeMode::kWriteBlockedMessage);
+    if (!blocksSessionWrites()) return false;
+    showError(safeMode::sessionWriteBlockedMessage(safeMode::isEnabled()));
     return true;
 }
 
@@ -2377,7 +2414,8 @@ void MainComponent::captureSnapshotWithLive(pluginrack::Scene liveScene) {
 juce::String MainComponent::writeActiveDocument(bool updateActiveScene) {
     if (!second_window::canWriteFrom(!isController_))
         return juce::String("Scenes save on the main window.");
-    if (!safeMode::allowsSessionWrites()) return safeMode::kWriteBlockedMessage;
+    if (blocksSessionWrites())
+        return juce::String(safeMode::sessionWriteBlockedMessage(safeMode::isEnabled()));
     return writeActiveDocumentFromBase(audioEngine.makeScene(), updateActiveScene);
 }
 
@@ -2398,7 +2436,8 @@ juce::String MainComponent::writeActiveDocumentFromBase(pluginrack::Scene base,
                                                         bool updateActiveScene) {
     if (!second_window::canWriteFrom(!isController_))
         return juce::String("Scenes save on the main window.");
-    if (!safeMode::allowsSessionWrites()) return safeMode::kWriteBlockedMessage;
+    if (blocksSessionWrites())
+        return juce::String(safeMode::sessionWriteBlockedMessage(safeMode::isEnabled()));
     pluginrack::SceneDocument document = makeDocumentForWrite(std::move(base));
 
     std::optional<pluginrack::Scene> updated;
@@ -2464,7 +2503,7 @@ void MainComponent::refreshSceneSelector() {
     for (const auto& scene : scenes_) names.add(scene.name);
     toolbar.setScenes(names, activeScene_);
     toolbar.setSnapshotEnabled(activeSaveName_.isNotEmpty() && !isController_
-                               && safeMode::allowsSessionWrites());
+                               && !blocksSessionWrites());
     // Only the loaded save's selected snapshot carries the ACTIVE marker; a
     // save's last-written active index is not necessarily live now.
     router.setLiveScene(activeSaveName_, activeScene_);
@@ -2919,7 +2958,8 @@ juce::String MainComponent::recallSavedScene(const juce::String& saveName, int s
 juce::String MainComponent::deleteSceneFromSave(const juce::String& saveName, int sceneIndex) {
     if (!second_window::canWriteFrom(!isController_))
         return juce::String("Scenes save on the main window.");
-    if (!safeMode::allowsSessionWrites()) return safeMode::kWriteBlockedMessage;
+    if (blocksSessionWrites())
+        return juce::String(safeMode::sessionWriteBlockedMessage(safeMode::isEnabled()));
     if (audioEngine.isSceneRestoreActive())
         return "The scene is still loading. Please try again in a moment.";
     if (saveName.isEmpty() || !activeSaveName_.equalsIgnoreCase(saveName))
@@ -2966,7 +3006,8 @@ juce::String MainComponent::setDefaultSceneFromSave(const juce::String& saveName
                                                     int sceneIndex) {
     if (!second_window::canWriteFrom(!isController_))
         return juce::String("Scenes save on the main window.");
-    if (!safeMode::allowsSessionWrites()) return safeMode::kWriteBlockedMessage;
+    if (blocksSessionWrites())
+        return juce::String(safeMode::sessionWriteBlockedMessage(safeMode::isEnabled()));
     if (audioEngine.isSceneRestoreActive())
         return "The scene is still loading. Please try again in a moment.";
     if (saveName.isEmpty() || !activeSaveName_.equalsIgnoreCase(saveName))
@@ -2996,7 +3037,8 @@ juce::String MainComponent::renameSceneInSave(const juce::String& saveName, int 
                                               const juce::String& newName) {
     if (!second_window::canWriteFrom(!isController_))
         return juce::String("Scenes save on the main window.");
-    if (!safeMode::allowsSessionWrites()) return safeMode::kWriteBlockedMessage;
+    if (blocksSessionWrites())
+        return juce::String(safeMode::sessionWriteBlockedMessage(safeMode::isEnabled()));
     if (audioEngine.isSceneRestoreActive())
         return "The scene is still loading. Please try again in a moment.";
     if (saveName.isEmpty() || !activeSaveName_.equalsIgnoreCase(saveName))
@@ -3035,7 +3077,8 @@ juce::String MainComponent::renameSceneInSave(const juce::String& saveName, int 
 juce::String MainComponent::duplicateSceneInSave(const juce::String& saveName, int sceneIndex) {
     if (!second_window::canWriteFrom(!isController_))
         return juce::String("Scenes save on the main window.");
-    if (!safeMode::allowsSessionWrites()) return safeMode::kWriteBlockedMessage;
+    if (blocksSessionWrites())
+        return juce::String(safeMode::sessionWriteBlockedMessage(safeMode::isEnabled()));
     if (audioEngine.isSceneRestoreActive())
         return "The scene is still loading. Please try again in a moment.";
     if (saveName.isEmpty() || !activeSaveName_.equalsIgnoreCase(saveName))
@@ -3086,7 +3129,8 @@ juce::String MainComponent::moveSceneInSave(const juce::String& saveName, int sc
                                             int delta) {
     if (!second_window::canWriteFrom(!isController_))
         return juce::String("Scenes save on the main window.");
-    if (!safeMode::allowsSessionWrites()) return safeMode::kWriteBlockedMessage;
+    if (blocksSessionWrites())
+        return juce::String(safeMode::sessionWriteBlockedMessage(safeMode::isEnabled()));
     if (audioEngine.isSceneRestoreActive())
         return "The scene is still loading. Please try again in a moment.";
     if (saveName.isEmpty() || !activeSaveName_.equalsIgnoreCase(saveName))
@@ -3270,6 +3314,15 @@ juce::String MainComponent::applyScene(const pluginrack::Scene& scene, bool open
 void MainComponent::initialiseAudio() {
     // The controller shares the main window's engine and never starts audio.
     if (isController_) return;
+    if (safeMode::isEnabled()) {
+        startSafeModeSession(
+            "Safe mode was requested with --safe-mode. Previous-session recovery was "
+            "skipped and recovery markers, quarantine files and save notes were left "
+            "untouched; plugin scanning, plugin loading, editors and saving are disabled "
+            "for this session. Close PluginRack and reopen without --safe-mode for normal "
+            "operation.");
+        return;
+    }
     // Crash recovery: the last scene is newer than the clean-exit marker, so
     // the previous run died without reaching shutdown(). Restore it without
     // asking: the owner asked for restore-always, and a refused restore would
@@ -3297,15 +3350,18 @@ void MainComponent::initialiseAudio() {
                 [safe] { if (safe != nullptr) safe->startNormalSession(); });
             return;
         }
+        recoveryPhase_ = safeMode::beginRecovery(recoveryPhase_);
         SceneBridge::writeRestoreAttemptMarker();
         SceneBridge::writeCleanExitMarker();
         restoreCrashedSession();
         return;
     }
+    recoveryPhase_ = safeMode::resolveStartup(recoveryPhase_);
     startNormalSession();
 }
 
 void MainComponent::restoreCrashedSession() {
+    recoveryPhase_ = safeMode::beginRecovery(recoveryPhase_);
     juce::String error;
     juce::String sourceSave;
     auto crashedDocument = SceneBridge::loadDocumentLast(error);
@@ -3338,7 +3394,7 @@ void MainComponent::restoreCrashedSession() {
             [safe] {
                 if (safe == nullptr) return;
                 safe->audioEngine.openDefaultDevicesAsync();
-                safe->queuePluginScan();
+                safe->flushPendingPluginScan();
             });
     } else if (saved.has_value()) {
         // Same staged restore the startup path uses: one plugin per
@@ -3348,6 +3404,7 @@ void MainComponent::restoreCrashedSession() {
         const auto startError = applySceneAsync(*saved, /*openDevicesNow=*/false,
                                                 [safe, sourceSave](const juce::String& pluginErrors) {
             if (safe == nullptr) return;
+            safe->recoveryPhase_ = safeMode::recoverySucceeded(safe->recoveryPhase_);
             if (pluginErrors.isNotEmpty())
                 safe->showError("The session was restored, but some plugins could not be restored:\n"
                                 + pluginErrors);
@@ -3372,12 +3429,13 @@ void MainComponent::restoreCrashedSession() {
                 }
             }
             safe->audioEngine.openStripsDevicesAsync();
-            safe->queuePluginScan();
+            safe->flushPendingPluginScan();
         });
         if (startError.isNotEmpty()) {
+            recoveryPhase_ = safeMode::recoverySucceeded(recoveryPhase_);
             showError(startError);
             audioEngine.openDefaultDevicesAsync();
-            queuePluginScan();
+            flushPendingPluginScan();
         }
     } else {
         juce::Component::SafePointer<MainComponent> safe(this);
@@ -3387,16 +3445,18 @@ void MainComponent::restoreCrashedSession() {
             [safe] {
                 if (safe == nullptr) return;
                 safe->audioEngine.openDefaultDevicesAsync();
-                safe->queuePluginScan();
+                safe->flushPendingPluginScan();
             });
     }
     // The restored crash session has no named save behind it, so Save must
     // ask for a name instead of claiming everything is written.
     namedSaveDirty_ = true;
-    const auto saveFailure = SceneBridge::takeSaveFailureNote();
-    if (saveFailure.isNotEmpty()) {
-        showError("The session from your last quit could not be saved, so the previous "
-                  "session was restored.\n" + saveFailure);
+    if (!safeMode::recoveryDecisionPending(recoveryPhase_)) {
+        const auto saveFailure = SceneBridge::takeSaveFailureNote();
+        if (saveFailure.isNotEmpty()) {
+            showError("The session from your last quit could not be saved, so the previous "
+                      "session was restored.\n" + saveFailure);
+        }
     }
     timerCallback();
 }
@@ -3450,8 +3510,8 @@ void MainComponent::startNormalSession() {
 void MainComponent::saveSceneOnExit() {
     // The controller never writes: exit autosave has a single writer.
     if (!second_window::canAutosaveFrom(!isController_)) return;
-    if (!safeMode::allowsSessionWrites()) {
-        juce::Logger::writeToLog("exit autosave skipped in safe mode");
+    if (blocksSessionWrites()) {
+        juce::Logger::writeToLog("exit autosave skipped: session is read-only or recovery is pending");
         return;
     }
     if (audioEngine.isSceneRestoreActive()) {
@@ -3471,7 +3531,7 @@ void MainComponent::saveSceneOnExit() {
 }
 
 void MainComponent::pollSceneChanges() {
-    if (!safeMode::allowsSessionWrites()) return;
+    if (blocksSessionWrites()) return;
     const auto nowMs = juce::Time::getMillisecondCounterHiRes();
     if (nowMs < nextScenePollMs_) return;
     nextScenePollMs_ = nowMs + kScenePollIntervalMs;
@@ -3530,7 +3590,7 @@ void MainComponent::pollSceneChanges() {
 }
 
 void MainComponent::checkFullSceneSafetyNet() {
-    if (!safeMode::allowsSessionWrites()) return;
+    if (blocksSessionWrites()) return;
     if (sceneLoading_ || audioEngine.isSceneRestoreActive() || audioEngine.isOpeningDevices())
         return;
     if (audioEngine.getChannels().empty() || audioEngine.getOutputs().empty()) return;
@@ -3564,7 +3624,7 @@ void MainComponent::checkFullSceneSafetyNet() {
 }
 
 void MainComponent::autosaveIfChanged() {
-    if (!safeMode::allowsSessionWrites()) return;
+    if (blocksSessionWrites()) return;
     // A restore or device open owns the rig: capturing now would mix the old
     // and new strips, or save a half-built output list. Leave the pending
     // change in place; the next quiet interval retries it.
@@ -3596,11 +3656,11 @@ void MainComponent::autosaveIfChanged() {
 }
 
 void MainComponent::finishAutosave(pluginrack::Scene scene, bool unchangedSinceCapture) {
-    if (!safeMode::allowsSessionWrites()) {
+    if (blocksSessionWrites()) {
         autosaveCaptureInFlight_ = false;
         sceneChangedSinceSave_ = false;
         autosaveDueSinceMs_ = 0.0;
-        juce::Logger::writeToLog("autosave skipped in safe mode");
+        juce::Logger::writeToLog("autosave skipped: session is read-only or recovery is pending");
         return;
     }
     const auto json = pluginrack::toJson(scene);

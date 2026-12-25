@@ -123,6 +123,13 @@ TEST_CASE("safe mode refuses session writes before touching disk") {
     CHECK_FALSE(SceneBridge::deleteSave("SafeModeMustNotWrite"));
     CHECK(SceneBridge::renameSave("SafeModeMustNotWrite", "Other")
           == safeMode::kWriteBlockedMessage);
+    CHECK(SceneBridge::quarantineCrashedAutosave() == juce::File());
+    CHECK(SceneBridge::takeSaveFailureNote().isEmpty());
+    // Crash-recovery marker and note writers are no-ops in safe mode.
+    SceneBridge::writeCleanExitMarker();
+    SceneBridge::writeRestoreAttemptMarker();
+    SceneBridge::clearRestoreAttemptMarker();
+    SceneBridge::writeSaveFailureNote("must not write");
     // Read-only naming validation still works.
     juce::String clean;
     CHECK(SceneBridge::checkSaveName("Mix", clean).isEmpty());

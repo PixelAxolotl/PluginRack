@@ -385,13 +385,14 @@ void SceneBridge::setDefaultSaveName(const juce::String& name) {
 }
 
 void SceneBridge::writeSaveFailureNote(const juce::String& error) {
-    if (!safeMode::allowsSessionWrites()) return;
+    if (!safeMode::allowsRecoveryWrites()) return;
     const auto directoryResult = getScenesDirectory().createDirectory();
     if (directoryResult.failed()) return;
     saveFailureNoteFile().replaceWithText(error.substring(0, 4096));
 }
 
 juce::String SceneBridge::takeSaveFailureNote() {
+    if (!safeMode::allowsRecoveryWrites()) return {};
     const auto file = saveFailureNoteFile();
     if (!file.existsAsFile()) return {};
     const auto note = file.loadFileAsString().trim();
@@ -404,6 +405,7 @@ juce::File SceneBridge::getCleanExitMarkerFile() {
 }
 
 void SceneBridge::writeCleanExitMarker() {
+    if (!safeMode::allowsRecoveryWrites()) return;
     const auto directoryResult = getScenesDirectory().createDirectory();
     if (directoryResult.failed()) return;
     getCleanExitMarkerFile().replaceWithText(juce::String(juce::Time::currentTimeMillis()));
@@ -426,12 +428,14 @@ juce::File SceneBridge::getRestoreAttemptMarkerFile() {
 }
 
 void SceneBridge::writeRestoreAttemptMarker() {
+    if (!safeMode::allowsRecoveryWrites()) return;
     const auto directoryResult = getScenesDirectory().createDirectory();
     if (directoryResult.failed()) return;
     getRestoreAttemptMarkerFile().replaceWithText("restore in progress");
 }
 
 void SceneBridge::clearRestoreAttemptMarker() {
+    if (!safeMode::allowsRecoveryWrites()) return;
     getRestoreAttemptMarkerFile().deleteFile();
 }
 
@@ -440,6 +444,7 @@ bool SceneBridge::hasRestoreAttemptMarker() {
 }
 
 juce::File SceneBridge::quarantineCrashedAutosave() {
+    if (!safeMode::allowsRecoveryWrites()) return {};
     // Move every autosave candidate, not just last.json: loadDefaultOrLast
     // walks the same list, so a .bak or a legacy file left behind would
     // hand the crashing session straight back to the next launch.

@@ -10,6 +10,7 @@
 
 #include "AudioEngine.h"
 #include <pluginrack/SceneDocument.h>
+#include "SafeMode.h"
 #include "SecondWindowPolicy.h"
 #include "IoView.h"
 #include "MixerComponent.h"
@@ -290,8 +291,10 @@ public:
     // Safe mode is a one-session, process-local read-only recovery state:
     // plugin scans/loads/editors and every session write are refused.
     bool isSafeMode() const;
+    bool blocksSessionWrites() const;
+    bool blocksRecoveryWrites() const;
     void enableSafeModeForSession();
-    void startSafeModeSession();
+    void startSafeModeSession(const juce::String& reason = {});
     // On failed recovery: offer a safe-mode session, or run continueNormally.
     void offerSafeModeAfterFailedRecovery(const juce::String& failure,
                                           std::function<void()> startSafe,
@@ -423,6 +426,9 @@ private:
     bool refuseSaveWhileRestoring();
     bool refuseWriteInSafeMode();
     void queuePluginScan();
+    void flushPendingPluginScan();
+    void startPluginScan();
+    void showSafeModeReason(const juce::String& reason);
     // Debounced autosave: a cheap poll notices edits, then last.json is
     // written once, 30 seconds after the last edit, so a process that never
     // reaches shutdown() still leaves the session on disk.
@@ -551,6 +557,10 @@ private:
     bool audioInitQueued_ = false;
     // Same rule for the plugin scan: it spawns a child process per bundle.
     bool pluginScanQueued_ = false;
+    // Startup recovery and failed-recovery decision gate scans and writes
+    // explicitly; never inferred from file timestamps during paint re-entry.
+    safeMode::RecoveryPhase recoveryPhase_ = safeMode::RecoveryPhase::StartupPending;
+    safeMode::PendingPluginScan pendingPluginScan_;
     // Second-window (tablet controller) mode: shares the main window's
     // engine, never opens devices, never writes saves. Selection and current
     // view stay local because every view object is per-window.
