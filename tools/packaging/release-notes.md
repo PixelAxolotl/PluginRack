@@ -23,8 +23,19 @@ Get-FileHash .\PluginRack-@VERSION@-win64-setup.exe -Algorithm SHA256
 
 ## Upgrading
 
-Saves, snapshots, device settings and recordings under `%APPDATA%\PluginRack`
-are kept. Back them up before a major upgrade.
+Saves, snapshots and settings in `%APPDATA%\PluginRack` are kept, and so are
+recordings in the record folder you chose in Settings. Back up both before a
+major upgrade.
+
+## Known limitations
+
+- Changing the buffer size waits for the audio driver. If the driver hangs, the
+  window stops responding until it answers.
+- A save that cannot be read is copied beside the original as
+  `<save>.json.unreadable.bak` in `%APPDATA%\PluginRack\scenes` before anything
+  replaces it. The app mentions this only in its log and never deletes the copies.
+- `docs/release-validation.md` in the source lists the hardware and long-duration
+  checks and whether each one has been run.
 
 ## Requirements
 
