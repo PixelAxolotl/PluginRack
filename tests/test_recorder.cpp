@@ -1,6 +1,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_approx.hpp>
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -281,6 +282,45 @@ TEST_CASE("streaming WAV refuses to clobber an existing .part or destination") {
         REQUIRE(text == "original");
     }
     REQUIRE(fs::exists(dir / "late.wav.part"));
+    fs::remove_all(dir);
+}
+
+TEST_CASE("concurrent streaming writers cannot both create the same path") {
+    const auto dir = tempDir("wavrace");
+    for (int round = 0; round < 16; ++round) {
+        const auto path = (dir / ("race" + std::to_string(round) + ".wav")).string();
+        std::atomic<int> ready{0};
+        std::atomic<bool> go{false};
+        std::atomic<int> attempted{0};
+        std::atomic<int> opened{0};
+        std::atomic<bool> failed{false};
+        std::vector<std::thread> threads;
+        for (int t = 0; t < 2; ++t) {
+            threads.emplace_back([&, t] {
+                StreamingWavWriter w;
+                ready.fetch_add(1);
+                while (!go.load()) std::this_thread::yield();
+                const bool won = w.open(path, 1, 48000, WavSampleFormat::Float32);
+                if (won) opened.fetch_add(1);
+                attempted.fetch_add(1);
+                while (attempted.load() < 2) std::this_thread::yield();
+                if (!won) return;
+                const std::vector<float> data(16, t == 0 ? 0.25f : -0.25f);
+                if (!w.append(data) || !w.finalize()) failed.store(true);
+            });
+        }
+        while (ready.load() < 2) std::this_thread::yield();
+        go.store(true);
+        for (auto& thread : threads) thread.join();
+        REQUIRE(opened.load() == 1);
+        REQUIRE_FALSE(failed.load());
+        const WavData r = readWav(path);
+        REQUIRE(r.samples.size() == 16u);
+        for (const float s : r.samples) {
+            REQUIRE((s == Catch::Approx(0.25f).margin(1e-6) ||
+                     s == Catch::Approx(-0.25f).margin(1e-6)));
+        }
+    }
     fs::remove_all(dir);
 }
 
