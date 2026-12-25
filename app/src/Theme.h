@@ -498,16 +498,14 @@ inline juce::Rectangle<int> appDisplayArea() {
     return {};
 }
 
-// Requested size shrunk to a work area with the margin placeWindowOverApp
-// uses, so preferred and minimum sizes both fit smaller screens.
+// Requested size shrunk to a work area (placeWindowOverApp's margin).
 inline juce::Point<int> fitSizeToDisplay(int width, int height, juce::Rectangle<int> display) {
     if (display.isEmpty()) return { width, height };
     return { juce::jmin(width, juce::jmax(160, display.getWidth() - 24)),
              juce::jmin(height, juce::jmax(120, display.getHeight() - 24)) };
 }
 
-// Bounds shrunk to the work area then slid fully inside it, so a position
-// saved on a now-unplugged display lands reachable on a visible one.
+// Bounds shrunk to the work area, then slid fully inside it.
 inline juce::Rectangle<int> constrainToDisplayArea(juce::Rectangle<int> desired,
                                                    juce::Rectangle<int> display) {
     if (display.isEmpty() || desired.isEmpty()) return desired;
@@ -517,10 +515,8 @@ inline juce::Rectangle<int> constrainToDisplayArea(juce::Rectangle<int> desired,
         .constrainedWithin(display);
 }
 
-// Reachable from this display: the title-bar strip (top 32 px) fully visible
-// vertically with at least the fit-size floors of title/body showing, so a
-// spanning window can be dragged back instead of being collapsed onto one
-// display on every focus.
+// Reachable from this display iff the title strip is fully on-screen
+// vertically and title/body show at least the fit-size floors.
 inline bool boundsRemainAccessible(juce::Rectangle<int> bounds, juce::Rectangle<int> display) {
     if (bounds.isEmpty() || display.isEmpty()) return false;
     constexpr int kTitleBarH = 32;
@@ -533,21 +529,27 @@ inline bool boundsRemainAccessible(juce::Rectangle<int> bounds, juce::Rectangle<
         && visible.getHeight() >= 120;
 }
 
-// Reachable bounds unchanged; stranded bounds (clipped title bar, sliver, or
-// no intersection after a display was unplugged) recovered to the fallback.
-inline juce::Rectangle<int> recoverBoundsToDisplay(juce::Rectangle<int> desired,
-                                                   juce::Rectangle<int> display,
-                                                   juce::Rectangle<int> fallbackDisplay) {
-    if (desired.isEmpty() || boundsRemainAccessible(desired, display)) return desired;
-    return constrainToDisplayArea(desired, fallbackDisplay.isEmpty() ? display : fallbackDisplay);
+// Bounds accepted by any display stay put (a spanning title may sit on the
+// smaller-overlap screen); stranded bounds recover to the fallback display.
+inline juce::Rectangle<int> recoverBoundsToDisplays(juce::Rectangle<int> desired,
+                                                    const std::vector<juce::Rectangle<int>>& displays,
+                                                    juce::Rectangle<int> fallbackDisplay) {
+    if (desired.isEmpty()) return desired;
+    for (const auto& display : displays)
+        if (boundsRemainAccessible(desired, display)) return desired;
+    const auto target = fallbackDisplay.isEmpty()
+                            ? (displays.empty() ? juce::Rectangle<int>{} : displays.front())
+                            : fallbackDisplay;
+    return constrainToDisplayArea(desired, target);
 }
 
 inline juce::Rectangle<int> constrainToVisibleDisplay(juce::Rectangle<int> desired) {
     auto& displays = juce::Desktop::getInstance().getDisplays();
-    juce::Rectangle<int> display;
-    if (auto* found = displays.getDisplayForRect(desired.toFloat()))
-        display = found->userBounds.toNearestInt();
-    return recoverBoundsToDisplay(desired, display, appDisplayArea());
+    std::vector<juce::Rectangle<int>> areas;
+    areas.reserve(static_cast<size_t>(displays.displays.size()));
+    for (const auto& display : displays.displays)
+        areas.push_back(display.userBounds.toNearestInt());
+    return recoverBoundsToDisplays(desired, areas, appDisplayArea());
 }
 
 // Where a floating window should be centred: over the app window when it is

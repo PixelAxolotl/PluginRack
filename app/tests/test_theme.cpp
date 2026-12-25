@@ -282,14 +282,13 @@ TEST_CASE("boundsRemainAccessible accepts spanning windows with a reachable titl
     REQUIRE_FALSE(theme::ui::boundsRemainAccessible(spanning, {}));
 }
 
-TEST_CASE("recoverBoundsToDisplay leaves spanning windows alone and rescues stranded ones", "[theme]") {
+TEST_CASE("recoverBoundsToDisplays leaves spanning windows alone and rescues stranded ones", "[theme]") {
     const juce::Rectangle<int> left(0, 0, 1920, 1040);
     const juce::Rectangle<int> right(1920, 0, 1920, 1080);
+    const std::vector<juce::Rectangle<int>> displays{ left, right };
 
-    // Regression guard: constrainToDisplayArea alone would collapse this onto
-    // the left display (x 1500 -> 720); recovery must leave it spanning.
     const juce::Rectangle<int> spanning(1500, 100, 1200, 900);
-    const auto kept = theme::ui::recoverBoundsToDisplay(spanning, left, left);
+    const auto kept = theme::ui::recoverBoundsToDisplays(spanning, displays, left);
     REQUIRE(kept.getX() == 1500);
     REQUIRE(kept.getY() == 100);
     REQUIRE(kept.getWidth() == 1200);
@@ -297,7 +296,7 @@ TEST_CASE("recoverBoundsToDisplay leaves spanning windows alone and rescues stra
 
     // No intersection anywhere: rescued fully inside the fallback display.
     const juce::Rectangle<int> stranded(5000, 50, 1000, 700);
-    const auto rescued = theme::ui::recoverBoundsToDisplay(stranded, left, right);
+    const auto rescued = theme::ui::recoverBoundsToDisplays(stranded, displays, right);
     REQUIRE(rescued.getX() == 2840);
     REQUIRE(rescued.getY() == 50);
     REQUIRE(rescued.getWidth() == 1000);
@@ -307,13 +306,38 @@ TEST_CASE("recoverBoundsToDisplay leaves spanning windows alone and rescues stra
     REQUIRE(rescued.getBottom() <= right.getBottom());
 
     // Title-bar-clipped bounds are stranded too, even with body visible.
-    const auto clipped = theme::ui::recoverBoundsToDisplay(
-        juce::Rectangle<int>(100, -20, 1200, 800), left, left);
+    const auto clipped = theme::ui::recoverBoundsToDisplays(
+        juce::Rectangle<int>(100, -20, 1200, 800), displays, left);
     REQUIRE(clipped.getY() == 0);
 
-    // No fallback: constrain onto the bounds' own display.
-    const auto ontoLeft = theme::ui::recoverBoundsToDisplay(stranded, left, {});
+    // No fallback: constrain onto the first display.
+    const auto ontoLeft = theme::ui::recoverBoundsToDisplays(stranded, displays, {});
     REQUIRE(ontoLeft.getX() >= left.getX());
     REQUIRE(ontoLeft.getRight() <= left.getRight());
     REQUIRE(ontoLeft.getBottom() <= left.getBottom());
+
+    // No displays at all: bounds pass through untouched.
+    const auto untouched = theme::ui::recoverBoundsToDisplays(stranded, {}, {});
+    REQUIRE(untouched.getX() == stranded.getX());
+    REQUIRE(untouched.getWidth() == stranded.getWidth());
+}
+
+TEST_CASE("recoverBoundsToDisplays preserves stacked windows whose title is on the smaller overlap", "[theme]") {
+    // Stacked layout: top display above the primary. The window's title bar
+    // (y -200..-168) sits only on the top display, while most of its body
+    // (1040x1200 of 1400x1200) lies on the bottom display, so a
+    // largest-overlap-only check against the bottom display would move it.
+    const juce::Rectangle<int> bottom(0, 0, 1920, 1040);
+    const juce::Rectangle<int> top(0, -1080, 1920, 1080);
+    const juce::Rectangle<int> bounds(100, -200, 1200, 1400);
+
+    REQUIRE_FALSE(theme::ui::boundsRemainAccessible(bounds, bottom));
+    REQUIRE(theme::ui::boundsRemainAccessible(bounds, top));
+
+    const std::vector<juce::Rectangle<int>> displays{ bottom, top };
+    const auto kept = theme::ui::recoverBoundsToDisplays(bounds, displays, bottom);
+    REQUIRE(kept.getX() == bounds.getX());
+    REQUIRE(kept.getY() == bounds.getY());
+    REQUIRE(kept.getWidth() == bounds.getWidth());
+    REQUIRE(kept.getHeight() == bounds.getHeight());
 }

@@ -306,8 +306,7 @@ public:
             setIcon(icon);
     }
 
-    // Tray/second-launch reopen: unminimise first, then rescue bounds
-    // stranded on a removed display before showing (spanning windows stay).
+    // Unminimise before constraining, or minimised bounds are not real.
     void recoverAndShow() {
         if (isMinimised()) setMinimised(false);
         setBounds(theme::ui::constrainToVisibleDisplay(getBounds()));
@@ -422,8 +421,7 @@ public:
         juce::ignoreUnused(commandLine);
         if (mainWindow == nullptr) return;
         // Show the session that already exists instead of doing nothing: the
-        // window may be minimised, hidden in the tray, or stranded on a
-        // display that was removed while it was hidden.
+        // window may be minimised, or hidden in the tray.
         mainWindow->recoverAndShow();
         juce::Logger::writeToLog("second launch: focused the running window");
     }
