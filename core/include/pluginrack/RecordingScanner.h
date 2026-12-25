@@ -76,6 +76,10 @@ bool readTakeManifest(const std::filesystem::path& takeFolder,
 // folder.
 std::vector<std::filesystem::path> logicalTrackFiles(const std::filesystem::path& file);
 
+// First file of logicalTrackFiles(file): the canonical file that represents
+// the whole playable track. Returns `file` when it stands alone.
+std::filesystem::path canonicalTrackFile(const std::filesystem::path& file);
+
 struct RecordedTake {
     std::filesystem::path folder;
     std::string name;        // folder name

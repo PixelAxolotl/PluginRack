@@ -393,6 +393,8 @@ TEST_CASE("split WAV parts play as one continuous track") {
     WavFileStream fromPart;
     REQUIRE(fromPart.open(dir.file("Take_part2.wav"), 48000.0));
     CHECK(fromPart.lengthFrames() == static_cast<std::uint64_t>(total));
+    CHECK(pluginrack::canonicalTrackFile(dir.path / "Take_part2.wav") ==
+          dir.path / "Take.wav");
 
     // Resampling fetches across part boundaries too.
     WavFileStream resampled;
@@ -497,6 +499,25 @@ TEST_CASE("legacy and unlisted files stay standalone instead of grouping by suff
         REQUIRE(part.open(unlistedBase.file("Take_part2.wav"), 48000.0));
         CHECK(part.lengthFrames() == 900u);
     }
+}
+
+TEST_CASE("a later part with a missing earlier part plays itself instead of base") {
+    TempDir dir;
+    REQUIRE(writeStreaming(dir.file("Take.wav"), makeSignal(1200, 1, rampSample), 1, 48000,
+                           WavSampleFormat::Float32));
+    REQUIRE(writeStreaming(dir.file("Take_part3.wav"), makeSignal(700, 1, rampSample), 1, 48000,
+                           WavSampleFormat::Float32));
+    REQUIRE(writeTakeMarker(dir.path, {"Take.wav", "Take_part2.wav", "Take_part3.wav"}));
+    const fs::path basePath = dir.path / "Take.wav";
+    const fs::path part3Path = dir.path / "Take_part3.wav";
+    CHECK(pluginrack::canonicalTrackFile(basePath) == basePath);
+    CHECK(pluginrack::canonicalTrackFile(part3Path) == part3Path);
+    WavFileStream base;
+    REQUIRE(base.open(dir.file("Take.wav"), 48000.0));
+    CHECK(base.lengthFrames() == 1200u);
+    WavFileStream selected;
+    REQUIRE(selected.open(dir.file("Take_part3.wav"), 48000.0));
+    CHECK(selected.lengthFrames() == 700u);
 }
 
 TEST_CASE("file player plays a file sample for sample at the engine rate") {

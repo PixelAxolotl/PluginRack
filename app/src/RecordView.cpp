@@ -50,6 +50,10 @@ juce::String trackMeta(const pluginrack::RecordedTrack& track) {
     return text;
 }
 
+juce::String trackCountLabel(int count) {
+    return juce::String(count) + (count == 1 ? " track" : " tracks");
+}
+
 juce::String trackLabel(const pluginrack::RecordedTrack& track) {
     const std::string& base = track.baseName.empty() ? track.name : track.baseName;
     juce::String label = juce::String::fromUTF8(base.c_str());
@@ -179,14 +183,12 @@ RecordView::TakeRow::TakeRow(const pluginrack::RecordedTake& take, bool expanded
     nameLabel.setInterceptsMouseClicks(false, false);
     addAndMakeVisible(nameLabel);
 
-    const int trackCount = take.trackCount > 0 ? static_cast<int>(take.trackCount)
-                                               : static_cast<int>(take.tracks.size());
+    const int fileCount = static_cast<int>(take.tracks.size());
+    const int trackCount = take.trackCount > 0 ? static_cast<int>(take.trackCount) : fileCount;
     juce::String meta = juce::String(pluginrack::formatTakeLength(take.seconds)) + " - "
-                        + juce::String(trackCount)
-                        + (trackCount == 1 ? " track" : " tracks");
-    if (take.tracks.size() > static_cast<std::size_t>(trackCount)) {
-        meta += " - " + juce::String(static_cast<int>(take.tracks.size())) + " parts";
-    }
+                        + trackCountLabel(trackCount);
+    if (fileCount > trackCount)
+        meta += " - " + juce::String(fileCount) + " files";
     meta += " - " + sizeText(take.sizeBytes);
     if (take.partial) meta += " - unfinished";
     metaLabel.setText(meta, juce::dontSendNotification);
@@ -792,11 +794,12 @@ void RecordView::rebuildTakeRows() {
         const bool expanded = expandedTakes.contains(folder.getFullPathName());
         auto row = std::make_unique<TakeRow>(take, expanded, static_cast<bool>(onPlayTake),
                                              isTakeBusy(folder));
-        const int trackCount = take.trackCount > 0 ? static_cast<int>(take.trackCount)
-                                                   : static_cast<int>(take.tracks.size());
-        const auto summary = juce::String::fromUTF8(take.name.c_str()) + " ("
-                             + juce::String(trackCount) + " tracks, "
-                             + sizeText(take.sizeBytes) + ")";
+        const int fileCount = static_cast<int>(take.tracks.size());
+        const int trackCount = take.trackCount > 0 ? static_cast<int>(take.trackCount) : fileCount;
+        juce::String summary = juce::String::fromUTF8(take.name.c_str()) + " ("
+                               + trackCountLabel(trackCount);
+        if (fileCount > trackCount) summary += ", " + juce::String(fileCount) + " files";
+        summary += ", " + sizeText(take.sizeBytes) + ")";
         row->onToggleExpand = [this, folder] {
             const auto key = folder.getFullPathName();
             if (expandedTakes.contains(key)) expandedTakes.removeString(key);

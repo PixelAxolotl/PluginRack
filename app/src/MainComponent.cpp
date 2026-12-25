@@ -30,8 +30,7 @@ juce::File toJuceFile(const std::filesystem::path& path) {
 }
 
 juce::File canonicalTrackFile(const juce::File& wav) {
-    const auto files = pluginrack::logicalTrackFiles(toFsPath(wav));
-    return files.empty() ? wav : toJuceFile(files.front());
+    return toJuceFile(pluginrack::canonicalTrackFile(toFsPath(wav)));
 }
 
 // How long the scene must stay unchanged before the autosave writes it.

@@ -14,6 +14,15 @@ std::filesystem::path toFsPath(const juce::File& file) {
     return std::filesystem::path(std::wstring(file.getFullPathName().toWideCharPointer()));
 }
 
+juce::File toJuceFile(const std::filesystem::path& path) {
+    return juce::File(juce::String(path.wstring().c_str()));
+}
+
+juce::File canonicalTrack(const juce::File& file) {
+    if (file == juce::File()) return file;
+    return toJuceFile(pluginrack::canonicalTrackFile(toFsPath(file)));
+}
+
 std::string lowerAscii(std::string s) {
     for (char& c : s) {
         if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
@@ -111,30 +120,22 @@ juce::String fileTitle(const juce::File& file, const TakeManifestInfo& manifest)
     return stem;
 }
 
-juce::Array<juce::File> takeWavFiles(const juce::File& folder,
-                                     const TakeManifestInfo& manifest) {
+juce::Array<juce::File> takeWavFiles(const juce::File& folder) {
     juce::Array<juce::File> files;
     if (folder == juce::File() || !folder.isDirectory()) return files;
-    files = folder.findChildFiles(juce::File::findFiles, false, "*.wav");
-    std::sort(files.begin(), files.end(), [&manifest](const juce::File& a, const juce::File& b) {
-        const std::string aStem = a.getFileNameWithoutExtension().toStdString();
-        const std::string bStem = b.getFileNameWithoutExtension().toStdString();
-        std::string aBase, bBase;
-        int aPart = 1, bPart = 1;
-        const bool aIsPart = manifest.listed(aStem) &&
-                             pluginrack::parseRecordingPartStem(aStem, aBase, aPart) &&
-                             manifest.listed(aBase);
-        const bool bIsPart = manifest.listed(bStem) &&
-                             pluginrack::parseRecordingPartStem(bStem, bBase, bPart) &&
-                             manifest.listed(bBase);
-        if (aIsPart && bIsPart) {
-            const int baseOrder =
-                juce::String::fromUTF8(aBase.c_str())
-                    .compareIgnoreCase(juce::String::fromUTF8(bBase.c_str()));
-            if (baseOrder != 0) return baseOrder < 0;
-            if (aPart != bPart) return aPart < bPart;
-        }
-        return a.getFileName().compareIgnoreCase(b.getFileName()) < 0;
+    juce::StringArray seen;
+    const auto rawFiles = folder.findChildFiles(juce::File::findFiles, false, "*.wav");
+    for (const auto& raw : rawFiles) {
+        const juce::File canonical = canonicalTrack(raw);
+        const auto key = canonical.getFullPathName().toLowerCase();
+        if (seen.contains(key)) continue;
+        seen.add(key);
+        files.add(canonical);
+    }
+    std::sort(files.begin(), files.end(), [](const juce::File& a, const juce::File& b) {
+        const int byName = a.getFileName().compareIgnoreCase(b.getFileName());
+        if (byName != 0) return byName < 0;
+        return a.getFullPathName().compareIgnoreCase(b.getFullPathName()) < 0;
     });
     return files;
 }
@@ -275,7 +276,7 @@ void PatchView::timerCallback() {
         if (page == Page::Playback) {
             const auto list = recordedTakesWithSelection(audioEngine.listRecordedTakes(1000),
                                                          selectedTake);
-            const auto files = takeWavFiles(selectedTake, readTakeManifestInfo(selectedTake));
+            const auto files = takeWavFiles(selectedTake);
             if (takeDiskSignature(list, selectedTake, files) != takeSignature) rebuild();
         }
     }
@@ -342,15 +343,19 @@ void PatchView::rebuild() {
             card.hue = e.hue;
             card.id = e.id;
             const auto state = audioEngine.getChannelPlaybackState(e.id);
-            card.subtitle = state.isRecordingSource
-                                ? juce::String("Plays ") + juce::File(state.file).getFileNameWithoutExtension()
-                                : juce::String("Live input");
-            card.file = juce::File(state.file);
+            if (state.isRecordingSource && state.file.isNotEmpty()) {
+                card.file = canonicalTrack(juce::File(state.file));
+                card.subtitle = juce::String("Plays ") + card.file.getFileNameWithoutExtension();
+            } else {
+                card.file = juce::File();
+                card.subtitle = state.isRecordingSource ? juce::String("Plays a missing file")
+                                                        : juce::String("Live input");
+            }
             card.connected = state.isRecordingSource;
             rightCards.push_back(card);
         }
         const auto manifest = readTakeManifestInfo(selectedTake);
-        const auto files = takeWavFiles(selectedTake, manifest);
+        const auto files = takeWavFiles(selectedTake);
         takeSignature = takeDiskSignature(takes, selectedTake, files);
         for (const auto& file : files) {
             Card card;
@@ -588,11 +593,6 @@ void PatchView::commitDrop(int fromIndex, juce::Point<int> pos) {
     }
     for (const auto& channel : rightCards) {
         if (!channel.box.expanded(8).contains(pos)) continue;
-        // The channel that played this file until now gets its live input
-        // back; the new channel is switched straight to the file.
-        for (const auto& other : rightCards)
-            if (other.id != channel.id && other.file == source.file)
-                audioEngine.clearChannelPlayback(other.id, true);
         const auto error = audioEngine.setChannelPlaybackFile(channel.id, source.file);
         if (error.isNotEmpty())
             juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon, "PluginRack", error);

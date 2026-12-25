@@ -411,6 +411,11 @@ std::vector<fs::path> logicalTrackFiles(const fs::path& file) {
     return sequence;
 }
 
+fs::path canonicalTrackFile(const fs::path& file) {
+    const auto files = logicalTrackFiles(file);
+    return files.empty() ? file : files.front();
+}
+
 bool parseTakeFolderName(const std::string& name, std::tm& localTime) {
     if (name.size() < 15 || name[8] != '_') return false;
     for (std::size_t i = 0; i < 15; ++i) {
