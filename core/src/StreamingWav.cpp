@@ -23,6 +23,7 @@
  #include <sys/stat.h>
 #else
  #include <fcntl.h>
+ #include <sys/file.h>
  #include <unistd.h>
 #endif
 
@@ -127,6 +128,10 @@ bool StreamingWavWriter::open(const std::string& path, int numChannels, int samp
     const int fd = ::open(tempFs.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0666);
     if (fd < 0) {
         return fail(errno == EEXIST ? "temporary file already exists" : "cannot create file");
+    }
+    if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        ::close(fd);
+        return fail("cannot lock temporary recording");
     }
     out_ = ::fdopen(fd, "wb");
     if (out_ == nullptr) {

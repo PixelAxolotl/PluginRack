@@ -956,6 +956,10 @@ MainComponent::MainComponent(AudioEngine* shared, bool controller)
             }
             return;
         }
+        if (router.getRecordView().isRecovering()) {
+            showError("Wait for WAV recovery to finish before recording.");
+            return;
+        }
         const auto started = audioEngine.startRecording();
         if (!started.ok) showError(started.error);
     };
