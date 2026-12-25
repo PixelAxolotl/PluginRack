@@ -1,5 +1,6 @@
 #include <catch2/catch_test_macros.hpp>
 
+#include <cstdint>
 #include <vector>
 
 #include <pluginrack/ClockFailover.h>
@@ -120,4 +121,86 @@ TEST_CASE("reclaim attempts are rate-limited, capped and reset per episode",
     CHECK(wrapped.shouldAttempt("A", 0xFFFFFF00u, 5000, 3));
     CHECK_FALSE(wrapped.shouldAttempt("A", 0x00000100u, 5000, 3)); // 512 < 5000
     CHECK(wrapped.shouldAttempt("A", 0x00001400u, 5000, 3));      // 5376 >= 5000
+}
+
+TEST_CASE("fallback clock cadence follows elapsed time without accumulating error",
+          "[clock][fallback]") {
+    for (const int rate : {48000, 44100}) {
+        for (const int block : {256, 512}) {
+            pluginrack::FallbackClock clock;
+            clock.configure(block, rate);
+            const int interval = clock.timerIntervalMs();
+            const double idealMs = 1000.0 * static_cast<double>(block)
+                                   / static_cast<double>(rate);
+            CHECK(interval >= 1);
+            CHECK(static_cast<double>(interval) >= idealMs);
+            CHECK(static_cast<double>(interval) < idealMs + 1.0);
+
+            long long renderedBlocks = 0;
+            const int wakes = (60 * 1000) / interval;
+            for (int i = 0; i < wakes; ++i)
+                renderedBlocks += clock.blocksDue(static_cast<double>(interval));
+
+            const double elapsedMs = static_cast<double>(wakes) * interval;
+            const double elapsedSamples = elapsedMs * 0.001 * static_cast<double>(rate);
+            const double renderedSamples = static_cast<double>(renderedBlocks) * block;
+            CHECK(renderedBlocks > 0);
+            CHECK(renderedSamples <= elapsedSamples + 1e-6);
+            CHECK(elapsedSamples - renderedSamples < block + 1e-6);
+        }
+    }
+}
+
+TEST_CASE("fallback clock jitter over elapsed time keeps the same total",
+          "[clock][fallback]") {
+    for (const int rate : {48000, 44100}) {
+        for (const int block : {256, 512}) {
+            pluginrack::FallbackClock clock;
+            clock.configure(block, rate);
+            const double idealMs = 1000.0 * static_cast<double>(block)
+                                   / static_cast<double>(rate);
+            const double jitterMs[] = {idealMs * 0.8, idealMs * 1.35, idealMs * 0.9,
+                                       idealMs * 1.25};
+            long long renderedBlocks = 0;
+            double elapsedMs = 0.0;
+            for (int i = 0; i < 4000; ++i) {
+                const double step = jitterMs[static_cast<std::size_t>(i) % 4];
+                elapsedMs += step;
+                renderedBlocks += clock.blocksDue(step);
+            }
+            const double elapsedSamples = elapsedMs * 0.001 * static_cast<double>(rate);
+            const double renderedSamples = static_cast<double>(renderedBlocks) * block;
+            CHECK(renderedBlocks > 0);
+            CHECK(renderedSamples <= elapsedSamples + 1e-6);
+            CHECK(elapsedSamples - renderedSamples < block + 1e-6);
+        }
+    }
+}
+
+TEST_CASE("fallback clock bounds catch-up after stalls and resets on detach",
+          "[clock][fallback]") {
+    for (const int rate : {48000, 44100}) {
+        for (const int block : {256, 512}) {
+            pluginrack::FallbackClock clock;
+            clock.configure(block, rate);
+            const int interval = clock.timerIntervalMs();
+            for (int i = 0; i < 5; ++i) CHECK(clock.blocksDue(interval) >= 1);
+            CHECK(clock.blocksDue(0.0) == 0);
+            CHECK(clock.blocksDue(-10.0) == 0);
+
+            const int cap = clock.maxCatchUpBlocks();
+            CHECK(cap >= 1);
+            CHECK(clock.blocksDue(60000.0) == cap); // a 60 s stall is bounded
+            // The backlog was dropped, not carried: the next normal wake is
+            // exactly one block, not another catch-up burst.
+            CHECK(clock.blocksDue(interval) == 1);
+
+            // Reconfiguring for a new clock output/rate drops any stale cadence.
+            clock.blocksDue(60000.0);
+            clock.configure(512, 44100);
+            CHECK(clock.timerIntervalMs() == 12);
+            CHECK(clock.blocksDue(0.0) == 0);
+            CHECK(clock.blocksDue(1000.0 * 512.0 / 44100.0 + 0.01) == 1);
+        }
+    }
 }

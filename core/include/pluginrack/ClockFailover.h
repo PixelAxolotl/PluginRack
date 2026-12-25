@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -66,6 +68,54 @@ inline bool callbackStalled(std::uint64_t lastCallbackMs,
     if (age > 0x80000000u) return false;
     return static_cast<std::uint64_t>(age) > graceMs;
 }
+
+// Cadence for the free-running fallback clock. The timer only wakes the
+// scheduler; the render count comes from elapsed monotonic time, so a rounded
+// millisecond interval cannot accumulate drift. A stall renders at most the
+// catch-up bound and then rebases to now so backlog never grows.
+class FallbackClock {
+public:
+    static constexpr int kMaxCatchUpBlocks = 8;
+
+    void configure(int blockFrames, double sampleRate) noexcept {
+        blockFrames_ = blockFrames > 0 ? blockFrames : 1;
+        sampleRate_ = sampleRate > 0.0 ? sampleRate : 1.0;
+        pendingSamples_ = 0.0;
+        const double msPerBlock =
+            1000.0 * static_cast<double>(blockFrames_) / sampleRate_;
+        timerIntervalMs_ = std::max(1, static_cast<int>(std::ceil(msPerBlock)));
+        // The 1 ms timer floor can make several blocks due on one wake at high
+        // rates with small blocks; never let the catch-up bound clip those.
+        const int floorBlocks = static_cast<int>(
+            std::ceil(sampleRate_ / (1000.0 * static_cast<double>(blockFrames_))));
+        maxCatchUpBlocks_ = std::max(kMaxCatchUpBlocks, floorBlocks);
+    }
+
+    int timerIntervalMs() const noexcept { return timerIntervalMs_; }
+    int maxCatchUpBlocks() const noexcept { return maxCatchUpBlocks_; }
+
+    int blocksDue(double elapsedMs) noexcept {
+        if (!(elapsedMs > 0.0)) return 0;
+        pendingSamples_ += elapsedMs * 0.001 * sampleRate_;
+        const double due =
+            std::floor(pendingSamples_ / static_cast<double>(blockFrames_));
+        if (!(due >= 1.0)) return 0;
+        if (due > static_cast<double>(maxCatchUpBlocks_)) {
+            pendingSamples_ = 0.0;
+            return maxCatchUpBlocks_;
+        }
+        const int blocks = static_cast<int>(due);
+        pendingSamples_ -= static_cast<double>(blocks) * blockFrames_;
+        return blocks;
+    }
+
+private:
+    int blockFrames_ = 256;
+    double sampleRate_ = 44100.0;
+    double pendingSamples_ = 0.0;
+    int timerIntervalMs_ = 1;
+    int maxCatchUpBlocks_ = kMaxCatchUpBlocks;
+};
 
 // Retry policy for automatic clock reclaim. It remembers the endpoint being
 // waited for, when it last tried, and how many times it has tried. Pure so the
