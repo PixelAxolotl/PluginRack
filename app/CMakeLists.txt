@@ -157,6 +157,7 @@ target_sources(pluginrack_app PRIVATE
 target_compile_features(pluginrack_app PRIVATE cxx_std_20)
 target_compile_definitions(pluginrack_app PRIVATE
     PLUGINRACK_VERSION="${PROJECT_VERSION}"
+    PLUGINRACK_DISPLAY_VERSION="${PLUGINRACK_DISPLAY_VERSION}"
     JUCE_PLUGINHOST_VST=0
     JUCE_PLUGINHOST_VST3=1
     JUCE_STANDALONE_APPLICATION=1

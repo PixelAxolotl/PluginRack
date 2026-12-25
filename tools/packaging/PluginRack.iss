@@ -4,11 +4,11 @@
 ; The installer never touches %APPDATA%\PluginRack, so upgrades and uninstalls
 ; keep saves, snapshots, device settings and recordings.
 
-#ifndef AppVersion
-  #error AppVersion define is required (numeric, for example 2.4.0)
+#ifndef AppNumericVersion
+  #error AppNumericVersion define is required (numeric, for example 2.4.0)
 #endif
 #ifndef AppDisplayVersion
-  #define AppDisplayVersion AppVersion
+  #define AppDisplayVersion AppNumericVersion
 #endif
 #ifndef SourceDir
   #error SourceDir define is required
@@ -28,7 +28,7 @@
 [Setup]
 AppId={{62FFFB91-C461-44A7-B34F-550969295991}
 AppName={#AppName}
-AppVersion={#AppVersion}
+AppVersion={#AppDisplayVersion}
 AppVerName={#AppName} {#AppDisplayVersion}
 AppPublisher={#AppPublisher}
 AppPublisherURL={#AppUrl}
@@ -38,8 +38,8 @@ DefaultDirName={autopf}\{#AppName}
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
 LicenseFile=..\..\LICENSE
-ArchitecturesAllowed=x64
-ArchitecturesInstallIn64BitMode=x64
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=admin
 MinVersion=10.0
 OutputDir={#OutputDir}
@@ -48,7 +48,8 @@ Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
 UninstallDisplayIcon={app}\{#AppExeName}
-VersionInfoVersion={#AppVersion}
+VersionInfoVersion={#AppNumericVersion}
+VersionInfoProductTextVersion={#AppDisplayVersion}
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -66,14 +67,33 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Tasks: deskto
 
 [Run]
 ; The runtime is also shipped beside the exe, so this only repairs machines
-; where a system-wide runtime is expected by other apps or plugins.
+; where a system-wide runtime is missing or older than the bundled one.
 Filename: "{tmp}\vc_redist.x64.exe"; Parameters: "/install /quiet /norestart"; StatusMsg: "Installing Microsoft Visual C++ runtime..."; Check: NeedsVCRuntime; Flags: waituntilterminated
 Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent
 
 [Code]
 function NeedsVCRuntime: Boolean;
+var
+  InstalledVersion, BundledVersion: Int64;
 begin
   Result := not (FileExists(ExpandConstant('{sys}\vcruntime140.dll')) and
                  FileExists(ExpandConstant('{sys}\vcruntime140_1.dll')) and
                  FileExists(ExpandConstant('{sys}\msvcp140.dll')));
+  if Result then
+  begin
+    Exit;
+  end;
+
+  // Compare the installed system runtime with the DLLs installed beside the exe.
+  if not GetPackedVersion(ExpandConstant('{sys}\vcruntime140.dll'), InstalledVersion) then
+  begin
+    Result := True;
+    Exit;
+  end;
+  if not GetPackedVersion(ExpandConstant('{app}\vcruntime140.dll'), BundledVersion) then
+  begin
+    Result := True;
+    Exit;
+  end;
+  Result := ComparePackedVersion(InstalledVersion, BundledVersion) < 0;
 end;

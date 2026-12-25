@@ -4,12 +4,13 @@
 #   PluginRack-<version>-win64-portable.zip   app, Microsoft runtime, licenses, notices, notes
 #   PluginRack-<version>-win64-symbols.zip    matching PluginRack.pdb
 #   PluginRack-<version>-win64-setup.exe      Inno Setup installer (-Installer)
-#   SHA256SUMS.txt                           checksums of every file above
+#   SHA256SUMS.txt                           checksums of the planned artifacts
 #   release-notes.md                         notes for the release page
 #
 # The version defaults to the numeric CMake project version. Pass the full
 # version (for example 2.4.0-beta.1 from a v2.4.0-beta.1 tag) to mark a
-# pre-release; its numeric part must still match CMakeLists.txt.
+# pre-release; its numeric part must match CMakeLists.txt and the executable's
+# version resource.
 #
 # Examples:
 #   ./tools/packaging/package.ps1
@@ -27,6 +28,7 @@ param(
     [string]$LicensePath,
     [string]$ThirdPartyLicensesPath,
     [string]$ReleaseNotesTemplate,
+    [string]$SBOM,
     [string]$InnoSetupCompiler,
     [string]$SignTool,
     [string]$Certificate,
@@ -39,6 +41,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$script:ImportedSigningThumbprints = @()
 
 $repoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $sourceUrl = "https://github.com/PixelAxolotl/PluginRack"
@@ -55,6 +58,169 @@ function Write-TextFile {
     # BOM-less UTF-8: Windows PowerShell 5.1 otherwise writes a BOM that shows
     # up in release notes and README files.
     [IO.File]::WriteAllText($Path, $Text, (New-Object System.Text.UTF8Encoding($false)))
+}
+
+function Read-LeU16 {
+    param([byte[]]$Bytes, [int]$Offset)
+    if ($Offset -lt 0 -or ($Offset + 2) -gt $Bytes.Length) { throw "Unexpected end of file at offset $Offset" }
+    return [BitConverter]::ToUInt16($Bytes, $Offset)
+}
+
+function Read-LeU32 {
+    param([byte[]]$Bytes, [int]$Offset)
+    if ($Offset -lt 0 -or ($Offset + 4) -gt $Bytes.Length) { throw "Unexpected end of file at offset $Offset" }
+    return [BitConverter]::ToUInt32($Bytes, $Offset)
+}
+
+function Convert-PeRvaToOffset {
+    param([byte[]]$Bytes, [int]$SectionTable, [int]$SectionCount, [uint32]$Rva)
+    for ($i = 0; $i -lt $SectionCount; $i++) {
+        $section = $SectionTable + ($i * 40)
+        $virtualSize = Read-LeU32 $Bytes ($section + 8)
+        $virtualAddress = Read-LeU32 $Bytes ($section + 12)
+        $rawSize = Read-LeU32 $Bytes ($section + 16)
+        $rawPointer = Read-LeU32 $Bytes ($section + 20)
+        $span = [Math]::Max($virtualSize, $rawSize)
+        if ($Rva -ge $virtualAddress -and $Rva -lt ($virtualAddress + $span)) {
+            return [int]($rawPointer + ($Rva - $virtualAddress))
+        }
+    }
+    throw "RVA 0x$('{0:X}' -f $Rva) is not inside any PE section"
+}
+
+function Get-PeCodeViewRecord {
+    param([string]$ExecutablePath)
+    $bytes = [IO.File]::ReadAllBytes($ExecutablePath)
+    if ($bytes.Length -lt 0x40 -or $bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) {
+        throw "not a PE executable (missing MZ header)"
+    }
+    $peOffset = [int](Read-LeU32 $bytes 0x3C)
+    if (($peOffset + 24) -gt $bytes.Length -or
+        $bytes[$peOffset] -ne 0x50 -or $bytes[$peOffset + 1] -ne 0x45 -or
+        $bytes[$peOffset + 2] -ne 0 -or $bytes[$peOffset + 3] -ne 0) {
+        throw "not a PE executable (missing PE header)"
+    }
+    $sectionCount = [int](Read-LeU16 $bytes ($peOffset + 6))
+    $optionalSize = [int](Read-LeU16 $bytes ($peOffset + 20))
+    $optional = $peOffset + 24
+    if (($optional + $optionalSize) -gt $bytes.Length) { throw "truncated PE optional header" }
+    $magic = Read-LeU16 $bytes $optional
+    if ($magic -eq 0x10B) {
+        $dataDirectory = $optional + 96
+    } elseif ($magic -eq 0x20B) {
+        $dataDirectory = $optional + 112
+    } else {
+        throw "unsupported PE optional header magic 0x$('{0:X}' -f $magic)"
+    }
+    $directoryCount = Read-LeU32 $bytes ($dataDirectory - 4)
+    if ($directoryCount -le 6) { throw "PE has no debug directory entry" }
+    $debugRva = Read-LeU32 $bytes ($dataDirectory + (6 * 8))
+    $debugSize = Read-LeU32 $bytes ($dataDirectory + (6 * 8) + 4)
+    if ($debugRva -eq 0 -or $debugSize -lt 28) { throw "PE has no debug directory" }
+    $sectionTable = $optional + $optionalSize
+    if (($sectionTable + ($sectionCount * 40)) -gt $bytes.Length) { throw "truncated PE section table" }
+    $debugOffset = Convert-PeRvaToOffset $bytes $sectionTable $sectionCount $debugRva
+    if (($debugOffset + $debugSize) -gt $bytes.Length) { throw "debug directory extends past the end of the file" }
+
+    $entryCount = [int][Math]::Floor($debugSize / 28)
+    for ($i = 0; $i -lt $entryCount; $i++) {
+        $entry = $debugOffset + ($i * 28)
+        $debugType = Read-LeU32 $bytes ($entry + 12)
+        if ($debugType -ne 2) { continue }
+        $dataSize = [int](Read-LeU32 $bytes ($entry + 16))
+        $dataRva = Read-LeU32 $bytes ($entry + 20)
+        $dataPointer = [int](Read-LeU32 $bytes ($entry + 24))
+        $dataOffset = $dataPointer
+        if ($dataOffset -eq 0) { $dataOffset = Convert-PeRvaToOffset $bytes $sectionTable $sectionCount $dataRva }
+        if ($dataSize -lt 24 -or ($dataOffset + $dataSize) -gt $bytes.Length) {
+            throw "CodeView debug record extends past the end of the file"
+        }
+        if ($bytes[$dataOffset] -ne 0x52 -or $bytes[$dataOffset + 1] -ne 0x53 -or
+            $bytes[$dataOffset + 2] -ne 0x44 -or $bytes[$dataOffset + 3] -ne 0x53) {
+            throw "CodeView debug record is not in RSDS format"
+        }
+        $guidHex = ([BitConverter]::ToString($bytes, $dataOffset + 4, 16)).Replace("-", "")
+        $age = Read-LeU32 $bytes ($dataOffset + 20)
+        $pathEnd = $dataOffset + 24
+        while ($pathEnd -lt ($dataOffset + $dataSize) -and $bytes[$pathEnd] -ne 0) { $pathEnd++ }
+        $pdbName = [Text.Encoding]::ASCII.GetString($bytes, $dataOffset + 24, $pathEnd - ($dataOffset + 24))
+        return [pscustomobject]@{ GuidHex = $guidHex; Age = $age; PdbPath = $pdbName }
+    }
+    throw "PE has no CodeView RSDS debug record"
+}
+
+function Get-PdbIdentity {
+    param([string]$PdbPath)
+    $bytes = [IO.File]::ReadAllBytes($PdbPath)
+    $signature = [byte[]]@(
+        0x4D, 0x69, 0x63, 0x72, 0x6F, 0x73, 0x6F, 0x66, 0x74, 0x20,
+        0x43, 0x2F, 0x43, 0x2B, 0x2B, 0x20, 0x4D, 0x53, 0x46, 0x20, 0x37, 0x2E, 0x30, 0x30,
+        0x0D, 0x0A, 0x1A, 0x44, 0x53, 0x00, 0x00, 0x00
+    )
+    if ($bytes.Length -lt 56) { throw "not a PDB file (too short for an MSF 7.0 superblock)" }
+    for ($i = 0; $i -lt $signature.Length; $i++) {
+        if ($bytes[$i] -ne $signature[$i]) { throw "not an MSF 7.0 PDB file" }
+    }
+    $blockSize = [int](Read-LeU32 $bytes 32)
+    $blockCount = Read-LeU32 $bytes 40
+    $directorySize = [int](Read-LeU32 $bytes 44)
+    $blockMapBlock = [int](Read-LeU32 $bytes 52)
+    if ($blockSize -lt 512 -or $blockSize -gt 65536 -or ($blockSize % 512) -ne 0) {
+        throw "PDB has an invalid block size $blockSize"
+    }
+    if ($directorySize -le 0 -or $blockCount -eq 0 -or
+        ([uint64]$blockCount * [uint64]$blockSize) -gt [uint64]$bytes.Length) {
+        throw "PDB superblock describes data past the end of the file"
+    }
+    if ($blockMapBlock -lt 0 -or $blockMapBlock -ge $blockCount -or
+        (($blockMapBlock + 1) * $blockSize) -gt $bytes.Length) {
+        throw "PDB block map is outside the file"
+    }
+    $directoryBlocks = [int][Math]::Ceiling($directorySize / $blockSize)
+    if ($directoryBlocks * 4 -gt $blockSize) { throw "PDB directory block map is too large" }
+    $directory = New-Object byte[] $directorySize
+    $copied = 0
+    for ($i = 0; $i -lt $directoryBlocks; $i++) {
+        $block = [int](Read-LeU32 $bytes ($blockMapBlock * $blockSize + $i * 4))
+        if ($block -lt 0 -or $block -ge $blockCount) { throw "PDB directory block index is out of range" }
+        $offset = $block * $blockSize
+        if ($offset + $blockSize -gt $bytes.Length) { throw "PDB directory block is truncated" }
+        $take = [Math]::Min($blockSize, $directorySize - $copied)
+        [Array]::Copy($bytes, $offset, $directory, $copied, $take)
+        $copied += $take
+    }
+    $streamCount = [int](Read-LeU32 $directory 0)
+    if ($streamCount -lt 2) { throw "PDB has no PDB information stream" }
+    if ((4 + 4 * $streamCount) -gt $directorySize) { throw "PDB stream table is truncated" }
+    $stream0Size = Read-LeU32 $directory 4
+    $stream1Size = Read-LeU32 $directory 8
+    $blockListOffset = 4 + 4 * $streamCount
+    $stream0Blocks = [int][Math]::Ceiling($stream0Size / $blockSize)
+    $stream1Offset = $blockListOffset + ($stream0Blocks * 4)
+    if (($stream1Offset + 4) -gt $directorySize) { throw "PDB stream 1 block list is truncated" }
+    if ($stream1Size -lt 28) { throw "PDB information stream is too small" }
+    $stream1Block = [int](Read-LeU32 $directory $stream1Offset)
+    if ($stream1Block -lt 0 -or $stream1Block -ge $blockCount) {
+        throw "PDB information stream block is out of range"
+    }
+    $stream1 = $stream1Block * $blockSize
+    if (($stream1 + 28) -gt $bytes.Length) { throw "PDB information stream extends past the end of the file" }
+    $age = Read-LeU32 $bytes ($stream1 + 8)
+    $guidHex = ([BitConverter]::ToString($bytes, $stream1 + 12, 16)).Replace("-", "")
+    return [pscustomobject]@{ GuidHex = $guidHex; Age = $age }
+}
+
+function Get-ExeVersionResource {
+    param([string]$Path)
+    try {
+        $info = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($Path)
+    } catch {
+        throw "Could not read the version resource from ${Path}: $($_.Exception.Message)"
+    }
+    if ([string]::IsNullOrWhiteSpace($info.FileVersion)) {
+        throw "Executable $Path has no version resource"
+    }
+    return "$($info.FileMajorPart).$($info.FileMinorPart).$($info.FileBuildPart)"
 }
 
 function Find-VcRedistRoot {
@@ -93,7 +259,7 @@ function Resolve-SignTool {
             ForEach-Object { Join-Path $_.FullName "x64\signtool.exe" }
     }
     foreach ($candidate in $candidates) {
-        if ($candidate -and (Test-Path -LiteralPath $candidate)) { return $candidate }
+        if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) { return $candidate }
     }
     throw "signtool.exe was not found. Install the Windows SDK signing tools or pass -SignTool."
 }
@@ -106,16 +272,39 @@ function Resolve-InnoCompiler {
         (Join-Path $env:ProgramFiles "Inno Setup 6\ISCC.exe")
     )
     foreach ($candidate in $candidates) {
-        if ($candidate -and (Test-Path -LiteralPath $candidate)) { return $candidate }
+        if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) { return $candidate }
     }
     throw "Inno Setup 6 compiler (ISCC.exe) was not found. Install Inno Setup or pass -InnoSetupCompiler."
 }
 
-function Invoke-SignFile {
-    param([string]$Path)
-    $signToolPath = Resolve-SignTool
+function Import-SigningCertificate {
     $certificatePassword = [Environment]::GetEnvironmentVariable($CertificatePasswordEnv)
-    & $signToolPath sign /fd SHA256 /f $Certificate /p $certificatePassword /tr $TimestampUrl /td SHA256 $Path
+    $securePassword = ConvertTo-SecureString -String $certificatePassword -AsPlainText -Force
+    $before = @{}
+    foreach ($existing in Get-ChildItem -Path Cert:\CurrentUser\My) { $before[$existing.Thumbprint] = $true }
+    $imported = @(Import-PfxCertificate -FilePath $Certificate -CertStoreLocation Cert:\CurrentUser\My -Password $securePassword)
+    $script:ImportedSigningThumbprints = @(
+        $imported | Where-Object { -not $before.ContainsKey($_.Thumbprint) } | ForEach-Object { $_.Thumbprint }
+    )
+    $leaf = $imported | Where-Object { $_.HasPrivateKey } | Select-Object -First 1
+    if (-not $leaf) { throw "Signing certificate $Certificate has no private key." }
+    return $leaf.Thumbprint
+}
+
+function Remove-ImportedSigningCertificates {
+    foreach ($thumbprint in @($script:ImportedSigningThumbprints)) {
+        $certPath = "Cert:\CurrentUser\My\$thumbprint"
+        if (Test-Path -LiteralPath $certPath) {
+            Remove-Item -LiteralPath $certPath -Force -ErrorAction Stop
+        }
+    }
+    $script:ImportedSigningThumbprints = @()
+}
+
+function Invoke-SignFile {
+    param([string]$Path, [string]$Thumbprint)
+    $signToolPath = Resolve-SignTool
+    & $signToolPath sign /fd SHA256 /sha1 $Thumbprint /tr $TimestampUrl /td SHA256 $Path
     if ($LASTEXITCODE -ne 0) { throw "Signing failed for $Path (signtool exit code $LASTEXITCODE)" }
     & $signToolPath verify /pa $Path
     if ($LASTEXITCODE -ne 0) { throw "Signature verification failed for $Path" }
@@ -148,6 +337,21 @@ if (-not (Test-Path -LiteralPath $executable -PathType Leaf)) {
 $symbols = Join-Path $BuildDir "PluginRack.pdb"
 if (-not (Test-Path -LiteralPath $symbols -PathType Leaf)) {
     throw "Symbols not found at $symbols; a package without matching symbols cannot resolve crash reports."
+}
+
+$exeVersion = Get-ExeVersionResource -Path $executable
+if ($exeVersion -ne $numericVersion) {
+    throw "Executable version resource is '$exeVersion' but the requested version is '$Version'. Rebuild the app for this version."
+}
+
+try {
+    $codeView = Get-PeCodeViewRecord -ExecutablePath $executable
+    $pdbIdentity = Get-PdbIdentity -PdbPath $symbols
+} catch {
+    throw "Could not verify that $symbols belongs to ${executable}: $($_.Exception.Message)"
+}
+if ($codeView.GuidHex -ne $pdbIdentity.GuidHex -or $codeView.Age -ne $pdbIdentity.Age) {
+    throw "PDB $symbols does not match $executable (CodeView GUID/age mismatch). Rebuild or use the PDB from the same build."
 }
 
 if ($Release -and -not $Sign) {
@@ -184,7 +388,7 @@ if (-not (Test-Path -LiteralPath $NoticePath -PathType Leaf)) {
     throw "Redistribution notice not found at $NoticePath"
 }
 $noticeText = Get-Content -LiteralPath $NoticePath -Raw
-foreach ($component in @("JUCE", "VST3 SDK", "nlohmann/json", "Visual C++")) {
+foreach ($component in @("JUCE", "VST3 SDK", "ASIO SDK", "nlohmann/json", "Visual C++")) {
     if ($noticeText -notmatch [regex]::Escape($component)) {
         throw "NOTICE does not contain the required '$component' notice for the shipped package"
     }
@@ -211,6 +415,15 @@ if ($Installer) {
         throw "Microsoft Visual C++ redistributable not found. Pass -RuntimeInstaller pointing at vc_redist.x64.exe."
     }
     $innoCompiler = Resolve-InnoCompiler
+}
+
+$sbomPath = $null
+if ($SBOM) {
+    if (-not [IO.Path]::IsPathRooted($SBOM)) { $SBOM = Join-Path (Get-Location).Path $SBOM }
+    $sbomPath = [IO.Path]::GetFullPath($SBOM)
+    if (-not (Test-Path -LiteralPath $sbomPath -PathType Leaf)) {
+        throw "SBOM file not found at $sbomPath"
+    }
 }
 
 # ---- Output paths --------------------------------------------------------
@@ -243,27 +456,28 @@ if (-not $Force) {
 New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
 New-Item -ItemType Directory -Force -Path $stagingDir | Out-Null
 
-# ---- Stage the portable package -----------------------------------------
-Copy-Item -LiteralPath $executable -Destination (Join-Path $stagingDir "PluginRack.exe")
-Get-ChildItem -LiteralPath $RuntimeDir -Filter "*.dll" -File |
-    ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $stagingDir }
-Copy-Item -LiteralPath $LicensePath -Destination (Join-Path $stagingDir "LICENSE")
-Copy-Item -LiteralPath $NoticePath -Destination (Join-Path $stagingDir "NOTICE")
-Copy-Item -LiteralPath $ThirdPartyLicensesPath -Destination (Join-Path $stagingDir "THIRD-PARTY-LICENSES.txt")
+try {
+    # ---- Stage the portable package --------------------------------------
+    Copy-Item -LiteralPath $executable -Destination (Join-Path $stagingDir "PluginRack.exe")
+    Get-ChildItem -LiteralPath $RuntimeDir -Filter "*.dll" -File |
+        ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $stagingDir }
+    Copy-Item -LiteralPath $LicensePath -Destination (Join-Path $stagingDir "LICENSE")
+    Copy-Item -LiteralPath $NoticePath -Destination (Join-Path $stagingDir "NOTICE")
+    Copy-Item -LiteralPath $ThirdPartyLicensesPath -Destination (Join-Path $stagingDir "THIRD-PARTY-LICENSES.txt")
 
-$prereleaseNote = ""
-if ($prerelease) {
-    $prereleaseNote = "> Pre-release build. Expect changes; keep a backup of important saves."
-}
-$notes = $notesTemplate
-$notes = $notes.Replace("@VERSION@", $Version)
-$notes = $notes.Replace("@DATE@", (Get-Date -Format "yyyy-MM-dd"))
-$notes = $notes.Replace("@SOURCE_URL@", $sourceUrl)
-$notes = $notes.Replace("@PRERELEASE_NOTE@", $prereleaseNote)
-Write-TextFile -Path (Join-Path $stagingDir "release-notes.md") -Text $notes
-Write-TextFile -Path $notesFile -Text $notes
+    $prereleaseNote = ""
+    if ($prerelease) {
+        $prereleaseNote = "> Pre-release build. Expect changes; keep a backup of important saves."
+    }
+    $notes = $notesTemplate
+    $notes = $notes.Replace("@VERSION@", $Version)
+    $notes = $notes.Replace("@DATE@", (Get-Date -Format "yyyy-MM-dd"))
+    $notes = $notes.Replace("@SOURCE_URL@", $sourceUrl)
+    $notes = $notes.Replace("@PRERELEASE_NOTE@", $prereleaseNote)
+    Write-TextFile -Path (Join-Path $stagingDir "release-notes.md") -Text $notes
+    Write-TextFile -Path $notesFile -Text $notes
 
-$portableReadme = @"
+    $portableReadme = @"
 PluginRack $Version - portable build for Windows 10/11 x64
 
 1. Extract this folder somewhere you can write to.
@@ -280,44 +494,62 @@ from the standard folders and any folders you add in the app.
 Source, license and third-party notices: $sourceUrl
 PluginRack is free software under the GNU Affero General Public License v3.
 "@
-Write-TextFile -Path (Join-Path $stagingDir "README.txt") -Text $portableReadme
+    Write-TextFile -Path (Join-Path $stagingDir "README.txt") -Text $portableReadme
 
-# ---- Optional signing (the release guard above makes it mandatory) ------
-if ($Sign) {
-    Invoke-SignFile -Path (Join-Path $stagingDir "PluginRack.exe")
-}
-
-# ---- Archives ------------------------------------------------------------
-Compress-Archive -Path (Join-Path $stagingDir "*") -DestinationPath $portableZip -CompressionLevel Optimal
-Compress-Archive -LiteralPath $symbols -DestinationPath $symbolsZip -CompressionLevel Optimal
-
-# ---- Installer -----------------------------------------------------------
-if ($Installer) {
-    $iss = Join-Path $PSScriptRoot "PluginRack.iss"
-    & $innoCompiler `
-        "/DAppVersion=$numericVersion" `
-        "/DAppDisplayVersion=$Version" `
-        "/DSourceDir=$stagingDir" `
-        "/DOutputDir=$OutputDir" `
-        "/DRuntimeInstaller=$RuntimeInstaller" `
-        $iss
-    if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation failed (ISCC exit code $LASTEXITCODE)" }
-    if (-not (Test-Path -LiteralPath $installerExe)) { throw "Inno Setup finished but $installerExe was not produced" }
-
+    # ---- Signing (certificate imported by thumbprint, removed in finally) -
+    $signingThumbprint = $null
     if ($Sign) {
-        Invoke-SignFile -Path $installerExe
+        $signingThumbprint = Import-SigningCertificate
+        Invoke-SignFile -Path (Join-Path $stagingDir "PluginRack.exe") -Thumbprint $signingThumbprint
+    }
+
+    # ---- Archives --------------------------------------------------------
+    Compress-Archive -Path (Join-Path $stagingDir "*") -DestinationPath $portableZip -CompressionLevel Optimal
+    Compress-Archive -LiteralPath $symbols -DestinationPath $symbolsZip -CompressionLevel Optimal
+
+    # ---- Installer -------------------------------------------------------
+    if ($Installer) {
+        $iss = Join-Path $PSScriptRoot "PluginRack.iss"
+        & $innoCompiler `
+            "/DAppNumericVersion=$numericVersion" `
+            "/DAppDisplayVersion=$Version" `
+            "/DSourceDir=$stagingDir" `
+            "/DOutputDir=$OutputDir" `
+            "/DRuntimeInstaller=$RuntimeInstaller" `
+            $iss
+        if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation failed (ISCC exit code $LASTEXITCODE)" }
+        if (-not (Test-Path -LiteralPath $installerExe -PathType Leaf)) {
+            throw "Inno Setup finished but $installerExe was not produced"
+        }
+
+        if ($Sign) {
+            Invoke-SignFile -Path $installerExe -Thumbprint $signingThumbprint
+        }
+    }
+
+    # ---- Checksums (planned artifacts only, never leftovers) -------------
+    $checksumPaths = @($portableZip, $symbolsZip)
+    if ($Installer) { $checksumPaths += $installerExe }
+    if ($sbomPath) { $checksumPaths += $sbomPath }
+    $checksumLines = foreach ($path in $checksumPaths) {
+        $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+        "$hash  $([IO.Path]::GetFileName($path))"
+    }
+    Set-Content -LiteralPath $checksumFile -Value ($checksumLines -join "`n") -Encoding ASCII
+
+    $written = @($portableZip, $symbolsZip)
+    if ($Installer) { $written += $installerExe }
+    if ($sbomPath) { $written += $sbomPath }
+    $written += @($checksumFile, $notesFile)
+    Write-Output "Packaged PluginRack $Version into $OutputDir"
+    foreach ($path in $written) { Write-Output "  $([IO.Path]::GetFileName($path))" }
+}
+finally {
+    if ($script:ImportedSigningThumbprints.Count -gt 0) {
+        try {
+            Remove-ImportedSigningCertificates
+        } catch {
+            Write-Warning "Temporary signing certificate cleanup failed: $($_.Exception.Message)"
+        }
     }
 }
-
-# ---- Checksums -----------------------------------------------------------
-$checksumTargets = Get-ChildItem -LiteralPath $OutputDir -File |
-    Where-Object { $_.Name -notin @("SHA256SUMS.txt", "release-notes.md") } |
-    Sort-Object Name
-$checksumLines = foreach ($file in $checksumTargets) {
-    $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-    "$hash  $($file.Name)"
-}
-Set-Content -LiteralPath $checksumFile -Value ($checksumLines -join "`n") -Encoding ASCII
-
-Write-Output "Packaged PluginRack $Version into $OutputDir"
-Get-ChildItem -LiteralPath $OutputDir -File | Sort-Object Name | ForEach-Object { Write-Output "  $($_.Name)" }

@@ -62,16 +62,30 @@ jobs:
           }
           "JUCE_DIR=$juce" >> $env:GITHUB_ENV
           "VST3_SDK_DIR=$vst3" >> $env:GITHUB_ENV
+      - name: Derive release suffix from tag
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          if ($tag -notmatch '^v([0-9]+\.[0-9]+\.[0-9]+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$') {
+            throw "Tag '$tag' is not a vMAJOR.MINOR.PATCH[-prerelease] release tag"
+          }
+          $suffix = if ($Matches[2]) { $Matches[2] } else { '' }
+          "PLUGINRACK_PRERELEASE=$suffix" >> $env:GITHUB_ENV
       - name: Configure app
         run: >
           cmake -B build/release -G Ninja
           -DCMAKE_BUILD_TYPE=Release
           -DPLUGINRACK_BUILD_APP=ON
           -DPLUGINRACK_BUILD_APP_TESTS=ON
+          -DPLUGINRACK_PRERELEASE="$env:PLUGINRACK_PRERELEASE"
           -DJUCE_DIR="$env:JUCE_DIR"
           -DVST3_SDK_DIR="$env:VST3_SDK_DIR"
       - name: Build app and app tests
         run: cmake --build build/release --parallel 4 --target pluginrack_app pluginrack_app_tests
+      - name: Build core tests
+        run: cmake --build build/release --parallel 4 --target pluginrack_tests
+      - name: Run core tests
+        run: .\build\release\tests\pluginrack_tests.exe
       - name: Run app tests
         run: ctest --test-dir build/release --output-on-failure --no-tests=error --timeout 300 -R pluginrack_app_tests
       - uses: actions/upload-artifact@v4
@@ -97,6 +111,8 @@ jobs:
       - name: Prepare output
         shell: pwsh
         run: New-Item -ItemType Directory -Force dist | Out-Null
+      - name: Install Inno Setup
+        run: choco install innosetup --no-progress -y
       - name: Generate the SBOM
         uses: anchore/sbom-action@v0
         with:
@@ -116,8 +132,6 @@ jobs:
           $pfx = Join-Path $env:RUNNER_TEMP "pluginrack-signing.pfx"
           [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:SIGNING_PFX_BASE64))
           "PLUGINRACK_SIGNING_PFX=$pfx" >> $env:GITHUB_ENV
-      - name: Install Inno Setup
-        run: choco install innosetup --no-progress -y
       - name: Package, sign and checksum
         shell: pwsh
         env:
@@ -127,14 +141,16 @@ jobs:
           -Version "$env:GITHUB_REF_NAME"
           -Release -Sign -Installer
           -Certificate "$env:PLUGINRACK_SIGNING_PFX"
+          -SBOM dist/sbom.cyclonedx.json
           -BuildDir build/release/app/pluginrack_app_artefacts/Release
           -OutputDir dist
       - name: Remove the signing certificate
         if: always()
         shell: pwsh
         run: |
-          if ($env:PLUGINRACK_SIGNING_PFX) {
-            Remove-Item -LiteralPath $env:PLUGINRACK_SIGNING_PFX -Force -ErrorAction SilentlyContinue
+          $pfx = Join-Path $env:RUNNER_TEMP "pluginrack-signing.pfx"
+          if (Test-Path -LiteralPath $pfx) {
+            Remove-Item -LiteralPath $pfx -Force
           }
       - name: Refuse to replace an existing release
         shell: pwsh
@@ -152,9 +168,18 @@ jobs:
         run: |
           $tag = $env:GITHUB_REF_NAME
           $version = $tag -replace '^v', ''
-          $assets = Get-ChildItem dist -File |
-            Where-Object { $_.Name -ne 'release-notes.md' } |
-            ForEach-Object { $_.FullName }
+          $assets = @(
+            "dist/PluginRack-$version-win64-setup.exe",
+            "dist/PluginRack-$version-win64-portable.zip",
+            "dist/PluginRack-$version-win64-symbols.zip",
+            "dist/SHA256SUMS.txt",
+            "dist/sbom.cyclonedx.json"
+          )
+          foreach ($asset in $assets) {
+            if (-not (Test-Path -LiteralPath $asset -PathType Leaf)) {
+              throw "Missing release asset $asset"
+            }
+          }
           $releaseArgs = @('release', 'create', $tag, '--draft', '--verify-tag',
                            '--title', "PluginRack $version",
                            '--notes-file', 'dist/release-notes.md')

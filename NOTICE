@@ -17,6 +17,13 @@ VST3 SDK
   MIT License.
   VST is a trademark of Steinberg Media Technologies GmbH.
 
+ASIO SDK
+  Copyright (c) 2025 Steinberg Media Technologies GmbH, All Rights Reserved.
+  Used under the GNU General Public License, version 3 option of the SDK's
+  dual licence.
+  ASIO is a trademark of Steinberg Media Technologies GmbH.
+  Full license text ships in THIRD-PARTY-LICENSES.txt.
+
 nlohmann/json
   Copyright (c) 2013-2022 Niels Lohmann.
   MIT License.
