@@ -10,20 +10,40 @@ namespace pluginrack {
 inline constexpr const char* kReleasesApiUrl =
     "https://api.github.com/repos/PixelAxolotl/PluginRack/releases?per_page=20";
 
+// Release pages are built from this prefix plus a validated tag; the
+// response's own URL is never opened.
+inline constexpr const char* kReleaseTagBaseUrl =
+    "https://github.com/PixelAxolotl/PluginRack/releases/tag/";
+
 // One stable release picked out of the GitHub releases JSON.
 struct ReleaseInfo {
     bool found = false;
     std::string tag;
     std::string name;
-    std::string url;
     std::string publishedAt;
 };
 
+enum class ReleaseParseStatus {
+    Ok,
+    NoStableRelease,
+    InvalidResponse,
+};
+
+struct ReleaseParseResult {
+    ReleaseParseStatus status = ReleaseParseStatus::InvalidResponse;
+    ReleaseInfo release;
+};
+
 // Everything the local support report may contain. Counters and version text
-// only: no device names, plugin names, file paths, scene text or audio.
+// only: no device names, plugin names, file paths, scene text or audio. The
+// availability flags turn a failed try-lock read into "unavailable" instead of
+// a zero that looks measured.
 struct SupportCounters {
     std::string appVersion;
     std::string platform;
+    bool latencyAvailable = false;
+    bool fifoAvailable = false;
+    bool structureAvailable = false;
     double sampleRate = 0.0;
     int inputBufferSize = 0;
     int outputBufferSize = 0;
@@ -61,15 +81,26 @@ struct SupportCounters {
 std::string buildSupportReport(const SupportCounters& counters);
 
 // Defense in depth for any free text that reaches a report: drops user folder
-// names and email addresses. A counter-only report has nothing to match.
+// names (spaces, UNC and legacy profiles included) and email addresses.
 std::string redactPersonalInfo(const std::string& text);
 
-// Newest release that is neither a draft nor a prerelease, and whose tag is
-// not a prerelease tag (a beta tag is excluded even when GitHub marks the
-// release stable). Returns found = false when none qualifies.
-ReleaseInfo newestStableRelease(const std::string& releasesJson);
+// True when the tag carries an alpha/beta/rc/pre/preview/nightly/snapshot/dev
+// token, with or without trailing digits.
+bool isPrereleaseTag(const std::string& tag);
 
-// Dotted numeric comparison ignoring a leading "v"/"V": -1, 0 or 1.
+// Strict release tag: optional leading v, dot-separated numeric components,
+// bounded length. Anything else is rejected before it can reach a URL.
+bool isValidReleaseTag(const std::string& tag);
+
+// Empty when the tag is invalid or a prerelease.
+std::string releasePageUrl(const std::string& tag);
+
+// Parses the releases JSON and picks the highest non-draft, non-prerelease
+// release whose tag is valid and not a prerelease.
+ReleaseParseResult parseStableRelease(const std::string& releasesJson);
+
+// Dotted numeric comparison ignoring a leading "v"/"V": -1, 0 or 1. A version
+// with a prerelease suffix sorts before the same numeric version without one.
 int compareVersions(const std::string& a, const std::string& b);
 bool isNewerVersion(const std::string& candidate, const std::string& current);
 

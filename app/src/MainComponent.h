@@ -263,6 +263,8 @@ private:
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(ViewRouter)
 };
 
+class UpdateCheck;
+
 class MainComponent final : public juce::Component, private juce::Timer {
 public:
     MainComponent();
@@ -271,7 +273,7 @@ public:
     // pointer so the default constructor can delegate with nullptr (owned
     // engine) while the controller passes the shared one.
     MainComponent(AudioEngine* sharedEngine, bool controller);
-    ~MainComponent() override = default;
+    ~MainComponent() override;
 
     void resized() override;
     void paint(juce::Graphics& g) override;
@@ -445,6 +447,7 @@ private:
     void addSupportMenuItems(juce::PopupMenu& menu);
     void exportDiagnostics();
     void checkForUpdates();
+    void pollUpdateCheck();
 
     void showAudioErrors();
     void refreshViews(bool rebuildMixer = true);
@@ -482,9 +485,9 @@ private:
     int defaultScene_ = 0;
     double smoothedLatencyMs = -1.0;
     std::atomic<bool> sceneLoading_{false};
-    // One manual update check at a time; cleared when the background fetch
-    // reports back on the message thread.
+    // One manual update check at a time; cleared when the result is handled.
     std::atomic<bool> updateCheckInFlight_{false};
+    std::unique_ptr<UpdateCheck> updateCheck_;
     // True only for a scene recall, not a full save load: Cancel in the
     // toolbar must not abort startup or a crash restore.
     std::atomic<bool> recallInProgress_{false};

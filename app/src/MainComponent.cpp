@@ -1,7 +1,10 @@
 #include "MainComponent.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -20,6 +23,14 @@
 #endif
 
 namespace {
+// The packaging build may add a prerelease display version next to the
+// numeric one; both the comparison and the diagnostics report use it.
+#ifdef PLUGINRACK_DISPLAY_VERSION
+constexpr const char* kAppVersion = PLUGINRACK_DISPLAY_VERSION;
+#else
+constexpr const char* kAppVersion = PLUGINRACK_VERSION;
+#endif
+
 // How long the scene must stay unchanged before the autosave writes it.
 // Debounced so a busy edit session produces one write, not one every 30 s.
 constexpr double kAutosaveIntervalMs = 30000.0;
@@ -158,6 +169,180 @@ void mirrorTopology(pluginrack::Scene& base, const pluginrack::Scene& live) {
     resetSideChains(base.buses);
 }
 } // namespace
+
+// Owns the manual update-check fetch: one worker thread with cancellation of
+// the open stream and a bounded join. The worker only touches its shared
+// state and never the message loop, so destruction or process termination
+// cannot post into JUCE shutdown or touch a deleted window.
+class UpdateCheck {
+public:
+    enum class Outcome { Ok, FetchError, TruncatedBody, InvalidResponse, NoStableRelease };
+
+    struct Result {
+        Outcome outcome = Outcome::FetchError;
+        pluginrack::ReleaseInfo release;
+    };
+
+    UpdateCheck() : shared_(std::make_shared<Shared>()) {}
+    UpdateCheck(const UpdateCheck&) = delete;
+    UpdateCheck& operator=(const UpdateCheck&) = delete;
+    ~UpdateCheck() { stop(); }
+
+    bool start() {
+        if (thread_.joinable()) return false;
+        {
+            std::lock_guard<std::mutex> lock(shared_->mutex);
+            shared_->stream = nullptr;
+            shared_->cancelled = false;
+            shared_->done = false;
+            shared_->hasResult = false;
+            shared_->result = {};
+        }
+        thread_ = std::thread([shared = shared_] { run(shared); });
+        return true;
+    }
+
+    // Message thread: takes a finished result and reaps the thread.
+    bool takeResult(Result& out) {
+        {
+            std::lock_guard<std::mutex> lock(shared_->mutex);
+            if (!shared_->hasResult) return false;
+            out = shared_->result;
+            shared_->hasResult = false;
+        }
+        if (thread_.joinable()) thread_.join();
+        return true;
+    }
+
+    void stop() {
+        if (!thread_.joinable()) return;
+        {
+            std::lock_guard<std::mutex> lock(shared_->mutex);
+            shared_->cancelled = true;
+            if (shared_->stream != nullptr) shared_->stream->cancel();
+        }
+        std::unique_lock<std::mutex> lock(shared_->mutex);
+        if (shared_->finished.wait_for(lock, std::chrono::milliseconds(1500),
+                                       [this] { return shared_->done; })) {
+            lock.unlock();
+            thread_.join();
+        } else {
+            // Bounded join: the worker owns only shared state from here on.
+            thread_.detach();
+        }
+    }
+
+private:
+    struct Shared {
+        std::mutex mutex;
+        std::condition_variable finished;
+        juce::WebInputStream* stream = nullptr;
+        bool cancelled = false;
+        bool done = false;
+        bool hasResult = false;
+        Result result;
+    };
+
+    static void readResponse(juce::WebInputStream& stream, Outcome& outcome,
+                             pluginrack::ReleaseInfo& release) {
+        if (stream.getStatusCode() != 200) {
+            outcome = Outcome::FetchError;
+            return;
+        }
+
+        constexpr std::size_t kMaxBytes = 512 * 1024;
+        std::string body;
+        bool readFailed = false;
+        char buffer[4096];
+        while (body.size() < kMaxBytes) {
+            const auto want = static_cast<int>(std::min<std::size_t>(
+                sizeof(buffer), kMaxBytes - body.size()));
+            const int bytes = stream.read(buffer, want);
+            if (bytes < 0) {
+                readFailed = true;
+                break;
+            }
+            if (bytes == 0) break;
+            body.append(buffer, static_cast<std::size_t>(bytes));
+        }
+        if (readFailed) {
+            outcome = Outcome::FetchError;
+            return;
+        }
+
+        bool truncated = false;
+        if (body.size() >= kMaxBytes) {
+            char extra = 0;
+            truncated = stream.read(&extra, 1) > 0;
+        }
+        const auto totalLength = stream.getTotalLength();
+        if (!truncated && totalLength >= 0
+            && static_cast<std::int64_t>(body.size()) < totalLength) {
+            truncated = true;
+        }
+        if (truncated) {
+            outcome = Outcome::TruncatedBody;
+            return;
+        }
+
+        const auto parsed = pluginrack::parseStableRelease(body);
+        release = parsed.release;
+        switch (parsed.status) {
+            case pluginrack::ReleaseParseStatus::Ok: outcome = Outcome::Ok; break;
+            case pluginrack::ReleaseParseStatus::NoStableRelease:
+                outcome = Outcome::NoStableRelease;
+                break;
+            case pluginrack::ReleaseParseStatus::InvalidResponse:
+                outcome = Outcome::InvalidResponse;
+                break;
+        }
+    }
+
+    static void run(std::shared_ptr<Shared> shared) {
+        Outcome outcome = Outcome::FetchError;
+        pluginrack::ReleaseInfo release;
+        {
+            juce::WebInputStream stream(juce::URL(pluginrack::kReleasesApiUrl), false);
+            stream.withConnectionTimeout(5000)
+                  .withNumRedirectsToFollow(2)
+                  .withExtraHeaders("User-Agent: PluginRack\r\nAccept: application/vnd.github+json");
+            bool cancelled = false;
+            {
+                std::lock_guard<std::mutex> lock(shared->mutex);
+                cancelled = shared->cancelled;
+            }
+            if (!cancelled && stream.connect(nullptr)) {
+                bool registered = false;
+                {
+                    std::lock_guard<std::mutex> lock(shared->mutex);
+                    if (!shared->cancelled) {
+                        // Publish only once connected, so cancel() never races
+                        // the connection handshake.
+                        shared->stream = &stream;
+                        registered = true;
+                    }
+                }
+                if (registered) {
+                    readResponse(stream, outcome, release);
+                    std::lock_guard<std::mutex> lock(shared->mutex);
+                    shared->stream = nullptr;
+                }
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(shared->mutex);
+            if (!shared->cancelled) {
+                shared->result = {outcome, release};
+                shared->hasResult = true;
+            }
+            shared->done = true;
+        }
+        shared->finished.notify_all();
+    }
+
+    std::shared_ptr<Shared> shared_;
+    std::thread thread_;
+};
 
 ToolbarComponent::ToolbarComponent() {
     setOpaque(true);
@@ -797,6 +982,10 @@ void ViewRouter::resized() {
 
 MainComponent::MainComponent() : MainComponent(nullptr, false) {}
 
+MainComponent::~MainComponent() {
+    if (updateCheck_ != nullptr) updateCheck_->stop();
+}
+
 MainComponent::MainComponent(AudioEngine* shared, bool controller)
     : ownedEngine(shared != nullptr ? nullptr : std::make_unique<AudioEngine>())
     , audioEngine(shared != nullptr ? *shared : *ownedEngine)
@@ -1154,6 +1343,7 @@ void MainComponent::updateRecordReadout() {
 }
 
 void MainComponent::timerCallback() {
+    pollUpdateCheck();
     // A window that never paints (minimised, hidden or in the tray) would never
     // start audio from paint(): fall back to the timer after a short grace.
     if (!audioInitQueued_ && !isController_
@@ -1715,29 +1905,46 @@ void MainComponent::addSupportMenuItems(juce::PopupMenu& menu) {
 
 void MainComponent::exportDiagnostics() {
     pluginrack::SupportCounters counters;
-    counters.appVersion = PLUGINRACK_VERSION;
+    counters.appVersion = kAppVersion;
     counters.platform = juce::SystemStats::getOperatingSystemName().toStdString();
 
-    const auto latency = audioEngine.getLatencyReport();
-    counters.sampleRate = latency.sampleRate;
-    counters.inputBufferSize = latency.inputBufferSize;
-    counters.outputBufferSize = latency.outputBufferSize;
-    counters.inputLatencyMs = latency.inputDeviceMs;
-    counters.outputLatencyMs = latency.outputDeviceMs;
-    counters.pluginLatencyMs = latency.pluginMs;
-    counters.fifoMs = latency.fifoMs;
-    counters.totalLatencyMs = latency.totalMs;
-    counters.deviceUnderruns = latency.underruns;
-    counters.deviceOverruns = latency.overruns;
+    // Try-lock readers return invalid/zero data under contention; retry
+    // briefly on the message thread, then report the section as unavailable.
+    const auto readWithRetry = [](auto&& read) {
+        auto value = read();
+        for (int attempt = 1; attempt < 5 && !value.valid; ++attempt) {
+            juce::Thread::sleep(2);
+            value = read();
+        }
+        return value;
+    };
 
-    const auto fifo = audioEngine.getFifoDiagnostics();
-    counters.inputOverruns = fifo.inputOverruns;
-    counters.inputUnderruns = fifo.inputUnderruns;
-    counters.inputDroppedFrames = fifo.inputDroppedFrames;
-    counters.outputUnderruns = fifo.outputUnderruns;
-    counters.outputDroppedFrames = fifo.outputDroppedFrames;
-    counters.outputLowWatermarks = fifo.outputLowWatermarks;
-    counters.renderMisses = fifo.renderMisses;
+    const auto latency = readWithRetry([this] { return audioEngine.getLatencyReport(); });
+    counters.latencyAvailable = latency.valid;
+    if (latency.valid) {
+        counters.sampleRate = latency.sampleRate;
+        counters.inputBufferSize = latency.inputBufferSize;
+        counters.outputBufferSize = latency.outputBufferSize;
+        counters.inputLatencyMs = latency.inputDeviceMs;
+        counters.outputLatencyMs = latency.outputDeviceMs;
+        counters.pluginLatencyMs = latency.pluginMs;
+        counters.fifoMs = latency.fifoMs;
+        counters.totalLatencyMs = latency.totalMs;
+        counters.deviceUnderruns = latency.underruns;
+        counters.deviceOverruns = latency.overruns;
+    }
+
+    const auto fifo = readWithRetry([this] { return audioEngine.getFifoDiagnostics(); });
+    counters.fifoAvailable = fifo.valid;
+    if (fifo.valid) {
+        counters.inputOverruns = fifo.inputOverruns;
+        counters.inputUnderruns = fifo.inputUnderruns;
+        counters.inputDroppedFrames = fifo.inputDroppedFrames;
+        counters.outputUnderruns = fifo.outputUnderruns;
+        counters.outputDroppedFrames = fifo.outputDroppedFrames;
+        counters.outputLowWatermarks = fifo.outputLowWatermarks;
+        counters.renderMisses = fifo.renderMisses;
+    }
 
     const auto render = audioEngine.getRenderTelemetry();
     counters.renderSamples = render.count;
@@ -1750,22 +1957,15 @@ void MainComponent::exportDiagnostics() {
     counters.partialRenders = render.partialRenders;
     counters.nonFiniteScrubs = render.nonFiniteScrubs;
 
-    const auto noteHealth = [&counters](pluginrack::StreamHealth health) {
-        switch (health) {
-            case pluginrack::StreamHealth::Green: ++counters.streamsGreen; break;
-            case pluginrack::StreamHealth::Yellow: ++counters.streamsYellow; break;
-            case pluginrack::StreamHealth::Red: ++counters.streamsRed; break;
-        }
-    };
-    for (const auto& channel : audioEngine.getChannels()) {
-        ++counters.channels;
-        counters.inserts += static_cast<int>(channel->inserts.size());
-        noteHealth(audioEngine.getChannelHealth(channel->id));
-    }
-    for (const auto& output : audioEngine.getOutputs()) {
-        ++counters.outputs;
-        counters.inserts += static_cast<int>(output->inserts.size());
-        noteHealth(audioEngine.getOutputHealth(output->id));
+    const auto snapshot = readWithRetry([this] { return audioEngine.getSupportSnapshot(); });
+    counters.structureAvailable = snapshot.valid;
+    if (snapshot.valid) {
+        counters.channels = snapshot.channels;
+        counters.outputs = snapshot.outputs;
+        counters.inserts = snapshot.inserts;
+        counters.streamsGreen = snapshot.streamsGreen;
+        counters.streamsYellow = snapshot.streamsYellow;
+        counters.streamsRed = snapshot.streamsRed;
     }
 
     const auto report = pluginrack::buildSupportReport(counters);
@@ -1796,59 +1996,58 @@ void MainComponent::exportDiagnostics() {
 
 void MainComponent::checkForUpdates() {
     if (updateCheckInFlight_.exchange(true)) return;
-    const juce::String current = PLUGINRACK_VERSION;
-    juce::Component::SafePointer<MainComponent> safe(this);
-    std::thread([safe, current] {
-        std::string json;
-        bool fetched = false;
-        {
-            juce::WebInputStream stream(juce::URL(pluginrack::kReleasesApiUrl), false);
-            stream.withConnectionTimeout(5000)
-                  .withNumRedirectsToFollow(2)
-                  .withExtraHeaders("User-Agent: PluginRack\r\nAccept: application/vnd.github+json");
-            if (stream.connect(nullptr) && stream.getStatusCode() == 200) {
-                constexpr int kMaxBytes = 512 * 1024;
-                char buffer[4096];
-                while (static_cast<int>(json.size()) < kMaxBytes) {
-                    const int bytes = stream.read(buffer, static_cast<int>(sizeof(buffer)));
-                    if (bytes <= 0) break;
-                    json.append(buffer, static_cast<std::size_t>(bytes));
-                }
-                fetched = true;
-            }
-        }
-        const auto release = fetched ? pluginrack::newestStableRelease(json)
-                                     : pluginrack::ReleaseInfo{};
-        juce::MessageManager::callAsync([safe, release, fetched, current] {
-            if (safe == nullptr) return;
-            safe->updateCheckInFlight_ = false;
-            if (!fetched) {
-                safe->showError("Could not check for updates. Check your internet connection or try again later.");
-                return;
-            }
-            if (!release.found) {
-                juce::AlertWindow::showMessageBoxAsync(
-                    juce::MessageBoxIconType::InfoIcon, "Check for Updates",
-                    "No stable release was found.");
-                return;
-            }
-            if (!pluginrack::isNewerVersion(release.tag, current.toStdString())) {
-                juce::AlertWindow::showMessageBoxAsync(
-                    juce::MessageBoxIconType::InfoIcon, "Check for Updates",
-                    "PluginRack " + current + " is up to date.");
-                return;
-            }
-            juce::AlertWindow::showOkCancelBox(
-                juce::MessageBoxIconType::InfoIcon, "Update available",
-                "PluginRack " + juce::String(release.tag) + " is available (you have "
-                    + current + ").\n\nNothing is downloaded or installed automatically.",
-                "Open Release Page", "Later", nullptr,
-                juce::ModalCallbackFunction::create([release](int result) {
-                    if (result == 1)
-                        (void) juce::URL(juce::String(release.url)).launchInDefaultBrowser();
-                }));
-        });
-    }).detach();
+    if (updateCheck_ == nullptr) updateCheck_ = std::make_unique<UpdateCheck>();
+    if (!updateCheck_->start()) updateCheckInFlight_.store(false);
+}
+
+void MainComponent::pollUpdateCheck() {
+    if (updateCheck_ == nullptr) return;
+    UpdateCheck::Result result;
+    if (!updateCheck_->takeResult(result)) return;
+    updateCheckInFlight_.store(false);
+
+    const auto showInfo = [](const juce::String& message) {
+        juce::AlertWindow::showMessageBoxAsync(
+            juce::MessageBoxIconType::InfoIcon, "Check for Updates", message);
+    };
+    switch (result.outcome) {
+        case UpdateCheck::Outcome::FetchError:
+            showError("Could not check for updates. Check your internet connection or try again later.");
+            return;
+        case UpdateCheck::Outcome::TruncatedBody:
+            showInfo("The update response was incomplete or too large. Try again later.");
+            return;
+        case UpdateCheck::Outcome::InvalidResponse:
+            showInfo("The update response could not be read. Try again later.");
+            return;
+        case UpdateCheck::Outcome::NoStableRelease:
+            showInfo("No stable release was found.");
+            return;
+        case UpdateCheck::Outcome::Ok:
+            break;
+    }
+
+    const auto& release = result.release;
+    const juce::String current = kAppVersion;
+    if (!pluginrack::isNewerVersion(release.tag, kAppVersion)) {
+        showInfo("PluginRack " + current + " is up to date.");
+        return;
+    }
+    // The page comes from the compile-time prefix and validated tag only.
+    const auto releaseUrl = pluginrack::releasePageUrl(release.tag);
+    if (releaseUrl.empty()) {
+        showInfo("The update response could not be read. Try again later.");
+        return;
+    }
+    juce::AlertWindow::showOkCancelBox(
+        juce::MessageBoxIconType::InfoIcon, "Update available",
+        "PluginRack " + juce::String(release.tag) + " is available (you have "
+            + current + ").\n\nNothing is downloaded or installed automatically.",
+        "Open Release Page", "Later", nullptr,
+        juce::ModalCallbackFunction::create([releaseUrl](int chosen) {
+            if (chosen == 1)
+                (void) juce::URL(juce::String(releaseUrl)).launchInDefaultBrowser();
+        }));
 }
 
 void MainComponent::showAudioErrors() {

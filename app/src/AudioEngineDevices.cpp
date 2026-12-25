@@ -2161,6 +2161,34 @@ pluginrack::StreamHealth AudioEngine::getOutputHealth(std::uint32_t outputId) co
     return pluginrack::StreamHealth::Green;
 }
 
+AudioEngine::SupportSnapshot AudioEngine::getSupportSnapshot() const {
+    SupportSnapshot snapshot;
+    const juce::ScopedTryLock lock(stateLock);
+    if (!lock.isLocked()) return snapshot;
+
+    const auto note = [&snapshot](pluginrack::StreamHealth health) {
+        switch (health) {
+            case pluginrack::StreamHealth::Green: ++snapshot.streamsGreen; break;
+            case pluginrack::StreamHealth::Yellow: ++snapshot.streamsYellow; break;
+            case pluginrack::StreamHealth::Red: ++snapshot.streamsRed; break;
+        }
+    };
+    for (const auto& channel : channels) {
+        ++snapshot.channels;
+        snapshot.inserts += static_cast<int>(channel->inserts.size());
+        note(channel->input != nullptr ? channel->input->healthState()
+                                       : pluginrack::StreamHealth::Green);
+    }
+    for (const auto& output : outputs) {
+        ++snapshot.outputs;
+        snapshot.inserts += static_cast<int>(output->inserts.size());
+        note(output->output != nullptr ? output->output->healthState()
+                                       : pluginrack::StreamHealth::Green);
+    }
+    snapshot.valid = true;
+    return snapshot;
+}
+
 pluginrack::StreamHealthThresholds AudioEngine::getHealthThresholds() const {
     pluginrack::StreamHealthThresholds thresholds;
     thresholds.yellowUnderrunsPerMinute = healthYellowUnderrunsPerMinute_.load();

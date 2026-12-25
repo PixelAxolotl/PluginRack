@@ -770,6 +770,7 @@ public:
     };
 
     struct FifoDiagnostics {
+        bool valid = false;
         std::uint64_t inputOverruns = 0;
         std::uint64_t inputUnderruns = 0;
         std::uint64_t inputDroppedFrames = 0;
@@ -777,6 +778,18 @@ public:
         std::uint64_t outputDroppedFrames = 0;
         std::uint64_t outputLowWatermarks = 0;
         std::uint64_t renderMisses = 0;
+    };
+
+    // One try-lock read of strip counts and stream health, for diagnostics that
+    // must not take a blocking lock per strip.
+    struct SupportSnapshot {
+        bool valid = false;
+        int channels = 0;
+        int outputs = 0;
+        int inserts = 0;
+        int streamsGreen = 0;
+        int streamsYellow = 0;
+        int streamsRed = 0;
     };
 
     // One render stage sample consumed from the engine's latest publish. Kept
@@ -1491,6 +1504,7 @@ public:
     LatencyReport getLatencyReport() const;
 
     FifoDiagnostics getFifoDiagnostics() const;
+    SupportSnapshot getSupportSnapshot() const;
     // Copies the latest render stage sample and resets the hold. Settings owns
     // this consume; getFifoDiagnostics does not read the stage hold.
     RenderStageSample consumeRenderStageDiagnostics();
