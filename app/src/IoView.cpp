@@ -154,6 +154,12 @@ void IoView::refreshDeviceStrips() {
     if (!busesDirty_) busesBoard.refreshStrips();
 }
 
+void IoView::refreshWarnings(const pluginrack::SafetyWarnings& warnings) {
+    inputsBoard.refreshWarnings(warnings);
+    outputsBoard.refreshWarnings(warnings);
+    busesBoard.refreshWarnings(warnings);
+}
+
 void IoView::resized() {
     auto area = getLocalBounds().reduced(theme::ui::kPagePad);
 

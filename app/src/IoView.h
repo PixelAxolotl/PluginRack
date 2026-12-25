@@ -34,6 +34,8 @@ public:
     // Device assignments changed in the engine (a background open finished);
     // update the strips in place instead of rebuilding them.
     void refreshDeviceStrips();
+    // Updates the warning bars on the three boards from one engine snapshot.
+    void refreshWarnings(const pluginrack::SafetyWarnings& warnings);
 
     // A strip added, removed or renamed here changes every other view.
     std::function<void()> onStructureChanged;

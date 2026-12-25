@@ -146,6 +146,9 @@ public:
     // Device state changed underneath the strips (a background open finished):
     // refresh the device readouts in place so a missing device shows red.
     void refreshDeviceStrips();
+    // One cached-meter/device/routing snapshot per tick shared by every view's
+    // warning bar; no scene capture and no audio/mix changes.
+    void refreshWarnings();
     // Structural catch-up for the peer window: a strip add/remove this
     // board did not apply (peer of a narrow onStripStructureChanged path).
     // Gives this window's strip boards the same rebuild-or-clear treatment

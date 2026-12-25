@@ -12,6 +12,7 @@
 #include "InsertHost.h"
 #include "DeviceMenu.h"
 #include "LevelMeter.h"
+#include "SafetyStatus.h"
 #include "SpectrumWindow.h"
 #include "MeterTicker.h"
 #include "MiniButton.h"
@@ -62,6 +63,9 @@ public:
     // No rebuilds, no notifications. The 4 Hz timer calls this on both
     // boards so a drag in one window converges in the other.
     void refreshControlValues();
+    // Updates the accessible warning bar from the engine's cached meters and
+    // routing; never changes the mix.
+    void refreshWarnings(const pluginrack::SafetyWarnings& warnings);
 
     // Closes every open channel/output EQ window synchronously. Call this
     // while the engine strips are still alive (before any removeChannel /
@@ -260,6 +264,7 @@ private:
     juce::TextButton addBusButton{"+ Bus"};
     juce::TextButton addOutputButton{"+ Out"};
     juce::Label inputHeader{"", "INPUTS"};
+    SafetyWarningBar warningBar;
     juce::Viewport channelViewport;
     StripLane stripContent;
     int channelInsertIndex = -1;

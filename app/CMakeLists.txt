@@ -105,6 +105,8 @@ target_sources(pluginrack_app PRIVATE
     src/RackView.h
     src/PatchesView.cpp
     src/PatchesView.h
+    src/SafetyStatus.cpp
+    src/SafetyStatus.h
     src/StripDialog.cpp
     src/StripDialog.h
     src/SavesView.cpp
@@ -239,6 +241,7 @@ if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
         tests/test_scene_bridge.cpp
         tests/test_scene_chain.cpp
         tests/test_level_meter.cpp
+        tests/test_safety_warnings.cpp
         tests/test_parameter_metadata.cpp
         tests/test_staged_commit.cpp
         tests/test_wasapi_loopback_decode.cpp
@@ -261,6 +264,7 @@ if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
         src/WindowsEndpointFormat.cpp
         src/LevelMeter.cpp
         src/MeterTicker.cpp
+        src/SafetyStatus.cpp
         src/ParameterMetadata.cpp
         src/Theme.cpp)
 

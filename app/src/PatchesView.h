@@ -6,6 +6,7 @@
 
 #include "AudioEngine.h"
 #include "PageHeader.h"
+#include "SafetyStatus.h"
 #include "Theme.h"
 
 // Patches tab: inputs down the left, buses in the middle, outputs down the
@@ -21,6 +22,7 @@ public:
     void paint(juce::Graphics& g) override;
     void lookAndFeelChanged() override;
     void rebuild();
+    void refreshWarnings(const pluginrack::SafetyWarnings& warnings);
 
     // Fired after a cable drop or deletion commits to the engine, so the
     // host can refresh mirrored views (the peer window's patch map goes
@@ -135,6 +137,7 @@ private:
 
     AudioEngine& audioEngine;
     PageHeader header{"Patches"};
+    SafetyWarningBar warningBar;
     PatchViewport canvasViewport{*this};
     PatchCanvas canvasContent{*this};
     std::vector<Node> inputs;

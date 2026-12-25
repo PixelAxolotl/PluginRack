@@ -783,6 +783,13 @@ void ViewRouter::refreshDeviceStrips() {
     if (currentView == AppView::IO && !isViewDirty(AppView::IO)) ioView.refreshDeviceStrips();
 }
 
+void ViewRouter::refreshWarnings() {
+    const auto warnings = evaluateLiveWarnings(audioEngine);
+    mixerView.refreshWarnings(warnings);
+    patchesView.refreshWarnings(warnings);
+    ioView.refreshWarnings(warnings);
+}
+
 void ViewRouter::resized() {
     mixerView.setBounds(getLocalBounds());
     rackView.setBounds(getLocalBounds());
@@ -1295,9 +1302,11 @@ void MainComponent::timerCallback() {
     // are being swapped; the post-restore rebuild plus the next ticks
     // converge them. Single writer: the main window owns this.
     if (!audioEngine.isSceneRestoreActive()) {
+        router.refreshWarnings();
         mixer.refreshControlValues();
         router.getRackView().refreshControlValues();
         if (peer_ != nullptr) {
+            peer_->router.refreshWarnings();
             peer_->mixer.refreshControlValues();
             peer_->router.getRackView().refreshControlValues();
         }

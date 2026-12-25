@@ -1442,6 +1442,8 @@ MixerComponent::MixerComponent(AudioEngine& engine)
     busViewport.setScrollBarsShown(false, true);
     busPanel.addAndMakeVisible(busViewport);
     addAndMakeVisible(busPanel);
+    addAndMakeVisible(warningBar);
+    warningBar.setVisible(false);
 
     rebuild();
 }
@@ -1454,6 +1456,7 @@ void MixerComponent::lookAndFeelChanged() {
     masterHeader.setColour(juce::Label::textColourId, theme::quietText(0.8f));
     inputHeader.setColour(juce::Label::textColourId, theme::quietText(0.8f));
     busHeader.setColour(juce::Label::textColourId, theme::quietText(0.8f));
+    warningBar.repaint();
     repaint();
 }
 
@@ -1488,6 +1491,10 @@ void MixerComponent::resized() {
     }
     if (showOutputs) addOutputButton.setBounds(toolbar.removeFromLeft(60));
     area.removeFromTop(4);
+    if (warningBar.isVisible()) {
+        warningBar.setBounds(area.removeFromTop(warningBar.preferredHeight()));
+        area.removeFromTop(4);
+    }
 
     if (showInputs && showOutputs) {
         const int panelW = 3 * theme::ui::kStripStep + 24;
@@ -1599,6 +1606,7 @@ void MixerComponent::rebuild() {
     if (sections_ == Sections::Both || sections_ == Sections::BusesOnly) rebuildBusStrips();
 
     resized();
+    refreshWarnings(evaluateLiveWarnings(audioEngine));
 }
 
 void MixerComponent::StripLane::paint(juce::Graphics& g) {
@@ -1771,6 +1779,14 @@ void MixerComponent::refreshControlValues() {
     for (auto* s : busStrips) {
         if (s != nullptr) s->refreshControlValues();
     }
+}
+
+void MixerComponent::refreshWarnings(const pluginrack::SafetyWarnings& warnings) {
+    const bool changed = warningBar.setWarnings(warnings);
+    const bool show = !warnings.empty();
+    const bool visibleChanged = warningBar.isVisible() != show;
+    if (visibleChanged) warningBar.setVisible(show);
+    if (visibleChanged || (changed && show)) resized();
 }
 
 int MixerComponent::channelIndexForId(std::uint32_t id) const {
