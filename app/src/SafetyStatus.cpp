@@ -1,73 +1,93 @@
 #include "SafetyStatus.h"
 
 #include "AudioEngine.h"
-#include "DeviceNames.h"
 #include "Theme.h"
 #include "WasapiLoopbackCapture.h"
 
 #include <utility>
 
-pluginrack::WarningSnapshot captureWarningSnapshot(const AudioEngine& engine) {
+pluginrack::WarningSnapshot AudioEngine::captureWarningSnapshot(
+    const juce::String& resolvedDefaultOutputName) const {
+    const juce::String defaultOutput = resolvedDefaultOutputName.isNotEmpty()
+        ? resolvedDefaultOutputName
+        : DeviceEnumeration::defaultOutputNameCached();
+    const std::string defaultOutputStd = defaultOutput.toStdString();
+
     pluginrack::WarningSnapshot snapshot;
     const auto active = [](float gainL, float gainR) {
         return gainL > AudioEngine::kSendOffDb || gainR > AudioEngine::kSendOffDb;
     };
+    const auto postFader = [](const pluginrack::Tap& tap) {
+        return tap.kind == pluginrack::Tap::Kind::Output;
+    };
 
-    for (const auto& channel : engine.getChannels()) {
+    const juce::ScopedLock lock(stateLock);
+    snapshot.listenSolo = listenSolo_.load();
+    snapshot.listenAfterFader = listenAfterFader_.load();
+    for (const auto& channel : channels) {
         if (channel == nullptr) continue;
         pluginrack::WarningChannel warning;
         warning.strip.id = channel->id;
         warning.strip.name = channel->name.toStdString();
         warning.strip.clipping = channel->extraMeters.clipLatched();
-        warning.systemLoopback = engine.getChannelDeviceState(channel->id).deviceName
-                                 == WasapiLoopbackDevice::kDeviceName;
+        warning.muted = channel->muted.get();
+        warning.soloed = channel->soloed.get();
+        warning.systemLoopback = channel->inputDeviceName == WasapiLoopbackDevice::kDeviceName;
         snapshot.channels.push_back(std::move(warning));
     }
-    for (const auto& bus : engine.getBuses()) {
+    for (const auto& bus : buses) {
         if (bus == nullptr) continue;
-        pluginrack::WarningStrip warning;
-        warning.id = bus->id;
-        warning.name = bus->name.toStdString();
-        warning.clipping = bus->extraMeters.clipLatched();
+        pluginrack::WarningBus warning;
+        warning.strip.id = bus->id;
+        warning.strip.name = bus->name.toStdString();
+        warning.strip.clipping = bus->extraMeters.clipLatched();
+        warning.muted = bus->muted.get();
         snapshot.buses.push_back(std::move(warning));
     }
-    for (const auto& output : engine.getOutputs()) {
+    for (const auto& output : outputs) {
         if (output == nullptr) continue;
         pluginrack::WarningOutput warning;
         warning.strip.id = output->id;
         warning.strip.name = output->name.toStdString();
         warning.strip.clipping = output->extraMeters.clipLatched();
         warning.muted = output->muted.get();
-        warning.systemDefault = isSystemDefaultName(
-            engine.getOutputDeviceState(output->id).deviceName);
+        warning.monitor = output->monitor.get();
+        warning.systemDefault = pluginrack::warningDeviceIsSystemDefault(
+            output->outputDeviceName.toStdString(), defaultOutputStd);
         snapshot.outputs.push_back(std::move(warning));
     }
 
-    for (const auto& route : engine.getRoutes()) {
+    for (const auto& route : routes) {
         if (route == nullptr) continue;
         if (!active(route->sendGainDbL.get(), route->sendGainDbR.get())) continue;
-        snapshot.channelToOutput.push_back({route->channelId, route->outputId});
+        snapshot.channelToOutput.push_back(
+            {route->channelId, route->outputId, postFader(route->tap)});
     }
-    for (const auto& send : engine.getBusSends()) {
+    for (const auto& send : busSends) {
         if (send == nullptr) continue;
         if (!active(send->sendGainDbL.get(), send->sendGainDbR.get())) continue;
-        snapshot.channelToBus.push_back({send->channelId, send->busId});
+        snapshot.channelToBus.push_back(
+            {send->channelId, send->busId, postFader(send->tap)});
     }
-    for (const auto& route : engine.getBusRoutes()) {
+    for (const auto& route : busRoutes) {
         if (route == nullptr) continue;
         if (!active(route->sendGainDbL.get(), route->sendGainDbR.get())) continue;
-        snapshot.busToOutput.push_back({route->busId, route->outputId});
+        snapshot.busToOutput.push_back(
+            {route->busId, route->outputId, postFader(route->tap)});
     }
-    for (const auto& send : engine.getBusBusSends()) {
+    for (const auto& send : busBusSends) {
         if (send == nullptr) continue;
         if (!active(send->sendGainDbL.get(), send->sendGainDbR.get())) continue;
-        snapshot.busToBus.push_back({send->fromBusId, send->toBusId});
+        snapshot.busToBus.push_back(
+            {send->fromBusId, send->toBusId, postFader(send->tap)});
     }
     return snapshot;
 }
 
-pluginrack::SafetyWarnings evaluateLiveWarnings(const AudioEngine& engine) {
-    return pluginrack::evaluateWarnings(captureWarningSnapshot(engine));
+pluginrack::SafetyWarnings evaluateLiveWarnings(
+    const AudioEngine& engine, const juce::String& resolvedDefaultOutputName) {
+    return pluginrack::evaluateWarnings(
+        engine.captureWarningSnapshot(resolvedDefaultOutputName));
 }
 
 SafetyWarningBar::SafetyWarningBar() {

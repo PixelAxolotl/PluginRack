@@ -1606,7 +1606,6 @@ void MixerComponent::rebuild() {
     if (sections_ == Sections::Both || sections_ == Sections::BusesOnly) rebuildBusStrips();
 
     resized();
-    refreshWarnings(evaluateLiveWarnings(audioEngine));
 }
 
 void MixerComponent::StripLane::paint(juce::Graphics& g) {

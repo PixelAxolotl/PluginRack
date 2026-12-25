@@ -28,6 +28,9 @@ juce::StringArray outputsCached();
 // ASIO driver names only. Empty when this build has no ASIO support or no
 // driver is installed, which is exactly what "Force ASIO" needs to know.
 juce::StringArray asioDevices();
+// Last resolved Windows default render endpoint name seen by enumeration or a
+// default-output open; empty until known. Reads the cache only (no scan).
+juce::String defaultOutputNameCached();
 // Returns the highest-precedence backend type name from policyOrder that
 // reported deviceName during the last enumeration pass, or empty if not cached
 // or none match (does not force a scan).

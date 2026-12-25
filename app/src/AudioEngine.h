@@ -27,6 +27,7 @@
 #include <pluginrack/Meters.h>
 #include <pluginrack/FilePlayer.h>
 #include <pluginrack/Recorder.h>
+#include <pluginrack/SafetyWarnings.h>
 #include <pluginrack/Scene.h>
 #include <pluginrack/TapDelay.h>
 #include <pluginrack/MultibandEffect.h>
@@ -1428,6 +1429,11 @@ public:
     getOutputDenoiserBandReduction(std::uint32_t outputId, std::uint32_t effectId);
 
     const std::vector<std::unique_ptr<Channel>>& getChannels() const;
+    // One short locked snapshot for the warning UI: cached clip latches, mute/
+    // solo, device names and active sends/taps. No per-strip lock churn and no
+    // scene capture; render stays unaffected.
+    pluginrack::WarningSnapshot captureWarningSnapshot(
+        const juce::String& resolvedDefaultOutputName = {}) const;
     double getSampleRate() const;
     // Lock-free mirror of getSampleRate for the UI timers. The engine rate is
     // published to atomicSampleRate_ wherever currentSampleRate is written

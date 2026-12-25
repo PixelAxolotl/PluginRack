@@ -106,6 +106,7 @@ void IoView::selectTab(Tab tab) {
         busesBoard.rebuild();
         busesDirty_ = false;
     }
+    activeBoard().refreshWarnings(cachedWarnings_);
     resized();
 }
 
@@ -144,6 +145,7 @@ void IoView::rebuild() {
         busesBoard.rebuild();
         busesDirty_ = false;
     }
+    activeBoard().refreshWarnings(cachedWarnings_);
     resized();
     repaint();
 }
@@ -154,10 +156,18 @@ void IoView::refreshDeviceStrips() {
     if (!busesDirty_) busesBoard.refreshStrips();
 }
 
+MixerComponent& IoView::activeBoard() {
+    switch (currentTab) {
+    case Tab::Inputs: return inputsBoard;
+    case Tab::Outputs: return outputsBoard;
+    case Tab::Buses: return busesBoard;
+    }
+    return inputsBoard;
+}
+
 void IoView::refreshWarnings(const pluginrack::SafetyWarnings& warnings) {
-    inputsBoard.refreshWarnings(warnings);
-    outputsBoard.refreshWarnings(warnings);
-    busesBoard.refreshWarnings(warnings);
+    cachedWarnings_ = warnings;
+    activeBoard().refreshWarnings(cachedWarnings_);
 }
 
 void IoView::resized() {

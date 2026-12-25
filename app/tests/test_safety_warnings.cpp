@@ -104,6 +104,97 @@ TEST_CASE("live warnings stay quiet for safe sources and named outputs", "[warni
     REQUIRE(evaluateLiveWarnings(harness.engine()).empty());
 }
 
+TEST_CASE("live channel mute and solo respect the route tap point", "[warnings]") {
+    {
+        auto scene = loopbackScene("System Default");
+        scene.channels[0].muted = true;
+        EngineHarness harness(scene, 64);
+        REQUIRE(evaluateLiveWarnings(harness.engine()).empty());
+    }
+    {
+        auto scene = loopbackScene("System Default");
+        scene.channels[0].muted = true;
+        scene.routes[0].tap.kind = pluginrack::Tap::Kind::Input;
+        EngineHarness harness(scene, 64);
+        REQUIRE(evaluateLiveWarnings(harness.engine()).feedback.size() == 1);
+    }
+    {
+        auto scene = loopbackScene("System Default");
+        pluginrack::Channel other;
+        other.id = 2;
+        other.name = "Other";
+        other.sourceKind = pluginrack::SourceKind::Hardware;
+        other.sourceDeviceId = "Test Mic";
+        other.soloed = true;
+        scene.channels.push_back(other);
+        EngineHarness harness(scene, 64);
+        REQUIRE(evaluateLiveWarnings(harness.engine()).empty());
+    }
+    {
+        auto scene = loopbackScene("System Default");
+        pluginrack::Channel other;
+        other.id = 2;
+        other.name = "Other";
+        other.sourceKind = pluginrack::SourceKind::Hardware;
+        other.sourceDeviceId = "Test Mic";
+        other.soloed = true;
+        scene.channels.push_back(other);
+        scene.routes[0].tap.kind = pluginrack::Tap::Kind::Input;
+        EngineHarness harness(scene, 64);
+        REQUIRE(evaluateLiveWarnings(harness.engine()).feedback.size() == 1);
+    }
+    {
+        auto scene = loopbackScene("System Default");
+        scene.channels[0].soloed = true;
+        EngineHarness harness(scene, 64);
+        REQUIRE(evaluateLiveWarnings(harness.engine()).feedback.size() == 1);
+    }
+}
+
+TEST_CASE("live bus mute only silences post-fader bus routes", "[warnings]") {
+    const auto busScene = [](pluginrack::Tap::Kind routeTap) {
+        pluginrack::Scene scene = loopbackScene("System Default");
+        scene.routes.clear();
+        pluginrack::Bus bus;
+        bus.id = 10;
+        bus.name = "Loop Bus";
+        bus.muted = true;
+        scene.buses.push_back(bus);
+        pluginrack::BusSend send;
+        send.channelId = 1;
+        send.busId = 10;
+        send.sendGainDb = 0.0f;
+        scene.busSends.push_back(send);
+        pluginrack::BusRoute busRoute;
+        busRoute.busId = 10;
+        busRoute.outputId = 1;
+        busRoute.sendGainDb = 0.0f;
+        busRoute.tap.kind = routeTap;
+        scene.busRoutes.push_back(busRoute);
+        return scene;
+    };
+    {
+        EngineHarness harness(busScene(pluginrack::Tap::Kind::Output), 64);
+        REQUIRE(evaluateLiveWarnings(harness.engine()).empty());
+    }
+    {
+        EngineHarness harness(busScene(pluginrack::Tap::Kind::Input), 64);
+        REQUIRE(evaluateLiveWarnings(harness.engine()).feedback.size() == 1);
+    }
+}
+
+TEST_CASE("live warnings match the resolved Windows default named output",
+          "[warnings]") {
+    const std::string device = "PluginRack warnings default output";
+    EngineHarness harness(loopbackScene(device), 64);
+    auto& engine = harness.engine();
+    REQUIRE(evaluateLiveWarnings(engine).empty());
+    REQUIRE(evaluateLiveWarnings(engine, "Other named output").empty());
+    const auto warnings = evaluateLiveWarnings(engine, juce::String::fromUTF8(device.c_str()));
+    REQUIRE(warnings.feedback.size() == 1);
+    REQUIRE(contains(warnings.feedback[0], "Speakers"));
+}
+
 TEST_CASE("live clipping warnings read the strip latches without touching gain",
           "[warnings]") {
     pluginrack::Scene scene;

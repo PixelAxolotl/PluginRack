@@ -34,7 +34,7 @@ public:
     // Device assignments changed in the engine (a background open finished);
     // update the strips in place instead of rebuilding them.
     void refreshDeviceStrips();
-    // Updates the warning bars on the three boards from one engine snapshot.
+    // Stores the shared warning result and updates the active board only.
     void refreshWarnings(const pluginrack::SafetyWarnings& warnings);
 
     // A strip added, removed or renamed here changes every other view.
@@ -57,8 +57,10 @@ private:
     enum class Tab { Inputs, Outputs, Buses };
 
     void selectTab(Tab tab);
+    MixerComponent& activeBoard();
 
     AudioEngine& audioEngine;
+    pluginrack::SafetyWarnings cachedWarnings_;
 
     juce::TextButton inputsTab{ "Inputs" };
     juce::TextButton outputsTab{ "Outputs" };

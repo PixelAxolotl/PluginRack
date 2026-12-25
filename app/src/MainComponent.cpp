@@ -699,6 +699,7 @@ void ViewRouter::setView(AppView view) {
     savesView.setVisible(view == AppView::Saves);
     settingsView.setVisible(view == AppView::Settings);
     recordView.setVisible(view == AppView::Record);
+    applyWarningsToCurrentView();
 
     // Every path that changes view must reach the toolbar, not just toolbar
     // clicks: double-clicking a strip jumps to the rack from inside a view,
@@ -752,6 +753,7 @@ void ViewRouter::refreshViews() {
         case AppView::Record:
             break;
     }
+    applyWarningsToCurrentView();
 }
 
 void ViewRouter::syncStripBoards() {
@@ -768,6 +770,7 @@ void ViewRouter::syncStripBoards() {
     } else {
         ioView.markDirtyAndClearHidden();
     }
+    applyWarningsToCurrentView();
 }
 
 void ViewRouter::refreshSavesView() {
@@ -783,11 +786,24 @@ void ViewRouter::refreshDeviceStrips() {
     if (currentView == AppView::IO && !isViewDirty(AppView::IO)) ioView.refreshDeviceStrips();
 }
 
-void ViewRouter::refreshWarnings() {
-    const auto warnings = evaluateLiveWarnings(audioEngine);
-    mixerView.refreshWarnings(warnings);
-    patchesView.refreshWarnings(warnings);
-    ioView.refreshWarnings(warnings);
+bool ViewRouter::showsWarnings() const noexcept {
+    return currentView == AppView::Mixer || currentView == AppView::IO
+           || currentView == AppView::Patches;
+}
+
+void ViewRouter::applyWarningsToCurrentView() {
+    if (currentView == AppView::Mixer) mixerView.refreshWarnings(cachedWarnings_);
+    else if (currentView == AppView::Patches) patchesView.refreshWarnings(cachedWarnings_);
+    else if (currentView == AppView::IO) ioView.refreshWarnings(cachedWarnings_);
+}
+
+void ViewRouter::applyWarnings(const pluginrack::SafetyWarnings& warnings) {
+    if (warnings.clipping == cachedWarnings_.clipping
+        && warnings.feedback == cachedWarnings_.feedback) {
+        return;
+    }
+    cachedWarnings_ = warnings;
+    applyWarningsToCurrentView();
 }
 
 void ViewRouter::resized() {
@@ -1302,15 +1318,24 @@ void MainComponent::timerCallback() {
     // are being swapped; the post-restore rebuild plus the next ticks
     // converge them. Single writer: the main window owns this.
     if (!audioEngine.isSceneRestoreActive()) {
-        router.refreshWarnings();
+        refreshWarningsIfVisible();
         mixer.refreshControlValues();
         router.getRackView().refreshControlValues();
         if (peer_ != nullptr) {
-            peer_->router.refreshWarnings();
             peer_->mixer.refreshControlValues();
             peer_->router.getRackView().refreshControlValues();
         }
     }
+}
+
+void MainComponent::refreshWarningsIfVisible() {
+    if (isController_) return;
+    const bool mainShows = isShowing() && router.showsWarnings();
+    const bool peerShows = peer_ != nullptr && peer_->isShowing() && peer_->router.showsWarnings();
+    if (!mainShows && !peerShows) return;
+    const auto warnings = evaluateLiveWarnings(audioEngine);
+    router.applyWarnings(warnings);
+    if (peer_ != nullptr) peer_->router.applyWarnings(warnings);
 }
 
 void MainComponent::selectView(AppView view) {

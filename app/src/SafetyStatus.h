@@ -6,10 +6,11 @@
 
 class AudioEngine;
 
-// Reads the live engine's cached clip latches, assigned devices, mute flags
-// and active routing only. Message thread; never mutates the engine or mix.
-pluginrack::WarningSnapshot captureWarningSnapshot(const AudioEngine& engine);
-pluginrack::SafetyWarnings evaluateLiveWarnings(const AudioEngine& engine);
+// Reads the live engine's cached clip latches, assigned devices, mute/solo
+// flags and active routing. Message thread; never mutates the engine or mix.
+// resolvedDefaultOutputName defaults to the cached device-enumeration value.
+pluginrack::SafetyWarnings evaluateLiveWarnings(
+    const AudioEngine& engine, const juce::String& resolvedDefaultOutputName = {});
 
 // Accessible text status for clipping and feedback warnings. A Label so
 // assistive technology reads the warning text; it changes nothing else.

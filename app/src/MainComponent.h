@@ -156,6 +156,10 @@ public:
     // (the regular fan-out already covered those). There is no narrow path
     // here: reading a strip bound to a removed channel is a use-after-free.
     void syncStripBoards();
+    // The main window computes warnings once per visible tick and shares the
+    // same result with both routers; hidden views receive it when shown.
+    void applyWarnings(const pluginrack::SafetyWarnings& warnings);
+    bool showsWarnings() const noexcept;
     SettingsView& getSettingsView() { return settingsView; }
     RackView& getRackView() { return rackView; }
     PatchesView& getPatchesView() { return patchesView; }
@@ -251,6 +255,7 @@ private:
     bool isViewDirty(AppView view) const noexcept { return (dirtyViews_ & viewBit(view)) != 0u; }
     void clearViewDirty(AppView view) noexcept { dirtyViews_ &= ~viewBit(view); }
     void markOtherViewsDirty(AppView activeView) noexcept;
+    void applyWarningsToCurrentView();
 
     AudioEngine& audioEngine;
     MixerComponent& mixerView;
@@ -261,6 +266,7 @@ private:
     SettingsView settingsView;
     RecordView recordView;
     AppView currentView = AppView::Rack;
+    pluginrack::SafetyWarnings cachedWarnings_;
     std::uint32_t dirtyViews_ = 0x3Fu;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(ViewRouter)
@@ -451,6 +457,9 @@ private:
     // Device-health readout refresh on both windows: the controller never
     // probes, but it displays the same strips.
     void refreshDeviceStripsBoth();
+    // Main window only: samples warnings when a warning view is actually
+    // showing and shares one result with the controller window.
+    void refreshWarningsIfVisible();
     void showError(const juce::String& message);
     void timerCallback() override;
     void updateRecordReadout();

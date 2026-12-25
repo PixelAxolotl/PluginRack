@@ -1521,5 +1521,4 @@ void PatchesView::rebuild() {
 
     updateStatusText();
     updateLayout();
-    refreshWarnings(evaluateLiveWarnings(audioEngine));
 }
