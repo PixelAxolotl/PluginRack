@@ -99,6 +99,21 @@ fs::path tempDir(const std::string& name) {
     return dir;
 }
 
+std::string folderStampAt(std::time_t t) {
+    std::tm local{};
+#ifdef _WIN32
+    localtime_s(&local, &t);
+#else
+    localtime_r(&t, &local);
+#endif
+    return takeFolderName(local);
+}
+
+std::string readText(const fs::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+
 std::vector<float> ramp(int n, float scale = 1.0f) {
     std::vector<float> v(static_cast<std::size_t>(n));
     for (int i = 0; i < n; ++i) v[static_cast<std::size_t>(i)] = scale * (static_cast<float>(i % 200) - 100.0f) / 128.0f;
@@ -358,6 +373,55 @@ TEST_CASE("starting without tracks or into a clash picks a fresh folder") {
     REQUIRE(second.ok);
     REQUIRE(first.folder != second.folder);
     REQUIRE(rec.stop());
+    fs::remove_all(dir);
+}
+
+TEST_CASE("starting a take skips existing folders and files without touching them") {
+    const auto dir = tempDir("exclusive");
+    const std::time_t stamp = 1700000000;
+    const std::string stem = folderStampAt(stamp);
+    const fs::path first = dir / stem;
+    fs::create_directories(first);
+    {
+        std::ofstream(first / "keep.wav", std::ios::binary) << "original";
+    }
+    const fs::path second = dir / (stem + "_2");
+    {
+        std::ofstream(second, std::ios::binary) << "file-original";
+    }
+    MultiTrackRecorder rec;
+    std::vector<RecordTrackSpec> specs = {{RecordSourceKind::Channel, 1, "a", 1}};
+    const auto res = rec.start(dir.string(), specs, 48000, 64, {}, stamp);
+    REQUIRE(res.ok);
+    REQUIRE(fs::path(res.folder) == dir / (stem + "_3"));
+    REQUIRE(rec.stop());
+    REQUIRE(fs::is_directory(first));
+    REQUIRE(readText(first / "keep.wav") == "original");
+    REQUIRE(fs::is_regular_file(second));
+    REQUIRE(readText(second) == "file-original");
+    fs::remove_all(dir);
+}
+
+TEST_CASE("starting a take creates missing parents and fails safely on a file parent") {
+    const auto dir = tempDir("parent");
+    const fs::path nested = dir / "missing" / "takes";
+    MultiTrackRecorder rec;
+    std::vector<RecordTrackSpec> specs = {{RecordSourceKind::Channel, 1, "a", 1}};
+    const auto res = rec.start(nested.string(), specs, 48000, 64, {}, 1700000000);
+    REQUIRE(res.ok);
+    REQUIRE(fs::is_directory(nested));
+    REQUIRE(fs::path(res.folder).parent_path() == nested);
+    REQUIRE(rec.stop());
+
+    const fs::path blocker = dir / "blocker";
+    {
+        std::ofstream(blocker, std::ios::binary) << "keep";
+    }
+    MultiTrackRecorder blocked;
+    const auto failed = blocked.start(blocker.string(), specs, 48000, 64, {}, 1700000000);
+    REQUIRE_FALSE(failed.ok);
+    REQUIRE(fs::is_regular_file(blocker));
+    REQUIRE(readText(blocker) == "keep");
     fs::remove_all(dir);
 }
 

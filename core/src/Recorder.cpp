@@ -34,6 +34,22 @@ bool isReservedDeviceName(const std::string& name) {
 
 constexpr std::size_t kMaxNameBytes = 64;
 
+// Only non-recursive cleanup of files this start created inside its exclusive
+// leaf folder; any unexpected content leaves the folder in place.
+void removeOwnTakeFiles(const std::filesystem::path& folder,
+                        const std::vector<std::string>& names) {
+    std::error_code ec;
+    std::filesystem::remove(folder / std::filesystem::path(kTakeMarkerFile), ec);
+    for (const auto& name : names) {
+        ec.clear();
+        std::filesystem::remove(folder / utf8Path(name + ".wav"), ec);
+        ec.clear();
+        std::filesystem::remove(folder / utf8Path(name + ".wav.part"), ec);
+    }
+    ec.clear();
+    std::filesystem::remove(folder, ec);
+}
+
 } // namespace
 
 std::string sanitizeTrackName(const std::string& name) {
@@ -203,13 +219,35 @@ MultiTrackRecorder::StartResult MultiTrackRecorder::start(
 #endif
     namespace fs = std::filesystem;
     std::error_code ec;
-    fs::path folder = utf8Path(baseFolder) / takeFolderName(local);
-    for (int n = 2; fs::exists(folder, ec); ++n) {
-        folder = utf8Path(baseFolder) / (takeFolderName(local) + "_" + std::to_string(n));
-    }
-    fs::create_directories(folder, ec);
+    const fs::path base = utf8Path(baseFolder);
+    fs::create_directories(base, ec);
     if (ec) {
-        result.error = "Cannot create " + utf8String(folder) + ": " + ec.message();
+        result.error = "Cannot create " + utf8String(base) + ": " + ec.message();
+        return result;
+    }
+    const std::string folderStem = takeFolderName(local);
+    fs::path folder;
+    bool created = false;
+    constexpr int kMaxFolderAttempts = 10000;
+    for (int n = 1; n <= kMaxFolderAttempts; ++n) {
+        const std::string name =
+            n == 1 ? folderStem : folderStem + "_" + std::to_string(n);
+        folder = base / utf8Path(name);
+        ec.clear();
+        if (fs::create_directory(folder, ec)) {
+            created = true;
+            break;
+        }
+        // Any existing entry is a name collision: try the next suffix.
+        std::error_code statusEc;
+        const auto status = fs::symlink_status(folder, statusEc);
+        if (!statusEc && fs::exists(status)) continue;
+        result.error = "Cannot create " + utf8String(folder);
+        if (ec) result.error += ": " + ec.message();
+        return result;
+    }
+    if (!created) {
+        result.error = "Cannot create a unique take folder in " + utf8String(base);
         return result;
     }
 
@@ -222,7 +260,8 @@ MultiTrackRecorder::StartResult MultiTrackRecorder::start(
     for (const auto& name : names) markedNames.push_back(name + ".wav");
     if (!writeTakeMarker(folder, markedNames)) {
         result.error = "Cannot write the take marker in " + utf8String(folder);
-        fs::remove_all(folder, ec);
+        std::error_code cleanupEc;
+        fs::remove(folder, cleanupEc); // only our empty leaf; never recurse
         return result;
     }
 
@@ -241,7 +280,7 @@ MultiTrackRecorder::StartResult MultiTrackRecorder::start(
         if (!track->writer.open(path, track->spec.numChannels, sampleRate, format.sample)) {
             result.error = "Cannot write " + path;
             tracks.clear(); // writers finalize and leave empty files
-            fs::remove_all(folder, ec);
+            removeOwnTakeFiles(folder, names);
             return result;
         }
         tracks.push_back(std::move(track));
