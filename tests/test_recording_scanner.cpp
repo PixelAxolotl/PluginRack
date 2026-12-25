@@ -41,6 +41,11 @@ void touch(const fs::path& p, const std::string& content = "x") {
     std::ofstream(p, std::ios::binary) << content;
 }
 
+std::string readText(const fs::path& p) {
+    std::ifstream in(p, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+
 bool makeDirLink(const fs::path& link, const fs::path& target) {
     std::error_code ec;
     fs::create_directory_symlink(target, link, ec);
@@ -486,6 +491,45 @@ TEST_CASE("post-confirmation changes revoke verification and keep originals") {
     REQUIRE(fs::file_size(folder / "A.wav") == before);
     REQUIRE(fs::exists(folder / "surprise.wav"));
     fs::remove(folder / "surprise.wav");
+    REQUIRE(verifyTakeFolder(folder));
+    fs::remove_all(dir);
+}
+
+TEST_CASE("marker creation and replacement never overwrite existing entries") {
+    const auto dir = scanDir("marker_safe");
+    const fs::path untouched = dir / "untouched";
+    fs::create_directories(untouched);
+    touch(untouched / kTakeMarkerFile, "keep");
+    REQUIRE_FALSE(writeTakeMarker(untouched, {"A.wav"}));
+    REQUIRE(readText(untouched / kTakeMarkerFile) == "keep");
+
+    const fs::path folder = dir / "take";
+    fs::create_directories(folder);
+    writeWav(folder / "A.wav", 1, 48000, WavSampleFormat::Pcm24, 480);
+    REQUIRE(writeTakeMarker(folder, {"A.wav"}));
+    REQUIRE(verifyTakeFolder(folder));
+    REQUIRE_FALSE(writeTakeMarker(folder, {"B.wav"}));
+    REQUIRE(verifyTakeFolder(folder));
+
+    const std::string originalMarker = readText(folder / kTakeMarkerFile);
+    const fs::path temp = folder / (std::string(kTakeMarkerFile) + ".tmp");
+    touch(temp, "keep-temp");
+    REQUIRE_FALSE(registerTakeFileName(folder, "B.wav"));
+    REQUIRE(readText(temp) == "keep-temp");
+    REQUIRE(readText(folder / kTakeMarkerFile) == originalMarker);
+    fs::remove(temp);
+    REQUIRE(verifyTakeFolder(folder));
+
+    fs::create_directories(temp);
+    REQUIRE_FALSE(registerTakeFileName(folder, "B.wav"));
+    REQUIRE(fs::is_directory(temp));
+    REQUIRE(readText(folder / kTakeMarkerFile) == originalMarker);
+    fs::remove(temp);
+    REQUIRE(verifyTakeFolder(folder));
+
+    REQUIRE(registerTakeFileName(folder, "B.wav"));
+    REQUIRE_FALSE(fs::exists(temp));
+    writeWav(folder / "B.wav", 1, 48000, WavSampleFormat::Pcm24, 480);
     REQUIRE(verifyTakeFolder(folder));
     fs::remove_all(dir);
 }

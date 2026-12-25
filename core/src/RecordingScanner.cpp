@@ -14,6 +14,10 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <unistd.h>
 #endif
 
 namespace pluginrack {
@@ -92,9 +96,13 @@ void stripCarriageReturn(std::string& line) {
     if (!line.empty() && line.back() == '\r') line.pop_back();
 }
 
+fs::path markerPath(const fs::path& takeFolder) {
+    return takeFolder / fs::path(kTakeMarkerFile);
+}
+
 bool readTakeMarker(const fs::path& takeFolder, std::vector<std::string>& names) {
     names.clear();
-    const fs::path marker = takeFolder / fs::path(kTakeMarkerFile);
+    const fs::path marker = markerPath(takeFolder);
     std::error_code ec;
     if (isReparsePoint(marker)) return false;
     const auto st = fs::symlink_status(marker, ec);
@@ -118,34 +126,85 @@ bool readTakeMarker(const fs::path& takeFolder, std::vector<std::string>& names)
     return !names.empty();
 }
 
-bool writeTakeMarkerLines(const fs::path& takeFolder,
-                          const std::vector<std::string>& names) {
-    const fs::path marker = takeFolder / fs::path(kTakeMarkerFile);
-    const fs::path temp = takeFolder / fs::path(std::string(kTakeMarkerFile) + ".tmp");
-    std::error_code ec;
-    fs::remove(temp, ec);
-    {
-        std::ofstream out(temp, std::ios::binary | std::ios::trunc);
-        if (!out) return false;
-        out << kTakeMarkerMagic << "\n";
-        for (const auto& name : names) out << name << "\n";
-        out.flush();
-        if (!out) {
-            out.close();
-            fs::remove(temp, ec);
-            return false;
+std::string markerContent(const std::vector<std::string>& names) {
+    std::string text = kTakeMarkerMagic;
+    text += "\n";
+    for (const auto& name : names) {
+        text += name;
+        text += "\n";
+    }
+    return text;
+}
+
+// Creates `path` exclusively with the full contents. Any existing entry (file,
+// directory or link) is left untouched and reported as failure; a partially
+// written file we created is removed again.
+bool writeExclusiveFile(const fs::path& path, const std::string& content) {
+#ifdef _WIN32
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    bool ok = true;
+    const char* p = content.data();
+    std::size_t left = content.size();
+    while (ok && left > 0) {
+        const DWORD chunk = static_cast<DWORD>(std::min<std::size_t>(left, 1u << 20));
+        DWORD wrote = 0;
+        if (!WriteFile(h, p, chunk, &wrote, nullptr) || wrote != chunk) {
+            ok = false;
+        } else {
+            p += wrote;
+            left -= wrote;
         }
     }
-    fs::rename(temp, marker, ec);
-    if (ec) {
-        std::error_code removeEc;
-        fs::remove(marker, removeEc);
-        ec.clear();
-        fs::rename(temp, marker, ec);
+    if (ok && !FlushFileBuffers(h)) ok = false;
+    if (!CloseHandle(h)) ok = false;
+    if (!ok) {
+        std::error_code ec;
+        fs::remove(path, ec);
     }
-    if (ec) {
-        std::error_code removeEc;
-        fs::remove(temp, removeEc);
+    return ok;
+#else
+    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+    if (fd < 0) return false;
+    bool ok = true;
+    const char* p = content.data();
+    std::size_t left = content.size();
+    while (ok && left > 0) {
+        const ssize_t wrote = ::write(fd, p, left);
+        if (wrote < 0) {
+            if (errno != EINTR) ok = false;
+        } else if (wrote == 0) {
+            ok = false;
+        } else {
+            p += wrote;
+            left -= static_cast<std::size_t>(wrote);
+        }
+    }
+    if (::close(fd) != 0) ok = false;
+    if (!ok) {
+        std::error_code ec;
+        fs::remove(path, ec);
+    }
+    return ok;
+#endif
+}
+
+bool replaceFileAtomically(const fs::path& from, const fs::path& to) {
+#ifdef _WIN32
+    return MoveFileExW(from.c_str(), to.c_str(),
+                       MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+#else
+    return std::rename(from.c_str(), to.c_str()) == 0;
+#endif
+}
+
+bool replaceTakeMarker(const fs::path& takeFolder, const std::vector<std::string>& names) {
+    const fs::path temp = takeFolder / fs::path(std::string(kTakeMarkerFile) + ".tmp");
+    if (!writeExclusiveFile(temp, markerContent(names))) return false;
+    if (!replaceFileAtomically(temp, markerPath(takeFolder))) {
+        std::error_code ec;
+        fs::remove(temp, ec);
         return false;
     }
     return true;
@@ -160,7 +219,7 @@ bool writeTakeMarker(const fs::path& takeFolder, const std::vector<std::string>&
         if (!validTakeFileName(name)) return false;
         if (!seen.insert(lowerAscii(name)).second) return false;
     }
-    return writeTakeMarkerLines(takeFolder, fileNames);
+    return writeExclusiveFile(markerPath(takeFolder), markerContent(fileNames));
 }
 
 bool registerTakeFileName(const fs::path& takeFolder, const std::string& fileName) {
@@ -172,7 +231,7 @@ bool registerTakeFileName(const fs::path& takeFolder, const std::string& fileNam
         if (lowerAscii(name) == key) return true;
     }
     names.push_back(fileName);
-    return writeTakeMarkerLines(takeFolder, names);
+    return replaceTakeMarker(takeFolder, names);
 }
 
 bool verifyTakeFolder(const fs::path& takeFolder) {
