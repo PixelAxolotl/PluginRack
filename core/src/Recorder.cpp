@@ -1,4 +1,5 @@
 #include "pluginrack/Recorder.h"
+#include "pluginrack/RecordingScanner.h"
 #include "pluginrack/Utf8Path.h"
 
 #include <algorithm>
@@ -7,6 +8,7 @@
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
+#include <limits>
 #include <set>
 #include <system_error>
 
@@ -32,6 +34,33 @@ bool isReservedDeviceName(const std::string& name) {
 }
 
 constexpr std::size_t kMaxNameBytes = 64;
+
+std::string reasonSuffix(const StreamingWavWriter& writer) {
+    return writer.lastError().empty() ? std::string() : " (" + writer.lastError() + ")";
+}
+
+// Keeps rollover part names from colliding with another track whose ordinary
+// name looks like "<base>_part<N>", whatever its case or nesting.
+std::vector<std::string> takeFileNames(const std::vector<std::string>& names) {
+    std::vector<std::string> result = uniqueTrackNames(names);
+    std::set<std::string> lowered;
+    for (const auto& name : result) lowered.insert(lower(name));
+    for (std::size_t i = 0; i < result.size(); ++i) {
+        std::string base;
+        int part = 1;
+        if (!parseRecordingPartStem(lower(result[i]), base, part)) continue;
+        const std::string original = result[i];
+        lowered.erase(lower(original));
+        for (int n = 2;; ++n) {
+            const std::string candidate = original + "_" + std::to_string(n);
+            if (lowered.insert(lower(candidate)).second) {
+                result[i] = candidate;
+                break;
+            }
+        }
+    }
+    return result;
+}
 
 } // namespace
 
@@ -180,7 +209,8 @@ void BlockRing::release() noexcept {
 
 MultiTrackRecorder::StartResult MultiTrackRecorder::start(
     const std::string& baseFolder, const std::vector<RecordTrackSpec>& specs, int sampleRate,
-    int maxBlockFrames, const RecordFormat& format, std::time_t now, double ringSeconds) {
+    int maxBlockFrames, const RecordFormat& format, std::time_t now, double ringSeconds,
+    std::uint64_t maxPartDataBytes) {
     StartResult result;
     if (state_.load() != State::Idle) {
         result.error = "Already recording.";
@@ -194,6 +224,20 @@ MultiTrackRecorder::StartResult MultiTrackRecorder::start(
         result.error = "Invalid record settings.";
         return result;
     }
+    const std::uint64_t maxDataBytes =
+        std::min(maxPartDataBytes, StreamingWavWriter::kDefaultMaxDataBytes);
+    std::uint64_t framesPerPart = std::numeric_limits<std::uint64_t>::max();
+    for (const auto& spec : specs) {
+        const int channels = spec.numChannels >= 2 ? 2 : 1;
+        const std::uint64_t frameBytes =
+            static_cast<std::uint64_t>(channels) *
+            static_cast<std::uint64_t>(StreamingWavWriter::bytesPerSample(format.sample));
+        framesPerPart = std::min(framesPerPart, maxDataBytes / frameBytes);
+    }
+    if (maxDataBytes == 0 || framesPerPart == 0) {
+        result.error = "Invalid record settings.";
+        return result;
+    }
     std::tm local{};
 #ifdef _WIN32
     localtime_s(&local, &now);
@@ -202,19 +246,51 @@ MultiTrackRecorder::StartResult MultiTrackRecorder::start(
 #endif
     namespace fs = std::filesystem;
     std::error_code ec;
-    fs::path folder = utf8Path(baseFolder) / takeFolderName(local);
-    for (int n = 2; fs::exists(folder, ec); ++n) {
-        folder = utf8Path(baseFolder) / (takeFolderName(local) + "_" + std::to_string(n));
-    }
-    fs::create_directories(folder, ec);
+    const fs::path base = utf8Path(baseFolder);
+    fs::create_directories(base, ec);
     if (ec) {
-        result.error = "Cannot create " + utf8String(folder) + ": " + ec.message();
+        result.error = "Cannot create " + utf8String(base) + ": " + ec.message();
+        return result;
+    }
+    const std::string folderStem = takeFolderName(local);
+    fs::path folder;
+    bool created = false;
+    constexpr int kMaxFolderAttempts = 10000;
+    for (int n = 1; n <= kMaxFolderAttempts; ++n) {
+        const std::string name =
+            n == 1 ? folderStem : folderStem + "_" + std::to_string(n);
+        folder = base / utf8Path(name);
+        ec.clear();
+        if (fs::create_directory(folder, ec)) {
+            created = true;
+            break;
+        }
+        // Any existing entry is a name collision: try the next suffix.
+        std::error_code statusEc;
+        const auto status = fs::symlink_status(folder, statusEc);
+        if (!statusEc && fs::exists(status)) continue;
+        result.error = "Cannot create " + utf8String(folder);
+        if (ec) result.error += ": " + ec.message();
+        return result;
+    }
+    if (!created) {
+        result.error = "Cannot create a unique take folder in " + utf8String(base);
         return result;
     }
 
     std::vector<std::string> rawNames;
     for (const auto& s : specs) rawNames.push_back(s.name);
-    std::vector<std::string> names = uniqueTrackNames(rawNames);
+    std::vector<std::string> names = takeFileNames(rawNames);
+
+    std::vector<std::string> markedNames;
+    markedNames.reserve(names.size());
+    for (const auto& name : names) markedNames.push_back(name + ".wav");
+    if (!writeTakeMarker(folder, markedNames)) {
+        result.error = "Cannot write the take marker in " + utf8String(folder);
+        std::error_code cleanupEc;
+        fs::remove(folder, cleanupEc); // only our empty leaf; never recurse
+        return result;
+    }
 
     std::vector<std::unique_ptr<Track>> tracks;
     const int slots = std::max(
@@ -227,19 +303,31 @@ MultiTrackRecorder::StartResult MultiTrackRecorder::start(
         track->scratch.assign(static_cast<std::size_t>(maxBlockFrames) *
                                   static_cast<std::size_t>(track->spec.numChannels),
                               0.0f);
+        track->baseName = names[i];
         const std::string path = utf8String(folder / utf8Path(names[i] + ".wav"));
-        if (!track->writer.open(path, track->spec.numChannels, sampleRate, format.sample)) {
-            result.error = "Cannot write " + path;
+        const std::uint64_t partBytes =
+            framesPerPart * static_cast<std::uint64_t>(track->spec.numChannels) *
+            static_cast<std::uint64_t>(StreamingWavWriter::bytesPerSample(format.sample));
+        if (!track->writer.open(path, track->spec.numChannels, sampleRate, format.sample,
+                                partBytes)) {
+            result.error = "Cannot write " + path + reasonSuffix(track->writer);
             tracks.clear(); // writers finalize and leave empty files
-            fs::remove_all(folder, ec);
             return result;
         }
+        track->currentPath = path;
         tracks.push_back(std::move(track));
     }
 
     tracks_ = std::move(tracks);
     fileNames_ = std::move(names);
+    usedFileStems_.clear();
+    for (const auto& name : fileNames_) usedFileStems_.insert(lower(name));
+    {
+        const std::lock_guard<std::mutex> lock(errorMutex_);
+        lastError_.clear();
+    }
     takeFolder_ = utf8String(folder);
+    framesPerPart_ = framesPerPart;
     sampleRate_ = sampleRate;
     maxFrames_ = maxBlockFrames;
     diskError_.store(false);
@@ -263,22 +351,30 @@ bool MultiTrackRecorder::stop() {
     }
     if (thread_.joinable()) thread_.join();
     drainOnce(); // blocks accepted before the state flip
-    bool ok = !diskError_.load();
-    for (auto& t : tracks_) {
+    for (auto& tp : tracks_) {
+        Track& t = *tp;
         // Frames dropped after the last accepted block still count toward the
         // take length, so every file ends at the same sample.
-        std::uint64_t gap = t->ring.takePendingGap();
-        t->drain.assign(4096 * static_cast<std::size_t>(t->spec.numChannels), 0.0f);
-        while (gap > 0 && !t->failed.load()) {
-            const auto n = static_cast<std::size_t>(std::min<std::uint64_t>(gap, 4096));
-            if (!t->writer.append({t->drain.data(), n * static_cast<std::size_t>(t->spec.numChannels)})) {
-                ok = false;
+        if (!t.failed.load(std::memory_order_relaxed)) {
+            const std::size_t chunkFrames = 4096;
+            const std::size_t channels = static_cast<std::size_t>(t.spec.numChannels);
+            std::uint64_t gap = t.ring.takePendingGap();
+            if (gap > 0) t.drain.assign(chunkFrames * channels, 0.0f);
+            while (gap > 0 && !t.failed.load(std::memory_order_relaxed)) {
+                const auto n = static_cast<std::size_t>(std::min<std::uint64_t>(gap, chunkFrames));
+                writeFrames(t, t.drain.data(), n);
+                gap -= n;
             }
-            gap -= n;
         }
-        t->framesWritten.store(t->writer.framesWritten(), std::memory_order_relaxed);
-        ok = t->writer.finalize() && ok;
+        if (!t.writer.finalize()) {
+            const std::string message =
+                "Cannot finalize " + t.currentPath + reasonSuffix(t.writer);
+            t.failed.store(true, std::memory_order_relaxed);
+            recordError(message);
+        }
+        publishFrames(t);
     }
+    const bool ok = !diskError_.load(std::memory_order_relaxed);
     state_.store(State::Idle, std::memory_order_release);
     return ok;
 }
@@ -352,6 +448,92 @@ std::uint64_t MultiTrackRecorder::droppedFrames(int track) const noexcept {
     return tracks_[static_cast<std::size_t>(track)]->ring.droppedFrames();
 }
 
+bool MultiTrackRecorder::trackFailed(int track) const noexcept {
+    if (track < 0 || static_cast<std::size_t>(track) >= tracks_.size()) return false;
+    return tracks_[static_cast<std::size_t>(track)]->failed.load(std::memory_order_relaxed);
+}
+
+std::string MultiTrackRecorder::lastError() const {
+    const std::lock_guard<std::mutex> lock(errorMutex_);
+    return lastError_;
+}
+
+void MultiTrackRecorder::recordError(const std::string& message) {
+    const std::lock_guard<std::mutex> lock(errorMutex_);
+    if (lastError_.empty()) lastError_ = message.empty() ? "Recording failed." : message;
+    diskError_.store(true, std::memory_order_relaxed);
+}
+
+void MultiTrackRecorder::failTrack(Track& track, const std::string& message) {
+    track.failed.store(true, std::memory_order_relaxed);
+    recordError(message);
+}
+
+void MultiTrackRecorder::publishFrames(Track& track) {
+    track.framesWritten.store(track.finalizedFrames + track.writer.framesWritten(),
+                              std::memory_order_relaxed);
+}
+
+std::string MultiTrackRecorder::allocatePartStem(const std::string& base, int part) {
+    const std::string first = recordingPartStem(base, part);
+    if (usedFileStems_.insert(lower(first)).second) return first;
+    for (int n = 2;; ++n) {
+        const std::string candidate = first + "_" + std::to_string(n);
+        if (usedFileStems_.insert(lower(candidate)).second) return candidate;
+    }
+}
+
+bool MultiTrackRecorder::rollPart(Track& track) {
+    if (!track.writer.finalize()) {
+        failTrack(track, "Cannot finalize " + track.currentPath + reasonSuffix(track.writer));
+        publishFrames(track);
+        return false;
+    }
+    track.finalizedFrames += track.writer.framesWritten();
+    ++track.partNumber;
+    const std::string stem = allocatePartStem(track.baseName, track.partNumber);
+    const std::string path = utf8String(utf8Path(takeFolder_) / utf8Path(stem + ".wav"));
+    const std::uint64_t partBytes =
+        framesPerPart_ * static_cast<std::uint64_t>(track.spec.numChannels) *
+        static_cast<std::uint64_t>(StreamingWavWriter::bytesPerSample(sampleFormat_));
+    if (!track.writer.open(path, track.spec.numChannels, sampleRate_, sampleFormat_, partBytes)) {
+        failTrack(track, "Cannot write " + path + reasonSuffix(track.writer));
+        publishFrames(track);
+        return false;
+    }
+    track.currentPath = path;
+    if (!registerTakeFileName(utf8Path(takeFolder_), stem + ".wav")) {
+        recordError("Cannot update the take marker in " + takeFolder_ + " for " + stem + ".wav");
+    }
+    publishFrames(track);
+    return true;
+}
+
+bool MultiTrackRecorder::writeFrames(Track& track, const float* interleaved,
+                                     std::uint64_t frames) {
+    const std::uint64_t channels = static_cast<std::uint64_t>(track.spec.numChannels);
+    const float* data = interleaved;
+    while (frames > 0) {
+        if (track.failed.load(std::memory_order_relaxed)) return false;
+        const std::uint64_t used = track.writer.framesWritten();
+        if (used >= framesPerPart_) {
+            if (!rollPart(track)) return false;
+            continue;
+        }
+        const std::uint64_t room = framesPerPart_ - used;
+        const std::uint64_t n = std::min(frames, room);
+        if (!track.writer.append({data, static_cast<std::size_t>(n * channels)})) {
+            failTrack(track, "Write failed: " + track.currentPath + reasonSuffix(track.writer));
+            publishFrames(track);
+            return false;
+        }
+        data += static_cast<std::size_t>(n * channels);
+        frames -= n;
+        publishFrames(track);
+    }
+    return true;
+}
+
 bool MultiTrackRecorder::drainOnce() {
     bool any = false;
     for (auto& tp : tracks_) {
@@ -370,21 +552,12 @@ bool MultiTrackRecorder::drainOnce() {
                     while (left > 0 && ok) {
                         const auto n = static_cast<std::size_t>(
                             std::min<std::uint64_t>(left, chunkFrames));
-                        ok = t.writer.append(
-                            {t.drain.data(), n * static_cast<std::size_t>(t.spec.numChannels)});
+                        ok = writeFrames(t, t.drain.data(), n);
                         left -= n;
                     }
                 }
-                if (ok) {
-                    ok = t.writer.append(
-                        {block.samples, static_cast<std::size_t>(block.frames) *
-                                            static_cast<std::size_t>(t.spec.numChannels)});
-                }
-                t.framesWritten.store(t.writer.framesWritten(), std::memory_order_relaxed);
-                if (!ok) {
-                    t.failed.store(true);
-                    diskError_.store(true);
-                }
+                if (ok) ok = writeFrames(t, block.samples, static_cast<std::uint64_t>(block.frames));
+                (void)ok; // writeFrames recorded any failure
             }
             t.ring.release();
         }

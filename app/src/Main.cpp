@@ -280,13 +280,11 @@ public:
         if (safeMode::isEnabled())
             setName(safeMode::kWindowTitle);
         trayIcon_ = std::make_unique<TrayIcon>(
-            [this] {
-                setVisible(true);
-                toFront(true);
-            },
+            [this] { recoverAndShow(); },
             [] { juce::JUCEApplication::getInstance()->systemRequestedQuit(); });
-        setResizeLimits(1180, 700, 10000, 10000);
-        centreWithSize(1600, 900);
+        const auto minSize = theme::ui::fitSizeToDisplay(1180, 700, theme::ui::appDisplayArea());
+        setResizeLimits(minSize.x, minSize.y, 10000, 10000);
+        theme::ui::placeWindowOverApp(*this, 1600, 900);
         setVisible(true);
         // The dock hide-sweeps must never mistake this window for a parked
         // plugin editor (fatal once a second top-level window exists).
@@ -311,6 +309,14 @@ public:
                                              : static_cast<size_t>(AppLogos::logo_dark_pngSize);
         if (const auto icon = juce::ImageFileFormat::loadFrom(data, size); icon.isValid())
             setIcon(icon);
+    }
+
+    // Unminimise before constraining, or minimised bounds are not real.
+    void recoverAndShow() {
+        if (isMinimised()) setMinimised(false);
+        setBounds(theme::ui::constrainToVisibleDisplay(getBounds()));
+        setVisible(true);
+        toFront(true);
     }
 
     void applyThemeVisuals() {
@@ -344,8 +350,9 @@ public:
         , onHidden_(std::move(onHidden)) {
         setUsingNativeTitleBar(true);
         setContentOwned(new MainComponent(&engine, true), true);
-        setResizeLimits(1180, 700, 10000, 10000);
-        centreWithSize(1600, 900);
+        const auto minSize = theme::ui::fitSizeToDisplay(1180, 700, theme::ui::appDisplayArea());
+        setResizeLimits(minSize.x, minSize.y, 10000, 10000);
+        theme::ui::placeWindowOverApp(*this, 1600, 900);
         nativeChrome::applyWindowTitleBarTheme(*this, !theme::isLight());
         setVisible(true);
         if (auto* peer = getPeer())
@@ -420,9 +427,7 @@ public:
         if (mainWindow == nullptr) return;
         // Show the session that already exists instead of doing nothing: the
         // window may be minimised, or hidden in the tray.
-        mainWindow->setVisible(true);
-        if (mainWindow->isMinimised()) mainWindow->setMinimised(false);
-        mainWindow->toFront(true);
+        mainWindow->recoverAndShow();
         juce::Logger::writeToLog("second launch: focused the running window");
     }
 
@@ -697,10 +702,11 @@ public:
             juce::PropertiesFile::Options storageOptions;
             storageOptions.applicationName = "PluginRack";
             storageOptions.filenameSuffix = ".settings";
-            storageOptions.folderName = "PluginRack";
+            storageOptions.folderName = appPaths::dataRoot().getFullPathName();
             storageOptions.osxLibrarySubFolder = "Application Support";
             properties.setStorageParameters(storageOptions);
-            const bool closeToTray =
+            // The soak harness closes the window and waits for a real shutdown.
+            const bool closeToTray = appPaths::soakProfile().isEmpty() &&
                 properties.getUserSettings()->getBoolValue("closeToTray", true);
             const bool liveWarmEditors =
                 properties.getUserSettings()->getBoolValue("liveWarmEditors", false);
@@ -2115,6 +2121,10 @@ public:
         if (main == nullptr) return;
         // Single controller: opening twice focuses the existing window.
         if (!second_window::canOpenSecond(secondWindow != nullptr)) {
+            // The display it was on may have been unplugged while hidden.
+            if (secondWindow->isMinimised()) secondWindow->setMinimised(false);
+            secondWindow->setBounds(
+                theme::ui::constrainToVisibleDisplay(secondWindow->getBounds()));
             secondWindow->setVisible(true);
             secondWindow->toFront(true);
             return;
@@ -2174,7 +2184,7 @@ public:
                                           settings->getIntValue("controllerW", 1600),
                                           settings->getIntValue("controllerH", 900));
         if (bounds.getWidth() >= 400 && bounds.getHeight() >= 300)
-            secondWindow->setBounds(bounds);
+            secondWindow->setBounds(theme::ui::constrainToVisibleDisplay(bounds));
     }
 
     void shutdown() override {
