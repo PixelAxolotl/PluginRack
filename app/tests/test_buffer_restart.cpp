@@ -69,3 +69,13 @@ TEST_CASE("applyBufferSize accepts a driver that reports the new size") {
     playback.setTestDriverStub(TestDriverStub{480, 256});
     CHECK(playback.applyBufferSize(256).isEmpty());
 }
+
+TEST_CASE("applyBufferSize refuses when the device detaches during the restart") {
+    InputCapture capture;
+    capture.setTestDriverStub(TestDriverStub{512, 0});
+    CHECK(capture.applyBufferSize(256) == "The device kept its current buffer size.");
+
+    OutputPlayback playback;
+    playback.setTestDriverStub(TestDriverStub{512, 0});
+    CHECK(playback.applyBufferSize(256) == "The device kept its current buffer size.");
+}

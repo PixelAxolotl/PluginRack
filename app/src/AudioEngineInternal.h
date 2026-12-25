@@ -2,8 +2,10 @@
 
 #include "AudioEngine.h"
 
+#include <pluginrack/ClockFailover.h>
 #include <pluginrack/Scene.h>
 
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -125,21 +127,28 @@ public:
 
     void configure(int blockFrames, double sampleRate) {
         blockFrames_ = juce::jmax(1, blockFrames);
-        const double intervalMs =
-            1000.0 * static_cast<double>(blockFrames_) / juce::jmax(1.0, sampleRate);
-        startTimer(juce::jmax(1, static_cast<int>(std::lround(intervalMs))));
+        cadence_.configure(blockFrames_, sampleRate);
+        lastTick_ = std::chrono::steady_clock::now();
+        startTimer(cadence_.timerIntervalMs());
     }
 
     void hiResTimerCallback() override {
         // The fallback thread is a render thread too: keep the same FTZ/DAZ
         // guarantee as the device callbacks.
         juce::ScopedNoDenormals noDenormals;
-        engine_.render(blockFrames_);
+        const auto now = std::chrono::steady_clock::now();
+        const double elapsedMs =
+            std::chrono::duration<double, std::milli>(now - lastTick_).count();
+        lastTick_ = now;
+        const int blocks = cadence_.blocksDue(elapsedMs);
+        for (int i = 0; i < blocks; ++i) engine_.render(blockFrames_);
     }
 
 private:
     AudioEngine& engine_;
     int blockFrames_ = 256;
+    pluginrack::FallbackClock cadence_;
+    std::chrono::steady_clock::time_point lastTick_ = std::chrono::steady_clock::now();
 };
 
 class AudioEngine::DeviceOpenThread final : public juce::Thread {

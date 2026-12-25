@@ -789,7 +789,7 @@ void AudioEngine::pushSilenceToOutputsLocked(int frames) {
     }
 }
 
-OutputPlayback* AudioEngine::retireOutputLocked(std::unique_ptr<OutputPlayback> playback) {
+OutputPlayback* AudioEngine::retireOutputLocked(std::shared_ptr<OutputPlayback> playback) {
     auto* raw = playback.get();
     retiredOutputs_.push_back(
         {std::move(playback), renderEpoch_, juce::Time::getMillisecondCounter()});
@@ -797,7 +797,7 @@ OutputPlayback* AudioEngine::retireOutputLocked(std::unique_ptr<OutputPlayback> 
 }
 
 void AudioEngine::reclaimRetiredOutputs() {
-    std::vector<std::unique_ptr<OutputPlayback>> reclaimed;
+    std::vector<std::shared_ptr<OutputPlayback>> reclaimed;
     {
         const juce::ScopedLock lock(stateLock);
         const auto nowMs = juce::Time::getMillisecondCounter();

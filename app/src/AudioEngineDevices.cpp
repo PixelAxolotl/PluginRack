@@ -368,8 +368,54 @@ juce::String AudioEngine::setChannelInputDeviceImpl(std::uint32_t channelId, con
     if (bufferOnly != nullptr) {
         // Off stateLock: the restart hops to the message thread, which may
         // itself be waiting for it. Shared ownership keeps the capture alive
-        // while its channels keep reading it.
-        const auto inPlaceErr = bufferOnly->applyBufferSize(fastRequested);
+        // while its channels keep reading it; elsewhere a bounded helper keeps
+        // a blocked driver from holding the probe past its deadline.
+        juce::String inPlaceErr;
+        if (juce::MessageManager::existsAndIsCurrentThread()) {
+            inPlaceErr = bufferOnly->applyBufferSize(fastRequested);
+        } else {
+            struct BufferRestartResult {
+                juce::String error;
+            };
+            auto restartResult = std::make_shared<BufferRestartResult>();
+            const int budget = deadline ? deadline->remainingMs() : kDeviceOpenTimeoutMs;
+            std::shared_ptr<std::atomic<bool>> restartDone;
+            const bool restartFinished = runBoundedOpen(
+                budget,
+                [bufferOnly, fastRequested, restartResult] {
+                    restartResult->error = bufferOnly->applyBufferSize(fastRequested);
+                },
+                &restartDone);
+            if (!restartFinished) {
+                if (deadline) {
+                    deadline->markTimedOut();
+                    deadline->fail();
+                }
+                // Publish nothing and release the capture from the routing so
+                // a later retry cannot race the helper still in the driver.
+                std::shared_ptr<InputCapture> released;
+                {
+                    const juce::ScopedLock sl(stateLock);
+                    const auto it = inputCaptures_.find(deviceName);
+                    if (it != inputCaptures_.end() && it->second.capture == bufferOnly) {
+                        released = std::move(it->second.capture);
+                        inputCaptures_.erase(it);
+                    }
+                    for (auto& c : channels) {
+                        if (c->input == bufferOnly) {
+                            c->input.reset();
+                            c->inputError = timedOut;
+                        }
+                    }
+                    if (channel != nullptr) channel->inputError = timedOut;
+                }
+                if (released == nullptr) released = std::move(bufferOnly);
+                else bufferOnly.reset();
+                releaseOffProbeThreadAfter(restartDone, std::move(released));
+                return timedOut;
+            }
+            inPlaceErr = restartResult->error;
+        }
         if (inPlaceErr.isEmpty()) {
             auto modeName = audioengine_detail::deviceModeName(bufferOnly->getActiveDeviceType());
             const int availInputs = bufferOnly->availableInputCount();
@@ -847,7 +893,7 @@ juce::String AudioEngine::setOutputDeviceImpl(std::uint32_t outputId, const juce
         return {};
     }
 
-    std::unique_ptr<OutputPlayback> prevOutput;
+    std::shared_ptr<OutputPlayback> prevOutput;
     // The strip's pair travels with the new stream: the open below requests
     // room for it, and a changed pair defeats the same-device fast path.
     int pairOffset = 0;
@@ -880,6 +926,7 @@ juce::String AudioEngine::setOutputDeviceImpl(std::uint32_t outputId, const juce
     // through to that probe. Runs even under forceReopen: a buffer Apply is
     // exactly this case.
     bool installWon = false;
+    std::shared_ptr<OutputPlayback> bufferRestart;
     {
         const juce::ScopedLock sl(stateLock);
         const bool duplexOurs = duplexActive_.load(std::memory_order_acquire)
@@ -898,37 +945,85 @@ juce::String AudioEngine::setOutputDeviceImpl(std::uint32_t outputId, const juce
             // supervisor joins instead of cancelling.
             if (deadline && !deadline->beginInstall()) return timedOut;
             installWon = true;
-            prevOutput = std::move(out->output);
+            // Keep the stream in the slot: render() pushes through the live
+            // outputs list, and the shared reference keeps it alive if a
+            // bounded restart outlives this probe.
+            bufferRestart = out->output;
         }
     }
-    if (prevOutput != nullptr) {
-        // Off stateLock: the restart hops to the message thread, which may
-        // itself be waiting for it. Moving the stream out keeps render()'s
-        // raw pointer out of the restart window; the published snapshot
-        // still points at it, so audio keeps flowing like in the probe below.
-        const auto inPlaceErr = prevOutput->applyBufferSize(requestedOutputBufferSize_);
-        if (inPlaceErr.isNotEmpty()) {
-            // Not this case after all (growth, a refusal): hand the stream
-            // back and run the full open below.
-            const juce::ScopedLock sl(stateLock);
-            out->output = std::move(prevOutput);
+    if (bufferRestart != nullptr) {
+        // Off stateLock. On the message thread the restart must run in place
+        // (its driver hop runs there); elsewhere a bounded helper keeps a
+        // blocked driver from holding the probe past its deadline.
+        juce::String inPlaceErr;
+        if (juce::MessageManager::existsAndIsCurrentThread()) {
+            inPlaceErr = bufferRestart->applyBufferSize(requestedOutputBufferSize_);
         } else {
-            const double newRate = prevOutput->getSampleRate();
+            struct BufferRestartResult {
+                juce::String error;
+            };
+            auto restartResult = std::make_shared<BufferRestartResult>();
+            const int requestedSize = requestedOutputBufferSize_;
+            const int budget = deadline ? deadline->remainingMs() : kDeviceOpenTimeoutMs;
+            std::shared_ptr<std::atomic<bool>> restartDone;
+            const bool restartFinished = runBoundedOpen(
+                budget,
+                [bufferRestart, requestedSize, restartResult] {
+                    restartResult->error = bufferRestart->applyBufferSize(requestedSize);
+                },
+                &restartDone);
+            if (!restartFinished) {
+                if (deadline) {
+                    deadline->markTimedOut();
+                    deadline->fail();
+                }
+                // Publish nothing, clear the lock-free snapshot and detach the
+                // stream so a later retry cannot race the helper still in the
+                // driver; the shared references keep it alive until it returns.
+                std::shared_ptr<OutputPlayback> detached;
+                {
+                    const juce::ScopedLock sl(stateLock);
+                    if (out->output == bufferRestart) {
+                        detached = std::move(out->output);
+                        out->outputError = timedOut;
+                        publishRenderOutputsLocked();
+                    }
+                }
+                if (detached == nullptr) detached = std::move(bufferRestart);
+                bufferRestart.reset();
+                releaseOffProbeThreadAfter(restartDone, std::move(detached));
+                return timedOut;
+            }
+            inPlaceErr = restartResult->error;
+        }
+        if (inPlaceErr.isNotEmpty()) {
+            // Not this case after all (growth, a refusal, a detached device):
+            // fall through to the full open below, which detaches safely.
+            bufferRestart.reset();
+        } else {
+            const double newRate = bufferRestart->getSampleRate();
             if (isClock) interruptRecordingIfRateChanges(newRate);
-            const int newBuf = juce::jmax(1, prevOutput->getBufferSize());
-            auto modeName = audioengine_detail::deviceModeName(prevOutput->getActiveDeviceType());
-            const int numOut = juce::jmax(2, prevOutput->getNumDeviceOutputChannels());
+            const int newBuf = juce::jmax(1, bufferRestart->getBufferSize());
+            auto modeName = audioengine_detail::deviceModeName(bufferRestart->getActiveDeviceType());
+            const int numOut = juce::jmax(2, bufferRestart->getNumDeviceOutputChannels());
+            bool stillOurs = false;
             {
                 const juce::ScopedLock sl(stateLock);
-                out->output = std::move(prevOutput);
-                if (isClock) {
-                    currentSampleRate = newRate > 0.0 ? newRate : currentSampleRate;
-                    atomicSampleRate_.store(currentSampleRate, std::memory_order_relaxed);
-                    currentBufferSize = newBuf;
-                    clockOutputId = outputId;
-                    clockFailoverActive_ = false;
+                if (out->output == bufferRestart) {
+                    stillOurs = true;
+                    if (isClock) {
+                        currentSampleRate = newRate > 0.0 ? newRate : currentSampleRate;
+                        atomicSampleRate_.store(currentSampleRate, std::memory_order_relaxed);
+                        currentBufferSize = newBuf;
+                        clockOutputId = outputId;
+                        clockFailoverActive_ = false;
+                    }
+                    out->outputError.clear();
                 }
-                out->outputError.clear();
+            }
+            if (!stillOurs) {
+                releaseOffProbeThread(std::move(bufferRestart));
+                return "The output changed while its buffer was changing.";
             }
             if (isClock) {
                 if (openingDevices_.load(std::memory_order_relaxed)) {
@@ -966,10 +1061,11 @@ juce::String AudioEngine::setOutputDeviceImpl(std::uint32_t outputId, const juce
     // below, inside stateLock, so a second render hook never runs.
 
     // The helper running the driver open may outlive a hung call, so the
-    // playback lives in a shared holder: this thread moves the unique_ptr out
-    // on commit, and the helper destroys it if the open never returns.
+    // playback lives in a shared holder: this thread moves the shared
+    // reference out on commit, and the helper destroys its copy if the open
+    // never returns.
     auto playbackHolder =
-        std::make_shared<std::unique_ptr<OutputPlayback>>(std::make_unique<OutputPlayback>());
+        std::make_shared<std::shared_ptr<OutputPlayback>>(std::make_shared<OutputPlayback>());
     auto* newPlayback = playbackHolder->get();
     // Every stream gets the same hook before open() starts its callback. Only
     // the stream holding the clock role is active, so a non-clock callback
@@ -1063,7 +1159,7 @@ juce::String AudioEngine::setOutputDeviceImpl(std::uint32_t outputId, const juce
     // bounded helper below, not here: close() waits on the message thread, and
     // the probe's join must stay bounded even when that wait does not return.
     auto prevHolder =
-        std::make_shared<std::unique_ptr<OutputPlayback>>(std::move(prevOutput));
+        std::make_shared<std::shared_ptr<OutputPlayback>>(std::move(prevOutput));
     // Cache-first hint: reuse the buffer this endpoint negotiated last time
     // when the user left the size on Auto. A refusal is retried once without
     // the hint and the entry is forgotten, so the cache remains advisory.
@@ -1176,7 +1272,7 @@ juce::String AudioEngine::setOutputDeviceImpl(std::uint32_t outputId, const juce
         duplexActive_.store(duplexInputs > 0, std::memory_order_release);
     }
     juce::String failureMessage;
-    std::unique_ptr<OutputPlayback> displacedOnFailure;
+    std::shared_ptr<OutputPlayback> displacedOnFailure;
     if (openErr.isNotEmpty()) {
         {
             const juce::ScopedLock sl(stateLock);
@@ -1274,7 +1370,7 @@ juce::String AudioEngine::setOutputDeviceImpl(std::uint32_t outputId, const juce
             audioengine_detail::deviceModeName(newPlayback->getActiveDeviceType()));
     }
 
-    std::unique_ptr<OutputPlayback> displaced;
+    std::shared_ptr<OutputPlayback> displaced;
     {
         const juce::ScopedLock sl(stateLock);
         // render() holds stateLock for its whole body, so acquiring it here

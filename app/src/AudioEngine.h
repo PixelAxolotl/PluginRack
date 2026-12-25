@@ -637,7 +637,7 @@ public:
         // Device type the open selected ("Windows Audio", "ASIO", ...),
         // copied here so diagnostics never touch the playback object.
         juce::String outputDeviceType;
-        std::unique_ptr<OutputPlayback> output;
+        std::shared_ptr<OutputPlayback> output;
     };
 
     // A bus is a full strip fed by channel sends and routed to outputs. It
@@ -2211,13 +2211,13 @@ private:
     // have rendered (so no render-miss call can still hold its pointer) and a
     // few seconds have passed (so a caller still holding it to close() is done).
     struct RetiredOutput {
-        std::unique_ptr<OutputPlayback> playback;
+        std::shared_ptr<OutputPlayback> playback;
         std::uint64_t epoch = 0;
         std::uint32_t retiredAtMs = 0;
     };
     std::vector<RetiredOutput> retiredOutputs_;
     // Requires stateLock. Returns the raw pointer the caller closes afterwards.
-    OutputPlayback* retireOutputLocked(std::unique_ptr<OutputPlayback> playback);
+    OutputPlayback* retireOutputLocked(std::shared_ptr<OutputPlayback> playback);
     // Message thread; takes stateLock briefly and destroys outside it.
     void reclaimRetiredOutputs();
     // Incremented once per rendered block; channels sharing an InputCapture
