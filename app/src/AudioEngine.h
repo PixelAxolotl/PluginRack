@@ -2129,6 +2129,8 @@ private:
     mutable juce::String warningCacheDefaultOutput_;
     mutable std::uint64_t warningCacheRevision_ = 0;
     mutable std::uint64_t warningCacheClipHash_ = 0;
+    static constexpr double kWarningCacheMs = 2000.0;
+    mutable double warningCacheMs_ = 0.0;
     mutable bool warningCacheValid_ = false;
     // Topological bus build order (indices into buses). Rebuilt with the
     // latency plan; render walks it so a bus-bus feed lands before the

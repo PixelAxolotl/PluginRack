@@ -106,7 +106,11 @@ pluginrack::WarningSnapshot AudioEngine::captureWarningSnapshot(
         return hash;
     }();
 
-    if (warningCacheValid_ && warningCacheRevision_ == revision
+    // Failed opens and automatic reconnects rename a strip's device without
+    // bumping the revision, so an unchanged key is only trusted briefly.
+    const double nowMs = juce::Time::getMillisecondCounterHiRes();
+    if (warningCacheValid_ && nowMs - warningCacheMs_ < kWarningCacheMs
+        && warningCacheRevision_ == revision
         && warningCacheClipHash_ == clipHash
         && warningCacheDefaultOutput_ == defaultOutput) {
         return warningCache_;
@@ -266,6 +270,7 @@ pluginrack::WarningSnapshot AudioEngine::captureWarningSnapshot(
     warningCacheDefaultOutput_ = defaultOutput;
     warningCacheRevision_ = revision;
     warningCacheClipHash_ = clipHash;
+    warningCacheMs_ = nowMs;
     warningCacheValid_ = true;
     return warningCache_;
 }
