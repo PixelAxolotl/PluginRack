@@ -104,8 +104,10 @@ bool WavReader::open(const std::string& path, std::string* error) {
             haveFmt = true;
         } else if (std::memcmp(chunk, "data", 4) == 0) {
             dataStart_ = body;
-            // A streamed file can declare 0xFFFFFFFF; never trust it past EOF.
-            dataBytes = std::min<std::uint64_t>(size, fileSize > body ? fileSize - body : 0);
+            // A streamed part declares 0 (or 0xFFFFFFFF); never trust the size
+            // past EOF.
+            const std::uint64_t present = fileSize > body ? fileSize - body : 0;
+            dataBytes = (size == 0 || size > present) ? present : size;
             haveData = true;
             break;
         }
