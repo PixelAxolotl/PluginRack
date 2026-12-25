@@ -10,6 +10,7 @@
 
 #include "AudioEngine.h"
 #include <pluginrack/SceneDocument.h>
+#include "GettingStarted.h"
 #include "SecondWindowPolicy.h"
 #include "IoView.h"
 #include "MixerComponent.h"
@@ -440,6 +441,14 @@ private:
                                  bool keepClockRunning = false,
                                  const pluginrack::Scene* liveScene = nullptr);
     void showMenu();
+    // Help submenu, kept out of showMenu so each support action can add its
+    // own entries where it lives.
+    juce::PopupMenu buildHelpMenu();
+    void showGuide(guide::Topic topic, bool firstRun = false);
+    void maybeShowFirstRunGuide();
+    // Loads a muted example rig after confirmation, through the same staged
+    // restore (and one-level undo) a save load uses.
+    void loadExampleRig(const guide::ExampleRig& example);
     void showAudioErrors();
     void refreshViews(bool rebuildMixer = true);
     // Releases both windows' docked editors and effect windows. Must run

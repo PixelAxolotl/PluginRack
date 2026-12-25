@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "AppLogos.h"
+#include "AppPaths.h"
 #include "PluginLibrary.h"
 #include "SceneBridge.h"
 
@@ -1476,6 +1477,324 @@ void MainComponent::resized() {
     router.setBounds(area);
 }
 
+namespace {
+
+juce::String guideText(const std::string& value) {
+    return juce::String::fromUTF8(value.c_str());
+}
+
+// One topic's page as plain text for the read-only editor: selectable,
+// scrollable and readable by a screen reader.
+juce::String guidePageText(guide::Topic topic) {
+    juce::String page;
+    switch (topic) {
+        case guide::Topic::GettingStarted:
+            for (const auto& section : guide::gettingStartedSections()) {
+                page << guideText(section.heading) << "\n";
+                for (const auto& line : section.lines)
+                    page << "  " << guideText(line) << "\n";
+                page << "\n";
+            }
+            break;
+        case guide::Topic::Shortcuts:
+            for (const auto& shortcut : guide::shortcuts())
+                page << guideText(shortcut.keys) << "  -  "
+                     << guideText(shortcut.action) << "\n";
+            page << "\n" << guideText(guide::shortcutsNote()) << "\n";
+            break;
+        case guide::Topic::Compatibility:
+            for (const auto& entry : guide::compatibility())
+                page << "[" << guideText(guide::supportLabel(entry.support)) << "] "
+                     << guideText(entry.item) << "\n  " << guideText(entry.note)
+                     << "\n\n";
+            page << guideText("Verified means exercised by this project. Unknown "
+                              "means not tested: it may work, but the guide does "
+                              "not promise it.");
+            break;
+        case guide::Topic::Examples:
+            for (const auto& example : guide::exampleRigs())
+                page << guideText(example.name) << "\n  "
+                     << guideText(example.summary) << "\n\n";
+            page << guideText("Every example output starts muted. Load one with "
+                              "the buttons below, unmute headphones first, and "
+                              "keep the fader down until you know what is "
+                              "connected.");
+            break;
+    }
+    return page;
+}
+
+// First-run bookkeeping. The marker is written on dismiss, not on show, so a
+// crash while the guide is open shows it again instead of losing it.
+bool firstRunGuideSeen() {
+    return appPaths::file(guide::kFirstRunMarker).existsAsFile();
+}
+
+void markFirstRunGuideSeen() {
+    const auto marker = appPaths::file(guide::kFirstRunMarker);
+    marker.getParentDirectory().createDirectory();
+    marker.create();
+}
+
+class GuideContent final : public juce::Component {
+public:
+    GuideContent(bool firstRun, bool canLoadExamples,
+                 std::function<void(const guide::ExampleRig&)> onLoadExample,
+                 std::function<void()> onOpenAudioSettings,
+                 std::function<void()> onClose)
+        : firstRun_(firstRun)
+        , onLoadExample_(std::move(onLoadExample))
+        , onOpenAudioSettings_(std::move(onOpenAudioSettings))
+        , onClose_(std::move(onClose)) {
+        setWantsKeyboardFocus(true);
+        setTitle("PluginRack guide");
+        setDescription("Getting started, keyboard shortcuts, plugin compatibility "
+                       "and example rigs.");
+
+        text.setMultiLine(true);
+        text.setReadOnly(true);
+        text.setCaretVisible(false);
+        text.setScrollbarsShown(true);
+        text.setReturnKeyStartsNewLine(false);
+        text.setFont(theme::ui::bodyFont());
+        text.setColour(juce::TextEditor::backgroundColourId, theme::panel());
+        text.setColour(juce::TextEditor::textColourId, theme::text());
+        text.setColour(juce::TextEditor::outlineColourId, theme::border());
+        text.setTitle("Guide text");
+        text.onEscapeKey = [this] { closeGuide(); };
+        addAndMakeVisible(text);
+
+        for (const auto topic : guide::topics()) {
+            auto* button = topicButtons.add(new juce::TextButton(guide::topicTitle(topic)));
+            button->setClickingTogglesState(true);
+            button->setRadioGroupId(1);
+            theme::ui::styleButton(*button);
+            button->onClick = [this, topic] { showTopic(topic); };
+            addAndMakeVisible(button);
+        }
+
+        settingsButton.setButtonText("Open audio settings");
+        theme::ui::styleButton(settingsButton);
+        settingsButton.onClick = [this] {
+            if (onOpenAudioSettings_) onOpenAudioSettings_();
+            closeGuide(); // otherwise the guide stays in front of the page it opened
+        };
+        addChildComponent(settingsButton);
+
+        for (const auto& example : guide::exampleRigs()) {
+            auto* button = exampleButtons.add(new juce::TextButton(
+                "Load " + juce::String(example.name) + " example"));
+            theme::ui::styleButton(*button);
+            button->setEnabled(canLoadExamples);
+            button->setTooltip(canLoadExamples
+                                   ? "Loads the rig muted, after asking first"
+                                   : "Examples load on the main window");
+            button->onClick = [this, example] {
+                if (onLoadExample_) onLoadExample_(example);
+            };
+            addChildComponent(button);
+        }
+
+        skipButton.setButtonText("Skip guide");
+        theme::ui::styleButton(skipButton);
+        skipButton.onClick = [this] { closeGuide(); };
+        addChildComponent(skipButton);
+        skipButton.setVisible(firstRun_);
+
+        closeButton.setButtonText("Close");
+        theme::ui::styleButton(closeButton);
+        closeButton.onClick = [this] { closeGuide(); };
+        addAndMakeVisible(closeButton);
+    }
+
+    void showTopic(guide::Topic topic) {
+        const auto allTopics = guide::topics();
+        for (int i = 0; i < topicButtons.size(); ++i) {
+            topicButtons[i]->setToggleState(
+                allTopics[static_cast<std::size_t>(i)] == topic,
+                juce::dontSendNotification);
+        }
+        juce::String page;
+        if (firstRun_ && topic == guide::Topic::GettingStarted)
+            page << guideText(guide::firstRunIntro()) << "\n\n";
+        page << guidePageText(topic);
+        text.setText(page, false);
+        text.setCaretPosition(0);
+        settingsButton.setVisible(topic == guide::Topic::GettingStarted);
+        for (auto* button : exampleButtons)
+            button->setVisible(topic == guide::Topic::Examples);
+        resized();
+    }
+
+    void focusText() { text.grabKeyboardFocus(); }
+
+    void paint(juce::Graphics& g) override { g.fillAll(theme::panel()); }
+
+    void resized() override {
+        auto area = getLocalBounds().reduced(theme::ui::kSpace3);
+        auto topicRow = area.removeFromTop(theme::ui::kControlH);
+        if (!topicButtons.isEmpty()) {
+            const int gap = theme::ui::kSpace2;
+            const int width = (topicRow.getWidth() - gap * (topicButtons.size() - 1))
+                              / topicButtons.size();
+            for (auto* button : topicButtons) {
+                button->setBounds(topicRow.removeFromLeft(width));
+                topicRow.removeFromLeft(gap);
+            }
+        }
+        area.removeFromTop(theme::ui::kSpace2);
+        auto actionRow = area.removeFromBottom(theme::ui::kControlH);
+        area.removeFromBottom(theme::ui::kSpace2);
+        text.setBounds(area);
+
+        actionRow.removeFromRight(theme::ui::kSpace2);
+        closeButton.setBounds(actionRow.removeFromRight(90));
+        actionRow.removeFromRight(theme::ui::kSpace2);
+        if (skipButton.isVisible())
+            skipButton.setBounds(actionRow.removeFromRight(110));
+        actionRow.removeFromRight(theme::ui::kSpace2);
+        if (settingsButton.isVisible())
+            settingsButton.setBounds(actionRow.removeFromLeft(160));
+        actionRow.removeFromLeft(theme::ui::kSpace2);
+        for (auto* button : exampleButtons) {
+            if (!button->isVisible()) continue;
+            button->setBounds(actionRow.removeFromLeft(190));
+            actionRow.removeFromLeft(theme::ui::kSpace2);
+        }
+    }
+
+    bool keyPressed(const juce::KeyPress& key) override {
+        if (key == juce::KeyPress::escapeKey) {
+            closeGuide();
+            return true;
+        }
+        return false;
+    }
+
+private:
+    void closeGuide() {
+        if (onClose_) onClose_();
+    }
+
+    bool firstRun_ = false;
+    juce::TextEditor text;
+    juce::OwnedArray<juce::TextButton> topicButtons;
+    juce::OwnedArray<juce::TextButton> exampleButtons;
+    juce::TextButton settingsButton;
+    juce::TextButton skipButton;
+    juce::TextButton closeButton;
+    std::function<void(const guide::ExampleRig&)> onLoadExample_;
+    std::function<void()> onOpenAudioSettings_;
+    std::function<void()> onClose_;
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(GuideContent)
+};
+
+class GuideWindow final : public juce::DocumentWindow {
+public:
+    GuideWindow(guide::Topic topic, bool firstRun, bool canLoadExamples,
+                std::function<void(const guide::ExampleRig&)> onLoadExample,
+                std::function<void()> onOpenAudioSettings,
+                std::function<void()> onDismiss)
+        : juce::DocumentWindow(firstRun ? "Welcome to PluginRack" : "PluginRack guide",
+                               theme::panel(), juce::DocumentWindow::closeButton, true)
+        , onDismiss_(std::move(onDismiss)) {
+        setUsingNativeTitleBar(true);
+        auto guideContent = std::make_unique<GuideContent>(
+            firstRun, canLoadExamples, std::move(onLoadExample),
+            std::move(onOpenAudioSettings), [this] { closeButtonPressed(); });
+        guideContent->showTopic(topic);
+        setContentOwned(guideContent.release(), false);
+        setResizable(true, false);
+        setResizeLimits(560, 420, 10000, 10000);
+        theme::ui::placeWindowOverApp(*this, 780, 640);
+        setVisible(true);
+        toFront(true);
+        if (auto* page = dynamic_cast<GuideContent*>(getContentComponent()))
+            page->focusText();
+    }
+
+    void showTopic(guide::Topic topic) {
+        if (auto* page = dynamic_cast<GuideContent*>(getContentComponent()))
+            page->showTopic(topic);
+        toFront(true);
+    }
+
+    void closeButtonPressed() override {
+        if (onDismiss_) {
+            auto dismiss = std::move(onDismiss_);
+            onDismiss_ = nullptr;
+            dismiss();
+        }
+        juce::Component::SafePointer<GuideWindow> safe(this);
+        juce::MessageManager::callAsync([safe] {
+            if (safe != nullptr) delete safe.getComponent();
+        });
+    }
+
+    bool keyPressed(const juce::KeyPress& key) override {
+        if (key == juce::KeyPress::escapeKey) {
+            closeButtonPressed();
+            return true;
+        }
+        return juce::DocumentWindow::keyPressed(key);
+    }
+
+private:
+    std::function<void()> onDismiss_;
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(GuideWindow)
+};
+
+// One guide at a time: Help reopens the open window on the requested topic.
+juce::Component::SafePointer<GuideWindow> openGuide;
+
+} // namespace
+
+void MainComponent::showGuide(guide::Topic topic, bool firstRun) {
+    if (openGuide != nullptr) {
+        openGuide->showTopic(topic);
+        return;
+    }
+    juce::Component::SafePointer<MainComponent> safe(this);
+    openGuide = new GuideWindow(
+        topic, firstRun, !isController_,
+        [safe](const guide::ExampleRig& example) {
+            if (safe != nullptr) safe->loadExampleRig(example);
+        },
+        [safe] {
+            if (safe != nullptr) safe->selectView(AppView::Settings);
+        },
+        [safe, firstRun] {
+            openGuide = nullptr;
+            if (!firstRun || safe == nullptr) return;
+            markFirstRunGuideSeen();
+        });
+}
+
+void MainComponent::maybeShowFirstRunGuide() {
+    if (isController_) return;
+    // Headless diagnostics have nobody to read a guide and would capture it
+    // into their output.
+    const auto args = juce::JUCEApplicationBase::getCommandLineParameterArray();
+    if (headlessProbe_ || args.contains("--screenshot")) return;
+    guide::FirstRunGate gate;
+    gate.seen = firstRunGuideSeen();
+    gate.hasSession = SceneBridge::getLastSceneFile().existsAsFile()
+                      || !SceneBridge::getSaveNames().isEmpty();
+    if (!gate.shouldShow()) return;
+    showGuide(guide::Topic::GettingStarted, /*firstRun=*/true);
+}
+
+juce::PopupMenu MainComponent::buildHelpMenu() {
+    // Separate from showMenu so each support action can add its own entries
+    // where it lives instead of growing this list.
+    juce::PopupMenu help;
+    help.addItem("Getting started", [this] { showGuide(guide::Topic::GettingStarted); });
+    help.addItem("Keyboard shortcuts", [this] { showGuide(guide::Topic::Shortcuts); });
+    help.addItem("Plugin compatibility", [this] { showGuide(guide::Topic::Compatibility); });
+    help.addItem("Example rigs", [this] { showGuide(guide::Topic::Examples); });
+    return help;
+}
+
 void MainComponent::showMenu() {
     juce::PopupMenu menu;
     // Grouped under one label so "Load Scene" is found by its old name instead
@@ -1698,6 +2017,9 @@ audioEngine.setOutputFeedbackSuppressors(outputId, pluginrack::defaultFeedbackSu
         }
         menu.addSubMenu("Monitor output", monitorMenu);
     }
+
+    menu.addSeparator();
+    menu.addSubMenu("Help", buildHelpMenu());
 
     menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(toolbar.getMenuTarget()));
 }
@@ -2433,6 +2755,74 @@ void carryLiveDevices(pluginrack::Scene& target, const pluginrack::Scene& live) 
 }
 
 } // namespace
+
+void MainComponent::loadExampleRig(const guide::ExampleRig& example) {
+    const auto request =
+        guide::exampleRequest(isController_, audioEngine.isSceneRestoreActive());
+    if (request == guide::ExampleRequest::RefuseController) {
+        showError("Example rigs load on the main window.");
+        return;
+    }
+    if (request == guide::ExampleRequest::RefuseLoading) {
+        showError("A scene is still loading. Please try the example again in a moment.");
+        return;
+    }
+    // Keep the devices that are already open: the example only decides the mix,
+    // and its outputs are muted, so an unmapped strip simply stays silent.
+    auto target = example.scene;
+    carryLiveDevices(target, audioEngine.makeScene(false));
+    // An example always describes live inputs: a recorded track carried from
+    // the old session would turn "Mic" into a file player. A live input
+    // mapping that does not fit the example's layout would fail validation
+    // (mono strip widened to stereo), so fit it.
+    for (auto& channel : target.channels) {
+        channel.sourceKind = pluginrack::SourceKind::Hardware;
+        channel.playbackFile.clear();
+        channel.playbackLoop = false;
+        if (channel.layout == pluginrack::ChannelLayout::Mono) {
+            if (channel.inputChannels.size() != 1) channel.inputChannels = {0};
+        } else if (channel.inputChannels.size() != 2
+                   || channel.inputChannels[0] == channel.inputChannels[1]) {
+            channel.inputChannels = {0, 1};
+        }
+    }
+    if (const auto errors = pluginrack::validate(target); !errors.empty()) {
+        showError("The example does not fit this rig: "
+                  + juce::String(errors.front().message));
+        return;
+    }
+    juce::Component::SafePointer<MainComponent> safe(this);
+    juce::AlertWindow::showOkCancelBox(
+        juce::MessageBoxIconType::QuestionIcon,
+        "Load " + juce::String(example.name) + " example?",
+        "This replaces the live rig with the example. Every output starts muted, "
+        "so nothing is heard until you unmute one.\n\n"
+        "Your current rig stays available as one-level undo: Scene > Restore "
+        "Scene Before Last Load. The active save name is cleared so Save cannot "
+        "overwrite it.",
+        "Load example", "Cancel", nullptr,
+        juce::ModalCallbackFunction::create([safe, target](int confirmed) mutable {
+            if (confirmed != 1 || safe == nullptr) return;
+            // The same staged restore (and undo capture) a save load uses.
+            const auto error = safe->applySceneAsync(
+                std::move(target), /*openDevicesNow=*/true,
+                [safe](const juce::String& pluginErrors) {
+                    if (safe == nullptr) return;
+                    // An example is not a stored save: Save must ask for a name
+                    // instead of overwriting the one that was loaded.
+                    safe->activeSaveName_.clear();
+                    safe->scenes_.clear();
+                    safe->activeScene_ = -1;
+                    safe->defaultScene_ = 0;
+                    safe->namedSaveDirty_ = true;
+                    safe->refreshSceneSelector();
+                    if (pluginErrors.isNotEmpty())
+                        safe->showError("The example loaded, but some plugins could not "
+                                        "be restored:\n" + pluginErrors);
+                });
+            if (error.isNotEmpty()) safe->showError(error);
+        }));
+}
 
 void MainComponent::recallScene(int index) {
     const auto error = recallSceneAt(index, {});
@@ -3190,6 +3580,7 @@ void MainComponent::initialiseAudio() {
         return;
     }
     startNormalSession();
+    maybeShowFirstRunGuide();
 }
 
 void MainComponent::restoreCrashedSession() {
