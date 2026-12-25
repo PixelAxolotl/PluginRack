@@ -497,6 +497,66 @@ TEST_CASE("rollover part names do not collide with another track's name") {
     fs::remove_all(dir);
 }
 
+TEST_CASE("ordinary part-like names are disambiguated case-insensitively and nested") {
+    const auto dir = tempDir("reserve");
+    MultiTrackRecorder rec;
+    std::vector<RecordTrackSpec> specs = {
+        {RecordSourceKind::Channel, 1, "Kick", 1},
+        {RecordSourceKind::Channel, 2, "Kick_Part2", 1},
+        {RecordSourceKind::Channel, 3, "Kick_part2_part2", 1},
+    };
+    const auto res = rec.start(dir.string(), specs, 48000, 128,
+                               {WavSampleFormat::Pcm24, RecordTapPoint::PreFader},
+                               1700000000, 4.0, 30); // 10 frames per part
+    REQUIRE(res.ok);
+    const auto names = rec.trackFileNames();
+    REQUIRE(names.size() == 3);
+    REQUIRE(names[0] == "Kick");
+    for (const auto& name : names) {
+        std::string lowerName = name;
+        for (char& c : lowerName) {
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        }
+        std::string base;
+        int part = 1;
+        REQUIRE_FALSE(parseRecordingPartStem(lowerName, base, part));
+    }
+    REQUIRE(names[1] != "Kick_Part2");
+    REQUIRE(names[2] != "Kick_part2_part2");
+    std::vector<std::string> manifest;
+    REQUIRE(readTakeManifest(fs::path(res.folder), manifest));
+    REQUIRE(manifest.size() == 3);
+    REQUIRE(manifest[0] == "Kick.wav");
+    REQUIRE(manifest[1] == names[1] + ".wav");
+    REQUIRE(manifest[2] == names[2] + ".wav");
+
+    std::vector<float> block(15, 0.25f);
+    rec.pushBlock(RecordSourceKind::Channel, 1, block.data(), nullptr, 15);
+    REQUIRE(rec.stop());
+    REQUIRE_FALSE(rec.hadDiskError());
+    const WavData k1 = readWav(fs::path(res.folder) / "Kick.wav");
+    const WavData k2 = readWav(fs::path(res.folder) / "Kick_part2.wav");
+    REQUIRE(k1.samples.size() == 10);
+    REQUIRE(k2.samples.size() == 5);
+    REQUIRE(verifyTakeFolder(fs::path(res.folder)));
+    const auto takes = scanRecordings(dir);
+    REQUIRE(takes.size() == 1);
+    REQUIRE(takes[0].verified);
+    REQUIRE(takes[0].trackCount == 3);
+    REQUIRE(takes[0].tracks.size() == 4);
+    bool sawRollover = false;
+    for (const auto& track : takes[0].tracks) {
+        if (track.name == "Kick_part2") {
+            sawRollover = true;
+            REQUIRE(track.baseName == "Kick");
+            REQUIRE(track.part == 2);
+            REQUIRE(track.partCount == 2);
+        }
+    }
+    REQUIRE(sawRollover);
+    fs::remove_all(dir);
+}
+
 TEST_CASE("rollover keeps audio when the take marker cannot be updated") {
     const auto dir = tempDir("markerfail");
     MultiTrackRecorder rec;

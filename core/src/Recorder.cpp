@@ -40,7 +40,7 @@ std::string reasonSuffix(const StreamingWavWriter& writer) {
 }
 
 // Keeps rollover part names from colliding with another track whose ordinary
-// name looks like "<base>_part<N>".
+// name looks like "<base>_part<N>", whatever its case or nesting.
 std::vector<std::string> takeFileNames(const std::vector<std::string>& names) {
     std::vector<std::string> result = uniqueTrackNames(names);
     std::set<std::string> lowered;
@@ -48,15 +48,7 @@ std::vector<std::string> takeFileNames(const std::vector<std::string>& names) {
     for (std::size_t i = 0; i < result.size(); ++i) {
         std::string base;
         int part = 1;
-        if (!parseRecordingPartStem(result[i], base, part)) continue;
-        bool collides = false;
-        for (std::size_t j = 0; j < result.size(); ++j) {
-            if (j != i && lower(result[j]) == lower(base)) {
-                collides = true;
-                break;
-            }
-        }
-        if (!collides) continue;
+        if (!parseRecordingPartStem(lower(result[i]), base, part)) continue;
         const std::string original = result[i];
         lowered.erase(lower(original));
         for (int n = 2;; ++n) {
