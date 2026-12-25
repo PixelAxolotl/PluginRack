@@ -27,8 +27,9 @@ namespace pluginrack {
 // live playback sample for sample. Not thread safe; allocates while reading.
 class WavFileStream {
 public:
-    // Opens a WAV and, when it is the first or a later part of a split track,
-    // every sibling part so the track plays as one continuous stream.
+    // Opens a WAV and, when it is a part registered in its folder's take marker
+    // and its base is listed and compatible, every listed part so the track
+    // plays as one continuous stream.
     bool open(const std::string& path, double outRate, std::string* error = nullptr);
     void close();
     bool isOpen() const noexcept { return !parts_.empty(); }

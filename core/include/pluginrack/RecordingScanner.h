@@ -62,6 +62,20 @@ bool registerTakeFileName(const std::filesystem::path& takeFolder,
 // or reparse points. Legacy or mixed folders return false.
 bool verifyTakeFolder(const std::filesystem::path& takeFolder);
 
+// Reads the final WAV names registered in a take folder's marker. Returns
+// false when the folder has no valid marker. Reads only the marker, never
+// scans the folder.
+bool readTakeManifest(const std::filesystem::path& takeFolder,
+                      std::vector<std::string>& fileNames);
+
+// Files that form the logical track selected by `file`, in play order.
+// Grouping follows only names registered in the folder's marker: unmarked
+// folders and unlisted files stay standalone. A later part resolves to part 1
+// only when the base is listed, present and has the same format; otherwise it
+// stays its own file. Reads the marker and candidate headers, never scans the
+// folder.
+std::vector<std::filesystem::path> logicalTrackFiles(const std::filesystem::path& file);
+
 struct RecordedTake {
     std::filesystem::path folder;
     std::string name;        // folder name
@@ -89,9 +103,11 @@ bool parseTakeFolderName(const std::string& name, std::tm& localTime);
 // least one ".wav" or ".wav.part" file. Unreadable files are listed with
 // info.valid=false rather than aborting the scan; unrelated folders are
 // skipped. Each take carries `verified` for app-created, unchanged folders;
-// legacy or mixed folders stay browsable with verified=false. Newest first
-// (ties broken by folder name, descending). `cancel` is polled between
-// folders and files; a cancelled scan returns what it has.
+// legacy or mixed folders stay browsable with verified=false. Split parts
+// group only when the folder's marker lists both the part and its base;
+// legacy folders and unlisted files stay standalone. Newest first (ties
+// broken by folder name, descending). `cancel` is polled between folders and
+// files; a cancelled scan returns what it has.
 // Blocking and filesystem-bound: call from a worker thread.
 std::vector<RecordedTake> scanRecordings(const std::filesystem::path& baseFolder,
                                          const std::atomic<bool>* cancel = nullptr);

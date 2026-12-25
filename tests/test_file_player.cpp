@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "pluginrack/FilePlayer.h"
+#include "pluginrack/RecordingScanner.h"
 #include "pluginrack/StreamingWav.h"
 #include "pluginrack/WavReader.h"
 #include "pluginrack/WavWriter.h"
@@ -369,6 +370,7 @@ TEST_CASE("split WAV parts play as one continuous track") {
     REQUIRE(writeStreaming(dir.file("Take.wav"), a, 1, 48000, WavSampleFormat::Float32));
     REQUIRE(writeStreaming(dir.file("Take_part2.wav"), b, 1, 48000, WavSampleFormat::Float32));
     REQUIRE(writeStreaming(dir.file("Take_part3.wav"), c, 1, 48000, WavSampleFormat::Float32));
+    REQUIRE(writeTakeMarker(dir.path, {"Take.wav", "Take_part2.wav", "Take_part3.wav"}));
 
     WavFileStream stream;
     REQUIRE(stream.open(dir.file("Take.wav"), 48000.0));
@@ -423,9 +425,78 @@ TEST_CASE("a differently formatted sibling is not merged as a rollover part") {
                            WavSampleFormat::Float32));
     REQUIRE(writeStreaming(dir.file("Take_part2.wav"), makeSignal(500, 2, rampSample), 2, 48000,
                            WavSampleFormat::Float32));
+    REQUIRE(writeTakeMarker(dir.path, {"Take.wav", "Take_part2.wav"}));
     WavFileStream stream;
     REQUIRE(stream.open(dir.file("Take.wav"), 48000.0));
     CHECK(stream.lengthFrames() == 1000u);
+
+    // A selected later part whose base is incompatible plays itself, never base.
+    WavFileStream selectedPart;
+    REQUIRE(selectedPart.open(dir.file("Take_part2.wav"), 48000.0));
+    CHECK(selectedPart.lengthFrames() == 500u);
+}
+
+TEST_CASE("legacy and unlisted files stay standalone instead of grouping by suffix") {
+    {
+        TempDir legacy;
+        REQUIRE(writeStreaming(legacy.file("Take.wav"), makeSignal(1200, 1, rampSample), 1,
+                               48000, WavSampleFormat::Float32));
+        REQUIRE(writeStreaming(legacy.file("Take_part2.wav"), makeSignal(900, 1, rampSample), 1,
+                               48000, WavSampleFormat::Float32));
+        WavFileStream base;
+        REQUIRE(base.open(legacy.file("Take.wav"), 48000.0));
+        CHECK(base.lengthFrames() == 1200u);
+        WavFileStream part;
+        REQUIRE(part.open(legacy.file("Take_part2.wav"), 48000.0));
+        CHECK(part.lengthFrames() == 900u);
+    }
+    {
+        TempDir marked;
+        REQUIRE(writeStreaming(marked.file("Take.wav"), makeSignal(1200, 1, rampSample), 1, 48000,
+                               WavSampleFormat::Float32));
+        REQUIRE(writeStreaming(marked.file("Take_part2.wav"), makeSignal(900, 1, rampSample), 1,
+                               48000, WavSampleFormat::Float32));
+        REQUIRE(writeStreaming(marked.file("Take_2.wav"), makeSignal(400, 1, rampSample), 1, 48000,
+                               WavSampleFormat::Float32));
+        REQUIRE(writeStreaming(marked.file("Take_part2_2.wav"), makeSignal(300, 1, rampSample), 1,
+                               48000, WavSampleFormat::Float32));
+        REQUIRE(writeStreaming(marked.file("Take_part3.wav"), makeSignal(200, 1, rampSample), 1,
+                               48000, WavSampleFormat::Float32));
+        REQUIRE(writeTakeMarker(marked.path,
+                                {"Take.wav", "Take_part2.wav", "Take_2.wav", "Take_part2_2.wav"}));
+        WavFileStream base;
+        REQUIRE(base.open(marked.file("Take.wav"), 48000.0));
+        CHECK(base.lengthFrames() == 2100u); // listed part 2 only; part 3 is unlisted
+        WavFileStream numbered;
+        REQUIRE(numbered.open(marked.file("Take_2.wav"), 48000.0));
+        CHECK(numbered.lengthFrames() == 400u);
+        WavFileStream disambiguated;
+        REQUIRE(disambiguated.open(marked.file("Take_part2_2.wav"), 48000.0));
+        CHECK(disambiguated.lengthFrames() == 300u);
+        WavFileStream unlistedPart;
+        REQUIRE(unlistedPart.open(marked.file("Take_part3.wav"), 48000.0));
+        CHECK(unlistedPart.lengthFrames() == 200u);
+    }
+    {
+        TempDir missingBase;
+        REQUIRE(writeStreaming(missingBase.file("Take_part2.wav"), makeSignal(900, 1, rampSample),
+                               1, 48000, WavSampleFormat::Float32));
+        REQUIRE(writeTakeMarker(missingBase.path, {"Take.wav", "Take_part2.wav"}));
+        WavFileStream part;
+        REQUIRE(part.open(missingBase.file("Take_part2.wav"), 48000.0));
+        CHECK(part.lengthFrames() == 900u);
+    }
+    {
+        TempDir unlistedBase;
+        REQUIRE(writeStreaming(unlistedBase.file("Take.wav"), makeSignal(1200, 1, rampSample), 1,
+                               48000, WavSampleFormat::Float32));
+        REQUIRE(writeStreaming(unlistedBase.file("Take_part2.wav"), makeSignal(900, 1, rampSample),
+                               1, 48000, WavSampleFormat::Float32));
+        REQUIRE(writeTakeMarker(unlistedBase.path, {"Take_part2.wav"}));
+        WavFileStream part;
+        REQUIRE(part.open(unlistedBase.file("Take_part2.wav"), 48000.0));
+        CHECK(part.lengthFrames() == 900u);
+    }
 }
 
 TEST_CASE("file player plays a file sample for sample at the engine rate") {

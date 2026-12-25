@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <filesystem>
+#include <string>
 #include <vector>
 
 #include "AppLogos.h"
@@ -19,16 +21,17 @@
 #endif
 
 namespace {
+std::filesystem::path toFsPath(const juce::File& file) {
+    return std::filesystem::path(std::wstring(file.getFullPathName().toWideCharPointer()));
+}
+
+juce::File toJuceFile(const std::filesystem::path& path) {
+    return juce::File(juce::String(path.wstring().c_str()));
+}
+
 juce::File canonicalTrackFile(const juce::File& wav) {
-    const auto stem = wav.getFileNameWithoutExtension();
-    std::string base;
-    int part = 1;
-    if (pluginrack::parseRecordingPartStem(stem.toStdString(), base, part)) {
-        const juce::File first =
-            wav.getSiblingFile(juce::String::fromUTF8(base.c_str()) + ".wav");
-        if (first.existsAsFile()) return first;
-    }
-    return wav;
+    const auto files = pluginrack::logicalTrackFiles(toFsPath(wav));
+    return files.empty() ? wav : toJuceFile(files.front());
 }
 
 // How long the scene must stay unchanged before the autosave writes it.

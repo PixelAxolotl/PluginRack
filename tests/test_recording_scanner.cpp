@@ -182,9 +182,12 @@ TEST_CASE("scanRecordings orders split parts as one logical track with summed le
     writeWav(take / "Kick_part3.wav", 1, 48000, WavSampleFormat::Pcm24, 500);
     writeWav(take / "Vox.wav", 2, 48000, WavSampleFormat::Pcm24, 2000);
     writeWav(take / "Solo_part2.wav", 1, 48000, WavSampleFormat::Pcm24, 700);
+    REQUIRE(writeTakeMarker(
+        take, {"Kick.wav", "Kick_part2.wav", "Kick_part3.wav", "Solo_part2.wav", "Vox.wav"}));
     const auto takes = scanRecordings(dir);
     REQUIRE(takes.size() == 1);
     const auto& t = takes[0];
+    REQUIRE(t.verified);
     REQUIRE(t.trackCount == 3); // Kick, Solo_part2, Vox
     REQUIRE(t.tracks.size() == 5);
     REQUIRE(t.tracks[0].baseName == "Kick");
@@ -226,6 +229,7 @@ TEST_CASE("a rolled-over take scans back with ordered equal-length parts") {
     REQUIRE(rec.stop());
     const auto takes = scanRecordings(dir);
     REQUIRE(takes.size() == 1);
+    REQUIRE(takes[0].verified);
     REQUIRE(takes[0].trackCount == 2);
     REQUIRE(takes[0].tracks.size() == 6);
     REQUIRE(takes[0].tracks[0].baseName == "Mono");
@@ -241,6 +245,58 @@ TEST_CASE("a rolled-over take scans back with ordered equal-length parts") {
     REQUIRE(takes[0].tracks[3].info.frames == 64);
     REQUIRE(takes[0].tracks[5].info.frames == 22);
     REQUIRE(takes[0].seconds == Catch::Approx(150.0 / 48000.0));
+    fs::remove_all(dir);
+}
+
+TEST_CASE("legacy and unlisted part-like files stay standalone") {
+    const auto dir = scanDir("manifest_gate");
+    const fs::path legacy = dir / "20260101_010101";
+    fs::create_directories(legacy);
+    writeWav(legacy / "A.wav", 1, 48000, WavSampleFormat::Pcm24, 1000);
+    writeWav(legacy / "A_part2.wav", 1, 48000, WavSampleFormat::Pcm24, 500);
+
+    const fs::path marked = dir / "20260202_020202";
+    fs::create_directories(marked);
+    writeWav(marked / "Kick.wav", 1, 48000, WavSampleFormat::Pcm24, 1000);
+    writeWav(marked / "Kick_part2.wav", 1, 48000, WavSampleFormat::Pcm24, 500);
+    writeWav(marked / "Kick_part3.wav", 1, 48000, WavSampleFormat::Pcm24, 250);
+    writeWav(marked / "Solo_part2.wav", 1, 48000, WavSampleFormat::Pcm24, 300);
+    REQUIRE(writeTakeMarker(marked, {"Kick.wav", "Kick_part2.wav", "Solo_part2.wav"}));
+
+    const auto takes = scanRecordings(dir);
+    REQUIRE(takes.size() == 2);
+    const RecordedTake* oldTake = nullptr;
+    const RecordedTake* newTake = nullptr;
+    for (const auto& take : takes) {
+        if (take.name == "20260101_010101") oldTake = &take;
+        if (take.name == "20260202_020202") newTake = &take;
+    }
+    REQUIRE(oldTake != nullptr);
+    REQUIRE(newTake != nullptr);
+    REQUIRE_FALSE(oldTake->verified);
+    REQUIRE(oldTake->trackCount == 2);
+    REQUIRE(oldTake->tracks.size() == 2);
+    for (const auto& track : oldTake->tracks) {
+        REQUIRE(track.baseName == track.name);
+        REQUIRE(track.part == 1);
+        REQUIRE(track.partCount == 1);
+    }
+
+    REQUIRE_FALSE(newTake->verified); // Kick_part3.wav is not in the marker
+    REQUIRE(newTake->trackCount == 3); // Kick, Kick_part3, Solo_part2
+    REQUIRE(newTake->tracks.size() == 4);
+    REQUIRE(newTake->tracks[0].name == "Kick");
+    REQUIRE(newTake->tracks[0].partCount == 2);
+    REQUIRE(newTake->tracks[1].name == "Kick_part2");
+    REQUIRE(newTake->tracks[1].baseName == "Kick");
+    REQUIRE(newTake->tracks[1].part == 2);
+    REQUIRE(newTake->tracks[2].name == "Kick_part3");
+    REQUIRE(newTake->tracks[2].baseName == "Kick_part3");
+    REQUIRE(newTake->tracks[2].part == 1);
+    REQUIRE(newTake->tracks[3].name == "Solo_part2");
+    REQUIRE(newTake->tracks[3].baseName == "Solo_part2");
+    REQUIRE(newTake->tracks[3].part == 1);
+    REQUIRE(newTake->seconds == Catch::Approx(1500.0 / 48000.0));
     fs::remove_all(dir);
 }
 

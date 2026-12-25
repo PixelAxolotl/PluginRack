@@ -14,26 +14,9 @@ namespace pluginrack {
 namespace {
 
 std::vector<std::string> wavSequencePaths(const std::string& path) {
-    namespace fs = std::filesystem;
-    std::error_code ec;
-    const fs::path given = utf8Path(path);
-    if (!fs::is_regular_file(given, ec) || ec) return {path};
-    const fs::path parent = given.parent_path();
-    const std::string ext = utf8String(given.extension());
-    std::string base = utf8String(given.stem());
-    std::string parsedBase;
-    int parsedPart = 1;
-    if (parseRecordingPartStem(base, parsedBase, parsedPart)) {
-        std::error_code baseEc;
-        const fs::path first = parent / utf8Path(recordingPartStem(parsedBase, 1) + ext);
-        if (fs::is_regular_file(first, baseEc) && !baseEc) base = parsedBase;
-    }
     std::vector<std::string> paths;
-    for (int part = 1; part < 100000; ++part) {
-        const fs::path candidate = parent / utf8Path(recordingPartStem(base, part) + ext);
-        std::error_code candidateEc;
-        if (!fs::is_regular_file(candidate, candidateEc) || candidateEc) break;
-        paths.push_back(utf8String(candidate));
+    for (const auto& part : logicalTrackFiles(utf8Path(path))) {
+        paths.push_back(utf8String(part));
     }
     if (paths.empty()) paths.push_back(path);
     return paths;

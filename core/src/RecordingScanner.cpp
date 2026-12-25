@@ -1,4 +1,5 @@
 #include "pluginrack/RecordingScanner.h"
+#include "pluginrack/Utf8Path.h"
 
 #include <algorithm>
 #include <exception>
@@ -50,6 +51,11 @@ bool endsWith(const std::string& s, const std::string& suffix) {
 
 bool isCancelled(const std::atomic<bool>* cancel) {
     return cancel != nullptr && cancel->load(std::memory_order_relaxed);
+}
+
+bool sameWavFormat(const WavFileInfo& a, const WavFileInfo& b) {
+    return a.valid && b.valid && a.channels == b.channels && a.sampleRate == b.sampleRate &&
+           a.bitsPerSample == b.bitsPerSample && a.isFloat == b.isFloat;
 }
 
 std::time_t fileTimeToTimeT(fs::file_time_type ft) {
@@ -235,6 +241,11 @@ bool registerTakeFileName(const fs::path& takeFolder, const std::string& fileNam
     return replaceTakeMarker(takeFolder, names);
 }
 
+bool readTakeManifest(const fs::path& takeFolder, std::vector<std::string>& fileNames) {
+    if (!isUsableFolder(takeFolder)) return false;
+    return readTakeMarker(takeFolder, fileNames);
+}
+
 bool verifyTakeFolder(const fs::path& takeFolder) {
     if (!isUsableFolder(takeFolder)) return false;
     std::vector<std::string> names;
@@ -353,6 +364,53 @@ bool parseRecordingPartStem(const std::string& stem, std::string& base, int& par
     return true;
 }
 
+std::vector<fs::path> logicalTrackFiles(const fs::path& file) {
+    const std::vector<fs::path> standalone{file};
+    std::error_code ec;
+    if (file.empty() || !fs::is_regular_file(file, ec) || ec) return standalone;
+    const fs::path folder = file.parent_path();
+    std::vector<std::string> manifest;
+    if (!readTakeManifest(folder, manifest)) return standalone;
+    std::set<std::string> listed;
+    for (const auto& name : manifest) listed.insert(lowerAscii(name));
+
+    const std::string ext = utf8String(file.extension());
+    const std::string stem = utf8String(file.stem());
+    const auto isListed = [&](const std::string& candidateStem) {
+        return listed.count(lowerAscii(candidateStem + ext)) != 0;
+    };
+    if (!isListed(stem)) return standalone;
+
+    const WavFileInfo selectedInfo = readWavFileInfo(file);
+    std::string baseStem = stem;
+    int selectedPart = 1;
+    std::string parsedBase;
+    if (parseRecordingPartStem(stem, parsedBase, selectedPart)) {
+        const fs::path basePath = folder / utf8Path(recordingPartStem(parsedBase, 1) + ext);
+        std::error_code baseEc;
+        const bool baseReady = isListed(parsedBase) &&
+                               fs::is_regular_file(basePath, baseEc) && !baseEc &&
+                               sameWavFormat(readWavFileInfo(basePath), selectedInfo);
+        if (!baseReady) return standalone;
+        baseStem = parsedBase;
+    }
+
+    std::vector<fs::path> sequence;
+    bool reachedSelected = selectedPart <= 1;
+    for (int part = 1; part < 100000; ++part) {
+        const std::string candidateStem = recordingPartStem(baseStem, part);
+        if (!isListed(candidateStem)) break;
+        const fs::path candidate = folder / utf8Path(candidateStem + ext);
+        std::error_code candidateEc;
+        if (!fs::is_regular_file(candidate, candidateEc) || candidateEc) break;
+        if (part > 1 && !sameWavFormat(readWavFileInfo(candidate), selectedInfo)) break;
+        sequence.push_back(candidate);
+        if (part == selectedPart) reachedSelected = true;
+    }
+    if (!reachedSelected || sequence.empty()) return standalone;
+    return sequence;
+}
+
 bool parseTakeFolderName(const std::string& name, std::tm& localTime) {
     if (name.size() < 15 || name[8] != '_') return false;
     for (std::size_t i = 0; i < 15; ++i) {
@@ -431,8 +489,16 @@ std::vector<RecordedTake> scanRecordings(const fs::path& baseFolder,
         }
         if (take.tracks.empty()) continue;
 
-        // A "_partN" suffix is only a rollover part when the base file exists
-        // in the same take; otherwise it is an ordinary track name.
+        // Group "_partN" only when the marker registers both files; legacy
+        // folders and unlisted files stay standalone.
+        std::vector<std::string> manifestNames;
+        std::set<std::string> manifest;
+        if (readTakeManifest(take.folder, manifestNames)) {
+            for (const auto& name : manifestNames) manifest.insert(lowerAscii(name));
+        }
+        const auto listedStem = [&](const std::string& stem) {
+            return manifest.count(lowerAscii(stem + ".wav")) != 0;
+        };
         std::set<std::string> stems;
         std::map<std::string, std::string> stemDisplay;
         for (const auto& track : take.tracks) {
@@ -443,8 +509,8 @@ std::vector<RecordedTake> scanRecordings(const fs::path& baseFolder,
         for (auto& track : take.tracks) {
             std::string base;
             int part = 1;
-            if (parseRecordingPartStem(track.name, base, part) &&
-                stems.count(lowerAscii(base)) != 0) {
+            if (listedStem(track.name) && parseRecordingPartStem(track.name, base, part) &&
+                listedStem(base) && stems.count(lowerAscii(base)) != 0) {
                 track.baseName = stemDisplay[lowerAscii(base)];
                 track.part = part;
             } else {

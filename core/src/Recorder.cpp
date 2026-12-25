@@ -510,6 +510,9 @@ bool MultiTrackRecorder::rollPart(Track& track) {
         return false;
     }
     track.currentPath = path;
+    if (!registerTakeFileName(utf8Path(takeFolder_), stem + ".wav")) {
+        recordError("Cannot update the take marker in " + takeFolder_ + " for " + stem + ".wav");
+    }
     publishFrames(track);
     return true;
 }

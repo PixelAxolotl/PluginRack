@@ -349,7 +349,7 @@ TEST_CASE("recorder writes aligned tracks and keeps its track list fixed") {
 
     std::size_t files = 0;
     for (const auto& e : fs::directory_iterator(res.folder)) { (void)e; ++files; }
-    REQUIRE(files == 3);
+    REQUIRE(files == 4); // three WAVs and the take marker
     const WavData k1 = readWav(fs::path(res.folder) / "Kick.wav");
     const WavData k2 = readWav(fs::path(res.folder) / "Kick_2.wav");
     const WavData mo = readWav(fs::path(res.folder) / "Main_Out.wav");
@@ -454,7 +454,8 @@ TEST_CASE("recorder rolls all tracks over on a common frame boundary") {
     }
     std::size_t files = 0;
     for (const auto& e : fs::directory_iterator(res.folder)) { (void)e; ++files; }
-    REQUIRE(files == 10u);
+    REQUIRE(files == 11u); // ten WAVs and the take marker
+    REQUIRE(verifyTakeFolder(fs::path(res.folder)));
     fs::remove_all(dir);
 }
 
@@ -487,7 +488,42 @@ TEST_CASE("rollover part names do not collide with another track's name") {
     REQUIRE(b2.samples.size() == 5);
     std::size_t files = 0;
     for (const auto& e : fs::directory_iterator(res.folder)) { (void)e; ++files; }
-    REQUIRE(files == 4u);
+    REQUIRE(files == 5u); // four WAVs and the take marker
+    REQUIRE(verifyTakeFolder(fs::path(res.folder)));
+    const auto takes = scanRecordings(dir);
+    REQUIRE(takes.size() == 1);
+    REQUIRE(takes[0].verified);
+    REQUIRE(takes[0].trackCount == 2);
+    fs::remove_all(dir);
+}
+
+TEST_CASE("rollover keeps audio when the take marker cannot be updated") {
+    const auto dir = tempDir("markerfail");
+    MultiTrackRecorder rec;
+    const auto res = rec.start(dir.string(), {{RecordSourceKind::Channel, 1, "A", 1}}, 48000,
+                               128, {WavSampleFormat::Pcm24, RecordTapPoint::PreFader},
+                               1700000000, 4.0, 30); // 10 frames per part
+    REQUIRE(res.ok);
+    const fs::path folder = res.folder;
+    REQUIRE(fs::create_directories(folder / (std::string(kTakeMarkerFile) + ".tmp")));
+    std::vector<float> block(15, 0.25f);
+    rec.pushBlock(RecordSourceKind::Channel, 1, block.data(), nullptr, 15);
+    REQUIRE_FALSE(rec.stop());
+    REQUIRE(rec.hadDiskError());
+    REQUIRE_FALSE(rec.trackFailed(0));
+    REQUIRE(rec.lastError().find("marker") != std::string::npos);
+    const WavData a1 = readWav(folder / "A.wav");
+    const WavData a2 = readWav(folder / "A_part2.wav");
+    REQUIRE(a1.samples.size() == 10);
+    REQUIRE(a2.samples.size() == 5);
+    std::vector<std::string> manifest;
+    REQUIRE(readTakeManifest(folder, manifest));
+    REQUIRE(manifest.size() == 1);
+    REQUIRE(manifest[0] == "A.wav");
+    const auto takes = scanRecordings(dir);
+    REQUIRE(takes.size() == 1);
+    REQUIRE_FALSE(takes[0].verified);
+    REQUIRE(takes[0].trackCount == 2);
     fs::remove_all(dir);
 }
 
