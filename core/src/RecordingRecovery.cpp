@@ -1,4 +1,5 @@
 #include "pluginrack/RecordingRecovery.h"
+#include "pluginrack/RecordingScanner.h"
 #include "pluginrack/Utf8Path.h"
 
 #include <algorithm>
@@ -670,7 +671,13 @@ std::vector<RecoveredPart> recoverInterruptedParts(const fs::path& baseFolder,
     for (const auto& source : candidates) {
         if (isCancelled(cancel)) break;
         try {
+            const fs::path folder = source.parent_path();
+            const bool verified = verifyTakeFolder(folder);
             results.push_back(recoverOne(source, cancel));
+            // An unlisted copy would make a take PluginRack recorded look foreign,
+            // which locks its rename and delete.
+            if (verified && results.back().recovered)
+                registerTakeFileName(folder, utf8String(results.back().output.filename()));
         } catch (const std::exception&) {
             RecoveredPart failed;
             failed.source = source;

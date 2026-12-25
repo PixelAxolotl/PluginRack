@@ -262,6 +262,27 @@ TEST_CASE("recovery copies complete frame bytes unchanged and writes final sizes
     fs::remove_all(dir);
 }
 
+TEST_CASE("recovery keeps a verified take verified and leaves a foreign folder unclaimed") {
+    const auto dir = recoveryDir("verified");
+    const auto take = dir / "20261214_093005";
+    const auto foreign = dir / "20261214_093006";
+    for (const auto& folder : {take, foreign}) {
+        fs::create_directories(folder);
+        writePart(folder / "Vox.wav.part", 1, 48000, false, 20);
+        writePart(folder / "Synth.wav.part", 1, 48000, false, 30);
+    }
+    REQUIRE(writeTakeMarker(take, {"Vox.wav", "Synth.wav"}));
+    REQUIRE(verifyTakeFolder(take));
+
+    const auto parts = recoverInterruptedParts(dir);
+    REQUIRE(parts.size() == 4);
+    for (const auto& part : parts) REQUIRE(part.recovered);
+    REQUIRE(verifyTakeFolder(take));
+    REQUIRE_FALSE(verifyTakeFolder(foreign));
+    REQUIRE_FALSE(fs::exists(foreign / kTakeMarkerFile));
+    fs::remove_all(dir);
+}
+
 TEST_CASE("recovery refuses a live part held open by the recorder") {
     const auto dir = recoveryDir("live");
     const auto take = dir / "20261214_093005";
