@@ -119,14 +119,15 @@ public:
     bool create(const wchar_t* name) {
         close();
         path_ = posixIpcName(name, "ev");
-        sem_ = ::sem_open(path_.c_str(), O_CREAT, 0600, 0u);
+        ::sem_unlink(path_.c_str()); // drop a stale object from a killed owner
+        sem_ = ::sem_open(path_.c_str(), O_CREAT | O_EXCL, 0600, 0u);
         lastError = sem_ == SEM_FAILED ? static_cast<unsigned long>(errno) : 0ul;
         if (sem_ == SEM_FAILED) {
             sem_ = nullptr;
             return false;
         }
         owner_ = true;
-        reset(); // opens-or-creates, then starts unsignalled
+        reset(); // starts unsignalled
         return true;
     }
 
