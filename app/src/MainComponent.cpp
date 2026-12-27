@@ -418,6 +418,11 @@ ToolbarComponent::ToolbarComponent() {
     errorButton.setVisible(false);
     errorButton.onClick = [this] { if (onErrorClicked) onErrorClicked(); };
 
+    clearSoloButton.setVisible(false);
+    clearSoloButton.onClick = [this] { if (onClearSolos) onClearSolos(); };
+    theme::ui::styleButton(clearSoloButton);
+    clearSoloButton.setColour(juce::TextButton::textColourOffId, theme::amber());
+
     for (auto* b : { &saveButton, &snapshotButton, &menuButton })
         theme::ui::styleButton(*b);
     theme::ui::styleButton(errorButton);
@@ -451,6 +456,7 @@ ToolbarComponent::ToolbarComponent() {
     recordLabel.setColour(juce::Label::textColourId, theme::dim());
     addAndMakeVisible(recordLabel);
     addAndMakeVisible(errorButton);
+    addChildComponent(clearSoloButton);
     addAndMakeVisible(saveButton);
     addAndMakeVisible(menuButton);
     addAndMakeVisible(controllerButton);
@@ -533,6 +539,19 @@ void ToolbarComponent::setHasError(bool hasError) {
     resized();
 }
 
+void ToolbarComponent::setSoloCount(int count) {
+    if (soloCount_ == count) return;
+    const bool visibilityChanged = (soloCount_ > 0) != (count > 0);
+    soloCount_ = count;
+    clearSoloButton.setTooltip(juce::String(count)
+                               + (count == 1 ? " channel is" : " channels are")
+                               + " soloed. Click to clear every solo.");
+    if (visibilityChanged) {
+        clearSoloButton.setVisible(count > 0);
+        resized();
+    }
+}
+
 void ToolbarComponent::setSaveState(const juce::String& saveName, bool dirty) {
     if (saveStateInitialised && lastSaveName == saveName && saveDirty == dirty) return;
     saveStateInitialised = true;
@@ -553,9 +572,10 @@ void ToolbarComponent::lookAndFeelChanged() {
     for (auto* b : { &racksButton, &mixerButton, &patchesButton, &ioButton,
                      &savesButton, &recordViewButton, &settingsButton, &cancelRestoreButton,
                      &saveButton, &snapshotButton, &menuButton, &controllerButton,
-                     &errorButton }) {
+                     &errorButton, &clearSoloButton }) {
         theme::ui::styleButton(*b);
     }
+    clearSoloButton.setColour(juce::TextButton::textColourOffId, theme::amber());
     errorButton.setColour(juce::TextButton::textColourOffId, theme::red());
     saveButton.setColour(juce::TextButton::textColourOffId,
                          saveDirty ? theme::amber() : theme::text());
@@ -708,13 +728,19 @@ void ToolbarComponent::resized() {
         area.removeFromRight(8);
         cancelRestoreButton.setBounds(area.removeFromRight(64));
     }
-    if (sceneSelector.isVisible()) {
-        area.removeFromRight(8);
-        sceneSelector.setBounds(area.removeFromRight(160));
-    }
+    // The warnings come before the scene list: on a narrow window the list can
+    // shrink and still work, a clipped warning cannot be read.
     if (errorButton.isVisible()) {
         area.removeFromRight(8);
         errorButton.setBounds(area.removeFromRight(28));
+    }
+    if (clearSoloButton.isVisible()) {
+        area.removeFromRight(8);
+        clearSoloButton.setBounds(area.removeFromRight(84));
+    }
+    if (sceneSelector.isVisible()) {
+        area.removeFromRight(8);
+        sceneSelector.setBounds(area.removeFromRight(160));
     }
     area.removeFromRight(8);
     latencyLabel.setBounds(area.removeFromRight(128));
@@ -1310,6 +1336,10 @@ MainComponent::MainComponent(AudioEngine* shared, bool controller)
     };
     toolbar.onSceneSelected = [this](int index) { recallScene(index); };
     toolbar.onErrorClicked = [this] { showAudioErrors(); };
+    toolbar.onClearSolos = [this] {
+        audioEngine.clearAllSolos();
+        toolbar.setSoloCount(0);
+    };
 
     mixer.onStructureChanged = [this] { refreshViews(/*rebuildMixer=*/true); };
     // Incremental strip add/remove: the mixer board already inserted or
@@ -1425,6 +1455,7 @@ void MainComponent::timerCallback() {
         queueDeferredStartup();
     if (recallProbePending_) startRecallProbeIfRequested();
     updateRecordReadout();
+    toolbar.setSoloCount(audioEngine.getSoloedChannelCount());
     // The controller shares the main window's engine: it reads levels and
     // status but never drives measurement, clock failover, device probing,
     // autosave or scene bookkeeping. Those have a single owner.

@@ -4461,6 +4461,22 @@ void AudioEngine::setChannelSoloed(std::uint32_t channelId, bool soloed) {
     }
 }
 
+int AudioEngine::getSoloedChannelCount() const {
+    int count = 0;
+    for (const auto& channel : channels)
+        if (channel->soloed.get()) ++count;
+    return count;
+}
+
+void AudioEngine::clearAllSolos() {
+    bool changed = false;
+    for (auto& channel : channels) {
+        changed = changed || channel->soloed.get();
+        channel->soloed = false;
+    }
+    if (changed) bumpStructureRevision();
+}
+
 void AudioEngine::setChannelLayout(std::uint32_t channelId, pluginrack::ChannelLayout layout) {
     juce::String deviceName;
     {

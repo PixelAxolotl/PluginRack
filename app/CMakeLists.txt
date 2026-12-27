@@ -250,6 +250,7 @@ if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
         tests/test_safe_mode.cpp
         tests/test_wasapi_loopback_decode.cpp
         tests/test_theme.cpp
+        tests/test_live_controls.cpp
         src/AudioEngine.cpp
         src/AudioEngineInternal.cpp
         src/AudioEngineScene.cpp
@@ -264,6 +265,7 @@ if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
         src/PluginUiHostClient.cpp
         src/RestrictedHost.cpp
         src/PluginLibrary.cpp
+        src/PluginMenu.cpp
         src/SafeMode.h
         src/WasapiLoopbackCapture.cpp
         src/WindowsEndpointFormat.cpp

@@ -2,9 +2,11 @@
 
 #include "PluginLibrary.h"
 #include "SafeMode.h"
+#include "Theme.h"
 
 #include <algorithm>
 #include <iterator>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -307,6 +309,127 @@ void addActionRows(juce::PopupMenu& menu, juce::Component::SafePointer<juce::Com
     menu.addItem("Browse...", true, false, [onChoose] { browseForFile(onChoose); });
 }
 
+class PluginSearchPanel final : public juce::Component,
+                                private juce::ListBoxModel,
+                                private juce::KeyListener {
+public:
+    PluginSearchPanel(juce::Array<juce::PluginDescription> plugins, ChooseCallback onChoose)
+        : plugins_(std::move(plugins)), onChoose_(std::move(onChoose)) {
+        editor_.setTextToShowWhenEmpty("Plugin or vendor name", theme::dim());
+        editor_.setTitle("Search plugins");
+        editor_.onTextChange = [this] { filter(); };
+        editor_.onReturnKey = [this] { choose(list_.getSelectedRow()); };
+        editor_.onEscapeKey = [this] { dismiss(); };
+        editor_.addKeyListener(this);
+        addAndMakeVisible(editor_);
+        list_.setModel(this);
+        list_.setRowHeight(24);
+        list_.setColour(juce::ListBox::backgroundColourId, theme::panel());
+        list_.setTitle("Matching plugins");
+        addAndMakeVisible(list_);
+        setSize(340, 360);
+        filter();
+    }
+
+    ~PluginSearchPanel() override {
+        editor_.removeKeyListener(this);
+        list_.setModel(nullptr);
+    }
+
+    void resized() override {
+        auto area = getLocalBounds().reduced(6);
+        editor_.setBounds(area.removeFromTop(28));
+        area.removeFromTop(6);
+        list_.setBounds(area);
+    }
+
+    void paint(juce::Graphics& g) override {
+        g.fillAll(theme::panel());
+        if (!matches_.isEmpty()) return;
+        g.setColour(theme::dim());
+        g.setFont(theme::ui::captionFont());
+        g.drawText("No plugin matches", list_.getBounds(), juce::Justification::centred);
+    }
+
+    void parentHierarchyChanged() override {
+        if (isShowing()) editor_.grabKeyboardFocus();
+    }
+
+private:
+    int getNumRows() override { return matches_.size(); }
+
+    void paintListBoxItem(int row, juce::Graphics& g, int width, int height,
+                          bool selected) override {
+        if (!juce::isPositiveAndBelow(row, matches_.size())) return;
+        const auto& plugin = matches_.getReference(row);
+        const auto face = selected ? theme::violet() : theme::panel();
+        g.fillAll(face);
+        auto area = juce::Rectangle<int>(width, height).reduced(6, 0);
+        g.setFont(theme::ui::captionFont());
+        g.setColour(selected ? theme::onAccent(face) : theme::dim());
+        g.drawText(PluginLibrary::vendorNameFor(plugin), area.removeFromRight(width / 3),
+                   juce::Justification::centredRight, true);
+        g.setColour(selected ? theme::onAccent(face) : theme::text());
+        g.drawText(PluginLibrary::displayNameFor(plugin), area,
+                   juce::Justification::centredLeft, true);
+    }
+
+    juce::String getNameForRow(int row) override {
+        return juce::isPositiveAndBelow(row, matches_.size())
+                   ? PluginLibrary::displayNameFor(matches_.getReference(row))
+                   : juce::String();
+    }
+
+    void listBoxItemClicked(int row, const juce::MouseEvent&) override { choose(row); }
+    void returnKeyPressed(int row) override { choose(row); }
+
+    // The list follows the arrow keys while the text box keeps the focus.
+    bool keyPressed(const juce::KeyPress& key, juce::Component*) override {
+        const int step = key == juce::KeyPress::downKey ? 1 : key == juce::KeyPress::upKey ? -1 : 0;
+        if (step == 0 || matches_.isEmpty()) return false;
+        list_.selectRow(juce::jlimit(0, matches_.size() - 1, list_.getSelectedRow() + step));
+        return true;
+    }
+
+    void filter() {
+        matches_.clearQuick();
+        for (const auto& plugin : plugins_)
+            if (PluginMenu::matchesSearch(plugin, editor_.getText())) matches_.add(plugin);
+        list_.updateContent();
+        if (!matches_.isEmpty()) list_.selectRow(0);
+        list_.setVisible(!matches_.isEmpty());
+        list_.repaint();
+        repaint();
+    }
+
+    void choose(int row) {
+        if (!juce::isPositiveAndBelow(row, matches_.size()) || !onChoose_) return;
+        const juce::File file(matches_.getReference(row).fileOrIdentifier);
+        const int uniqueId = matches_.getReference(row).uniqueId;
+        // Taken out first: a double click must not add the plugin twice.
+        const auto onChoose = std::exchange(onChoose_, nullptr);
+        dismiss();
+        onChoose(file, uniqueId);
+    }
+
+    void dismiss() {
+        if (auto* box = findParentComponentOfClass<juce::CallOutBox>()) box->dismiss();
+    }
+
+    juce::Array<juce::PluginDescription> plugins_;
+    juce::Array<juce::PluginDescription> matches_;
+    ChooseCallback onChoose_;
+    juce::TextEditor editor_;
+    juce::ListBox list_;
+};
+
+void openSearch(juce::Component::SafePointer<juce::Component> anchor, const ChooseCallback& onChoose) {
+    if (anchor == nullptr) return;
+    juce::CallOutBox::launchAsynchronously(
+        PluginMenu::createSearchPanel(PluginLibrary::getInstance().getPlugins(), onChoose),
+        anchor->getScreenBounds(), nullptr);
+}
+
 void buildAddPluginMenu(juce::PopupMenu& menu,
                         juce::Component::SafePointer<juce::Component> anchor,
                         const ChooseCallback& onChoose,
@@ -361,6 +484,9 @@ void buildAddPluginMenu(juce::PopupMenu& menu,
         menu.addItem("Plugins disabled in safe mode (this session only)", false, false, nullptr);
         return;
     }
+    if (!PluginLibrary::getInstance().getPlugins().isEmpty())
+        menu.addItem("Search plugins...", true, false,
+                     [anchor, onChoose] { openSearch(anchor, onChoose); });
     addScanProgressRow(menu);
     addPluginBranches(menu, PluginLibrary::getInstance().getPlugins(), onChoose);
     addActionRows(menu, anchor, onChoose, onBuiltIn);
@@ -369,6 +495,21 @@ void buildAddPluginMenu(juce::PopupMenu& menu,
 } // namespace
 
 namespace PluginMenu {
+
+bool matchesSearch(const juce::PluginDescription& description, const juce::String& query) {
+    const auto haystack = PluginLibrary::displayNameFor(description) + " "
+                          + PluginLibrary::vendorNameFor(description) + " "
+                          + description.pluginFormatName;
+    for (const auto& word : juce::StringArray::fromTokens(query, true))
+        if (word.isNotEmpty() && !haystack.containsIgnoreCase(word)) return false;
+    return true;
+}
+
+std::unique_ptr<juce::Component> createSearchPanel(
+    juce::Array<juce::PluginDescription> plugins,
+    std::function<void(const juce::File&, int)> onChoose) {
+    return std::make_unique<PluginSearchPanel>(std::move(plugins), std::move(onChoose));
+}
 
 void showAddPluginMenu(juce::Component& anchor, std::function<void(const juce::File&, int)> onChoose,
                        BuiltInCallback onBuiltIn) {

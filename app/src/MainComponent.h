@@ -41,6 +41,8 @@ public:
     void setClockText(const juce::String& text, bool isWarning);
     void setLatencyText(const juce::String& text, juce::Colour colour, const juce::String& tooltip);
     void setHasError(bool hasError);
+    // Lit while any channel is soloed; the click clears every solo.
+    void setSoloCount(int count);
     // Shows which named save the Save button overwrites and whether the live
     // scene has edits that are not in that file yet.
     void setSaveState(const juce::String& saveName, bool dirty);
@@ -82,6 +84,7 @@ public:
     std::function<void(int)> onSceneSelected;
     std::function<void()> onCancelRestore;
     std::function<void()> onErrorClicked;
+    std::function<void()> onClearSolos;
 
     juce::Component* getMenuTarget() { return &menuButton; }
 
@@ -99,6 +102,8 @@ private:
     juce::TextButton cancelRestoreButton{"Cancel"};
     juce::Label latencyLabel;
     juce::TextButton errorButton{"!"};
+    juce::TextButton clearSoloButton{"Clear solo"};
+    int soloCount_ = 0;
     juce::TextButton saveButton{"Save"};
     juce::TextButton savesButton{"Saves"};
     juce::TextButton recordViewButton{"Record"};

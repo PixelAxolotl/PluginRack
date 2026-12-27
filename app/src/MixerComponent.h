@@ -105,6 +105,7 @@ private:
         // Cached at construction for the same reason as ChannelStrip: the
         // board removes the strip by id while the engine frees the Output.
         std::uint32_t getOutputId() const noexcept { return outputId_; }
+        juce::String getStripName() const { return output.name; }
         void resized() override;
         void paint(juce::Graphics& g) override;
         void lookAndFeelChanged() override;
@@ -222,6 +223,9 @@ private:
         SpectralDenoiserWindow* spectralDenoiserWindow = nullptr;
         GeneratorWindow* generatorWindow = nullptr;    };
 
+    // Asks before a strip is removed; runs onConfirmed only on "Remove".
+    void confirmStripRemoval(const juce::String& kind, const juce::String& name,
+                             std::function<void()> onConfirmed);
     ChannelStrip* createChannelStrip(AudioEngine::Channel& ch);
     OutputStrip* createOutputStrip(AudioEngine::Output& out);
     OutputStrip* createBusStrip(AudioEngine::Bus& bus);

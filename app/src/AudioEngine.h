@@ -1324,6 +1324,10 @@ public:
     void setChannelName(std::uint32_t channelId, const juce::String& name);
     void setChannelMuted(std::uint32_t channelId, bool muted);
     void setChannelSoloed(std::uint32_t channelId, bool soloed);
+    // Message thread. A forgotten solo silences every other strip, so the
+    // toolbar shows the count and offers one click to clear them all.
+    int getSoloedChannelCount() const;
+    void clearAllSolos();
     void setChannelLayout(std::uint32_t channelId, pluginrack::ChannelLayout layout);
     void setChannelInputChannels(std::uint32_t channelId, const std::vector<int>& inputChannels);
     void setChannelMapping(std::uint32_t channelId, pluginrack::ChannelLayout layout, const std::vector<int>& inputChannels);

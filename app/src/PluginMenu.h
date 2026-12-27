@@ -25,4 +25,14 @@ void showAddPluginMenu(juce::Component& anchor,
                        std::function<void(const juce::File&, int uniqueId)> onChoose,
                        BuiltInCallback onBuiltIn = {});
 
+// Whether every word of the query appears in the plugin's name, vendor or
+// format, in any order and case. An empty query matches everything.
+bool matchesSearch(const juce::PluginDescription& description, const juce::String& query);
+
+// The search box behind the menu's "Search plugins..." row: type to filter,
+// up and down to move, Enter or a click to add.
+std::unique_ptr<juce::Component> createSearchPanel(
+    juce::Array<juce::PluginDescription> plugins,
+    std::function<void(const juce::File&, int uniqueId)> onChoose);
+
 } // namespace PluginMenu
