@@ -67,6 +67,7 @@ private:
     double startMs = 0.0;
 };
 
+#if JUCE_WINDOWS
 // The crash handler runs while the heap may already be corrupt, so it must not
 // allocate before the report is on disk. The directory is resolved once at
 // startup and the report is built in a fixed buffer on the stack.
@@ -187,6 +188,8 @@ void writeCrashReport(void* exceptionInfo) {
     // there cannot cost us the report that is already on disk.
     if (loadingPlugin.isNotEmpty()) PluginLoadGuard::block(juce::File(loadingPlugin));
 }
+
+#endif // JUCE_WINDOWS (crash report writer)
 
 } // namespace
 
@@ -422,7 +425,9 @@ public:
     }
 
     void initialise(const juce::String& commandLine) override {
+#if JUCE_WINDOWS
         juce::SystemStats::setApplicationCrashHandler(&writeCrashReport);
+#endif
 
         // A previous run can have changed a Windows endpoint's default format
         // and died before shutdown. The restore itself opens no device, but it
@@ -433,8 +438,10 @@ public:
         // runs, so the handler never has to build a path after a fault.
         const auto logDirectory = pluginRackLogDirectory();
         logDirectory.createDirectory();
+#if JUCE_WINDOWS
         wcsncpy_s(gCrashDirectory, logDirectory.getFullPathName().toWideCharPointer(),
                   _TRUNCATE);
+#endif
 
         juce::StringArray args;
         args.addTokens(commandLine, true);
@@ -442,6 +449,7 @@ public:
         // Restricted plugin host (fault containment): a VST3 runs here with
         // reduced rights, never in the main app. Launched only by
         // PluginProcessHost, which owns the argument layout (HostLaunch).
+#if JUCE_WINDOWS
         const auto launch = pluginHostIpc::HostLaunch::parse(args);
         if (launch.isValid()) {
             const int code = RestrictedHost::runHost(
@@ -459,6 +467,7 @@ public:
             ::exit(PluginUiHost::run(uiLaunch));
             return;
         }
+#endif // JUCE_WINDOWS
 
         // Child-process scan: reads the plugin's descriptions in a throwaway
         // process so the main window never loads a plugin binary while it is
@@ -804,6 +813,7 @@ public:
             });
         }
 
+#if JUCE_WINDOWS // isolation self-tests need the Windows child-process host
         // Crash-report diagnostic: faults on purpose while an insert label is
         // published, so the report's plugin attribution can be verified end to
         // end. The crash is the test; there is no other effect.
@@ -1972,6 +1982,8 @@ public:
             });
             return;
         }
+
+#endif // JUCE_WINDOWS: isolation self-tests (child host, UI host, crash report)
 
         // Plugin smoke test: loads one VST3 the way the Add-VST path does
         // (message thread, audio already running), reports the result and quits.

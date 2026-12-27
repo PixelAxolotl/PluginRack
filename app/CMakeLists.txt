@@ -92,6 +92,8 @@ target_sources(pluginrack_app PRIVATE
     src/PluginUiHost.h
     src/PluginUiHostClient.h
     src/PluginLibrary.cpp
+    src/WasapiLoopbackCapture.cpp
+    src/WindowsEndpointFormat.cpp
     src/PluginLibrary.h
     src/PluginMenu.cpp
     src/PluginMenu.h
@@ -175,9 +177,7 @@ if(WIN32)
         src/PluginProcessHost.cpp
         src/RestrictedHost.cpp
         src/PluginUiHost.cpp
-        src/PluginUiHostClient.cpp
-        src/WasapiLoopbackCapture.cpp
-        src/WindowsEndpointFormat.cpp)
+        src/PluginUiHostClient.cpp)
 else()
     target_sources(pluginrack_app PRIVATE src/PluginIsolationUnsupported.cpp)
 endif()
