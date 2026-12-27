@@ -17,7 +17,19 @@ struct DeviceTypeNames {
     static constexpr std::string_view sharedLowLatency = "Windows Audio (Low Latency Mode)";
     static constexpr std::string_view exclusive = "Windows Audio (Exclusive Mode)";
     static constexpr std::string_view asio = "ASIO";
+    // The type names JUCE registers on Linux. JACK is also what PipeWire
+    // exposes through pipewire-jack, so it is the preferred route there.
+    static constexpr std::string_view jack = "JACK";
+    static constexpr std::string_view alsa = "ALSA";
 };
+
+// Backend order on Linux and other POSIX systems: JACK (or PipeWire's JACK
+// layer) shares devices between clients and routes freely, so it goes first;
+// ALSA opens a device directly and fails when a sound server already holds it.
+// Every role uses the same order: there is no exclusive mode to choose.
+inline std::vector<std::string_view> posixDeviceTypeOrder() {
+    return { DeviceTypeNames::jack, DeviceTypeNames::alsa };
+}
 
 // Returns the ordered list of type names to probe, best first.
 // asioAvailable: the platform/build actually provides ASIO (JUCE_ASIO compiled in).
@@ -69,11 +81,15 @@ enum class DeviceBackend {
     SharedLowLatency,
     Exclusive,
     Asio,
+    Jack,
+    Alsa,
     Unknown,
 };
 
 inline DeviceBackend deviceBackendOf(std::string_view typeName) {
     if (typeName == DeviceTypeNames::asio) return DeviceBackend::Asio;
+    if (typeName == DeviceTypeNames::jack) return DeviceBackend::Jack;
+    if (typeName == DeviceTypeNames::alsa) return DeviceBackend::Alsa;
     if (typeName == DeviceTypeNames::exclusive) return DeviceBackend::Exclusive;
     if (typeName == DeviceTypeNames::sharedLowLatency) return DeviceBackend::SharedLowLatency;
     if (typeName == DeviceTypeNames::shared) return DeviceBackend::Shared;
@@ -84,6 +100,8 @@ inline DeviceBackend deviceBackendOf(std::string_view typeName) {
 inline std::string_view deviceBackendTag(DeviceBackend backend) {
     switch (backend) {
         case DeviceBackend::Asio: return "ASIO";
+        case DeviceBackend::Jack: return "JACK";
+        case DeviceBackend::Alsa: return "ALSA";
         case DeviceBackend::SharedLowLatency: return "WASAPI LL";
         case DeviceBackend::Exclusive: return "WASAPI excl";
         case DeviceBackend::Shared: return "WASAPI";
@@ -97,6 +115,8 @@ inline std::string_view deviceBackendTag(DeviceBackend backend) {
 inline std::string_view deviceModeId(DeviceBackend backend) {
     switch (backend) {
         case DeviceBackend::Asio: return "asio";
+        case DeviceBackend::Jack: return "jack";
+        case DeviceBackend::Alsa: return "alsa";
         case DeviceBackend::SharedLowLatency: return "sharedLowLatency";
         case DeviceBackend::Exclusive: return "exclusive";
         case DeviceBackend::Shared: return "shared";
@@ -110,6 +130,12 @@ inline std::string_view deviceModeId(DeviceBackend backend) {
 inline std::string_view deviceTypeNameForCacheMode(std::string_view mode) {
     if (mode == "asio" || mode == DeviceTypeNames::asio) {
         return DeviceTypeNames::asio;
+    }
+    if (mode == "jack" || mode == DeviceTypeNames::jack) {
+        return DeviceTypeNames::jack;
+    }
+    if (mode == "alsa" || mode == DeviceTypeNames::alsa) {
+        return DeviceTypeNames::alsa;
     }
     if (mode == "exclusive" || mode == DeviceTypeNames::exclusive) {
         return DeviceTypeNames::exclusive;
@@ -143,11 +169,8 @@ inline std::string_view selectPreferredBackend(
 // preserving the relative order of all other entries. Hints that are not in
 // the policy order (e.g. Exclusive for non-clock roles, or ASIO when
 // unavailable) are ignored.
-inline std::vector<std::string_view> deviceTypeOrderWithHint(StreamRole role,
-                                                             bool preferExclusive,
-                                                             bool asioAvailable,
-                                                             std::string_view hintTypeName) {
-    auto order = deviceTypeOrder(role, preferExclusive, asioAvailable);
+inline std::vector<std::string_view> applyTypeHint(std::vector<std::string_view> order,
+                                                   std::string_view hintTypeName) {
     if (!hintTypeName.empty()) {
         const auto it = std::find(order.begin(), order.end(), hintTypeName);
         if (it != order.end() && it != order.begin()) {
@@ -155,6 +178,13 @@ inline std::vector<std::string_view> deviceTypeOrderWithHint(StreamRole role,
         }
     }
     return order;
+}
+
+inline std::vector<std::string_view> deviceTypeOrderWithHint(StreamRole role,
+                                                             bool preferExclusive,
+                                                             bool asioAvailable,
+                                                             std::string_view hintTypeName) {
+    return applyTypeHint(deviceTypeOrder(role, preferExclusive, asioAvailable), hintTypeName);
 }
 
 // Returns true when an input probe must wait for the output/clock pass to

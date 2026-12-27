@@ -185,6 +185,13 @@ target_sources(pluginrack_app PRIVATE
     src/PluginUiHost.cpp
     src/PluginUiHostClient.cpp)
 if(NOT WIN32)
+    # JACK (and PipeWire's JACK layer) is optional: JUCE needs the client
+    # header at compile time and loads the library at run time.
+    include(CheckIncludeFile)
+    check_include_file("jack/jack.h" PLUGINRACK_HAVE_JACK_HEADER)
+    if(PLUGINRACK_HAVE_JACK_HEADER)
+        target_compile_definitions(pluginrack_app PRIVATE JUCE_JACK=1)
+    endif()
     # The editor host embeds the plugin's window through X11 (UiWindowX11.cpp).
     find_package(X11 REQUIRED)
     target_sources(pluginrack_app PRIVATE src/UiWindowX11.cpp src/UiWindowX11.h)

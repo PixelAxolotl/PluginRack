@@ -56,7 +56,7 @@ juce::String deviceTypeName(std::string_view name) {
 
 // Whether this build can reach an ASIO driver at all. Asking the policy to
 // order a type we cannot create would just spend a failed probe.
-bool asioAvailable() {
+[[maybe_unused]] bool asioAvailable() {
 #if JUCE_ASIO
     return true;
 #else
@@ -104,10 +104,28 @@ std::unique_ptr<juce::AudioIODeviceType> createTypeInstance(const juce::String& 
         case pluginrack::DeviceBackend::Asio:
             return std::unique_ptr<juce::AudioIODeviceType>(
                 juce::AudioIODeviceType::createAudioIODeviceType_ASIO()); // null unless JUCE_ASIO
+        case pluginrack::DeviceBackend::Jack:
+            return std::unique_ptr<juce::AudioIODeviceType>(
+                juce::AudioIODeviceType::createAudioIODeviceType_JACK()); // null unless JUCE_JACK
+        case pluginrack::DeviceBackend::Alsa:
+            return std::unique_ptr<juce::AudioIODeviceType>(
+                juce::AudioIODeviceType::createAudioIODeviceType_ALSA());
         case pluginrack::DeviceBackend::Unknown:
             break;
     }
     return {};
+}
+
+// The backend order for a stream role on this platform: the Windows list of
+// WASAPI modes and ASIO there, JACK then ALSA elsewhere.
+std::vector<std::string_view> platformTypeOrder(pluginrack::StreamRole role,
+                                                bool preferExclusive) {
+#if JUCE_WINDOWS
+    return pluginrack::deviceTypeOrder(role, preferExclusive, asioAvailable());
+#else
+    juce::ignoreUnused(role, preferExclusive);
+    return pluginrack::posixDeviceTypeOrder();
+#endif
 }
 
 // Returns the type of this name registered with the manager, creating and
@@ -510,13 +528,13 @@ juce::String openWithPreferredType(juce::AudioDeviceManager& manager,
     // first while captures and extra outputs stay on shareable types.
     juce::String effectiveHint = preferredBackendHint;
     if (effectiveHint.isEmpty() && preferredDeviceName.isNotEmpty()) {
-        const auto policyOrder = pluginrack::deviceTypeOrder(role, preferExclusive, asioAvailable());
+        const auto policyOrder = platformTypeOrder(role, preferExclusive);
         effectiveHint = DeviceEnumeration::preferredTypeFor(wantInput, preferredDeviceName, policyOrder);
     }
     const auto hintStd = effectiveHint.toStdString();
     juce::StringArray typeOrder;
-    for (const auto name : pluginrack::deviceTypeOrderWithHint(
-             role, preferExclusive, asioAvailable(), hintStd))
+    for (const auto name : pluginrack::applyTypeHint(platformTypeOrder(role, preferExclusive),
+                                                     hintStd))
         typeOrder.add(deviceTypeName(name));
     // The synthetic loopback type is only reachable by its own name: no
     // backend order can select it, and its device name is unique.
