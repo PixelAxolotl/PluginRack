@@ -240,7 +240,8 @@ Buffer sizes and tuning switches in **Settings** are **staged**—nothing restar
 
 | Requirement | Notes |
 | --- | --- |
-| **Windows 10/11 x64** | Only tested desktop target today (architecture keeps macOS/Linux core builds working). |
+| **Windows 10/11 x64** | The supported desktop target. |
+| **Linux x64 (experimental)** | The app builds with GCC or Clang and runs through ALSA or JACK; plugins run in the app process by default. Build dependencies: `libasound2-dev libfreetype-dev libfontconfig1-dev libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxext-dev libxi-dev libgl-dev`; configure with `-DPLUGINRACK_PATCH_JUCE_WASAPI_PROBE=OFF`. `--child-dsp` runs plugin DSP in a crash-isolated child process, but isolated editors, system loopback capture and per-device latency tuning are Windows-only so far. |
 | **CMake ≥ 3.28** | `CMakePresets.json` uses the `Ninja` generator. |
 | **Ninja** | Ensure `ninja` is on `PATH` (or select another CMake generator). |
 | **MSVC (C++20)** | Visual Studio 2022+ or Build Tools; run from Developer PowerShell / after `vcvars64.bat`. |

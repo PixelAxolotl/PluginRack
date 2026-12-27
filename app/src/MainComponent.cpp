@@ -808,10 +808,17 @@ MainComponent::MainComponent(AudioEngine* shared, bool controller)
     // Loading, editors and state capture still run in-process, but an external
     // side-chain no longer keeps a slot in-process: the child carries the key
     // with the block. --in-process-dsp keeps the old whole-app rendering for comparison.
+#if JUCE_WINDOWS
     const bool inProcessDsp = args.contains("--in-process-dsp");
+#else
+    // Off Windows the isolated DSP child works, but the isolated editor host
+    // does not exist yet, so a child slot would have no editor. Until it does,
+    // plugins run in-process by default and --child-dsp opts in to isolation.
+    const bool inProcessDsp = !args.contains("--child-dsp");
+#endif
     audioEngine.setChildProcessDsp(!inProcessDsp);
     juce::Logger::writeToLog(inProcessDsp
-                                 ? "plugin: in-process DSP requested via --in-process-dsp: plugin DSP and editors run in the app process, so a plugin fault can end the session"
+                                 ? "plugin: in-process DSP: plugin DSP and editors run in the app process, so a plugin fault can end the session"
                                  : "plugin: child DSP enabled (default)");
     if (args.contains("--staged-recall")) {
         audioEngine.setStagedRecall(true);
