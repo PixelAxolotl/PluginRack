@@ -968,7 +968,7 @@ void MixerComponent::OutputStrip::refreshControlValues() {
     follow(trimSlider, output.trimDb.get());
     muteButton.setToggleState(output.muted.get(), juce::dontSendNotification);
     recButton.setToggleState(output.recordArmed.get(), juce::dontSendNotification);
-    recButton.setButtonText(output.recordArmed.get() && audioEngine.isRecording()
+    recButton.setButtonText(!bus && audioEngine.isInRunningTake(pluginrack::RecordSourceKind::Output, output.id)
                                 ? juce::String::fromUTF8("\xe2\x97\x8f Rec") : "Rec");
 }
 
@@ -1442,6 +1442,8 @@ MixerComponent::MixerComponent(AudioEngine& engine)
     busViewport.setScrollBarsShown(false, true);
     busPanel.addAndMakeVisible(busViewport);
     addAndMakeVisible(busPanel);
+    addAndMakeVisible(warningBar);
+    warningBar.setVisible(false);
 
     rebuild();
 }
@@ -1454,6 +1456,7 @@ void MixerComponent::lookAndFeelChanged() {
     masterHeader.setColour(juce::Label::textColourId, theme::quietText(0.8f));
     inputHeader.setColour(juce::Label::textColourId, theme::quietText(0.8f));
     busHeader.setColour(juce::Label::textColourId, theme::quietText(0.8f));
+    warningBar.repaint();
     repaint();
 }
 
@@ -1488,6 +1491,10 @@ void MixerComponent::resized() {
     }
     if (showOutputs) addOutputButton.setBounds(toolbar.removeFromLeft(60));
     area.removeFromTop(4);
+    if (warningBar.isVisible()) {
+        warningBar.setBounds(area.removeFromTop(warningBar.preferredHeight()));
+        area.removeFromTop(4);
+    }
 
     if (showInputs && showOutputs) {
         const int panelW = 3 * theme::ui::kStripStep + 24;
@@ -1773,6 +1780,14 @@ void MixerComponent::refreshControlValues() {
     }
 }
 
+void MixerComponent::refreshWarnings(const pluginrack::SafetyWarnings& warnings) {
+    const bool changed = warningBar.setWarnings(warnings);
+    const bool show = !warnings.empty();
+    const bool visibleChanged = warningBar.isVisible() != show;
+    if (visibleChanged) warningBar.setVisible(show);
+    if (visibleChanged || (changed && show)) resized();
+}
+
 int MixerComponent::channelIndexForId(std::uint32_t id) const {
     for (int i = 0; i < strips.size(); ++i) {
         if (strips[i] != nullptr && strips[i]->getChannelId() == id) return i;
@@ -1794,10 +1809,24 @@ int MixerComponent::busIndexForId(std::uint32_t id) const {
     return -1;
 }
 
+void MixerComponent::confirmStripRemoval(const juce::String& kind, const juce::String& name,
+                                         std::function<void()> onConfirmed) {
+    // The strip takes its effects, routes and levels with it and there is no
+    // undo, so one stray click on the cross must not be enough.
+    juce::Component::SafePointer<MixerComponent> safe(this);
+    juce::AlertWindow::showOkCancelBox(
+        juce::MessageBoxIconType::QuestionIcon, "Remove " + kind,
+        "Remove \"" + name + "\" with its effects and routing?", "Remove", "Cancel", this,
+        juce::ModalCallbackFunction::create([safe, onConfirmed = std::move(onConfirmed)](int result) {
+            if (result == 1 && safe != nullptr) onConfirmed();
+        }));
+}
+
 ChannelStrip* MixerComponent::createChannelStrip(AudioEngine::Channel& ch) {
     auto* s = strips.add(new ChannelStrip(meterTicker, ch, audioEngine));
     const std::uint32_t id = ch.id;
-    s->onRemoveRequested = [this, id] {
+    const auto remove = [this, id] {
+        if (channelIndexForId(id) < 0) return; // gone while the question was open
         // The rack may have docked an editor owned by this strip: release it
         // while the processors are still alive. Release-only on purpose (see
         // InsertHost.h): a rebuild here would re-dock a doomed insert.
@@ -1818,6 +1847,11 @@ ChannelStrip* MixerComponent::createChannelStrip(AudioEngine::Channel& ch) {
             return;
         }
         notifyStripStructureChanged();
+    };
+    s->onRemoveRequested = [this, id, remove] {
+        const int index = channelIndexForId(id);
+        if (index < 0) return;
+        confirmStripRemoval("channel", strips[index]->getStripName(), remove);
     };
     s->rebuildCallback = [this] {
         // Structural only (split adds channels): the board has to rebuild.
@@ -1854,7 +1888,8 @@ ChannelStrip* MixerComponent::createChannelStrip(AudioEngine::Channel& ch) {
 MixerComponent::OutputStrip* MixerComponent::createOutputStrip(AudioEngine::Output& out) {
     auto* s = outputStrips.add(new OutputStrip(meterTicker, out, audioEngine));
     const std::uint32_t id = out.id;
-    s->onRemoveRequested = [this, id] {
+    const auto remove = [this, id] {
+        if (outputIndexForId(id) < 0) return; // gone while the question was open
         // The rack may have docked an editor owned by this strip: release it
         // while the processors are still alive. Release-only on purpose (see
         // InsertHost.h): a rebuild here would re-dock a doomed insert.
@@ -1874,6 +1909,11 @@ MixerComponent::OutputStrip* MixerComponent::createOutputStrip(AudioEngine::Outp
             return;
         }
         notifyStripStructureChanged();
+    };
+    s->onRemoveRequested = [this, id, remove] {
+        const int index = outputIndexForId(id);
+        if (index < 0) return;
+        confirmStripRemoval("output", outputStrips[index]->getStripName(), remove);
     };
     s->onInsertsChanged = [this] { notifyInsertsChanged(); };
     s->onRenamed = [this] { notifyInsertsChanged(); };
@@ -1909,7 +1949,8 @@ MixerComponent::OutputStrip* MixerComponent::createOutputStrip(AudioEngine::Outp
 MixerComponent::OutputStrip* MixerComponent::createBusStrip(AudioEngine::Bus& bus) {
     auto* s = busStrips.add(new OutputStrip(meterTicker, bus, audioEngine, true));
     const std::uint32_t id = bus.id;
-    s->onRemoveRequested = [this, id] {
+    const auto remove = [this, id] {
+        if (busIndexForId(id) < 0) return; // gone while the question was open
         if (auto release = pluginRemovingHook()) release();
         if (const int idx = busIndexForId(id); idx >= 0 && busStrips[idx] != nullptr) {
             busStrips[idx]->closeAllEffectWindows();
@@ -1919,6 +1960,11 @@ MixerComponent::OutputStrip* MixerComponent::createBusStrip(AudioEngine::Bus& bu
         removeBusStrip(id);
         audioEngine.removeBus(id);
         notifyStripStructureChanged();
+    };
+    s->onRemoveRequested = [this, id, remove] {
+        const int index = busIndexForId(id);
+        if (index < 0) return;
+        confirmStripRemoval("bus", busStrips[index]->getStripName(), remove);
     };
     // Buses have no device or clock, so a bus rename only has to refresh the
     // mirrored views.

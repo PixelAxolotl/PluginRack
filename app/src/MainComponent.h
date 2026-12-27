@@ -10,6 +10,8 @@
 
 #include "AudioEngine.h"
 #include <pluginrack/SceneDocument.h>
+#include "GettingStarted.h"
+#include "SafeMode.h"
 #include "SecondWindowPolicy.h"
 #include "IoView.h"
 #include "MixerComponent.h"
@@ -17,6 +19,7 @@
 #include "RecordView.h"
 #include "RackView.h"
 #include "SavesView.h"
+#include "SceneBridge.h"
 #include "SettingsView.h"
 #include "Theme.h"
 
@@ -38,6 +41,8 @@ public:
     void setClockText(const juce::String& text, bool isWarning);
     void setLatencyText(const juce::String& text, juce::Colour colour, const juce::String& tooltip);
     void setHasError(bool hasError);
+    // Lit while any channel is soloed; the click clears every solo.
+    void setSoloCount(int count);
     // Shows which named save the Save button overwrites and whether the live
     // scene has edits that are not in that file yet.
     void setSaveState(const juce::String& saveName, bool dirty);
@@ -79,6 +84,7 @@ public:
     std::function<void(int)> onSceneSelected;
     std::function<void()> onCancelRestore;
     std::function<void()> onErrorClicked;
+    std::function<void()> onClearSolos;
 
     juce::Component* getMenuTarget() { return &menuButton; }
 
@@ -96,6 +102,8 @@ private:
     juce::TextButton cancelRestoreButton{"Cancel"};
     juce::Label latencyLabel;
     juce::TextButton errorButton{"!"};
+    juce::TextButton clearSoloButton{"Clear solo"};
+    int soloCount_ = 0;
     juce::TextButton saveButton{"Save"};
     juce::TextButton savesButton{"Saves"};
     juce::TextButton recordViewButton{"Record"};
@@ -146,6 +154,9 @@ public:
     // Device state changed underneath the strips (a background open finished):
     // refresh the device readouts in place so a missing device shows red.
     void refreshDeviceStrips();
+    // One cached-meter/device/routing snapshot per tick shared by every view's
+    // warning bar; no scene capture and no audio/mix changes.
+    void refreshWarnings();
     // Structural catch-up for the peer window: a strip add/remove this
     // board did not apply (peer of a narrow onStripStructureChanged path).
     // Gives this window's strip boards the same rebuild-or-clear treatment
@@ -153,6 +164,10 @@ public:
     // (the regular fan-out already covered those). There is no narrow path
     // here: reading a strip bound to a removed channel is a use-after-free.
     void syncStripBoards();
+    // The main window computes warnings once per visible tick and shares the
+    // same result with both routers; hidden views receive it when shown.
+    void applyWarnings(const pluginrack::SafetyWarnings& warnings);
+    bool showsWarnings() const noexcept;
     SettingsView& getSettingsView() { return settingsView; }
     RackView& getRackView() { return rackView; }
     PatchesView& getPatchesView() { return patchesView; }
@@ -248,6 +263,7 @@ private:
     bool isViewDirty(AppView view) const noexcept { return (dirtyViews_ & viewBit(view)) != 0u; }
     void clearViewDirty(AppView view) noexcept { dirtyViews_ &= ~viewBit(view); }
     void markOtherViewsDirty(AppView activeView) noexcept;
+    void applyWarningsToCurrentView();
 
     AudioEngine& audioEngine;
     MixerComponent& mixerView;
@@ -258,10 +274,13 @@ private:
     SettingsView settingsView;
     RecordView recordView;
     AppView currentView = AppView::Rack;
+    pluginrack::SafetyWarnings cachedWarnings_;
     std::uint32_t dirtyViews_ = 0x3Fu;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(ViewRouter)
 };
+
+class UpdateCheck;
 
 class MainComponent final : public juce::Component, private juce::Timer {
 public:
@@ -271,7 +290,7 @@ public:
     // pointer so the default constructor can delegate with nullptr (owned
     // engine) while the controller passes the shared one.
     MainComponent(AudioEngine* sharedEngine, bool controller);
-    ~MainComponent() override = default;
+    ~MainComponent() override;
 
     void resized() override;
     void paint(juce::Graphics& g) override;
@@ -287,6 +306,18 @@ public:
     void feedDiagnosticsSignal(int numBins, double sampleRateHz);
     void saveSceneOnExit();
     void initialiseAudio();
+    // Safe mode is a one-session, process-local read-only recovery state:
+    // plugin scans/loads/editors and every session write are refused.
+    bool isSafeMode() const;
+    bool blocksSessionWrites() const;
+    bool blocksRecoveryWrites() const;
+    bool exitCountsAsClean() const;
+    void enableSafeModeForSession();
+    void startSafeModeSession(const juce::String& reason = {});
+    // On failed recovery: offer a safe-mode session, or run continueNormally.
+    void offerSafeModeAfterFailedRecovery(const juce::String& failure,
+                                          std::function<void()> startSafe,
+                                          std::function<void()> continueNormally);
     SettingsView& settings() { return router.getSettingsView(); }
     RecordView& recordTab() { return router.getRecordView(); }
     RackView& rack() { return router.getRackView(); }
@@ -405,13 +436,21 @@ private:
     void refreshSceneSelector();
     void adoptDocumentForName(const juce::String& name);
     void adoptLastDocument();
-    // Puts back the scene that was live before the most recent load or reset.
-    // One level only; it covers the "I loaded the wrong save" mistake without
-    // introducing a full undo stack in the middle of a live session.
+    // Captures the live rig together with the save identity, snapshots and
+    // dirty flag it belongs to, for the one-level undo slot.
+    SceneBridge::SessionUndo captureUndoState(pluginrack::Scene scene) const;
+    // Puts back the rig, save identity and snapshots from before the most
+    // recent load. One level only; it covers the "I loaded the wrong save"
+    // mistake without introducing a full undo stack during a live session.
     void undoLastLoad();
     // True while a staged restore owns the rig: a save then would capture the
     // half-replaced strips, so the caller shows the message and stops.
     bool refuseSaveWhileRestoring();
+    bool refuseWriteInSafeMode();
+    void queuePluginScan();
+    void flushPendingPluginScan();
+    void startPluginScan();
+    void showSafeModeReason(const juce::String& reason);
     // Debounced autosave: a cheap poll notices edits, then last.json is
     // written once, 30 seconds after the last edit, so a process that never
     // reaches shutdown() still leaves the session on disk.
@@ -438,8 +477,23 @@ private:
     juce::String applySceneAsync(const pluginrack::Scene& scene, bool openDevicesNow,
                                  std::function<void(const juce::String&)> onFinished,
                                  bool keepClockRunning = false,
-                                 const pluginrack::Scene* liveScene = nullptr);
+                                 const pluginrack::Scene* liveScene = nullptr,
+                                 bool captureUndo = true);
     void showMenu();
+    // Support entries are their own helper so the first-run guide can be added
+    // or removed without touching the rest of the menu.
+    void addSupportMenuItems(juce::PopupMenu& menu);
+    void exportDiagnostics();
+    void checkForUpdates();
+    void pollUpdateCheck();
+    // Help submenu, kept out of showMenu so each support action can add its
+    // own entries where it lives.
+    juce::PopupMenu buildHelpMenu();
+    void showGuide(guide::Topic topic, bool firstRun = false);
+    void maybeShowFirstRunGuide();
+    // Loads a muted example rig after confirmation, through the same staged
+    // restore (and one-level undo) a save load uses.
+    void loadExampleRig(const guide::ExampleRig& example);
     void showAudioErrors();
     void refreshViews(bool rebuildMixer = true);
     // Releases both windows' docked editors and effect windows. Must run
@@ -448,6 +502,9 @@ private:
     // Device-health readout refresh on both windows: the controller never
     // probes, but it displays the same strips.
     void refreshDeviceStripsBoth();
+    // Main window only: samples warnings when a warning view is actually
+    // showing and shares one result with the controller window.
+    void refreshWarningsIfVisible();
     void showError(const juce::String& message);
     void timerCallback() override;
     void updateRecordReadout();
@@ -461,8 +518,14 @@ private:
     // Name of the save the Save button overwrites. Set when a scene is
     // loaded or saved by name; empty means "untitled, ask for a name".
     juce::String activeSaveName_;
-    // The scene captured just before the last load/reset, for one-level undo.
-    std::optional<pluginrack::Scene> previousScene_;
+    // The rig and save identity captured just before the last load, for
+    // one-level undo.
+    SceneBridge::SessionUndoSlot sessionUndo_;
+    // The guide window, owned per MainComponent so the controller's copy
+    // cannot reuse the main window's guide (or its example policy).
+    std::unique_ptr<juce::DocumentWindow> guideWindow_;
+    // The first-run check has an answer for this session (shown or suppressed).
+    bool firstRunGuideResolved_ = false;
     // Set while the discard-changes confirmation is calling back into recall,
     // so the same prompt is not shown again.
     bool suppressRecallDirtyPrompt_ = false;
@@ -476,6 +539,9 @@ private:
     int defaultScene_ = 0;
     double smoothedLatencyMs = -1.0;
     std::atomic<bool> sceneLoading_{false};
+    // One manual update check at a time; cleared when the result is handled.
+    std::atomic<bool> updateCheckInFlight_{false};
+    std::unique_ptr<UpdateCheck> updateCheck_;
     // True only for a scene recall, not a full save load: Cancel in the
     // toolbar must not abort startup or a crash restore.
     std::atomic<bool> recallInProgress_{false};
@@ -540,6 +606,10 @@ private:
     bool audioInitQueued_ = false;
     // Same rule for the plugin scan: it spawns a child process per bundle.
     bool pluginScanQueued_ = false;
+    // Startup recovery and failed-recovery decision gate scans and writes
+    // explicitly; never inferred from file timestamps during paint re-entry.
+    safeMode::RecoveryPhase recoveryPhase_ = safeMode::RecoveryPhase::StartupPending;
+    safeMode::PendingPluginScan pendingPluginScan_;
     // Second-window (tablet controller) mode: shares the main window's
     // engine, never opens devices, never writes saves. Selection and current
     // view stay local because every view object is per-window.

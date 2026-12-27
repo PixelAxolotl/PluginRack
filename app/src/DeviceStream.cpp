@@ -1,6 +1,7 @@
 #include "DeviceStream.h"
 
 #include "AppPaths.h"
+#include "DeviceNames.h"
 #include "RealtimeThread.h"
 #include "WasapiLoopbackCapture.h"
 #include "WindowsEndpointFormat.h"
@@ -81,6 +82,20 @@ void rememberBufferFor(const juce::String& deviceName, int bufferSize) {
     if (deviceName.isEmpty() || bufferSize <= 0) return;
     const juce::ScopedLock sl(bufferCacheLock);
     bufferCache[deviceName] = bufferSize;
+}
+
+// Cached Windows default render endpoint name: learned during the existing
+// device enumeration scan or when an output opens with the default alias.
+juce::CriticalSection defaultOutputCacheLock;
+juce::String cachedDefaultOutputName;
+
+void rememberDefaultOutputName(const juce::String& deviceName) {
+    if (deviceName.isEmpty() || isSystemDefaultName(deviceName)
+        || isSilentDeviceName(deviceName)) {
+        return;
+    }
+    const juce::ScopedLock sl(defaultOutputCacheLock);
+    cachedDefaultOutputName = deviceName;
 }
 
 std::unique_ptr<juce::AudioIODeviceType> createTypeInstance(const juce::String& name) {
@@ -582,6 +597,7 @@ juce::String openWithPreferredType(juce::AudioDeviceManager& manager,
             return {};
         }
         selectedDeviceName = chosenDeviceNames[defaultIndex];
+        if (!wantInput) rememberDefaultOutputName(selectedDeviceName);
     }
 
     juce::AudioDeviceManager::AudioDeviceSetup setup;
@@ -806,6 +822,7 @@ struct EnumerationSnapshot {
     juce::StringArray asio;
     std::map<juce::String, juce::StringArray> inputBackendsByName;
     std::map<juce::String, juce::StringArray> outputBackendsByName;
+    juce::String defaultOutput;
     juce::int64 timeMs = 0;
     bool valid = false;
 };
@@ -845,9 +862,19 @@ const EnumerationSnapshot& ensureSnapshotLocked() {
             if (!next.inputs.contains(name)) next.inputs.add(name);
             next.inputBackendsByName[name].addIfNotAlreadyThere(typeName);
         }
-        for (const auto& name : type->getDeviceNames(false)) {
+        const auto outputNames = type->getDeviceNames(false);
+        for (const auto& name : outputNames) {
             if (!next.outputs.contains(name)) next.outputs.add(name);
             next.outputBackendsByName[name].addIfNotAlreadyThere(typeName);
+        }
+        // WASAPI lists the Windows default render endpoint first.
+        const bool sharedType = typeName == deviceTypeName(pluginrack::DeviceTypeNames::shared);
+        const bool lowLatencyType =
+            typeName == deviceTypeName(pluginrack::DeviceTypeNames::sharedLowLatency);
+        if ((sharedType || lowLatencyType) && (sharedType || next.defaultOutput.isEmpty())) {
+            const int defaultIndex = type->getDefaultDeviceIndex(false);
+            if (defaultIndex >= 0 && defaultIndex < outputNames.size())
+                next.defaultOutput = outputNames[defaultIndex];
         }
 
 #if JUCE_ASIO
@@ -907,6 +934,7 @@ const EnumerationSnapshot& ensureSnapshotLocked() {
     next.timeMs = now;
     next.valid = true;
     snapshot = std::move(next);
+    if (snapshot.defaultOutput.isNotEmpty()) rememberDefaultOutputName(snapshot.defaultOutput);
     {
         const juce::ScopedLock sl(publishedLock);
         published = snapshot;
@@ -1011,6 +1039,11 @@ juce::StringArray asioDevices() {
 #else
     return {};
 #endif
+}
+
+juce::String defaultOutputNameCached() {
+    const juce::ScopedLock sl(defaultOutputCacheLock);
+    return cachedDefaultOutputName;
 }
 
 juce::String preferredTypeFor(bool wantInput,
@@ -1237,6 +1270,7 @@ juce::String InputCapture::applyBufferSize(int newSize) {
     }
     int actual = 0;
     if (testDriverStub_.has_value()) {
+        if (testDriverStub_->onRestart) testDriverStub_->onRestart();
         actual = testDriverStub_->afterRestart;
     } else {
         juce::String setupError;
@@ -1737,6 +1771,7 @@ juce::String OutputPlayback::applyBufferSize(int newSize) {
         ? targetFillFrames.load(std::memory_order_relaxed) / current : 0;
     int actual = 0;
     if (testDriverStub_.has_value()) {
+        if (testDriverStub_->onRestart) testDriverStub_->onRestart();
         actual = testDriverStub_->afterRestart;
     } else {
         juce::String setupError;
@@ -1761,6 +1796,12 @@ juce::String OutputPlayback::applyBufferSize(int newSize) {
         juce::Logger::writeToLog("device: in-place output buffer kept "
             + juce::String(actual) + ", wanted " + juce::String(newSize));
         return "The device kept its current buffer size.";
+    }
+    if (testDriverStub_.has_value()) {
+        // audioDeviceAboutToStart normally does this during the restart.
+        bufferSize.store(actual, std::memory_order_relaxed);
+        latencySamples.store(deviceOutputLatency.load(std::memory_order_relaxed) + actual,
+                             std::memory_order_relaxed);
     }
     // audioDeviceAboutToStart already moved bufferSize/latency onto the new
     // size; refit the fill target to the same block depth.

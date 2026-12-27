@@ -103,6 +103,8 @@ target_sources(pluginrack_app PRIVATE
     src/RackView.h
     src/PatchesView.cpp
     src/PatchesView.h
+    src/SafetyStatus.cpp
+    src/SafetyStatus.h
     src/StripDialog.cpp
     src/StripDialog.h
     src/SavesView.cpp
@@ -111,6 +113,7 @@ target_sources(pluginrack_app PRIVATE
     src/RecordView.h
     src/SceneBridge.cpp
     src/SceneBridge.h
+    src/SafeMode.h
     src/SideChainBar.cpp
     src/SideChainBar.h
     src/SettingsView.cpp
@@ -154,6 +157,7 @@ target_sources(pluginrack_app PRIVATE
 target_compile_features(pluginrack_app PRIVATE cxx_std_20)
 target_compile_definitions(pluginrack_app PRIVATE
     PLUGINRACK_VERSION="${PROJECT_VERSION}"
+    PLUGINRACK_DISPLAY_VERSION="${PLUGINRACK_DISPLAY_VERSION}"
     JUCE_PLUGINHOST_VST=0
     JUCE_PLUGINHOST_VST3=1
     JUCE_STANDALONE_APPLICATION=1
@@ -263,6 +267,7 @@ if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
         NEEDS_WEB_BROWSER FALSE
         NEEDS_CURL FALSE)
     juce_generate_juce_header(pluginrack_app_tests)
+    target_compile_definitions(pluginrack_app_tests PRIVATE PLUGINRACK_ISOLATED_TESTS=1)
 
     target_sources(pluginrack_app_tests PRIVATE
         tests/test_analyzer_tap.cpp
@@ -282,11 +287,14 @@ if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
         tests/test_scene_bridge.cpp
         tests/test_scene_chain.cpp
         tests/test_level_meter.cpp
+        tests/test_safety_warnings.cpp
         tests/test_parameter_metadata.cpp
         tests/test_staged_commit.cpp
+        tests/test_safe_mode.cpp
         tests/test_wasapi_loopback_decode.cpp
         tests/test_wasapi_loopback_names.cpp
         tests/test_theme.cpp
+        tests/test_live_controls.cpp
         src/AudioEngine.cpp
         src/AudioEngineInternal.cpp
         src/AudioEngineScene.cpp
@@ -301,10 +309,13 @@ if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
         src/PluginUiHostClient.cpp
         src/RestrictedHost.cpp
         src/PluginLibrary.cpp
+        src/PluginMenu.cpp
+        src/SafeMode.h
         src/WasapiLoopbackCapture.cpp
         src/WindowsEndpointFormat.cpp
         src/LevelMeter.cpp
         src/MeterTicker.cpp
+        src/SafetyStatus.cpp
         src/ParameterMetadata.cpp
         src/Theme.cpp)
 
@@ -487,6 +498,9 @@ if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
                      --test-ui-host-audio "${fault_plugin_bundle}")
     set_tests_properties(pluginrack_ui_host_audio
                          PROPERTIES TIMEOUT 60 LABELS "fault-containment")
+    get_property(app_tests DIRECTORY PROPERTY TESTS)
+    list(FILTER app_tests INCLUDE REGEX "^pluginrack_(child_|ui_host_)")
+    set_tests_properties(${app_tests} PROPERTIES ENVIRONMENT "PLUGINRACK_ISOLATED_TESTS=1")
 elseif(PLUGINRACK_BUILD_APP_TESTS)
     message(WARNING "PLUGINRACK_BUILD_APP_TESTS ignored: Catch2 is not available")
 endif()

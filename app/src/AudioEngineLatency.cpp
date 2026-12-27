@@ -967,6 +967,7 @@ AudioEngine::FifoDiagnostics AudioEngine::getFifoDiagnostics() const {
     if (!lock.isLocked()) {
         return diagnostics;
     }
+    diagnostics.valid = true;
 
     for (const auto& entry : inputCaptures_) {
         const auto& capture = entry.second.capture;

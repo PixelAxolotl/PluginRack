@@ -167,3 +167,53 @@ TEST_CASE("limiter holds the ceiling until a peak leaves the look-ahead") {
         }
     }
 }
+
+TEST_CASE("limiter covers a smaller peak that enters during a larger peak's hold") {
+    // The hold was only restarted by a peak that lowered the gain further. A
+    // smaller peak behind a larger one was left uncovered: the hold ended when
+    // the first peak left, and a fast release was back up before the second.
+    for (const int gap : {24, 120, 240, 360, 470}) {
+        CAPTURE(gap);
+        auto effect = pluginrack::makeDefaultLimiterEffect();
+        effect.ceilingDb = -1.0f;
+        effect.lookaheadMs = 10.0f; // 480 samples at 48 kHz
+        effect.releaseMs = 1.0f;
+        pluginrack::LimiterProcessor p;
+        p.prepare(48000.0);
+        p.setEffect(effect);
+
+        constexpr int frames = 4096;
+        std::vector<float> L(frames, 0.0f);
+        std::vector<float> R(frames, 0.0f);
+        for (int i = 1000; i < 1004; ++i) L[static_cast<std::size_t>(i)] = 6.0f;
+        for (int i = 1004 + gap; i < 1008 + gap; ++i) L[static_cast<std::size_t>(i)] = 2.0f;
+        for (int start = 0; start < frames;) {
+            const int n = std::min(37, frames - start);
+            p.process(L.data() + start, R.data() + start, n);
+            start += n;
+        }
+        const float ceiling = std::pow(10.0f, -1.0f / 20.0f);
+        float peak = 0.0f;
+        for (const float v : L) peak = std::max(peak, std::fabs(v));
+        REQUIRE(peak <= ceiling * 1.0001f);
+    }
+}
+
+TEST_CASE("limiter leaving bypass does not replay the look-ahead line") {
+    auto effect = pluginrack::makeDefaultLimiterEffect();
+    effect.lookaheadMs = 10.0f;
+    pluginrack::LimiterProcessor p;
+    p.prepare(48000.0);
+    p.setEffect(effect);
+    std::vector<float> L(4800, 0.5f), R(4800, 0.5f);
+    p.process(L.data(), R.data(), 4800);
+    effect.bypassed = true;
+    p.setEffect(effect);
+    std::fill(L.begin(), L.end(), 0.0f);
+    std::fill(R.begin(), R.end(), 0.0f);
+    p.process(L.data(), R.data(), 4800);
+    effect.bypassed = false;
+    p.setEffect(effect);
+    p.process(L.data(), R.data(), 4800);
+    for (const float v : L) REQUIRE(v == 0.0f);
+}

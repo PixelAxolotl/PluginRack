@@ -50,6 +50,19 @@ juce::String trackMeta(const pluginrack::RecordedTrack& track) {
     return text;
 }
 
+juce::String trackCountLabel(int count) {
+    return juce::String(count) + (count == 1 ? " track" : " tracks");
+}
+
+juce::String trackLabel(const pluginrack::RecordedTrack& track) {
+    const std::string& base = track.baseName.empty() ? track.name : track.baseName;
+    juce::String label = juce::String::fromUTF8(base.c_str());
+    if (track.partCount > 1) {
+        label += " - part " + juce::String(track.part) + " of " + juce::String(track.partCount);
+    }
+    return label;
+}
+
 } // namespace
 
 // ---- LevelBar ------------------------------------------------------------
@@ -123,10 +136,12 @@ void RecordView::TrackRow::update(const AudioEngine::RecordTrackStatus& status,
     timeLabel.setText(clockText(elapsedSeconds), juce::dontSendNotification);
     bytesLabel.setText(sizeText(status.bytesWritten), juce::dontSendNotification);
     const bool dropped = status.droppedFrames > 0;
-    dropsLabel.setText(dropped ? juce::String((juce::int64) status.droppedFrames) + " dropped"
-                               : juce::String("0 dropped"),
+    dropsLabel.setText(status.failed ? juce::String("write error")
+                                     : dropped ? juce::String((juce::int64) status.droppedFrames) + " dropped"
+                                               : juce::String("0 dropped"),
                        juce::dontSendNotification);
-    dropsLabel.setColour(juce::Label::textColourId, dropped ? theme::amber() : theme::dim());
+    dropsLabel.setColour(juce::Label::textColourId,
+                         status.failed ? theme::red() : (dropped ? theme::amber() : theme::dim()));
 }
 
 void RecordView::TrackRow::resized() {
@@ -168,10 +183,13 @@ RecordView::TakeRow::TakeRow(const pluginrack::RecordedTake& take, bool expanded
     nameLabel.setInterceptsMouseClicks(false, false);
     addAndMakeVisible(nameLabel);
 
+    const int fileCount = static_cast<int>(take.tracks.size());
+    const int trackCount = take.trackCount > 0 ? static_cast<int>(take.trackCount) : fileCount;
     juce::String meta = juce::String(pluginrack::formatTakeLength(take.seconds)) + " - "
-                        + juce::String(static_cast<int>(take.tracks.size()))
-                        + (take.tracks.size() == 1 ? " track - " : " tracks - ")
-                        + sizeText(take.sizeBytes);
+                        + trackCountLabel(trackCount);
+    if (fileCount > trackCount)
+        meta += " - " + juce::String(fileCount) + " files";
+    meta += " - " + sizeText(take.sizeBytes);
     if (take.partial) meta += " - unfinished";
     metaLabel.setText(meta, juce::dontSendNotification);
     metaLabel.setFont(theme::ui::captionFont());
@@ -204,11 +222,17 @@ RecordView::TakeRow::TakeRow(const pluginrack::RecordedTake& take, bool expanded
     deleteButton.setColour(juce::TextButton::textColourOffId, theme::red());
 
     setPlayable(playable);
+    const bool canModify = take.verified && !busy;
+    renameButton.setEnabled(canModify);
+    deleteButton.setEnabled(canModify);
     if (busy) {
-        renameButton.setEnabled(false);
-        deleteButton.setEnabled(false);
         renameButton.setTooltip("This take is still recording");
         deleteButton.setTooltip("This take is still recording");
+    } else if (!take.verified) {
+        const juce::String tip =
+            "Only takes created by PluginRack can be renamed or moved to the Recycle Bin";
+        renameButton.setTooltip(tip);
+        deleteButton.setTooltip(tip);
     }
 }
 
@@ -253,7 +277,7 @@ void RecordView::TakeRow::lookAndFeelChanged() {
 // ---- FileRow -------------------------------------------------------------
 
 RecordView::FileRow::FileRow(const pluginrack::RecordedTrack& track, bool playable) {
-    nameLabel.setText(juce::String::fromUTF8(track.name.c_str()), juce::dontSendNotification);
+    nameLabel.setText(trackLabel(track), juce::dontSendNotification);
     nameLabel.setTooltip(toJuceFile(track.file).getFullPathName());
     nameLabel.setFont(theme::ui::bodyFont());
     nameLabel.setColour(juce::Label::textColourId, theme::text());
@@ -319,6 +343,37 @@ void RecordView::ScanThread::run() {
         result = pluginrack::scanRecordings(toFsPath(folder), &cancel);
     } catch (...) {
         // A bad entry must never leave the list stuck on "Scanning...".
+    }
+    if (!threadShouldExit() && done) done(std::move(result));
+}
+
+// ---- RecoverThread -------------------------------------------------------
+
+RecordView::RecoverThread::RecoverThread(
+    juce::File folderIn, juce::File activeTakeIn,
+    std::function<void(std::vector<pluginrack::RecoveredPart>)> doneIn)
+    : juce::Thread("Record part recovery")
+    , folder(std::move(folderIn))
+    , activeTake(std::move(activeTakeIn))
+    , done(std::move(doneIn)) {
+    startThread();
+}
+
+RecordView::RecoverThread::~RecoverThread() {
+    cancel.store(true);
+    signalThreadShouldExit();
+    stopThread(5000);
+}
+
+void RecordView::RecoverThread::run() {
+    std::vector<pluginrack::RecoveredPart> result;
+    try {
+        const std::filesystem::path active =
+            activeTake.getFullPathName().isEmpty() ? std::filesystem::path{}
+                                                   : toFsPath(activeTake);
+        result = pluginrack::recoverInterruptedParts(toFsPath(folder), active, &cancel);
+    } catch (...) {
+        // The UI must always get its "Recovery failed" summary back.
     }
     if (!threadShouldExit() && done) done(std::move(result));
 }
@@ -435,6 +490,9 @@ RecordView::RecordView(AudioEngine& engine)
     refreshButton.setTooltip("Rescan the record folder for takes");
     refreshButton.onClick = [this] { refreshTakes(); };
     addAndMakeVisible(refreshButton);
+    theme::ui::styleButton(recoverButton);
+    recoverButton.onClick = [this] { startRecover(); };
+    addAndMakeVisible(recoverButton);
     takesStatusLabel.setFont(theme::ui::captionFont());
     takesStatusLabel.setColour(juce::Label::textColourId, theme::dim());
     takesStatusLabel.setJustificationType(juce::Justification::centredRight);
@@ -450,7 +508,8 @@ RecordView::RecordView(AudioEngine& engine)
 
 RecordView::~RecordView() {
     stopTimer();
-    // Joins the scan thread; its pending callAsync holds a SafePointer.
+    // Joins the workers; their pending callAsync holds a SafePointer.
+    recoverThread.reset();
     scanThread.reset();
 }
 
@@ -472,6 +531,7 @@ void RecordView::refreshSettings() {
                               juce::dontSendNotification);
     tapCombo.setSelectedId(format.tap == pluginrack::RecordTapPoint::PostFader ? 2 : 1,
                            juce::dontSendNotification);
+    updateRecoverButton();
 }
 
 void RecordView::visibilityChanged() {
@@ -489,7 +549,7 @@ void RecordView::visibilityChanged() {
 }
 
 void RecordView::lookAndFeelChanged() {
-    for (auto* button : {&recordButton, &folderButton, &refreshButton})
+    for (auto* button : {&recordButton, &folderButton, &refreshButton, &recoverButton})
         theme::ui::styleButton(*button);
     theme::ui::styleCombo(formatCombo);
     theme::ui::styleCombo(tapCombo);
@@ -578,6 +638,7 @@ void RecordView::tickSlow() {
 
 void RecordView::updateRecordButton() {
     const bool recording = audioEngine.isRecording();
+    recordButton.setEnabled(recording || !recovering);
     recordButton.setButtonText(recording ? juce::String::fromUTF8("\xe2\x97\x8f Stop") : "Record");
     recordButton.setColour(juce::TextButton::textColourOffId,
                            recording ? theme::red() : theme::text());
@@ -589,13 +650,28 @@ void RecordView::updateStatus() {
         const bool diskError = audioEngine.getRecordDiskError();
         juce::String text = "Recording " + juce::String(audioEngine.getRecordTrackCount())
                             + (audioEngine.getRecordTrackCount() == 1 ? " track" : " tracks");
-        if (diskError) text = "DISK ERROR - " + text;
-        else if (dropped > 0) text += " - " + juce::String((juce::int64) dropped) + " frames dropped";
-        header.setStatus(text, diskError || dropped > 0 ? theme::amber() : theme::red());
+        if (diskError) {
+            const auto error = audioEngine.getRecordLastError();
+            text = "WRITE ERROR - " + text;
+            header.setStatus(text, theme::amber(),
+                             error.isNotEmpty() ? "Recording error: " + error
+                                                : juce::String("A recording file could not be written."));
+        } else if (dropped > 0) {
+            text += " - " + juce::String((juce::int64) dropped) + " frames dropped";
+            header.setStatus(text, theme::amber());
+        } else {
+            header.setStatus(text, theme::red());
+        }
         timeLabel.setColour(juce::Label::textColourId, theme::red());
         return;
     }
     timeLabel.setColour(juce::Label::textColourId, theme::dim());
+    if (audioEngine.getRecordDiskError()) {
+        const auto error = audioEngine.getRecordLastError();
+        header.setStatus(error.isNotEmpty() ? "Last take failed - " + error : "Last take failed",
+                         theme::amber(), error);
+        return;
+    }
     const auto armed = audioEngine.getArmedTrackSpecs();
     if (armed.empty()) {
         header.setStatus("No tracks armed");
@@ -731,6 +807,77 @@ void RecordView::onScanFinished(std::vector<pluginrack::RecordedTake> result) {
     }
 }
 
+void RecordView::updateRecoverButton() {
+    const bool hasFolder = audioEngine.getRecordFolder().isNotEmpty();
+    const bool recording = audioEngine.isRecording();
+    recoverButton.setEnabled(hasFolder && !recovering && !recording);
+    if (recovering)
+        recoverButton.setTooltip("Recovering interrupted WAV parts...");
+    else if (recording)
+        recoverButton.setTooltip("Stop recording before recovering interrupted WAV parts.");
+    else
+        recoverButton.setTooltip("Create new playable WAV copies from interrupted .wav.part "
+                                 "files. Originals are kept and the active take is skipped.");
+}
+
+void RecordView::startRecover() {
+    if (recovering || audioEngine.isRecording()) return;
+    const auto folder = audioEngine.getRecordFolder();
+    if (folder.isEmpty()) return;
+    recovering = true;
+    updateRecoverButton();
+    updateRecordButton();
+    takesStatusLabel.setText("Recovering unfinished parts...", juce::dontSendNotification);
+    juce::Component::SafePointer<RecordView> safe(this);
+    recoverThread.reset(); // a finished thread from the previous recovery
+    recoverThread = std::make_unique<RecoverThread>(
+        juce::File(folder), juce::File(),
+        [safe](std::vector<pluginrack::RecoveredPart> result) {
+            auto shared =
+                std::make_shared<std::vector<pluginrack::RecoveredPart>>(std::move(result));
+            juce::MessageManager::callAsync([safe, shared] {
+                if (safe != nullptr) safe->onRecoverFinished(std::move(*shared));
+            });
+        });
+}
+
+void RecordView::onRecoverFinished(std::vector<pluginrack::RecoveredPart> parts) {
+    recovering = false;
+    updateRecoverButton();
+    updateRecordButton();
+    int recovered = 0;
+    juce::StringArray skipped;
+    for (const auto& part : parts) {
+        if (part.recovered) {
+            ++recovered;
+        } else {
+            juce::String item = toJuceFile(part.source).getFileName();
+            if (!part.error.empty())
+                item += ": " + juce::String::fromUTF8(part.error.c_str());
+            skipped.add(item);
+        }
+    }
+    juce::String message =
+        recovered > 0
+            ? "Recovered " + juce::String(recovered)
+                  + (recovered == 1 ? " interrupted WAV part" : " interrupted WAV parts")
+                  + " into new WAV files. The original files were left unchanged."
+            : juce::String("No playable copies were recovered from interrupted WAV parts.");
+    if (!skipped.isEmpty()) {
+        message += "\n\nSkipped " + juce::String(skipped.size())
+                   + (skipped.size() == 1 ? " part:" : " parts:");
+        const int shown = juce::jmin(4, skipped.size());
+        for (int i = 0; i < shown; ++i) message += "\n" + skipped[i];
+        if (skipped.size() > shown)
+            message += "\n... and " + juce::String(skipped.size() - shown) + " more";
+    }
+    juce::AlertWindow::showMessageBoxAsync(
+        recovered > 0 && skipped.isEmpty() ? juce::MessageBoxIconType::InfoIcon
+                                            : juce::MessageBoxIconType::WarningIcon,
+        "PluginRack", message);
+    refreshTakes();
+}
+
 bool RecordView::isTakeBusy(const juce::File& takeFolder) const {
     return audioEngine.isRecording() && audioEngine.getLastTakeFolder() == takeFolder;
 }
@@ -755,9 +902,12 @@ void RecordView::rebuildTakeRows() {
         const bool expanded = expandedTakes.contains(folder.getFullPathName());
         auto row = std::make_unique<TakeRow>(take, expanded, static_cast<bool>(onPlayTake),
                                              isTakeBusy(folder));
-        const auto summary = juce::String::fromUTF8(take.name.c_str()) + " ("
-                             + juce::String(static_cast<int>(take.tracks.size())) + " tracks, "
-                             + sizeText(take.sizeBytes) + ")";
+        const int fileCount = static_cast<int>(take.tracks.size());
+        const int trackCount = take.trackCount > 0 ? static_cast<int>(take.trackCount) : fileCount;
+        juce::String summary = juce::String::fromUTF8(take.name.c_str()) + " ("
+                               + trackCountLabel(trackCount);
+        if (fileCount > trackCount) summary += ", " + juce::String(fileCount) + " files";
+        summary += ", " + sizeText(take.sizeBytes) + ")";
         row->onToggleExpand = [this, folder] {
             const auto key = folder.getFullPathName();
             if (expandedTakes.contains(key)) expandedTakes.removeString(key);
@@ -814,7 +964,7 @@ void RecordView::layoutTakeArea() {
 }
 
 void RecordView::promptRenameTake(const juce::File& takeFolder) {
-    if (isTakeBusy(takeFolder)) return;
+    if (isTakeBusy(takeFolder) || !pluginrack::verifyTakeFolder(toFsPath(takeFolder))) return;
     auto* w = new juce::AlertWindow("Rename Take",
                                     "New folder name for '" + takeFolder.getFileName() + "'.",
                                     juce::MessageBoxIconType::QuestionIcon);
@@ -833,6 +983,12 @@ void RecordView::promptRenameTake(const juce::File& takeFolder) {
                 juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon,
                                                        "PluginRack",
                                                        "That take is still recording.");
+            } else if (!pluginrack::verifyTakeFolder(toFsPath(takeFolder))) {
+                juce::AlertWindow::showMessageBoxAsync(
+                    juce::MessageBoxIconType::WarningIcon, "PluginRack",
+                    "This take folder changed or was not created by PluginRack. "
+                    "It was not renamed.");
+                safe->refreshTakes();
             } else if (target.exists()) {
                 juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon,
                                                        "PluginRack",
@@ -852,7 +1008,7 @@ void RecordView::promptRenameTake(const juce::File& takeFolder) {
 }
 
 void RecordView::confirmDeleteTake(const juce::File& takeFolder, const juce::String& summary) {
-    if (isTakeBusy(takeFolder)) return;
+    if (isTakeBusy(takeFolder) || !pluginrack::verifyTakeFolder(toFsPath(takeFolder))) return;
     juce::Component::SafePointer<RecordView> safe(this);
     juce::AlertWindow::showOkCancelBox(
         juce::MessageBoxIconType::QuestionIcon, "PluginRack",
@@ -861,6 +1017,14 @@ void RecordView::confirmDeleteTake(const juce::File& takeFolder, const juce::Str
         juce::ModalCallbackFunction::create([safe, takeFolder](int result) {
             if (result != 1 || safe == nullptr) return;
             if (safe->isTakeBusy(takeFolder)) return;
+            if (!pluginrack::verifyTakeFolder(toFsPath(takeFolder))) {
+                juce::AlertWindow::showMessageBoxAsync(
+                    juce::MessageBoxIconType::WarningIcon, "PluginRack",
+                    "This take folder changed or was not created by PluginRack. "
+                    "It was not moved to the Recycle Bin.");
+                safe->refreshTakes();
+                return;
+            }
             // Never a permanent delete: moveToTrash or nothing.
             if (!takeFolder.moveToTrash()) {
                 juce::AlertWindow::showMessageBoxAsync(
@@ -935,6 +1099,8 @@ void RecordView::resized() {
 
     auto takesCaption = area.removeFromTop(theme::ui::kControlH);
     refreshButton.setBounds(takesCaption.removeFromRight(80));
+    takesCaption.removeFromRight(theme::ui::kRowGap);
+    recoverButton.setBounds(takesCaption.removeFromRight(140));
     takesCaption.removeFromRight(theme::ui::kRowGap);
     takesStatusLabel.setBounds(takesCaption.removeFromRight(juce::jmin(220, takesCaption.getWidth() / 2)));
     takesCaptionBounds = takesCaption;

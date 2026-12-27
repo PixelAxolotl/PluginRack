@@ -505,3 +505,23 @@ TEST_CASE("multiband bypassed solo does not engage solo mode") {
     p.process(L.data(), R.data(), kFrames);
     REQUIRE(std::abs(gainDbOf(orig, L, 4800)) < 1.0);
 }
+
+TEST_CASE("multiband leaving bypass does not replay the look-ahead line") {
+    auto effect = pluginrack::makeDefaultMultibandEffect(1);
+    effect.bypassed = false;
+    effect.lookaheadMs = 10.0f;
+    pluginrack::MultibandProcessor p;
+    p.prepare(48000.0, 4800);
+    p.setEffect(effect);
+    std::vector<float> L(4800, 0.5f), R(4800, 0.5f);
+    p.process(L.data(), R.data(), 4800);
+    effect.bypassed = true;
+    p.setEffect(effect);
+    std::fill(L.begin(), L.end(), 0.0f);
+    std::fill(R.begin(), R.end(), 0.0f);
+    p.process(L.data(), R.data(), 4800);
+    effect.bypassed = false;
+    p.setEffect(effect);
+    p.process(L.data(), R.data(), 4800);
+    for (const float v : L) REQUIRE(v == 0.0f);
+}

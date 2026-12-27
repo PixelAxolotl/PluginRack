@@ -8,13 +8,32 @@
 
 #include <algorithm>
 #include <cmath>
+#include <filesystem>
+#include <string>
 #include <thread>
+#include <utility>
+#include <vector>
+
+#include <pluginrack/RecordingScanner.h>
 
 namespace {
 
 // Largest block the reader ring is sized for. pull() writes silence for a
 // block beyond it, so this must cover any device block the clock can negotiate.
 constexpr int kPlaybackMaxBlockFrames = 8192;
+
+std::filesystem::path toFsPath(const juce::File& file) {
+    return std::filesystem::path(std::wstring(file.getFullPathName().toWideCharPointer()));
+}
+
+juce::File toJuceFile(const std::filesystem::path& path) {
+    return juce::File(juce::String(path.wstring().c_str()));
+}
+
+juce::File canonicalPlaybackFile(const juce::File& file) {
+    if (file == juce::File()) return file;
+    return toJuceFile(pluginrack::canonicalTrackFile(toFsPath(file)));
+}
 
 std::shared_ptr<pluginrack::FilePlayer> openPlaybackPlayer(const juce::File& file, double rate,
                                                            juce::String& error) {
@@ -58,13 +77,36 @@ juce::String AudioEngine::setChannelPlaybackFile(std::uint32_t channelId, const 
         if (findChannel(channelId) == nullptr) return "The channel no longer exists.";
         if (currentSampleRate > 0.0) rate = currentSampleRate;
     }
+    const juce::File target = canonicalPlaybackFile(file);
 
     // Disk IO happens here, outside stateLock, so a slow drive never starves
     // render(); only the swap below takes the lock.
     juce::String error;
     std::shared_ptr<pluginrack::FilePlayer> player;
-    if (!file.existsAsFile()) error = "File not found: " + file.getFullPathName();
-    else player = openPlaybackPlayer(file, rate, error);
+    if (!target.existsAsFile()) error = "File not found: " + target.getFullPathName();
+    else player = openPlaybackPlayer(target, rate, error);
+
+    // A recorded track plays on one channel: assigning it elsewhere unlinks
+    // the channel that had it.
+    if (player != nullptr) {
+        std::vector<std::pair<std::uint32_t, juce::String>> others;
+        {
+            const juce::ScopedLock lock(stateLock);
+            for (const auto& other : channels) {
+                if (other->id == channelId) continue;
+                if (other->sourceKind != pluginrack::SourceKind::Recording ||
+                    other->playbackFile.empty())
+                    continue;
+                others.emplace_back(other->id, juce::String(other->playbackFile));
+            }
+        }
+        for (const auto& other : others) {
+            if (canonicalPlaybackFile(juce::File(other.second))
+                    .getFullPathName()
+                    .equalsIgnoreCase(target.getFullPathName()))
+                clearChannelPlayback(other.first, true);
+        }
+    }
 
     std::shared_ptr<pluginrack::FilePlayer> retired;
     std::vector<std::shared_ptr<InputCapture>> retiredCaptures;
@@ -86,7 +128,7 @@ juce::String AudioEngine::setChannelPlaybackFile(std::uint32_t channelId, const 
             && !isSilentDeviceName(channel->inputDeviceName))
             channel->sourceDeviceId = channel->inputDeviceName.toStdString();
         channel->sourceKind = pluginrack::SourceKind::Recording;
-        channel->playbackFile = file.getFullPathName().toStdString();
+        channel->playbackFile = target.getFullPathName().toStdString();
         channel->playbackError = error;
         // The strip keeps the silent device so no device pass opens anything
         // for it; a former capture is released like any other device change.

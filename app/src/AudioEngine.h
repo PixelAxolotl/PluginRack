@@ -27,6 +27,7 @@
 #include <pluginrack/Meters.h>
 #include <pluginrack/FilePlayer.h>
 #include <pluginrack/Recorder.h>
+#include <pluginrack/SafetyWarnings.h>
 #include <pluginrack/Scene.h>
 #include <pluginrack/TapDelay.h>
 #include <pluginrack/MultibandEffect.h>
@@ -637,7 +638,7 @@ public:
         // Device type the open selected ("Windows Audio", "ASIO", ...),
         // copied here so diagnostics never touch the playback object.
         juce::String outputDeviceType;
-        std::unique_ptr<OutputPlayback> output;
+        std::shared_ptr<OutputPlayback> output;
     };
 
     // A bus is a full strip fed by channel sends and routed to outputs. It
@@ -776,6 +777,7 @@ public:
     };
 
     struct FifoDiagnostics {
+        bool valid = false;
         std::uint64_t inputOverruns = 0;
         std::uint64_t inputUnderruns = 0;
         std::uint64_t inputDroppedFrames = 0;
@@ -783,6 +785,18 @@ public:
         std::uint64_t outputDroppedFrames = 0;
         std::uint64_t outputLowWatermarks = 0;
         std::uint64_t renderMisses = 0;
+    };
+
+    // One try-lock read of strip counts and stream health, for diagnostics that
+    // must not take a blocking lock per strip.
+    struct SupportSnapshot {
+        bool valid = false;
+        int channels = 0;
+        int outputs = 0;
+        int inserts = 0;
+        int streamsGreen = 0;
+        int streamsYellow = 0;
+        int streamsRed = 0;
     };
 
     // One render stage sample consumed from the engine's latest publish. Kept
@@ -900,10 +914,16 @@ public:
     void interruptRecordingForReload();
     void interruptRecordingIfRateChanges(double newRate);
     bool isRecording() const { return recorder_.isRecording(); }
+    // Whether the running take has a track for this strip. Not the arm flag:
+    // that only picks the tracks of the next take.
+    bool isInRunningTake(pluginrack::RecordSourceKind kind, std::uint32_t id) const {
+        return recorder_.isRecording() && recorder_.trackIndexFor(kind, id) >= 0;
+    }
     // Frames recorded so far / frames lost to full rings, for the UI.
     double getRecordElapsedSeconds() const;
     std::uint64_t getRecordDroppedFrames() const { return recorder_.droppedFrames(); }
     bool getRecordDiskError() const { return recorder_.hadDiskError(); }
+    juce::String getRecordLastError() const { return juce::String(recorder_.lastError()); }
     // Set when a device reload or rate change ended the take; cleared by read.
     bool takeRecordInterruptedFlag() { return recordInterrupted_.exchange(false); }
     // Armed strips for the disk-usage estimate shown before recording.
@@ -942,6 +962,7 @@ public:
         float peak = 0.0f;           // 0..1 since the previous call
         std::uint64_t bytesWritten = 0;
         std::uint64_t droppedFrames = 0;
+        bool failed = false;         // a write or rollover failed for this track
     };
     // Reading the status resets the track's peak, so one view should poll it.
     RecordTrackStatus takeRecordTrackStatus(int track);
@@ -1109,6 +1130,13 @@ public:
     // EngineHarness buffer readers.
     const juce::AudioBuffer<float>* channelSideChainKey(std::uint32_t channelId,
                                                         std::uint32_t insertId) const;
+    // Device-free app tests only: installs a playback as an output's live
+    // stream and records the requested output buffer size, so setOutputDevice
+    // drives the synchronous in-place buffer path without opening hardware.
+    bool installTestOutputPlayback(std::uint32_t outputId,
+                                   std::shared_ptr<OutputPlayback> playback,
+                                   const juce::String& deviceName,
+                                   int requestedBufferSize);
     // Arms the scene-swap fade render() applies to every output: the next
     // totalFrames samples ramp from silence. Non-positive clears it. Atomics
     // only: safe to call from any thread, including while render() runs.
@@ -1304,6 +1332,10 @@ public:
     void setChannelName(std::uint32_t channelId, const juce::String& name);
     void setChannelMuted(std::uint32_t channelId, bool muted);
     void setChannelSoloed(std::uint32_t channelId, bool soloed);
+    // Message thread. A forgotten solo silences every other strip, so the
+    // toolbar shows the count and offers one click to clear them all.
+    int getSoloedChannelCount() const;
+    void clearAllSolos();
     void setChannelLayout(std::uint32_t channelId, pluginrack::ChannelLayout layout);
     void setChannelInputChannels(std::uint32_t channelId, const std::vector<int>& inputChannels);
     void setChannelMapping(std::uint32_t channelId, pluginrack::ChannelLayout layout, const std::vector<int>& inputChannels);
@@ -1436,6 +1468,11 @@ public:
     getOutputDenoiserBandReduction(std::uint32_t outputId, std::uint32_t effectId);
 
     const std::vector<std::unique_ptr<Channel>>& getChannels() const;
+    // One short locked snapshot for the warning UI: cached clip latches, mute/
+    // solo, device names and active sends/taps. No per-strip lock churn and no
+    // scene capture; render stays unaffected.
+    pluginrack::WarningSnapshot captureWarningSnapshot(
+        const juce::String& resolvedDefaultOutputName = {}) const;
     double getSampleRate() const;
     // Lock-free mirror of getSampleRate for the UI timers. The engine rate is
     // published to atomicSampleRate_ wherever currentSampleRate is written
@@ -1499,6 +1536,7 @@ public:
     LatencyReport getLatencyReport() const;
 
     FifoDiagnostics getFifoDiagnostics() const;
+    SupportSnapshot getSupportSnapshot() const;
     // Copies the latest render stage sample and resets the hold. Settings owns
     // this consume; getFifoDiagnostics does not read the stage hold.
     RenderStageSample consumeRenderStageDiagnostics();
@@ -2125,6 +2163,15 @@ private:
     std::vector<std::unique_ptr<BusSend>> busSends;
     std::vector<std::unique_ptr<BusRoute>> busRoutes;
     std::vector<std::unique_ptr<BusBusSend>> busBusSends;
+    // Message-thread-only cache for captureWarningSnapshot(), keyed by the
+    // structural revision, lock-free clip latches and resolved default output.
+    mutable pluginrack::WarningSnapshot warningCache_;
+    mutable juce::String warningCacheDefaultOutput_;
+    mutable std::uint64_t warningCacheRevision_ = 0;
+    mutable std::uint64_t warningCacheClipHash_ = 0;
+    static constexpr double kWarningCacheMs = 2000.0;
+    mutable double warningCacheMs_ = 0.0;
+    mutable bool warningCacheValid_ = false;
     // Topological bus build order (indices into buses). Rebuilt with the
     // latency plan; render walks it so a bus-bus feed lands before the
     // destination bus runs its chain.
@@ -2219,13 +2266,13 @@ private:
     // have rendered (so no render-miss call can still hold its pointer) and a
     // few seconds have passed (so a caller still holding it to close() is done).
     struct RetiredOutput {
-        std::unique_ptr<OutputPlayback> playback;
+        std::shared_ptr<OutputPlayback> playback;
         std::uint64_t epoch = 0;
         std::uint32_t retiredAtMs = 0;
     };
     std::vector<RetiredOutput> retiredOutputs_;
     // Requires stateLock. Returns the raw pointer the caller closes afterwards.
-    OutputPlayback* retireOutputLocked(std::unique_ptr<OutputPlayback> playback);
+    OutputPlayback* retireOutputLocked(std::shared_ptr<OutputPlayback> playback);
     // Message thread; takes stateLock briefly and destroys outside it.
     void reclaimRetiredOutputs();
     // Incremented once per rendered block; channels sharing an InputCapture
@@ -2236,6 +2283,10 @@ private:
     // to the first output in the strip list; the reclaim tick returns the clock
     // to this id, so a cosmetic reorder alone never moves the clock.
     std::uint32_t preferredClockOutputId = 0;
+    // Serialises the fallback clock's start and stop across the message thread
+    // and device workers. stopTimer() waits for a render that needs stateLock,
+    // so callers must never hold stateLock across this lock or stopTimer().
+    juce::CriticalSection internalClockLock_;
     std::unique_ptr<InternalClock> internalClock_;
     // Read by the UI to describe the fallback without touching the timer
     // object, which is created and stopped on opener/message threads.

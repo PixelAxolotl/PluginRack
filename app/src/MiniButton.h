@@ -12,6 +12,9 @@ public:
     explicit MiniButton(juce::String text) : label(std::move(text)) {
         setMouseCursor(juce::MouseCursor::PointingHandCursor);
         setWantsKeyboardFocus(true);
+        // Focus by Tab only. After a click the slot may already show another
+        // plugin, and a stray space bar must not press its button.
+        setMouseClickGrabsKeyboardFocus(false);
     }
 
     void setToggleState(bool state) {
@@ -67,7 +70,22 @@ public:
 
     void mouseEnter(const juce::MouseEvent&) override { hovered = true; repaint(); }
     void mouseExit(const juce::MouseEvent&) override { hovered = false; pressed = false; repaint(); }
-    void mouseUp(const juce::MouseEvent&) override { pressed = false; repaint(); }
+    // Acts on release inside the button, like every other button: a press on
+    // the wrong one (the remove cross included) can still be dragged off.
+    void mouseUp(const juce::MouseEvent& e) override {
+        const bool fire = pressed && active && getLocalBounds().contains(e.getPosition());
+        pressed = false;
+        repaint();
+        if (fire) trigger();
+    }
+    // The button takes keyboard focus and draws a focus ring, so it has to
+    // answer the keys too.
+    bool keyPressed(const juce::KeyPress& key) override {
+        if (!active || (key != juce::KeyPress::spaceKey && key != juce::KeyPress::returnKey))
+            return false;
+        trigger();
+        return true;
+    }
 
     void mouseDown(const juce::MouseEvent& e) override {
         if (!active) return;
@@ -77,10 +95,14 @@ public:
         }
         pressed = true;
         repaint();
-        if (clickAction) clickAction();
     }
 
 private:
+    void trigger() {
+        // Copied: the action may delete this button or replace the action.
+        if (const auto action = clickAction) action();
+    }
+
     juce::String label;
     std::function<void()> clickAction;
     float fontSize = 10.0f;

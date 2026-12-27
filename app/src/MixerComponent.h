@@ -12,6 +12,7 @@
 #include "InsertHost.h"
 #include "DeviceMenu.h"
 #include "LevelMeter.h"
+#include "SafetyStatus.h"
 #include "SpectrumWindow.h"
 #include "MeterTicker.h"
 #include "MiniButton.h"
@@ -62,6 +63,9 @@ public:
     // No rebuilds, no notifications. The 4 Hz timer calls this on both
     // boards so a drag in one window converges in the other.
     void refreshControlValues();
+    // Updates the accessible warning bar from the engine's cached meters and
+    // routing; never changes the mix.
+    void refreshWarnings(const pluginrack::SafetyWarnings& warnings);
 
     // Closes every open channel/output EQ window synchronously. Call this
     // while the engine strips are still alive (before any removeChannel /
@@ -101,6 +105,7 @@ private:
         // Cached at construction for the same reason as ChannelStrip: the
         // board removes the strip by id while the engine frees the Output.
         std::uint32_t getOutputId() const noexcept { return outputId_; }
+        juce::String getStripName() const { return output.name; }
         void resized() override;
         void paint(juce::Graphics& g) override;
         void lookAndFeelChanged() override;
@@ -218,6 +223,9 @@ private:
         SpectralDenoiserWindow* spectralDenoiserWindow = nullptr;
         GeneratorWindow* generatorWindow = nullptr;    };
 
+    // Asks before a strip is removed; runs onConfirmed only on "Remove".
+    void confirmStripRemoval(const juce::String& kind, const juce::String& name,
+                             std::function<void()> onConfirmed);
     ChannelStrip* createChannelStrip(AudioEngine::Channel& ch);
     OutputStrip* createOutputStrip(AudioEngine::Output& out);
     OutputStrip* createBusStrip(AudioEngine::Bus& bus);
@@ -260,6 +268,7 @@ private:
     juce::TextButton addBusButton{"+ Bus"};
     juce::TextButton addOutputButton{"+ Out"};
     juce::Label inputHeader{"", "INPUTS"};
+    SafetyWarningBar warningBar;
     juce::Viewport channelViewport;
     StripLane stripContent;
     int channelInsertIndex = -1;

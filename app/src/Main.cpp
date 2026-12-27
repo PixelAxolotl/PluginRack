@@ -16,6 +16,7 @@
 #include "PluginUiHost.h"
 #include "PluginUiHostClient.h"
 #include "RestrictedHost.h"
+#include "SafeMode.h"
 #ifndef _WIN32
 #include "UiWindowX11.h"
 #include <csignal>
@@ -267,6 +268,8 @@ public:
         : juce::DocumentWindow("PluginRack", theme::bg(), allButtons)
         , closeToTray_(closeToTray) {
         PluginUiHostClient::setKeepWarmAudioEnabled(liveWarmEditors);
+        if (safeMode::isEnabled())
+            setName(safeMode::kWindowTitle);
         setUsingNativeTitleBar(true);
         refreshWindowIcon();
         auto* content = new MainComponent();
@@ -283,14 +286,14 @@ public:
         content->settings().onThemeChanged = std::move(onThemeChanged);
         content->settings().setActiveTheme(initialThemeId, initialThemeWarning, initialThemeIsWarning);
         setContentOwned(content, true);
+        if (safeMode::isEnabled())
+            setName(safeMode::kWindowTitle);
         trayIcon_ = std::make_unique<TrayIcon>(
-            [this] {
-                setVisible(true);
-                toFront(true);
-            },
+            [this] { recoverAndShow(); },
             [] { juce::JUCEApplication::getInstance()->systemRequestedQuit(); });
-        setResizeLimits(1180, 700, 10000, 10000);
-        centreWithSize(1600, 900);
+        const auto minSize = theme::ui::fitSizeToDisplay(1180, 700, theme::ui::appDisplayArea());
+        setResizeLimits(minSize.x, minSize.y, 10000, 10000);
+        theme::ui::placeWindowOverApp(*this, 1600, 900);
         setVisible(true);
         // The dock hide-sweeps must never mistake this window for a parked
         // plugin editor (fatal once a second top-level window exists).
@@ -315,6 +318,14 @@ public:
                                              : static_cast<size_t>(AppLogos::logo_dark_pngSize);
         if (const auto icon = juce::ImageFileFormat::loadFrom(data, size); icon.isValid())
             setIcon(icon);
+    }
+
+    // Unminimise before constraining, or minimised bounds are not real.
+    void recoverAndShow() {
+        if (isMinimised()) setMinimised(false);
+        setBounds(theme::ui::constrainToVisibleDisplay(getBounds()));
+        setVisible(true);
+        toFront(true);
     }
 
     void applyThemeVisuals() {
@@ -348,8 +359,9 @@ public:
         , onHidden_(std::move(onHidden)) {
         setUsingNativeTitleBar(true);
         setContentOwned(new MainComponent(&engine, true), true);
-        setResizeLimits(1180, 700, 10000, 10000);
-        centreWithSize(1600, 900);
+        const auto minSize = theme::ui::fitSizeToDisplay(1180, 700, theme::ui::appDisplayArea());
+        setResizeLimits(minSize.x, minSize.y, 10000, 10000);
+        theme::ui::placeWindowOverApp(*this, 1600, 900);
         nativeChrome::applyWindowTitleBarTheme(*this, !theme::isLight());
         setVisible(true);
         if (auto* peer = getPeer())
@@ -377,7 +389,12 @@ private:
 class PluginRackApplication final : public juce::JUCEApplication {
 public:
     const juce::String getApplicationName() override { return "PluginRack"; }
-    const juce::String getApplicationVersion() override { return PLUGINRACK_VERSION; }
+    const juce::String getApplicationVersion() override
+    {
+        static constexpr char versionMarker[] = "PLUGINRACK_DISPLAY_VERSION=" PLUGINRACK_DISPLAY_VERSION;
+        constexpr auto prefixLength = sizeof("PLUGINRACK_DISPLAY_VERSION=") - 1;
+        return juce::String::fromUTF8(versionMarker + prefixLength);
+    }
 
     // One GUI session per machine. Only the short-lived helper modes (plugin
     // scanner, restricted plugin host, reporting/list switches) stay outside
@@ -426,9 +443,7 @@ public:
         if (mainWindow == nullptr) return;
         // Show the session that already exists instead of doing nothing: the
         // window may be minimised, or hidden in the tray.
-        mainWindow->setVisible(true);
-        if (mainWindow->isMinimised()) mainWindow->setMinimised(false);
-        mainWindow->toFront(true);
+        mainWindow->recoverAndShow();
         juce::Logger::writeToLog("second launch: focused the running window");
     }
 
@@ -453,6 +468,19 @@ public:
 
         juce::StringArray args;
         args.addTokens(commandLine, true);
+        const bool safeModeRequested = safeMode::commandLineRequestsSafeMode(commandLine.toRawUTF8());
+        safeMode::setEnabledForSession(safeModeRequested);
+        // Plugin helper processes must never run as part of a safe-mode session.
+        if (safeModeRequested
+            && (args.contains(pluginHostIpc::kHostSwitch)
+                || args.contains(pluginHostIpc::kScanSwitch)
+                || args.contains(pluginHostIpc::kUiHostSwitch))) {
+            std::cerr << "Safe mode disables plugin host and scanner processes.\n";
+            std::cerr.flush();
+            setApplicationReturnValue(3);
+            quit();
+            return;
+        }
 
         // Restricted plugin host (fault containment): a VST3 runs here with
         // reduced rights, never in the main app. Launched only by
@@ -503,6 +531,8 @@ public:
             pluginRackLogDirectory().getChildFile("PluginRack.log"), "PluginRack started");
         juce::Logger::setCurrentLogger(fileLogger.get());
         juce::Logger::writeToLog("initialise: " + commandLine);
+        if (safeMode::isEnabled())
+            juce::Logger::writeToLog(juce::String("safe mode: ") + safeMode::kStatusText);
         // PR-01 trust boundary: plugins run with the user's rights.
         juce::Logger::writeToLog("warning: VST3 plugins run with your user rights; "
                                  "only load plugins from publishers you trust");
@@ -694,10 +724,11 @@ public:
             juce::PropertiesFile::Options storageOptions;
             storageOptions.applicationName = "PluginRack";
             storageOptions.filenameSuffix = ".settings";
-            storageOptions.folderName = "PluginRack";
+            storageOptions.folderName = appPaths::dataRoot().getFullPathName();
             storageOptions.osxLibrarySubFolder = "Application Support";
             properties.setStorageParameters(storageOptions);
-            const bool closeToTray =
+            // The soak harness closes the window and waits for a real shutdown.
+            const bool closeToTray = appPaths::soakProfile().isEmpty() &&
                 properties.getUserSettings()->getBoolValue("closeToTray", true);
             const bool liveWarmEditors =
                 properties.getUserSettings()->getBoolValue("liveWarmEditors", false);
@@ -2256,6 +2287,10 @@ public:
         if (main == nullptr) return;
         // Single controller: opening twice focuses the existing window.
         if (!second_window::canOpenSecond(secondWindow != nullptr)) {
+            // The display it was on may have been unplugged while hidden.
+            if (secondWindow->isMinimised()) secondWindow->setMinimised(false);
+            secondWindow->setBounds(
+                theme::ui::constrainToVisibleDisplay(secondWindow->getBounds()));
             secondWindow->setVisible(true);
             secondWindow->toFront(true);
             return;
@@ -2315,18 +2350,27 @@ public:
                                           settings->getIntValue("controllerW", 1600),
                                           settings->getIntValue("controllerH", 900));
         if (bounds.getWidth() >= 400 && bounds.getHeight() >= 300)
-            secondWindow->setBounds(bounds);
+            secondWindow->setBounds(theme::ui::constrainToVisibleDisplay(bounds));
     }
 
     void shutdown() override {
         juce::Logger::writeToLog("shutdown");
         saveControllerBounds();
-        if (mainWindow != nullptr) {
-            if (auto* mainComponent = dynamic_cast<MainComponent*>(mainWindow->getContentComponent()))
-                mainComponent->engine().stopRecording(); // finalize take files on clean quit
-            if (auto* mainComponent = dynamic_cast<MainComponent*>(mainWindow->getContentComponent()))
-                mainComponent->saveSceneOnExit();
+        MainComponent* mainComponent = mainWindow != nullptr
+                                           ? dynamic_cast<MainComponent*>(
+                                                 mainWindow->getContentComponent())
+                                           : nullptr;
+        if (mainComponent != nullptr)
+            mainComponent->engine().stopRecording(); // finalize take files on clean quit
+        if (mainComponent != nullptr) {
+            if (!mainComponent->blocksSessionWrites()) mainComponent->saveSceneOnExit();
+            else juce::Logger::writeToLog("exit autosave skipped: session is read-only or recovery is pending");
         }
+        // Without a main window (--list-devices, headless diagnostics) this run
+        // never looked at the previous session, so it must not vouch for it.
+        const bool writeRecoveryMarkers =
+            mainComponent != nullptr && !mainComponent->blocksRecoveryWrites();
+        const bool cleanExit = mainComponent != nullptr && mainComponent->exitCountsAsClean();
         if (auto* settings = properties.getUserSettings())
             settings->saveIfNeeded();
         // Destroying a plugin is plugin code, and some VST3s (Native
@@ -2346,9 +2390,15 @@ public:
         // kill skips it by definition, so a newer last-scene file on the next
         // launch means the exit was unclean. The restore-attempted marker is
         // cleared here too: a restore that survived to a clean exit is no
-        // longer a suspect.
-        SceneBridge::writeCleanExitMarker();
-        SceneBridge::clearRestoreAttemptMarker();
+        // longer a suspect. Safe mode and a pending recovery decision leave
+        // every marker untouched.
+        if (writeRecoveryMarkers) {
+            if (cleanExit) SceneBridge::writeCleanExitMarker();
+            SceneBridge::clearRestoreAttemptMarker();
+        } else {
+            juce::Logger::writeToLog(
+                "recovery markers left untouched: safe mode or no recovery decision made");
+        }
 #if JUCE_WINDOWS
         ::TerminateProcess(::GetCurrentProcess(), 0);
 #else

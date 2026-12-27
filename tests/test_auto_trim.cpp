@@ -85,7 +85,7 @@ TEST_CASE("auto trim accounts for the trim already applied") {
 }
 
 TEST_CASE("auto trim never lets the peak above -3 dBFS") {
-    // Quiet body (about -26 LUFS) with one transient reaching -4 dBFS: the
+    // Quiet body (about -28 LUFS) with one transient reaching -4 dBFS: the
     // loudness target wants a large boost, the peak cap allows only ~1 dB.
     const double amp = 0.04;
     pluginrack::AutoTrimLearner learner;
@@ -116,7 +116,7 @@ TEST_CASE("auto trim reports a correction beyond the +12 dB range") {
 
 TEST_CASE("auto trim reports a correction beyond the -12 dB range") {
     // Peak a hair under full scale is fine for the ceiling math here: the
-    // body is about -3 LUFS, which needs roughly -15 dB.
+    // body is about -1 LUFS, which needs roughly -17 dB.
     const double amp = 0.9;
     pluginrack::AutoTrimLearner learner;
     learner.start(kRate, 0.0f);

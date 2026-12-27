@@ -171,7 +171,14 @@ void DynamicsProcessor::process(float* left, float* right, int frames) noexcept 
         }
         const float targetGain = staticGain * makeup;
         if (smoothGain) {
-            const float gainRate = targetGain < gain_ ? attack : release;
+            // Attack is the time to react: the compressor turning down, the
+            // gate opening. A peak-detecting gate already falls at the release
+            // rate in its envelope, so its gain only needs a click-free step;
+            // an RMS gate's envelope is a fixed window and does not.
+            const bool closingGate = gate && targetGain < gain_;
+            const float gainRate =
+                gate ? (closingGate && effect_.rmsDetector ? release : attack)
+                     : (targetGain < gain_ ? attack : release);
             gain_ += (targetGain - gain_) * gainRate;
             dsp::flushState(gain_);
         } else {

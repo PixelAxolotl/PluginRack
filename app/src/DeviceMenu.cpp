@@ -3,10 +3,27 @@
 #include "DeviceNames.h"
 
 #include <algorithm>
+#include <filesystem>
+#include <string>
+
+#include <pluginrack/RecordingScanner.h>
 
 namespace {
 const juce::String kSystemDefault = systemDefaultDeviceName();
 const juce::String kNone = silentDeviceName();
+
+std::filesystem::path toFsPath(const juce::File& file) {
+    return std::filesystem::path(std::wstring(file.getFullPathName().toWideCharPointer()));
+}
+
+juce::File toJuceFile(const std::filesystem::path& path) {
+    return juce::File(juce::String(path.wstring().c_str()));
+}
+
+juce::File canonicalTrack(const juce::File& file) {
+    if (file == juce::File()) return file;
+    return toJuceFile(pluginrack::canonicalTrackFile(toFsPath(file)));
+}
 
 void addRecordingSubmenu(juce::PopupMenu& menu, const DeviceMenu::RecordingChoices& choices) {
     juce::PopupMenu recording;
@@ -14,20 +31,34 @@ void addRecordingSubmenu(juce::PopupMenu& menu, const DeviceMenu::RecordingChoic
     const auto onChooseFile = choices.onChooseFile;
     recording.addItem("Choose file...", static_cast<bool>(onBrowse), false,
                       [onBrowse] { if (onBrowse) onBrowse(); });
+    const auto currentCanonical =
+        choices.currentFile.isNotEmpty()
+            ? canonicalTrack(juce::File(choices.currentFile)).getFullPathName()
+            : juce::String();
     if (!choices.takes.isEmpty()) {
         recording.addSeparator();
         recording.addSectionHeader("RECORDED TAKES");
         for (const auto& take : choices.takes) {
-            juce::Array<juce::File> files =
-                take.findChildFiles(juce::File::findFiles, false, "*.wav");
+            juce::Array<juce::File> files;
+            juce::StringArray seen;
+            const auto rawFiles = take.findChildFiles(juce::File::findFiles, false, "*.wav");
+            for (const auto& raw : rawFiles) {
+                const juce::File canonical = canonicalTrack(raw);
+                const auto key = canonical.getFullPathName().toLowerCase();
+                if (seen.contains(key)) continue;
+                seen.add(key);
+                files.add(canonical);
+            }
             if (files.isEmpty()) continue;
             std::sort(files.begin(), files.end(), [](const juce::File& a, const juce::File& b) {
-                return a.getFileName().compareNatural(b.getFileName()) < 0;
+                const int order = a.getFileName().compareNatural(b.getFileName());
+                return order != 0 ? order < 0
+                                  : a.getFullPathName().compareNatural(b.getFullPathName()) < 0;
             });
             juce::PopupMenu takeMenu;
             for (const auto& file : files) {
                 takeMenu.addItem(file.getFileNameWithoutExtension(), static_cast<bool>(onChooseFile),
-                                 file.getFullPathName() == choices.currentFile,
+                                 file.getFullPathName().equalsIgnoreCase(currentCanonical),
                                  [onChooseFile, file] { if (onChooseFile) onChooseFile(file); });
             }
             recording.addSubMenu(take.getFileName(), takeMenu);

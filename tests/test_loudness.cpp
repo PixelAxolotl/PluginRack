@@ -38,10 +38,10 @@ float settled(pluginrack::LoudnessMeter& meter, double amplitude, double freq,
 
 } // namespace
 
-TEST_CASE("a full-scale 1 kHz sine reads near -3 LUFS", "[loudness]") {
+TEST_CASE("a full-scale stereo 1 kHz sine reads near 0 LUFS", "[loudness]") {
     pluginrack::LoudnessMeter meter;
     const float lufs = settled(meter, 1.0, 997.0);
-    REQUIRE(lufs == Catch::Approx(-3.0f).margin(1.5f));
+    REQUIRE(lufs == Catch::Approx(0.0f).margin(0.1f));
 }
 
 TEST_CASE("loudness is the same at 96 kHz as at 48 kHz", "[loudness]") {
@@ -79,5 +79,20 @@ TEST_CASE("a non-finite block does not poison the meter", "[loudness]") {
     meter.process(bad.data(), bad.data(), kBlock, kRate);
     REQUIRE(std::isfinite(meter.currentLufs()));
     const float after = settled(meter, 1.0, 997.0);
-    REQUIRE(after == Catch::Approx(-3.0f).margin(1.5f));
+    REQUIRE(after == Catch::Approx(0.0f).margin(0.1f));
+}
+
+TEST_CASE("loudness matches the EBU Tech 3341 stereo reference tones", "[loudness]") {
+    // Tech 3341 test signals 1 and 2: a 1 kHz sine in phase on both channels
+    // at -23 / -33 dBFS peak per channel reads -23 / -33 LUFS, +-0.1.
+    // BS.1770 sums the channel powers; averaging them read 3 dB low.
+    for (const double level : {-23.0, -33.0}) {
+        for (const double rate : {44100.0, 48000.0, 96000.0}) {
+            CAPTURE(level, rate);
+            pluginrack::LoudnessMeter meter;
+            const float lufs =
+                settled(meter, std::pow(10.0, level / 20.0), 1000.0, rate);
+            CHECK(lufs == Catch::Approx(level).margin(0.1));
+        }
+    }
 }

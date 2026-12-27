@@ -84,9 +84,16 @@ void EqEngine::setDelayMs(float delayMs) {
     if (sampleRate_ <= 0.0) {
         return; // prepare() sizes the line once the rate is known
     }
+    const bool wasActive = delayActive();
     delaySamples_ = static_cast<float>(static_cast<double>(delayMs_) * 0.001 * sampleRate_);
     if (delaySamples_ > 0.0f) {
         ensureDelayLine(); // 0 ms never allocates; process() stays bit-exact
+        // The line stops running at 0 ms and keeps what it held. Clear it when
+        // it starts again, or the glide reads back audio from before that.
+        if (!wasActive && delayActive()) {
+            std::fill(delayL_.begin(), delayL_.end(), 0.0f);
+            std::fill(delayR_.begin(), delayR_.end(), 0.0f);
+        }
     }
 }
 

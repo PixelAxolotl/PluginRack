@@ -8,6 +8,9 @@ namespace {
 // splits any larger block into chunks of at most this many frames, so the
 // audio thread never has to allocate.
 constexpr int kDefaultScratchFrames = 4096;
+// Gains multiplied together before the meter takes one logarithm. A band gain
+// stays within the +-36 dB range, so 32 of them stay far inside a double.
+constexpr int kMeterGroupFrames = 32;
 } // namespace
 
 namespace pluginrack {
@@ -78,8 +81,12 @@ void MultibandProcessor::prepare(double sampleRate, int maxBlockFrames) {
 }
 
 void MultibandProcessor::setEffect(const MultibandEffect& effect) {
+    const bool waking = effect_.bypassed && !effect.bypassed;
     effect_ = effect;
     rebuild();
+    // Bypass stops the look-ahead line and the filters. What they hold is as
+    // old as the bypass, so start clean instead of playing it back.
+    if (waking) reset();
 }
 
 void MultibandProcessor::reset() noexcept {
@@ -124,6 +131,7 @@ void MultibandProcessor::rebuild() {
     rangeClamped_.resize(count, 0.0f);
     rangeGain_.resize(count, 0.0f);
     grSum_.resize(count, 0.0f);
+    grProduct_.resize(count, 1.0);
     holdSamples_.resize(count, 0);
 
     const int lookahead = (std::isfinite(effect_.lookaheadMs) && effect_.lookaheadMs > 0.0f)
@@ -181,6 +189,16 @@ void MultibandProcessor::processChunk(float* left, float* right, int frames) noe
     // Per-band constants live in members sized by rebuild(): nothing here
     // allocates on the audio thread.
     std::fill(grSum_.begin(), grSum_.end(), 0.0f);
+    std::fill(grProduct_.begin(), grProduct_.end(), 1.0);
+    // The meter averages the reduction in dB. A sum of logarithms is the
+    // logarithm of the product, so one log10 covers a whole group.
+    const auto flushMeter = [this, bands]() noexcept {
+        for (int b = 0; b < bands; ++b) {
+            const std::size_t ub = static_cast<std::size_t>(b);
+            grSum_[ub] += static_cast<float>(-20.0 * std::log10(grProduct_[ub]));
+            grProduct_[ub] = 1.0;
+        }
+    };
     for (int b = 0; b < bands; ++b) {
         const auto& band = effect_.bands[static_cast<std::size_t>(b)];
         const std::size_t ub = static_cast<std::size_t>(b);
@@ -292,7 +310,7 @@ void MultibandProcessor::processChunk(float* left, float* right, int frames) noe
                 dynGain = env.gain;
                 gain = dynGain * makeupGain_[ub];
                 // Meter: the dynamic gain alone, positive for a reduction.
-                grSum_[ub] += -dsp::gainToDb(env.gain);
+                grProduct_[ub] *= std::max(env.gain, dsp::kGainFloor);
             }
             if (anySolo) {
                 // Solo auditions the reduction delta: what the compressor is
@@ -309,7 +327,9 @@ void MultibandProcessor::processChunk(float* left, float* right, int frames) noe
         }
         left[i] = anySolo ? soloL : outL;
         right[i] = anySolo ? soloR : outR;
+        if ((i + 1) % kMeterGroupFrames == 0) flushMeter();
     }
+    flushMeter();
 
     float totalGr = 0.0f;
     int activeCount = 0;

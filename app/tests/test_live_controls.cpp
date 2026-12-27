@@ -1,0 +1,218 @@
+// Solo clearing, recording continuity, the small console button and the plugin
+// search: controls used while the rig is live.
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <cmath>
+#include <vector>
+
+#include <JuceHeader.h>
+
+#include "MiniButton.h"
+#include "PluginMenu.h"
+#include "support/EngineHarness.h"
+
+namespace {
+
+constexpr int kFrames = 256;
+
+pluginrack::Scene twoChannelScene() {
+    pluginrack::Scene scene;
+    for (std::uint32_t id : {1u, 2u}) {
+        pluginrack::Channel channel;
+        channel.id = id;
+        channel.name = "ch" + std::to_string(id);
+        channel.layout = pluginrack::ChannelLayout::Mono;
+        channel.inputChannels = {0};
+        scene.channels.push_back(channel);
+    }
+    pluginrack::Output output;
+    output.id = 1;
+    output.name = "A1";
+    scene.outputs.push_back(output);
+    return scene;
+}
+
+std::array<std::vector<float>, 2> level(float value) {
+    return {std::vector<float>(kFrames, value), std::vector<float>(kFrames, 0.0f)};
+}
+
+juce::MouseEvent mouseAt(juce::Component& target, juce::Point<float> position) {
+    const auto now = juce::Time::getCurrentTime();
+    return {juce::Desktop::getInstance().getMainMouseSource(), position,
+            juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier),
+            juce::MouseInputSource::defaultPressure, 0.0f, 0.0f, 0.0f, 0.0f,
+            &target, &target, now, position, now, 1, false};
+}
+
+juce::PluginDescription plugin(const juce::String& name, const juce::String& vendor) {
+    juce::PluginDescription description;
+    description.name = name;
+    description.manufacturerName = vendor;
+    description.pluginFormatName = "VST3";
+    description.fileOrIdentifier = "C:/plugins/" + name + ".vst3";
+    description.uniqueId = name.hashCode();
+    return description;
+}
+
+} // namespace
+
+TEST_CASE("clearing solos releases every channel at once") {
+    EngineHarness harness(twoChannelScene(), kFrames);
+    auto& engine = harness.engine();
+    REQUIRE(engine.getSoloedChannelCount() == 0);
+    engine.setChannelSoloed(1, true);
+    engine.setChannelSoloed(2, true);
+    REQUIRE(engine.getSoloedChannelCount() == 2);
+    engine.clearAllSolos();
+    REQUIRE(engine.getSoloedChannelCount() == 0);
+    for (const auto& channel : engine.getChannels()) REQUIRE_FALSE(channel->soloed.get());
+}
+
+TEST_CASE("disarming a track mid-take leaves the running take whole") {
+    const juce::TemporaryFile temp("take");
+    const auto folder = temp.getFile();
+    REQUIRE(folder.createDirectory().wasOk());
+
+    EngineHarness harness(twoChannelScene(), kFrames);
+    auto& engine = harness.engine();
+    engine.setRecordFolder(folder.getFullPathName());
+    pluginrack::RecordFormat format;
+    format.sample = pluginrack::WavSampleFormat::Float32;
+    format.tap = pluginrack::RecordTapPoint::PreFader;
+    engine.setRecordFormat(format);
+    engine.setChannelRecordArmed(1, true);
+    const auto started = engine.startRecording();
+    INFO(started.error);
+    REQUIRE(started.ok);
+
+    const auto channelKind = pluginrack::RecordSourceKind::Channel;
+    // Ten blocks each: armed, disarmed, armed again, with a level per phase.
+    // Channel 2 is armed mid-take and belongs to the next take only.
+    for (int phase = 0; phase < 3; ++phase) {
+        engine.setChannelRecordArmed(1, phase != 1);
+        engine.setChannelRecordArmed(2, phase != 0);
+        CHECK(engine.isInRunningTake(channelKind, 1));
+        CHECK_FALSE(engine.isInRunningTake(channelKind, 2));
+        for (int block = 0; block < 10; ++block)
+            harness.renderBlock({level(0.1f * static_cast<float>(phase + 1)), level(0.0f)});
+    }
+    CHECK(engine.getRecordDroppedFrames() == 0);
+    REQUIRE(engine.stopRecording());
+    CHECK_FALSE(engine.isInRunningTake(channelKind, 1));
+
+    const juce::File take(started.folder);
+    REQUIRE(take.findChildFiles(juce::File::findFiles, false, "*.wav").size() == 1);
+    juce::WavAudioFormat wav;
+    std::unique_ptr<juce::AudioFormatReader> reader(
+        wav.createReaderFor(take.getChildFile("ch1.wav").createInputStream().release(), true));
+    REQUIRE(reader != nullptr);
+    REQUIRE(reader->lengthInSamples == 30 * kFrames);
+    juce::AudioBuffer<float> audio(1, 30 * kFrames);
+    REQUIRE(reader->read(&audio, 0, 30 * kFrames, 0, true, false));
+    for (int phase = 0; phase < 3; ++phase) {
+        CAPTURE(phase);
+        const float middle = audio.getSample(0, (10 * phase + 5) * kFrames);
+        CHECK(std::abs(middle - 0.1f * static_cast<float>(phase + 1)) < 1.0e-4f);
+    }
+    reader.reset();
+    folder.deleteRecursively();
+}
+
+TEST_CASE("auto trim reads a mono strip the same from a mic and from a file") {
+    // A mic fills only the left side of a mono strip; a recorded file folded
+    // to mono fills both. The learner must hear one channel either way.
+    const auto measure = [](bool bothSides) {
+        EngineHarness harness(twoChannelScene(), kFrames);
+        auto& engine = harness.engine();
+        engine.startChannelAutoTrim(1);
+        double phase = 0.0;
+        const double step = juce::MathConstants<double>::twoPi * 1000.0 / engine.getSampleRate();
+        for (int block = 0; block < 4000; ++block) {
+            std::array<std::vector<float>, 2> feed{std::vector<float>(kFrames),
+                                                   std::vector<float>(kFrames, 0.0f)};
+            for (auto& sample : feed[0]) {
+                sample = 0.1f * static_cast<float>(std::sin(phase));
+                phase += step;
+            }
+            if (bothSides) feed[1] = feed[0];
+            harness.renderBlock({feed});
+            const auto status = engine.getChannelAutoTrim(1);
+            if (status.state == AudioEngine::AutoTrimState::Done) {
+                REQUIRE(status.result.valid);
+                return status.result.measuredLufs;
+            }
+        }
+        FAIL("auto trim never finished");
+        return 0.0f;
+    };
+    const float mic = measure(false);
+    // One channel at -20 dBFS peak: 3 dB under the stereo reference tone.
+    CHECK(std::abs(mic - -23.0f) < 0.15f);
+    CHECK(std::abs(measure(true) - mic) < 0.05f);
+}
+
+TEST_CASE("a mini button acts on release and can be dragged off") {
+    MiniButton button("x");
+    button.setBounds(0, 0, 20, 20);
+    int clicks = 0;
+    button.setClickAction([&clicks] { ++clicks; });
+    const auto inside = juce::Point<float>(10.0f, 10.0f);
+    const auto outside = juce::Point<float>(60.0f, 10.0f);
+    auto& component = static_cast<juce::Component&>(button);
+
+    component.mouseDown(mouseAt(button, inside));
+    CHECK(clicks == 0);
+    component.mouseUp(mouseAt(button, inside));
+    CHECK(clicks == 1);
+
+    component.mouseDown(mouseAt(button, inside));
+    component.mouseUp(mouseAt(button, outside));
+    CHECK(clicks == 1);
+
+    CHECK(component.keyPressed(juce::KeyPress(juce::KeyPress::spaceKey)));
+    CHECK(clicks == 2);
+    // A click must not leave the focus behind for the next space bar.
+    CHECK_FALSE(button.getMouseClickGrabsKeyboardFocus());
+    button.setEnabledState(false);
+    CHECK_FALSE(component.keyPressed(juce::KeyPress(juce::KeyPress::spaceKey)));
+    CHECK(clicks == 2);
+}
+
+TEST_CASE("plugin search matches words in any order across name and vendor") {
+    const auto description = plugin("Pro-Q 4", "FabFilter");
+    CHECK(PluginMenu::matchesSearch(description, ""));
+    CHECK(PluginMenu::matchesSearch(description, "pro-q"));
+    CHECK(PluginMenu::matchesSearch(description, "  FAB   q "));
+    CHECK_FALSE(PluginMenu::matchesSearch(description, "fab reverb"));
+}
+
+TEST_CASE("plugin search adds the selected match once") {
+    juce::Array<juce::PluginDescription> plugins{plugin("Alpha", "One"), plugin("Beta", "Two"),
+                                                 plugin("Beta Max", "Two")};
+    int calls = 0;
+    juce::File chosen;
+    int chosenId = 0;
+    const auto panel = PluginMenu::createSearchPanel(
+        plugins, [&](const juce::File& file, int uniqueId) {
+            ++calls;
+            chosen = file;
+            chosenId = uniqueId;
+        });
+    auto* editor = dynamic_cast<juce::TextEditor*>(panel->getChildComponent(0));
+    REQUIRE(editor != nullptr);
+    editor->setText("beta", juce::dontSendNotification);
+    editor->onTextChange();
+    // Optional look at the panel: set the variable to a .png path.
+    const auto image = juce::SystemStats::getEnvironmentVariable("PLUGINRACK_SEARCH_PNG", {});
+    if (image.isNotEmpty()) {
+        juce::FileOutputStream stream{juce::File(image)};
+        juce::PNGImageFormat().writeImageToStream(
+            panel->createComponentSnapshot(panel->getLocalBounds()), stream);
+    }
+    editor->onReturnKey();
+    editor->onReturnKey();
+    CHECK(calls == 1);
+    CHECK(chosen.getFileName() == "Beta.vst3");
+    CHECK(chosenId == plugin("Beta", "Two").uniqueId);
+}

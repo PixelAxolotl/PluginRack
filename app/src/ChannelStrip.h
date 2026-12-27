@@ -37,6 +37,7 @@ public:
     // AudioEngine::removeChannel() is freeing the Channel, so reading
     // channel.id here would be a use-after-free.
     std::uint32_t getChannelId() const noexcept { return channelId_; }
+    juce::String getStripName() const { return channel.name; }
 
     void resized() override;
     void paint(juce::Graphics& g) override;

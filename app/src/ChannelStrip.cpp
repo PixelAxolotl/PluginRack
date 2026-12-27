@@ -1164,8 +1164,8 @@ void ChannelStrip::refreshControlValues() {
     else
         refreshPlaybackControls();
     recButton.setToggleState(channel.recordArmed.get(), juce::dontSendNotification);
-    // Record dot: only armed strips that are in the running take.
-    recButton.setButtonText(channel.recordArmed.get() && audioEngine.isRecording()
+    // Record dot: strips with a track in the running take, armed or not.
+    recButton.setButtonText(audioEngine.isInRunningTake(pluginrack::RecordSourceKind::Channel, channel.id)
                                 ? juce::String::fromUTF8("\xe2\x97\x8f Rec") : "Rec");
 }
 

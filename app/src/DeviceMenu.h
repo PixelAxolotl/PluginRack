@@ -9,7 +9,8 @@ namespace DeviceMenu {
 // recorded WAV instead of a device. Pass nullptr for outputs.
 struct RecordingChoices {
     // Take folders under the record folder, newest first
-    // (<record folder>/<yyyymmdd_hhmmss>/<channel>.wav).
+    // (<record folder>/<yyyymmdd_hhmmss>/<channel>.wav). Split parts in one
+    // take are listed once, under their canonical track file.
     juce::Array<juce::File> takes;
     // Full path of the strip's current recording source, or empty.
     juce::String currentFile;
