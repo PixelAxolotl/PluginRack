@@ -470,8 +470,14 @@ private:
     // Writes last.json once the debounce expires, unless the scene already
     // matches what is on disk.
     void autosaveIfChanged();
+    // A load or recall put another rig in place: it is the new baseline of the
+    // change checks, not an edit.
+    void noteRigReplaced();
+    // The live rig is newer than last.json, the file crash recovery restores.
+    void armSessionAutosave();
     // Reads every plugin's state one insert per message turn, so the window
-    // keeps painting between plugins.
+    // keeps painting between plugins. onDone is skipped when another rig went
+    // live meanwhile: what was read then mixes the two.
     void captureRigInTurns(std::function<void(pluginrack::Scene)> onDone);
     void loadScene(bool showMissingMessage);
     // Crash recovery: restores the newest last-scene file after an unclean
@@ -579,6 +585,10 @@ private:
     // One staged state capture at a time: it spans several message turns, and
     // the 4 Hz timer would otherwise start a second one over the first.
     bool stateCaptureInFlight_ = false;
+    // Counts the rigs a load or recall put in place.
+    std::uint64_t rigGeneration_ = 0;
+    // The mix as it was loaded, until the first poll once its devices are open.
+    std::optional<autosave::Fingerprint> loadedMix_;
     // Edits not yet in the active *named* save. Autosave writes the session
     // snapshot, not the named file, so it must never clear this flag.
     bool namedSaveDirty_ = false;

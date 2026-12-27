@@ -56,6 +56,30 @@ TEST_CASE("two captures of an idle rig have the same fingerprint", "[autosave]")
     CHECK(first.structure == second.structure);
 }
 
+TEST_CASE("a plugin that answers late does not look edited", "[autosave]") {
+    // A child that misses the capture timeout hands back its last known state,
+    // marked stale. Nothing changed, so nothing needs saving.
+    auto late = rig(1798384950980);
+    late.channels[0].inserts[0].pluginStateStale = true;
+    CHECK(*autosave::observeFull(rig(1798384944866)).full == *autosave::observeFull(late).full);
+}
+
+TEST_CASE("opening the devices of a loaded rig is not an edit", "[autosave]") {
+    auto loaded = rig(1);
+    loaded.sampleRate = 48000.0;
+    loaded.bufferFrames = 256;
+    auto opened = loaded;
+    opened.sampleRate = 44100.0;
+    opened.bufferFrames = 480;
+    opened.channels[0].sourceDeviceId = "Microphone (2- USB Audio)";
+    opened.outputs[0].deviceId = "Speakers (USB Audio)";
+    CHECK(autosave::mixFingerprintOf(loaded) == autosave::mixFingerprintOf(opened));
+
+    // A fader moved while they were still opening is one.
+    opened.channels[0].gainDb = -6.0f;
+    CHECK_FALSE(autosave::mixFingerprintOf(loaded) == autosave::mixFingerprintOf(opened));
+}
+
 TEST_CASE("a full look and a structural look agree on the structure", "[autosave]") {
     const auto full = autosave::observeFull(rig(1));
     const auto structural = autosave::observeStructure(withoutPluginState(rig(1)));

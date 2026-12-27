@@ -3553,9 +3553,8 @@ juce::String MainComponent::recallSceneAt(int index, std::function<void(const ju
         activeScene_ = index;
         // The recalled mix is the new live state; if the process dies before
         // the next edit, crash recovery must restore it, not the pre-recall mix.
-        sceneChangedSinceSave_ = true;
-        autosaveDueSinceMs_ = juce::Time::getMillisecondCounterHiRes();
-        lastSceneChangeMs_ = autosaveDueSinceMs_;
+        noteRigReplaced();
+        armSessionAutosave();
         namedSaveDirty_ = false;
         refreshSceneSelector();
         if (isController_ && peer_ != nullptr) peer_->mirrorRecallFrom(*this);
@@ -3626,9 +3625,6 @@ juce::String MainComponent::recallSceneAt(int index, std::function<void(const ju
                     return;
                 }
                 safe->activeScene_ = index;
-                safe->sceneChangedSinceSave_ = true;
-                safe->autosaveDueSinceMs_ = juce::Time::getMillisecondCounterHiRes();
-                safe->lastSceneChangeMs_ = safe->autosaveDueSinceMs_;
                 safe->namedSaveDirty_ = false;
                 safe->refreshSceneSelector();
                 if (safe->isController_ && safe->peer_ != nullptr)
@@ -3838,9 +3834,6 @@ juce::String MainComponent::recallSavedScene(const juce::String& saveName, int s
             safe->activeScene_ = sceneIndex;
             safe->defaultScene_ = document.defaultScene;
             safe->activeSaveName_ = saveName;
-            safe->sceneChangedSinceSave_ = true;
-            safe->autosaveDueSinceMs_ = juce::Time::getMillisecondCounterHiRes();
-            safe->lastSceneChangeMs_ = safe->autosaveDueSinceMs_;
             safe->namedSaveDirty_ = false;
             safe->refreshSceneSelector();
             if (safe->isController_ && safe->peer_ != nullptr)
@@ -4096,11 +4089,6 @@ void MainComponent::undoLastLoad() {
         SceneBridge::applySessionUndo(undo, safe->activeSaveName_, safe->scenes_,
                                       safe->activeScene_, safe->defaultScene_,
                                       safe->namedSaveDirty_);
-        // The autosave must follow the restored rig for crash recovery even
-        // when the restored state itself was clean on disk.
-        safe->sceneChangedSinceSave_ = true;
-        safe->autosaveDueSinceMs_ = juce::Time::getMillisecondCounterHiRes();
-        safe->lastSceneChangeMs_ = safe->autosaveDueSinceMs_;
         // Do not chain undos: this was a correction, not a new load to undo.
         safe->sessionUndo_.clear();
         safe->refreshSceneSelector();
@@ -4188,10 +4176,16 @@ juce::String MainComponent::applySceneAsync(const pluginrack::Scene& scene, bool
     juce::Component::SafePointer<MainComponent> safe(this);
     const auto error = audioEngine.beginSceneRestore(
         scene, openDevicesNow,
-        [safe, onFinished](juce::String pluginErrors) {
+        [safe, onFinished, captureUndo](juce::String pluginErrors) {
             if (safe != nullptr) {
                 safe->sceneLoading_.store(false);
                 safe->sessionUndo_.finishRestore(pluginErrors);
+                if (SceneBridge::rigWasReplaced(pluginErrors)) {
+                    safe->noteRigReplaced();
+                    // The startup restores came from disk. A load or recall the
+                    // user asked for is not in last.json yet.
+                    if (captureUndo) safe->armSessionAutosave();
+                }
                 safe->refreshViews();
             }
             if (onFinished) onFinished(pluginErrors);
@@ -4235,6 +4229,7 @@ juce::String MainComponent::applyScene(const pluginrack::Scene& scene, bool open
     releaseEditorsForSceneSwap();
     const juce::String pluginErrors = audioEngine.restoreScene(scene, openDevicesNow);
     sceneLoading_.store(false);
+    noteRigReplaced();
     refreshViews();
     return pluginErrors;
 }
@@ -4440,16 +4435,9 @@ void MainComponent::pollSceneChanges() {
     if (nowMs < nextScenePollMs_) return;
     nextScenePollMs_ = nowMs + kScenePollIntervalMs;
 
-    // A restore replaces the rig wholesale; the scene it installs is the new
-    // baseline, not an edit that should be autosaved. While one runs this poll
-    // is often not reached at all (timerCallback returns early), so the reset
-    // also happens on the first poll after it finishes.
-    if (sceneLoading_ || audioEngine.isSceneRestoreActive()) {
-        haveChangeBaseline_ = false;
-        safetyNet_.reset();
-        sceneChangedSinceSave_ = false;
-        return;
-    }
+    // Half a rig is neither a baseline nor an edit; noteRigReplaced() runs
+    // when the new one is in place.
+    if (sceneLoading_ || audioEngine.isSceneRestoreActive()) return;
     if (audioEngine.isOpeningDevices()) return;
     if (audioEngine.getChannels().empty() || audioEngine.getOutputs().empty()) return;
 
@@ -4459,28 +4447,29 @@ void MainComponent::pollSceneChanges() {
     // parameter revision.
     const auto structureRevision = audioEngine.getStructureRevision();
     const auto pluginRevision = audioEngine.getPluginEditRevision();
-    if (!haveChangeBaseline_) {
-        lastStructure_ = autosave::fingerprintOf(audioEngine.makeScene(false));
-        lastStructureRevision_ = structureRevision;
-        lastPluginRevision_ = pluginRevision;
-        haveChangeBaseline_ = true;
-        return;
-    }
     // Early return: the scene can only have changed if one of the two
     // revisions moved, so no makeScene, no toJson, no fingerprint.
-    if (structureRevision == lastStructureRevision_ && pluginRevision == lastPluginRevision_)
+    if (haveChangeBaseline_ && structureRevision == lastStructureRevision_
+        && pluginRevision == lastPluginRevision_)
         return;
 
     // A revision moved, but the edit may serialise exactly like the last
     // polled scene (an undo, or a setter that reapplied the same value). Only
     // this exact-fingerprint comparison decides the save, as before.
-    const auto structure = autosave::fingerprintOf(audioEngine.makeScene(false));
-    const bool unchanged = structure == lastStructure_
-                           && pluginRevision == lastPluginRevision_;
+    const auto scene = audioEngine.makeScene(false);
+    const auto structure = autosave::fingerprintOf(scene);
+    const bool changed =
+        haveChangeBaseline_
+            ? structure != lastStructure_ || pluginRevision != lastPluginRevision_
+            // The first look at a loaded rig: only a mix that was edited while
+            // its devices were still opening differs from what was loaded.
+            : loadedMix_.has_value() && autosave::mixFingerprintOf(scene) != *loadedMix_;
+    loadedMix_.reset();
     lastStructure_ = structure;
     lastStructureRevision_ = structureRevision;
     lastPluginRevision_ = pluginRevision;
-    if (unchanged) return;
+    haveChangeBaseline_ = true;
+    if (!changed) return;
 
     lastSceneChangeMs_ = nowMs;
     if (!sceneChangedSinceSave_) {
@@ -4544,15 +4533,39 @@ void MainComponent::autosaveIfChanged() {
     });
 }
 
+void MainComponent::noteRigReplaced() {
+    // The controller shares the engine, but only the main window polls it.
+    if (isController_ && peer_ != nullptr) {
+        peer_->noteRigReplaced();
+        return;
+    }
+    ++rigGeneration_;
+    // Opening the devices still changes the rate and buffer, so the next quiet
+    // poll takes the baselines. Until then only the mix is held on to.
+    haveChangeBaseline_ = false;
+    loadedMix_ = autosave::mixFingerprintOf(audioEngine.makeScene(false));
+    safetyNet_.reset();
+}
+
+void MainComponent::armSessionAutosave() {
+    if (isController_ && peer_ != nullptr) {
+        peer_->armSessionAutosave();
+        return;
+    }
+    sceneChangedSinceSave_ = true;
+    lastSceneChangeMs_ = juce::Time::getMillisecondCounterHiRes();
+    autosaveDueSinceMs_ = lastSceneChangeMs_;
+}
+
 void MainComponent::captureRigInTurns(std::function<void(pluginrack::Scene)> onDone) {
     stateCaptureInFlight_ = true;
     juce::Component::SafePointer<MainComponent> safe(this);
     audioEngine.captureScenePluginStates(
         audioEngine.makeScene(false),
-        [safe, onDone = std::move(onDone)](pluginrack::Scene scene) {
+        [safe, onDone = std::move(onDone), generation = rigGeneration_](pluginrack::Scene scene) {
             if (safe == nullptr) return;
             safe->stateCaptureInFlight_ = false;
-            onDone(std::move(scene));
+            if (safe->rigGeneration_ == generation) onDone(std::move(scene));
         });
 }
 
@@ -4660,12 +4673,6 @@ void MainComponent::mirrorRecallFrom(const MainComponent& controller) {
     activeScene_ = controller.activeScene_;
     defaultScene_ = controller.defaultScene_;
     namedSaveDirty_ = controller.namedSaveDirty_;
-    sceneChangedSinceSave_ = controller.sceneChangedSinceSave_;
-    // The autosave deadlines travel with the dirty flag: the poll only arms
-    // the max-staleness deadline on a false->true transition, so adopting
-    // the flag without its timestamps would leave the backstop disarmed.
-    autosaveDueSinceMs_ = controller.autosaveDueSinceMs_;
-    lastSceneChangeMs_ = controller.lastSceneChangeMs_;
     refreshSceneSelector();
 }
 

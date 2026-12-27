@@ -32,6 +32,16 @@ inline Fingerprint fingerprintOf(const pluginrack::Scene& scene) {
     return result;
 }
 
+// The rig without what opening its devices settles: rate, buffer and endpoint
+// names. For comparing it before and after they open.
+inline Fingerprint mixFingerprintOf(pluginrack::Scene scene) {
+    scene.sampleRate = 0.0;
+    scene.bufferFrames = 0;
+    for (auto& channel : scene.channels) channel.sourceDeviceId.clear();
+    for (auto& output : scene.outputs) output.deviceId.clear();
+    return fingerprintOf(scene);
+}
+
 // One look at the rig. `structure` covers everything but the plugins' state, so
 // a structural look and a full look can be compared with each other. `full` is
 // set only when every plugin was asked for its state.
@@ -45,8 +55,9 @@ inline Observation observeStructure(const pluginrack::Scene& scene) {
     return {fingerprintOf(scene), std::nullopt};
 }
 
-// For a scene captured with plugin state. The time of each capture is left out:
-// it moves on every capture, so two looks at an idle rig would never match.
+// For a scene captured with plugin state. When and how fresh each capture was is
+// left out: the time moves on every one, and a plugin that answers late now and
+// then would make an idle rig look edited.
 inline Observation observeFull(pluginrack::Scene scene) {
     const auto forEachInsert = [&scene](auto&& visit) {
         for (auto& channel : scene.channels)
@@ -56,11 +67,13 @@ inline Observation observeFull(pluginrack::Scene scene) {
         for (auto& bus : scene.buses)
             for (auto& slot : bus.inserts) visit(slot);
     };
-    forEachInsert([](pluginrack::InsertSlot& slot) { slot.pluginStateCapturedAtMs = 0; });
+    forEachInsert([](pluginrack::InsertSlot& slot) {
+        slot.pluginStateCapturedAtMs = 0;
+        slot.pluginStateStale = false;
+    });
     const auto full = fingerprintOf(scene);
     forEachInsert([](pluginrack::InsertSlot& slot) {
         slot.pluginState.clear();
-        slot.pluginStateStale = false;
         slot.pluginStateUnavailable = false;
     });
     return {fingerprintOf(scene), full};
