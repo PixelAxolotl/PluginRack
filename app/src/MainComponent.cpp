@@ -60,17 +60,6 @@ constexpr double kAutosaveMaxStalenessMs = 120000.0;
 // plugin code, so it cannot cause an audio dropout.
 constexpr double kScenePollIntervalMs = 1000.0;
 
-// FNV-1a over the serialized scene. The JSON embeds every plugin's state blob
-// and is only built for the comparison, so keep the digest cheap.
-juce::uint64 sceneFingerprint(const std::string& text) {
-    juce::uint64 hash = 1469598103934665603ull;
-    for (const unsigned char byte : text) {
-        hash ^= byte;
-        hash *= 1099511628211ull;
-    }
-    return hash;
-}
-
 // The toolbar logo: dark and light app icons decoded once and shared by every
 // ToolbarComponent. Binary data keeps them inside the exe, so the header never
 // depends on a loose file next to it.
@@ -1839,7 +1828,6 @@ void MainComponent::enableSafeModeForSession() {
         window->setName(safeMode::kWindowTitle);
     if (!newlyEnabled) return;
     PluginLibrary::getInstance().cancelScan();
-    autosaveCaptureInFlight_ = false;
     sceneChangedSinceSave_ = false;
     autosaveDueSinceMs_ = 0.0;
     juce::Logger::writeToLog("safe mode: enabled for this session; plugin scanning, "
@@ -4447,7 +4435,7 @@ void MainComponent::pollSceneChanges() {
     // also happens on the first poll after it finishes.
     if (sceneLoading_ || audioEngine.isSceneRestoreActive()) {
         haveChangeBaseline_ = false;
-        haveObservedBaseline_ = false;
+        safetyNet_.reset();
         sceneChangedSinceSave_ = false;
         return;
     }
@@ -4461,8 +4449,7 @@ void MainComponent::pollSceneChanges() {
     const auto structureRevision = audioEngine.getStructureRevision();
     const auto pluginRevision = audioEngine.getPluginEditRevision();
     if (!haveChangeBaseline_) {
-        lastStructureHash_ =
-            sceneFingerprint(pluginrack::toJson(audioEngine.makeScene(false)));
+        lastStructure_ = autosave::fingerprintOf(audioEngine.makeScene(false));
         lastStructureRevision_ = structureRevision;
         lastPluginRevision_ = pluginRevision;
         haveChangeBaseline_ = true;
@@ -4476,11 +4463,10 @@ void MainComponent::pollSceneChanges() {
     // A revision moved, but the edit may serialise exactly like the last
     // polled scene (an undo, or a setter that reapplied the same value). Only
     // this exact-fingerprint comparison decides the save, as before.
-    const auto structureHash =
-        sceneFingerprint(pluginrack::toJson(audioEngine.makeScene(false)));
-    const bool unchanged = structureHash == lastStructureHash_
+    const auto structure = autosave::fingerprintOf(audioEngine.makeScene(false));
+    const bool unchanged = structure == lastStructure_
                            && pluginRevision == lastPluginRevision_;
-    lastStructureHash_ = structureHash;
+    lastStructure_ = structure;
     lastStructureRevision_ = structureRevision;
     lastPluginRevision_ = pluginRevision;
     if (unchanged) return;
@@ -4499,26 +4485,25 @@ void MainComponent::checkFullSceneSafetyNet() {
     if (sceneLoading_ || audioEngine.isSceneRestoreActive() || audioEngine.isOpeningDevices())
         return;
     if (audioEngine.getChannels().empty() || audioEngine.getOutputs().empty()) return;
+    // The autosave capture that is running becomes the net's baseline.
+    if (stateCaptureInFlight_) return;
 
     // A plugin that loads a preset without touching a parameter is invisible
     // to the cheap poll. Capture all plugin state every tenth pass; the other
     // passes compare the structural half, so an idle rig never waits on ten
     // plugin state calls every 30 seconds.
-    const bool deep = !haveObservedBaseline_ || (fullSceneChecks_++ % 10) == 0;
-    const auto scene = audioEngine.makeScene(deep);
-    const auto json = pluginrack::toJson(scene);
-    const auto fingerprint = sceneFingerprint(json);
-    const auto size = static_cast<juce::uint64>(json.size());
-    if (!haveObservedBaseline_) {
-        lastObservedHash_ = fingerprint;
-        lastObservedSize_ = size;
-        haveObservedBaseline_ = true;
+    const bool deep = !safetyNet_.hasFullBaseline() || (++fullSceneChecks_ % 10) == 0;
+    if (!deep) {
+        noteSafetyNetLook(autosave::observeStructure(audioEngine.makeScene(false)));
         return;
     }
-    if (fingerprint == lastObservedHash_ && size == lastObservedSize_) return;
+    captureRigInTurns([this](pluginrack::Scene scene) {
+        noteSafetyNetLook(autosave::observeFull(std::move(scene)));
+    });
+}
 
-    lastObservedHash_ = fingerprint;
-    lastObservedSize_ = size;
+void MainComponent::noteSafetyNetLook(const autosave::Observation& now) {
+    if (!safetyNet_.changed(now)) return;
     if (!sceneChangedSinceSave_) {
         lastSceneChangeMs_ = juce::Time::getMillisecondCounterHiRes();
         autosaveDueSinceMs_ = lastSceneChangeMs_;
@@ -4537,48 +4522,42 @@ void MainComponent::autosaveIfChanged() {
         return;
     if (audioEngine.getChannels().empty() || audioEngine.getOutputs().empty())
         return;
-    // One staged capture at a time: it spans several message turns, and the
-    // 4 Hz timer would otherwise start a second save over the first.
-    if (autosaveCaptureInFlight_) return;
+    if (stateCaptureInFlight_) return;
 
-    autosaveCaptureInFlight_ = true;
-    autosaveCaptureStructureRevision_ = audioEngine.getStructureRevision();
-    autosaveCapturePluginRevision_ = audioEngine.getPluginEditRevision();
+    const auto structureRevision = audioEngine.getStructureRevision();
+    const auto pluginRevision = audioEngine.getPluginEditRevision();
+    captureRigInTurns([this, structureRevision, pluginRevision](pluginrack::Scene scene) {
+        const bool unchanged = audioEngine.getStructureRevision() == structureRevision
+                               && audioEngine.getPluginEditRevision() == pluginRevision;
+        finishAutosave(std::move(scene), unchanged);
+    });
+}
+
+void MainComponent::captureRigInTurns(std::function<void(pluginrack::Scene)> onDone) {
+    stateCaptureInFlight_ = true;
     juce::Component::SafePointer<MainComponent> safe(this);
-    // Capture plugin state one insert per message turn instead of in one
-    // blocking pass: the window keeps painting between plugins.
     audioEngine.captureScenePluginStates(
-        audioEngine.makeScene(false), [safe](pluginrack::Scene scene) mutable {
+        audioEngine.makeScene(false),
+        [safe, onDone = std::move(onDone)](pluginrack::Scene scene) {
             if (safe == nullptr) return;
-            safe->autosaveCaptureInFlight_ = false;
-            const bool unchanged =
-                safe->audioEngine.getStructureRevision()
-                    == safe->autosaveCaptureStructureRevision_
-                && safe->audioEngine.getPluginEditRevision()
-                    == safe->autosaveCapturePluginRevision_;
-            safe->finishAutosave(std::move(scene), unchanged);
+            safe->stateCaptureInFlight_ = false;
+            onDone(std::move(scene));
         });
 }
 
 void MainComponent::finishAutosave(pluginrack::Scene scene, bool unchangedSinceCapture) {
     if (blocksSessionWrites()) {
-        autosaveCaptureInFlight_ = false;
         sceneChangedSinceSave_ = false;
         autosaveDueSinceMs_ = 0.0;
         juce::Logger::writeToLog("autosave skipped: session is read-only or recovery is pending");
         return;
     }
-    const auto json = pluginrack::toJson(scene);
-    const auto fingerprint = sceneFingerprint(json);
-    const auto size = static_cast<juce::uint64>(json.size());
-
     // This capture is also the newest full-scene observation, or the safety
     // net would report the just-saved scene as a change on its next run.
-    lastObservedHash_ = fingerprint;
-    lastObservedSize_ = size;
-    haveObservedBaseline_ = true;
+    const auto seen = autosave::observeFull(scene);
+    safetyNet_.adopt(seen);
 
-    if (haveSavedBaseline_ && fingerprint == lastSavedHash_ && size == lastSavedSize_) {
+    if (lastSaved_ == seen.full) {
         // The edit was undone back to what is already on disk. Only clear when
         // nothing moved during the capture, or a newer edit is lost.
         if (unchangedSinceCapture) {
@@ -4608,9 +4587,7 @@ void MainComponent::finishAutosave(pluginrack::Scene scene, bool unchangedSinceC
         autosaveDueSinceMs_ = lastSceneChangeMs_;
         return;
     }
-    haveSavedBaseline_ = true;
-    lastSavedHash_ = fingerprint;
-    lastSavedSize_ = size;
+    lastSaved_ = seen.full;
     // An edit that landed during the capture keeps the scene dirty; its own
     // autosave follows.
     if (unchangedSinceCapture) {

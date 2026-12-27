@@ -9,6 +9,7 @@
 #include <optional>
 
 #include "AudioEngine.h"
+#include "AutosavePolicy.h"
 #include <pluginrack/SceneDocument.h>
 #include "GettingStarted.h"
 #include "SafeMode.h"
@@ -459,9 +460,15 @@ private:
     // Slow full-scene comparison for plugins that change state without
     // notifying a parameter (preset load, program change).
     void checkFullSceneSafetyNet();
+    // Compares one look with the safety net's baseline and marks the session
+    // unsaved when it moved.
+    void noteSafetyNetLook(const autosave::Observation& now);
     // Writes last.json once the debounce expires, unless the scene already
     // matches what is on disk.
     void autosaveIfChanged();
+    // Reads every plugin's state one insert per message turn, so the window
+    // keeps painting between plugins.
+    void captureRigInTurns(std::function<void(pluginrack::Scene)> onDone);
     void loadScene(bool showMissingMessage);
     // Crash recovery: restores the newest last-scene file after an unclean
     // exit, or starts the normal startup scene when the user declines.
@@ -565,12 +572,9 @@ private:
     // session that never goes quiet still autosaves.
     double autosaveDueSinceMs_ = 0.0;
     bool sceneChangedSinceSave_ = false;
-    // One staged autosave capture at a time: it spans several message turns.
-    bool autosaveCaptureInFlight_ = false;
-    // Revisions when that capture started. An edit made meanwhile must keep the
-    // scene dirty instead of being cleared by the late completion.
-    std::uint64_t autosaveCaptureStructureRevision_ = 0;
-    std::uint64_t autosaveCapturePluginRevision_ = 0;
+    // One staged state capture at a time: it spans several message turns, and
+    // the 4 Hz timer would otherwise start a second one over the first.
+    bool stateCaptureInFlight_ = false;
     // Edits not yet in the active *named* save. Autosave writes the session
     // snapshot, not the named file, so it must never clear this flag.
     bool namedSaveDirty_ = false;
@@ -588,15 +592,12 @@ private:
     // used to leave the user with no save and only a log line.
     bool autosaveFailureShown_ = false;
     bool haveChangeBaseline_ = false;
-    juce::uint64 lastStructureHash_ = 0;
+    autosave::Fingerprint lastStructure_;
     juce::uint64 lastStructureRevision_ = 0;
     juce::uint64 lastPluginRevision_ = 0;
-    juce::uint64 lastSavedHash_ = 0;
-    juce::uint64 lastSavedSize_ = 0;
-    bool haveSavedBaseline_ = false;
-    juce::uint64 lastObservedHash_ = 0;
-    juce::uint64 lastObservedSize_ = 0;
-    bool haveObservedBaseline_ = false;
+    // What the last autosave wrote, and what the safety net saw last.
+    std::optional<autosave::Fingerprint> lastSaved_;
+    autosave::SafetyNet safetyNet_;
     // Startup: the audio restore is queued from the first paint, never from
     // the constructor, so the window is on screen before any device work.
     // Starts the deferred audio start-up and plugin scan once. Called from the
