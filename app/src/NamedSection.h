@@ -130,7 +130,11 @@ public:
     bool create(const wchar_t* name, std::size_t bytes) {
         close();
         path_ = posixIpcName(name, "sec");
-        fd_ = ::shm_open(path_.c_str(), O_CREAT | O_RDWR, 0600);
+        // A name left behind by an owner that was killed still holds that run's
+        // bytes (sequence counters, ready flags). A Windows section always starts
+        // zeroed, so remove any stale object and create a fresh one.
+        ::shm_unlink(path_.c_str());
+        fd_ = ::shm_open(path_.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
         if (fd_ < 0) return fail();
         if (::ftruncate(fd_, static_cast<off_t>(bytes)) != 0 || !map(bytes)) {
             const int saved = errno;

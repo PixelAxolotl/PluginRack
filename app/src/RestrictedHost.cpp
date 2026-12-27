@@ -18,9 +18,6 @@
 #else
 #include <csignal>
 #include <unistd.h>
- #if JUCE_LINUX
-  #include <sys/prctl.h>
- #endif
 #endif
 
 // The child process: the only place in the fault-containment design where
@@ -68,15 +65,13 @@ void terminateWhenParentExits() {
 }
 #else
 // The app can die without telling us (crash, kill -9), and an orphaned host
-// would keep rendering nothing forever. Linux can have the kernel kill us the
-// moment the parent thread exits; the poll below also covers other POSIX
-// systems and the window between fork and the prctl call.
+// would keep rendering nothing forever. Poll the parent process id: it changes
+// to the reaper's the moment the app is gone. PR_SET_PDEATHSIG is deliberately
+// not used: it fires when the forking *thread* exits, and the app spawns hosts
+// from short-lived worker threads, which would kill a healthy host.
 void terminateWhenParentExits() {
     const pid_t parentPid = ::getppid();
     if (parentPid <= 1) return;
- #if JUCE_LINUX
-    ::prctl(PR_SET_PDEATHSIG, SIGKILL);
- #endif
     std::thread([parentPid] {
         for (;;) {
             if (::getppid() != parentPid) ::_exit(0);

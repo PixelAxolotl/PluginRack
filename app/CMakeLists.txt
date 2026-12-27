@@ -176,18 +176,19 @@ if(NOT WIN32)
 endif()
 
 # Plugin crash isolation: the child-process DSP host (PluginProcessHost,
-# RestrictedHost) is portable. The out-of-process editor host is still
-# Windows-only; elsewhere PluginIsolationUnsupported.cpp stands in for it and
-# editors run in the app process.
+# RestrictedHost) and the out-of-process editor host (PluginUiHost) build
+# everywhere; the editor host embeds windows through Win32 or X11.
 target_sources(pluginrack_app PRIVATE
     src/PluginProcessHost.cpp
     src/RestrictedHost.cpp)
-if(WIN32)
-    target_sources(pluginrack_app PRIVATE
-        src/PluginUiHost.cpp
-        src/PluginUiHostClient.cpp)
-else()
-    target_sources(pluginrack_app PRIVATE src/PluginIsolationUnsupported.cpp)
+target_sources(pluginrack_app PRIVATE
+    src/PluginUiHost.cpp
+    src/PluginUiHostClient.cpp)
+if(NOT WIN32)
+    # The editor host embeds the plugin's window through X11 (UiWindowX11.cpp).
+    find_package(X11 REQUIRED)
+    target_sources(pluginrack_app PRIVATE src/UiWindowX11.cpp src/UiWindowX11.h)
+    target_link_libraries(pluginrack_app PRIVATE X11::X11)
 endif()
 
 target_link_libraries(pluginrack_app PRIVATE

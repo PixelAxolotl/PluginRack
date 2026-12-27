@@ -68,3 +68,20 @@ TEST_CASE("closing the owning section releases the name") {
     CHECK(later.error() == kNotFound);
 }
 
+
+#ifndef _WIN32
+TEST_CASE("creating over a stale name starts from a zeroed section") {
+    const auto name = uniqueName(L"PluginRackTest-Stale");
+    pluginHostIpc::NamedSection stale;
+    REQUIRE(stale.create(name.c_str(), 4096));
+    static_cast<unsigned char*>(stale.data())[0] = 0xAB;
+    static_cast<unsigned char*>(stale.data())[4095] = 0xCD;
+
+    // A second creator stands in for a new run after the old owner was killed
+    // without unlinking: it must not inherit the old run's bytes.
+    pluginHostIpc::NamedSection fresh;
+    REQUIRE(fresh.create(name.c_str(), 4096));
+    CHECK(static_cast<unsigned char*>(fresh.data())[0] == 0);
+    CHECK(static_cast<unsigned char*>(fresh.data())[4095] == 0);
+}
+#endif
