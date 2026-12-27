@@ -5493,12 +5493,16 @@ void AudioEngine::captureScenePluginStates(pluginrack::Scene scene,
             else if (target.kind == 1) findInsert(outputs);
             else findInsert(buses);
         }
-        if (slot != nullptr
-            && (slot->pluginHost.hasPlugin() || slot->pluginHost.childHostEnabled())) {
+        if (slot != nullptr) {
             // Manual saves take the same bounded capture as makeScene, so a
             // timed-out child is marked stale instead of its fallback blob
-            // being written as a fresh state.
-            const auto captured = slot->pluginHost.captureState();
+            // being written as a fresh state. A plugin that failed to load has
+            // nobody to ask: it keeps the state its scene came with.
+            const bool live =
+                slot->pluginHost.hasPlugin() || slot->pluginHost.childHostEnabled();
+            const auto captured =
+                live ? slot->pluginHost.captureState()
+                     : PluginHost::StateCapture{slot->savedPluginState, false, false, 0};
             const auto store = [&](auto& strips) {
                 if (target.sceneStrip >= strips.size()) return;
                 auto& strip = strips[target.sceneStrip];

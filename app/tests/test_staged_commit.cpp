@@ -6,6 +6,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <optional>
+
 #include <JuceHeader.h>
 
 #include "AudioEngine.h"
@@ -106,6 +108,26 @@ TEST_CASE("staged restore settles every parallel insert load before it commits")
         CHECK(insert.id == 100 + i);
         CHECK(insert.savedPluginState == "c2F2ZWQ=");
     }
+}
+
+TEST_CASE("a staged capture keeps the settings of a plugin that failed to load") {
+    AudioEngine engine;
+    engine.setChildProcessDsp(true);
+    runStagedRestore(engine, sceneWithFailingInserts(engine, 2));
+
+    std::optional<pluginrack::Scene> saved;
+    engine.captureScenePluginStates(engine.makeScene(false),
+                                    [&](pluginrack::Scene scene) { saved = std::move(scene); });
+    const auto deadline = juce::Time::getMillisecondCounterHiRes() + 10000.0;
+    while (!saved.has_value() && juce::Time::getMillisecondCounterHiRes() < deadline)
+        juce::MessageManager::getInstance()->runDispatchLoopUntil(5);
+
+    // Saving and autosaving both write this scene. Its plugin is only missing
+    // for now; an empty state here would lose the settings for good.
+    REQUIRE(saved.has_value());
+    REQUIRE(saved->channels.front().inserts.size() == 2);
+    for (const auto& insert : saved->channels.front().inserts)
+        CHECK(insert.pluginState == "c2F2ZWQ=");
 }
 
 TEST_CASE("cancelling a staged restore drops every in-flight insert load") {
