@@ -14,7 +14,7 @@
 namespace {
 
 #ifdef _WIN32
-unsigned long currentPid() { return currentPid(); }
+unsigned long currentPid() { return ::GetCurrentProcessId(); }
 constexpr unsigned long kNotFound = ERROR_FILE_NOT_FOUND;
 #else
 unsigned long currentPid() { return static_cast<unsigned long>(::getpid()); }
