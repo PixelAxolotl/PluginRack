@@ -62,12 +62,9 @@ bool isNoSuchDeviceError(const juce::String& message) {
 // strip kind once so each caller links the same specialisation.
 template void retireStripInserts(AudioEngine::Channel& strip);
 template void retireStripInserts(AudioEngine::Output& strip);
-template void retireStripInserts(AudioEngine::Bus& strip);
 
 template bool isStripNameTaken(const std::vector<std::unique_ptr<AudioEngine::Channel>>& strips,
                                std::uint32_t selfId, const juce::String& trimmed);
 template bool isStripNameTaken(const std::vector<std::unique_ptr<AudioEngine::Output>>& strips,
-                               std::uint32_t selfId, const juce::String& trimmed);
-template bool isStripNameTaken(const std::vector<std::unique_ptr<AudioEngine::Bus>>& strips,
                                std::uint32_t selfId, const juce::String& trimmed);
 } // namespace audioengine_detail

@@ -663,6 +663,9 @@ juce::String registerWith (juce::AudioDeviceManager& manager)
 
 #else // ! JUCE_WINDOWS
 
+// Never instantiated off Windows; defined so unique_ptr<Reader> can destroy.
+class WasapiLoopbackDevice::Reader {};
+
 WasapiLoopbackDevice::WasapiLoopbackDevice()
     : juce::AudioIODevice (kDeviceName, "WASAPI Loopback")
 {
