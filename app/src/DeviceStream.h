@@ -50,6 +50,11 @@ namespace DeviceThreading {
 // (see setMessageThreadJoining), fn runs in place instead.
 void runOnMessageThreadAndWait(const std::function<void()>& fn);
 
+// Runs the calls above that are still queued. The message thread must call this
+// while it blocks on a device helper: it is not pumping messages then, and the
+// helper it waits for may be waiting for it. No-op on any other thread.
+void serviceMessageThreadCalls();
+
 // Set by the message thread immediately before it blocks waiting for a device
 // worker to exit. Those workers then close in place rather than queue work
 // onto a thread that is not pumping messages, which would deadlock.

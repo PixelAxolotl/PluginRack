@@ -9,10 +9,16 @@
 
 #include <atomic>
 #include <mutex>
+#include <chrono>
 #include <thread>
 
+#if JUCE_WINDOWS
 #include <tlhelp32.h>
 #include <windows.h>
+#else
+#include <csignal>
+#include <unistd.h>
+#endif
 
 // The child process: the only place in the fault-containment design where
 // plugin code runs with permission to die. It opens no devices (ASIO is single
@@ -21,6 +27,7 @@
 
 namespace {
 
+#if JUCE_WINDOWS
 DWORD parentProcessId() {
     const HANDLE snapshot = ::CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snapshot == INVALID_HANDLE_VALUE) return 0;
@@ -56,6 +63,23 @@ void terminateWhenParentExits() {
         ::TerminateProcess(::GetCurrentProcess(), 0);
     }).detach();
 }
+#else
+// The app can die without telling us (crash, kill -9), and an orphaned host
+// would keep rendering nothing forever. Poll the parent process id: it changes
+// to the reaper's the moment the app is gone. PR_SET_PDEATHSIG is deliberately
+// not used: it fires when the forking *thread* exits, and the app spawns hosts
+// from short-lived worker threads, which would kill a healthy host.
+void terminateWhenParentExits() {
+    const pid_t parentPid = ::getppid();
+    if (parentPid <= 1) return;
+    std::thread([parentPid] {
+        for (;;) {
+            if (::getppid() != parentPid) ::_exit(0);
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        }
+    }).detach();
+}
+#endif
 
 juce::String errorReply(const juce::String& message) {
     auto* object = new juce::DynamicObject();
@@ -129,7 +153,13 @@ int RestrictedHost::runHost(const juce::File& file, int pluginUniqueId,
     auto* control = static_cast<pluginHostIpc::ControlSection*>(controlSection.data());
     // Record the pid before anything can go wrong, so a fault record always
     // names the process that died.
-    control->hostPid.store(static_cast<std::uint32_t>(::GetCurrentProcessId()),
+    control->hostPid.store(
+#if JUCE_WINDOWS
+                                               static_cast<std::uint32_t>(::GetCurrentProcessId())
+#else
+                                               static_cast<std::uint32_t>(::getpid())
+#endif
+,
                            std::memory_order_release);
 
     // Failures after this point also publish the ready flag: the app polls the
@@ -591,8 +621,13 @@ int RestrictedHost::runHost(const juce::File& file, int pluginUniqueId,
         // has to register itself. The control thread must not hold the class.
         realtime::registerProAudioThread();
         for (;;) {
-            if (::WaitForSingleObject(requestEvent.nativeHandle(), INFINITE)
-                == WAIT_OBJECT_0) {
+#if JUCE_WINDOWS
+            const bool requested =
+                ::WaitForSingleObject(requestEvent.nativeHandle(), INFINITE) == WAIT_OBJECT_0;
+#else
+            const bool requested = requestEvent.wait(0xFFFFFFFFul);
+#endif
+            if (requested) {
                 std::lock_guard<std::mutex> gate(audioGate);
                 processOneBlock();
             }
@@ -602,6 +637,7 @@ int RestrictedHost::runHost(const juce::File& file, int pluginUniqueId,
     // The main thread stays the JUCE message thread so VST3 prepare/state
     // calls work, and it pumps async plugin notifications (such as latency
     // changes) while waiting for control requests.
+#if JUCE_WINDOWS
     const HANDLE controlHandle = controlRequestEvent.nativeHandle();
     for (;;) {
         const DWORD signalled =
@@ -613,4 +649,12 @@ int RestrictedHost::runHost(const juce::File& file, int pluginUniqueId,
             ::DispatchMessageW(&message);
         }
     }
+#else
+    // Wake immediately on a control request, otherwise run the JUCE dispatch
+    // loop for the same 5 ms slice the Windows pump uses.
+    for (;;) {
+        if (controlRequestEvent.wait(5)) serviceControl();
+        juce::MessageManager::getInstance()->runDispatchLoopUntil(0);
+    }
+#endif
 }

@@ -3,6 +3,7 @@
 #include "WasapiLoopbackDecode.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <thread>
@@ -10,8 +11,11 @@
 
 #if JUCE_WINDOWS
 #include <audioclient.h>
+#include <audioclientactivationparams.h>
+#include <audiopolicy.h>
 #include <mmdeviceapi.h>
 #include <objbase.h>
+#include <propidl.h>
 #ifdef max
 #undef max
 #endif
@@ -57,6 +61,222 @@ private:
 juce::String hresultMessage (const char* what, HRESULT hr)
 {
     return juce::String (what) + " (0x" + juce::String::toHexString ((int) hr) + ")";
+}
+
+// One application that currently owns an audio session on a render endpoint.
+struct AppSession
+{
+    DWORD pid = 0;
+    juce::String exeName;
+    ULONGLONG createdAt = 0; // FILETIME ticks; the oldest process is the tree root
+};
+
+ULONGLONG fileTimeToTicks (const FILETIME& ft) noexcept
+{
+    ULARGE_INTEGER u;
+    u.LowPart = ft.dwLowDateTime;
+    u.HighPart = ft.dwHighDateTime;
+    return u.QuadPart;
+}
+
+// Lists the processes that own an audio session on any active render
+// endpoint, excluding the system-sounds session and PluginRack itself. Safe
+// to call from any thread; it initialises COM for the call only.
+std::vector<AppSession> enumerateAppSessions()
+{
+    std::vector<AppSession> found;
+    const auto init = CoInitializeEx (nullptr, COINIT_MULTITHREADED);
+    const bool shouldUninit = SUCCEEDED (init);
+
+    ComRef<IMMDeviceEnumerator> enumerator;
+    if (SUCCEEDED (CoCreateInstance (__uuidof (MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                     __uuidof (IMMDeviceEnumerator),
+                                     reinterpret_cast<void**> (enumerator.resetAndGetPointerAddress())))
+        && enumerator)
+    {
+        ComRef<IMMDeviceCollection> endpoints;
+        UINT endpointCount = 0;
+        if (SUCCEEDED (enumerator->EnumAudioEndpoints (eRender, DEVICE_STATE_ACTIVE,
+                                                       endpoints.resetAndGetPointerAddress()))
+            && endpoints && SUCCEEDED (endpoints->GetCount (&endpointCount)))
+        {
+            const DWORD ownPid = GetCurrentProcessId();
+            for (UINT e = 0; e < endpointCount; ++e)
+            {
+                ComRef<IMMDevice> endpoint;
+                if (FAILED (endpoints->Item (e, endpoint.resetAndGetPointerAddress())) || ! endpoint)
+                    continue;
+                ComRef<IAudioSessionManager2> manager;
+                if (FAILED (endpoint->Activate (__uuidof (IAudioSessionManager2), CLSCTX_ALL, nullptr,
+                                                reinterpret_cast<void**> (manager.resetAndGetPointerAddress())))
+                    || ! manager)
+                    continue;
+                ComRef<IAudioSessionEnumerator> sessions;
+                int sessionCount = 0;
+                if (FAILED (manager->GetSessionEnumerator (sessions.resetAndGetPointerAddress()))
+                    || ! sessions || FAILED (sessions->GetCount (&sessionCount)))
+                    continue;
+                for (int i = 0; i < sessionCount; ++i)
+                {
+                    ComRef<IAudioSessionControl> control;
+                    if (FAILED (sessions->GetSession (i, control.resetAndGetPointerAddress())) || ! control)
+                        continue;
+                    ComRef<IAudioSessionControl2> control2;
+                    if (FAILED (control->QueryInterface (__uuidof (IAudioSessionControl2),
+                                reinterpret_cast<void**> (control2.resetAndGetPointerAddress())))
+                        || ! control2)
+                        continue;
+                    if (control2->IsSystemSoundsSession() == S_OK)
+                        continue;
+                    DWORD pid = 0;
+                    if (FAILED (control2->GetProcessId (&pid)) || pid == 0 || pid == ownPid)
+                        continue;
+                    HANDLE process = OpenProcess (PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+                    if (process == nullptr)
+                        continue;
+                    wchar_t path[MAX_PATH] = {};
+                    DWORD pathLen = MAX_PATH;
+                    FILETIME created {}, exited {}, kernel {}, user {};
+                    const bool named = QueryFullProcessImageNameW (process, 0, path, &pathLen) != 0;
+                    const bool timed = GetProcessTimes (process, &created, &exited, &kernel, &user) != 0;
+                    CloseHandle (process);
+                    if (! named)
+                        continue;
+                    AppSession app;
+                    app.pid = pid;
+                    app.exeName = juce::File (juce::String (path)).getFileName();
+                    app.createdAt = timed ? fileTimeToTicks (created) : 0;
+                    if (app.exeName.isNotEmpty())
+                        found.push_back (app);
+                }
+            }
+        }
+    }
+
+    if (shouldUninit)
+        CoUninitialize();
+    return found;
+}
+
+// Completion handler for ActivateAudioInterfaceAsync. It owns the event the
+// opener waits on, and is agile so Windows can complete it on its own thread.
+class ActivateHandler final : public IActivateAudioInterfaceCompletionHandler,
+                              public IAgileObject
+{
+public:
+    ActivateHandler() : event_ (CreateEvent (nullptr, TRUE, FALSE, nullptr)) {}
+    ActivateHandler (const ActivateHandler&) = delete;
+    ActivateHandler& operator= (const ActivateHandler&) = delete;
+
+    bool waitFor (DWORD timeoutMs) const
+    {
+        return event_ != nullptr && WaitForSingleObject (event_, timeoutMs) == WAIT_OBJECT_0;
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() override { return (ULONG) ++refs_; }
+    ULONG STDMETHODCALLTYPE Release() override
+    {
+        const long left = --refs_;
+        if (left == 0)
+        {
+            if (event_ != nullptr)
+                CloseHandle (event_);
+            delete this;
+        }
+        return (ULONG) left;
+    }
+    HRESULT STDMETHODCALLTYPE QueryInterface (REFIID riid, void** out) override
+    {
+        if (out == nullptr)
+            return E_POINTER;
+        if (riid == __uuidof (IUnknown) || riid == __uuidof (IActivateAudioInterfaceCompletionHandler))
+            *out = static_cast<IActivateAudioInterfaceCompletionHandler*> (this);
+        else if (riid == __uuidof (IAgileObject))
+            *out = static_cast<IAgileObject*> (this);
+        else
+        {
+            *out = nullptr;
+            return E_NOINTERFACE;
+        }
+        AddRef();
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE ActivateCompleted (IActivateAudioInterfaceAsyncOperation*) override
+    {
+        if (event_ != nullptr)
+            SetEvent (event_);
+        return S_OK;
+    }
+
+private:
+    ~ActivateHandler() = default;
+    std::atomic<long> refs_ { 1 };
+    HANDLE event_ = nullptr;
+};
+
+// Opens an IAudioClient that captures one process tree, whatever endpoint the
+// process plays to. Needs Windows 10 build 20348 or later.
+HRESULT activateProcessLoopback (DWORD pid, ComRef<IAudioClient>& client)
+{
+    AUDIOCLIENT_ACTIVATION_PARAMS params {};
+    params.ActivationType = AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK;
+    params.ProcessLoopbackParams.TargetProcessId = pid;
+    params.ProcessLoopbackParams.ProcessLoopbackMode = PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE;
+
+    PROPVARIANT activation {};
+    activation.vt = VT_BLOB;
+    activation.blob.cbSize = sizeof (params);
+    activation.blob.pBlobData = reinterpret_cast<BYTE*> (&params);
+
+    auto* handler = new ActivateHandler();
+    IActivateAudioInterfaceAsyncOperation* operation = nullptr;
+    HRESULT hr = ActivateAudioInterfaceAsync (VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+                                              __uuidof (IAudioClient), &activation,
+                                              handler, &operation);
+    if (SUCCEEDED (hr))
+    {
+        if (! handler->waitFor (5000))
+        {
+            hr = HRESULT_FROM_WIN32 (WAIT_TIMEOUT);
+        }
+        else
+        {
+            HRESULT activateResult = E_FAIL;
+            IUnknown* unknown = nullptr;
+            hr = operation->GetActivateResult (&activateResult, &unknown);
+            if (SUCCEEDED (hr))
+                hr = activateResult;
+            if (SUCCEEDED (hr) && unknown != nullptr)
+                hr = unknown->QueryInterface (__uuidof (IAudioClient),
+                        reinterpret_cast<void**> (client.resetAndGetPointerAddress()));
+            if (unknown != nullptr)
+                unknown->Release();
+        }
+    }
+    if (operation != nullptr)
+        operation->Release();
+    handler->Release();
+    return hr;
+}
+
+// Among the running processes with this executable name, the oldest is the
+// root of the tree (a browser's audio runs in a child of the main process), so
+// capturing its tree takes every helper process too.
+DWORD findAppRootPid (const juce::String& exeName)
+{
+    DWORD pid = 0;
+    ULONGLONG oldest = 0;
+    for (const auto& app : enumerateAppSessions())
+    {
+        if (! app.exeName.equalsIgnoreCase (exeName))
+            continue;
+        if (pid == 0 || app.createdAt < oldest)
+        {
+            pid = app.pid;
+            oldest = app.createdAt;
+        }
+    }
+    return pid;
 }
 } // namespace
 
@@ -252,7 +472,7 @@ private:
     std::vector<const float*> inputPtrs_;
 };
 
-struct WasapiLoopbackHandles
+struct WasapiLoopbackDevice::Handles
 {
     ComRef<IAudioClient> client;
     ComRef<IAudioCaptureClient> capture;
@@ -271,17 +491,12 @@ struct WasapiLoopbackHandles
         srcBits = 0;
         streamLatency = 0;
     }
-    static WasapiLoopbackHandles& get();
 };
 
-WasapiLoopbackHandles& WasapiLoopbackHandles::get()
-{
-    static WasapiLoopbackHandles instance;
-    return instance;
-}
-
-WasapiLoopbackDevice::WasapiLoopbackDevice()
-    : juce::AudioIODevice (kDeviceName, "WASAPI Loopback")
+WasapiLoopbackDevice::WasapiLoopbackDevice (const juce::String& deviceName)
+    : juce::AudioIODevice (deviceName, "WASAPI Loopback"),
+      h_ (std::make_unique<Handles>()),
+      targetExe_ (juce::String (wasapiloopback::appExeFromName (deviceName.toStdString())))
 {
 }
 
@@ -345,48 +560,55 @@ juce::String WasapiLoopbackDevice::open (const juce::BigInteger& inputChannels,
     const bool shouldUninit = SUCCEEDED (init);
 
     juce::String error;
-    auto& h = WasapiLoopbackHandles::get();
+    auto& h = *h_;
     h.releaseClients();
 
-    ComRef<IMMDeviceEnumerator> enumerator;
-    HRESULT hr = CoCreateInstance (__uuidof (MMDeviceEnumerator), nullptr, CLSCTX_ALL,
-                                   __uuidof (IMMDeviceEnumerator),
-                                   reinterpret_cast<void**> (enumerator.resetAndGetPointerAddress()));
-    if (FAILED (hr) || ! enumerator)
-    {
-        error = hresultMessage ("No default render endpoint", hr);
-    }
-
+    const bool appCapture = targetExe_.isNotEmpty();
+    HRESULT hr = S_OK;
     ComRef<IMMDevice> endpoint;
-    if (error.isEmpty())
+    int mixChannels = 2;
+
+    if (! appCapture)
     {
-        hr = enumerator->GetDefaultAudioEndpoint (eRender, eMultimedia,
-                                                 endpoint.resetAndGetPointerAddress());
-        if (FAILED (hr) || ! endpoint)
+        ComRef<IMMDeviceEnumerator> enumerator;
+        hr = CoCreateInstance (__uuidof (MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                               __uuidof (IMMDeviceEnumerator),
+                               reinterpret_cast<void**> (enumerator.resetAndGetPointerAddress()));
+        if (FAILED (hr) || ! enumerator)
+        {
             error = hresultMessage ("No default render endpoint", hr);
-    }
-
-    WAVEFORMATEX* mix = nullptr;
-    if (error.isEmpty())
-    {
-        ComRef<IAudioClient> probe;
-        hr = endpoint->Activate (__uuidof (IAudioClient), CLSCTX_ALL, nullptr,
-                                 reinterpret_cast<void**> (probe.resetAndGetPointerAddress()));
-        if (FAILED (hr) || ! probe)
-        {
-            error = hresultMessage ("Audio client unavailable", hr);
         }
-        else
-        {
-            hr = probe->GetMixFormat (&mix);
-            if (FAILED (hr) || mix == nullptr)
-                error = hresultMessage ("Mix format unavailable", hr);
-        }
-    }
 
-    const int mixChannels = (mix != nullptr) ? (int) mix->nChannels : 2;
-    if (mix != nullptr)
-        CoTaskMemFree (mix);
+        if (error.isEmpty())
+        {
+            hr = enumerator->GetDefaultAudioEndpoint (eRender, eMultimedia,
+                                                     endpoint.resetAndGetPointerAddress());
+            if (FAILED (hr) || ! endpoint)
+                error = hresultMessage ("No default render endpoint", hr);
+        }
+
+        WAVEFORMATEX* mix = nullptr;
+        if (error.isEmpty())
+        {
+            ComRef<IAudioClient> probe;
+            hr = endpoint->Activate (__uuidof (IAudioClient), CLSCTX_ALL, nullptr,
+                                     reinterpret_cast<void**> (probe.resetAndGetPointerAddress()));
+            if (FAILED (hr) || ! probe)
+            {
+                error = hresultMessage ("Audio client unavailable", hr);
+            }
+            else
+            {
+                hr = probe->GetMixFormat (&mix);
+                if (FAILED (hr) || mix == nullptr)
+                    error = hresultMessage ("Mix format unavailable", hr);
+            }
+        }
+
+        mixChannels = (mix != nullptr) ? (int) mix->nChannels : 2;
+        if (mix != nullptr)
+            CoTaskMemFree (mix);
+    }
 
     const int numChannels = juce::jmin (2, juce::jmax (1, juce::jmin (requested, mixChannels)));
 
@@ -406,10 +628,30 @@ juce::String WasapiLoopbackDevice::open (const juce::BigInteger& inputChannels,
 
     if (error.isEmpty())
     {
-        hr = endpoint->Activate (__uuidof (IAudioClient), CLSCTX_ALL, nullptr,
-                                 reinterpret_cast<void**> (h.client.resetAndGetPointerAddress()));
-        if (FAILED (hr) || ! h.client)
-            error = hresultMessage ("Audio client unavailable", hr);
+        if (appCapture)
+        {
+            // The app is matched by executable name each time the device
+            // opens, so a restarted app is found again. The audio client comes
+            // from the process-loopback virtual device, not an endpoint.
+            const DWORD pid = findAppRootPid (targetExe_);
+            if (pid == 0)
+            {
+                error = targetExe_ + " is not playing audio.";
+            }
+            else
+            {
+                hr = activateProcessLoopback (pid, h.client);
+                if (FAILED (hr) || ! h.client)
+                    error = hresultMessage ("Per-app capture unavailable (needs Windows 11)", hr);
+            }
+        }
+        else
+        {
+            hr = endpoint->Activate (__uuidof (IAudioClient), CLSCTX_ALL, nullptr,
+                                     reinterpret_cast<void**> (h.client.resetAndGetPointerAddress()));
+            if (FAILED (hr) || ! h.client)
+                error = hresultMessage ("Audio client unavailable", hr);
+        }
     }
 
     if (error.isEmpty())
@@ -420,7 +662,8 @@ juce::String WasapiLoopbackDevice::open (const juce::BigInteger& inputChannels,
                                    0, 0, &wanted.Format, nullptr);
         if (FAILED (hr))
         {
-            error = hresultMessage ("Loopback shared-mode init failed", hr);
+            error = hresultMessage (appCapture ? "App capture init failed"
+                                               : "Loopback shared-mode init failed", hr);
         }
         else
         {
@@ -434,7 +677,14 @@ juce::String WasapiLoopbackDevice::open (const juce::BigInteger& inputChannels,
                      || ! h.capture)
                 error = hresultMessage ("Capture client unavailable", hr);
             else if (FAILED (hr = h.client->GetStreamLatency (&h.streamLatency)))
-                error = hresultMessage ("Stream latency unavailable", hr);
+            {
+                // Process-loopback clients may not report a latency; treat it
+                // as zero rather than failing an otherwise working stream.
+                if (appCapture)
+                    h.streamLatency = 0;
+                else
+                    error = hresultMessage ("Stream latency unavailable", hr);
+            }
         }
     }
 
@@ -477,7 +727,7 @@ void WasapiLoopbackDevice::close()
 {
     const juce::ScopedLock sl (stateLock_);
     stop();
-    auto& h = WasapiLoopbackHandles::get();
+    auto& h = *h_;
     if (h.event != nullptr)
     {
         CloseHandle (h.event);
@@ -511,7 +761,7 @@ void WasapiLoopbackDevice::start (juce::AudioIODeviceCallback* callback)
         lastError_ = "No callback.";
         return;
     }
-    auto& h = WasapiLoopbackHandles::get();
+    auto& h = *h_;
     if (h.client.get() == nullptr || h.capture.get() == nullptr || h.event == nullptr)
     {
         lastError_ = "Device is not open.";
@@ -618,11 +868,23 @@ WasapiLoopbackDeviceType::WasapiLoopbackDeviceType()
 
 void WasapiLoopbackDeviceType::scanForDevices()
 {
+    // One entry per executable that owns an audio session right now. The scan
+    // is a COM walk of the render endpoints, so callers that list devices
+    // often (the engine's cached snapshot) pay it once per refresh.
+    juce::StringArray apps;
+    for (const auto& session : enumerateAppSessions())
+        apps.addIfNotAlreadyThere (juce::String (wasapiloopback::appDeviceName (
+            session.exeName.toStdString())));
+    apps.sort (true);
+    appDeviceNames_ = apps;
 }
 
 juce::StringArray WasapiLoopbackDeviceType::getDeviceNames (bool) const
 {
-    return { WasapiLoopbackDevice::kDeviceName };
+    juce::StringArray names;
+    names.add (WasapiLoopbackDevice::kDeviceName);
+    names.addArray (appDeviceNames_);
+    return names;
 }
 
 int WasapiLoopbackDeviceType::getDefaultDeviceIndex (bool) const
@@ -632,17 +894,18 @@ int WasapiLoopbackDeviceType::getDefaultDeviceIndex (bool) const
 
 int WasapiLoopbackDeviceType::getIndexOfDevice (juce::AudioIODevice* device, bool) const
 {
-    if (dynamic_cast<WasapiLoopbackDevice*> (device) != nullptr)
-        return 0;
-    return -1;
+    if (dynamic_cast<WasapiLoopbackDevice*> (device) == nullptr)
+        return -1;
+    return getDeviceNames (true).indexOf (device->getName());
 }
 
 juce::AudioIODevice* WasapiLoopbackDeviceType::createDevice (const juce::String& outputDeviceName,
                                                             const juce::String& inputDeviceName)
 {
-    if (outputDeviceName == WasapiLoopbackDevice::kDeviceName
-        || inputDeviceName == WasapiLoopbackDevice::kDeviceName)
-        return new WasapiLoopbackDevice();
+    // Output names are ignored on purpose: callers pass one name for both.
+    for (const auto& name : { outputDeviceName, inputDeviceName })
+        if (wasapiloopback::isLoopbackDeviceName (name.toStdString()))
+            return new WasapiLoopbackDevice (name);
     return nullptr;
 }
 
@@ -661,10 +924,14 @@ juce::String registerWith (juce::AudioDeviceManager& manager)
 }
 } // namespace WasapiLoopback
 
-#else // ! JUCE_WINDOWS
+#elif ! defined (PLUGINRACK_HAVE_PIPEWIRE) // no per-app capture backend on this build
 
-WasapiLoopbackDevice::WasapiLoopbackDevice()
-    : juce::AudioIODevice (kDeviceName, "WASAPI Loopback")
+// Never instantiated off Windows; defined so the unique_ptrs can destroy.
+class WasapiLoopbackDevice::Reader {};
+struct WasapiLoopbackDevice::Handles {};
+
+WasapiLoopbackDevice::WasapiLoopbackDevice (const juce::String& deviceName)
+    : juce::AudioIODevice (deviceName, "WASAPI Loopback")
 {
 }
 WasapiLoopbackDevice::~WasapiLoopbackDevice() = default;

@@ -296,3 +296,33 @@ TEST_CASE("selectPreferredBackend returns empty when no reported backend matches
     CHECK(pluginrack::selectPreferredBackend(policy, {"DirectSound"}).empty());
     CHECK(pluginrack::selectPreferredBackend(policy, {DeviceTypeNames::exclusive}).empty());
 }
+
+TEST_CASE("POSIX backend order prefers JACK over ALSA and offers nothing else") {
+    const auto order = pluginrack::posixDeviceTypeOrder();
+    REQUIRE(order.size() == 2);
+    CHECK(order[0] == DeviceTypeNames::jack);
+    CHECK(order[1] == DeviceTypeNames::alsa);
+    CHECK_FALSE(contains(order, DeviceTypeNames::shared));
+    CHECK_FALSE(contains(order, DeviceTypeNames::asio));
+}
+
+TEST_CASE("JACK and ALSA are recognised, tagged and mapped to cache modes") {
+    CHECK(pluginrack::deviceBackendOf("JACK") == DeviceBackend::Jack);
+    CHECK(pluginrack::deviceBackendOf("ALSA") == DeviceBackend::Alsa);
+    CHECK(pluginrack::deviceBackendTag(DeviceBackend::Jack) == "JACK");
+    CHECK(pluginrack::deviceBackendTag(DeviceBackend::Alsa) == "ALSA");
+    CHECK(pluginrack::deviceModeId(DeviceBackend::Jack) == "jack");
+    CHECK(pluginrack::deviceModeId(DeviceBackend::Alsa) == "alsa");
+    CHECK(pluginrack::deviceTypeNameForCacheMode("jack") == DeviceTypeNames::jack);
+    CHECK(pluginrack::deviceTypeNameForCacheMode("ALSA") == DeviceTypeNames::alsa);
+}
+
+TEST_CASE("a type hint rotates the POSIX order and ignores a type that is not in it") {
+    const auto hinted = pluginrack::applyTypeHint(pluginrack::posixDeviceTypeOrder(), "ALSA");
+    REQUIRE(hinted.size() == 2);
+    CHECK(hinted[0] == DeviceTypeNames::alsa);
+    CHECK(hinted[1] == DeviceTypeNames::jack);
+    const auto ignored =
+        pluginrack::applyTypeHint(pluginrack::posixDeviceTypeOrder(), DeviceTypeNames::asio);
+    CHECK(ignored[0] == DeviceTypeNames::jack);
+}

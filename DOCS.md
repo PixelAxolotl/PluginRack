@@ -242,7 +242,8 @@ Buffer sizes and tuning switches in **Settings** are **staged**—nothing restar
 
 | Requirement | Notes |
 | --- | --- |
-| **Windows 10/11 x64** | Only tested desktop target today (architecture keeps macOS/Linux core builds working). |
+| **Windows 10/11 x64** | The supported desktop target. |
+| **Linux x64 (experimental)** | The app builds with GCC or Clang and runs through JACK (including PipeWire's JACK layer) or ALSA, preferring JACK; plugin DSP and editors run in crash-isolated child processes like on Windows (`--in-process-dsp` turns that off). Build dependencies: `libasound2-dev libfreetype-dev libfontconfig1-dev libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxext-dev libxi-dev libgl-dev` and optionally `libjack-jackd2-dev` for JACK; configure with `-DPLUGINRACK_PATCH_JUCE_WASAPI_PROBE=OFF`. Editors embed through X11, so Wayland desktops use XWayland. System loopback capture and per-device latency tuning are Windows-only so far. |
 | **CMake ≥ 3.28** | `CMakePresets.json` uses the `Ninja` generator. |
 | **Ninja** | Ensure `ninja` is on `PATH` (or select another CMake generator). |
 | **MSVC (C++20)** | Visual Studio 2022+ or Build Tools; run from Developer PowerShell / after `vcvars64.bat`. |
@@ -364,9 +365,8 @@ core/    Platform-independent C++20 audio/routing core (no JUCE dependency)
                               SaturationEffect, Meters, LoudnessMeter,
                               OfflineRenderer, WavWriter, StreamingWav, Recorder, ClockFailover, LatencyProfile, etc.
                               LoudnessStats, TruePeak, ClipLatch, PhaseCorrelation, StripMetering, SpectrumTap,
-                              OfflineRenderer, WavWriter, ClockFailover, LatencyProfile, etc.
   src/
-tests/   Catch2 tests for core DSP/scenes/routing and source-level audio-path invariants (test_underrun_paths.cpp)
+tests/   Catch2 tests for core DSP/scenes/routing (app-level tests live in app/tests/)
 tools/   render_cli (pluginrack-render), build-and-copy.ps1, juce-patches/
 docs/    Design specs, implementation plans, codebase reviews, and status handoff
 ```
@@ -394,7 +394,7 @@ git -C "$JUCE_DIR" apply -R tools/juce-patches/0001-wasapi-probe-cap.patch
 - **Safe stream replacement:** Device streams are swapped only after a successful open; failed opens preserve the active configuration.
 - **Lock-free `makeScene()` state capture:** Copy strip state under `stateLock`, then release the lock before calling `getStateAsBase64()` on plugins so slow plugins never starve `render()`.
 - **Compiler warnings & symbols:** MSVC builds compile with `/W4 /WX` and emit `PluginRack.pdb` alongside `PluginRack.exe`.
-- **Source-pin tests:** `tests/test_underrun_paths.cpp` inspects engine sources (`readAudioEngineSource()`) to preserve real-time and lifecycle invariants.
+- **Executed invariant tests:** real-time and lifecycle invariants are checked by tests that run engine code (`tests/test_device_open_gate.cpp`, `app/tests/test_staged_commit.cpp`, `app/tests/test_render_stages.cpp`). The old source-text pin suite (`test_underrun_paths.cpp`) was removed.
 - **UI consistency:** Use `theme::ui` (`app/src/Theme.h`), `PageHeader`, and `ConsoleLookAndFeel` for new UI surfaces, size input menus dynamically from `DeviceState::availableInputs`, and keep **Reset to Defaults** complete for all strip/effect/chain/routing state.
 
 ---

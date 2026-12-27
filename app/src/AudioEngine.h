@@ -744,7 +744,7 @@ public:
         double inputFifoDelayMs = 0.0;     // capture read delay (the jitter buffer)
         double outputDeviceLatencyMs = 0.0; // driver-reported playback latency only
         double outputBufferMs = 0.0;        // one device buffer on the clock output
-        double unexpectedMs = 0.0;          // measured - predicted; 0 when not measured
+        double unexpectedMs = 0.0;          // measuredMs - totalMs; 0 when not measured
         int inputBufferSize = 0;
         int outputBufferSize = 0;
         // What the user asked for (0 = "Auto: whatever the driver defaults
@@ -762,7 +762,13 @@ public:
         juce::String maxInsertName;
         double maxInsertMs = 0.0;
         bool valid = false;
+        // Measured input-to-output latency: the click's loop plus the capture
+        // read delay and plugin chain it never passes through. Comparable
+        // with totalMs; unexpectedMs is their difference.
         double measuredMs = 0.0;
+        // The raw click loop alone: clock output FIFO + output device + cable
+        // + input device, on the capture clock.
+        double measuredLoopMs = 0.0;
         bool measuredValid = false;
         bool measureFailed = false;
         // True when capture and playback are different devices. Duplex is then
@@ -1139,6 +1145,8 @@ public:
     // opened wide enough for the highest physical index it maps. Callers that
     // change inputChannels/layout must re-assign the device or call this.
     void prepareInputs();
+    // prepareInputs on a worker when called from the message thread.
+    void prepareInputsWithoutBlocking();
 
     std::uint32_t addChannel();
     // Removes a channel and its routes. Returns an empty string on success, or

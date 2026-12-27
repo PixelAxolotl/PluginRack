@@ -87,15 +87,13 @@ target_sources(pluginrack_app PRIVATE
     src/PluginHost.h
     src/PluginHostIpc.h
     src/PluginIpcLayout.h
-    src/PluginProcessHost.cpp
     src/PluginProcessHost.h
-    src/RestrictedHost.cpp
     src/RestrictedHost.h
-    src/PluginUiHost.cpp
     src/PluginUiHost.h
-    src/PluginUiHostClient.cpp
     src/PluginUiHostClient.h
     src/PluginLibrary.cpp
+    src/WasapiLoopbackCapture.cpp
+    src/WindowsEndpointFormat.cpp
     src/PluginLibrary.h
     src/PluginMenu.cpp
     src/PluginMenu.h
@@ -151,9 +149,8 @@ target_sources(pluginrack_app PRIVATE
     src/Theme.h
     src/ValueEditSlider.cpp
     src/ValueEditSlider.h
-    src/WasapiLoopbackCapture.cpp
     src/WasapiLoopbackCapture.h
-    src/WindowsEndpointFormat.cpp
+    src/WasapiLoopbackNames.h
     src/WindowsEndpointFormat.h
     src/WrappedLabel.h)
 
@@ -175,6 +172,49 @@ target_compile_definitions(pluginrack_app PRIVATE
 # ASIO as unavailable.
 if(EXISTS "${JUCE_DIR}/modules/juce_audio_devices/native/asio/iasiodrv.h")
     target_compile_definitions(pluginrack_app PRIVATE JUCE_ASIO=1)
+endif()
+
+# The Linux DSP child pumps JUCE's message queue by hand from RestrictedHost
+# (Windows pumps Win32 messages instead), which needs the modal-loop API.
+if(NOT WIN32)
+    target_compile_definitions(pluginrack_app PRIVATE JUCE_MODAL_LOOPS_PERMITTED=1)
+endif()
+
+# Plugin crash isolation: the child-process DSP host (PluginProcessHost,
+# RestrictedHost) and the out-of-process editor host (PluginUiHost) build
+# everywhere; the editor host embeds windows through Win32 or X11.
+target_sources(pluginrack_app PRIVATE
+    src/PluginProcessHost.cpp
+    src/RestrictedHost.cpp)
+target_sources(pluginrack_app PRIVATE
+    src/PluginUiHost.cpp
+    src/PluginUiHostClient.cpp)
+if(NOT WIN32)
+    # JACK (and PipeWire's JACK layer) is optional: JUCE needs the client
+    # header at compile time and loads the library at run time.
+    include(CheckIncludeFile)
+    check_include_file("jack/jack.h" PLUGINRACK_HAVE_JACK_HEADER)
+    if(PLUGINRACK_HAVE_JACK_HEADER)
+        target_compile_definitions(pluginrack_app PRIVATE JUCE_JACK=1)
+    endif()
+    # Per-app capture talks to PipeWire directly. It is optional: without
+    # libpipewire the loopback type stays an empty stub.
+    find_package(PkgConfig QUIET)
+    if(PKG_CONFIG_FOUND)
+        pkg_check_modules(PLUGINRACK_PIPEWIRE QUIET IMPORTED_TARGET libpipewire-0.3)
+    endif()
+    if(PLUGINRACK_PIPEWIRE_FOUND)
+        target_sources(pluginrack_app PRIVATE src/PipewireAppCapture.cpp)
+        target_compile_definitions(pluginrack_app PRIVATE PLUGINRACK_HAVE_PIPEWIRE=1)
+        target_link_libraries(pluginrack_app PRIVATE PkgConfig::PLUGINRACK_PIPEWIRE)
+        message(STATUS "PluginRack: PipeWire found, Linux per-app capture enabled")
+    else()
+        message(STATUS "PluginRack: libpipewire-0.3 not found, Linux per-app capture disabled")
+    endif()
+    # The editor host embeds the plugin's window through X11 (UiWindowX11.cpp).
+    find_package(X11 REQUIRED)
+    target_sources(pluginrack_app PRIVATE src/UiWindowX11.cpp src/UiWindowX11.h)
+    target_link_libraries(pluginrack_app PRIVATE X11::X11)
 endif()
 
 target_link_libraries(pluginrack_app PRIVATE
@@ -200,6 +240,8 @@ if(MSVC)
     target_link_libraries(pluginrack_app PRIVATE userenv)
     # --recall-probe reports PeakWorkingSetSize via GetProcessMemoryInfo.
     target_link_libraries(pluginrack_app PRIVATE psapi)
+    # ActivateAudioInterfaceAsync (per-app loopback capture).
+    target_link_libraries(pluginrack_app PRIVATE mmdevapi)
     # DWMWA_USE_IMMERSIVE_DARK_MODE for native Windows titlebar theming.
     target_link_libraries(pluginrack_app PRIVATE dwmapi)
 endif()
@@ -238,6 +280,7 @@ if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
         tests/test_crash_labels.cpp
         tests/test_stream_sizing.cpp
         tests/test_device_threading.cpp
+        tests/test_message_thread_open.cpp
         tests/test_render_stages.cpp
         tests/test_scene_guards.cpp
         tests/test_output_device_binding.cpp
@@ -249,6 +292,7 @@ if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
         tests/test_staged_commit.cpp
         tests/test_safe_mode.cpp
         tests/test_wasapi_loopback_decode.cpp
+        tests/test_wasapi_loopback_names.cpp
         tests/test_theme.cpp
         tests/test_live_controls.cpp
         src/AudioEngine.cpp
@@ -306,7 +350,7 @@ if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
 
     if(MSVC)
         target_compile_options(pluginrack_app_tests PRIVATE /W4 /WX /utf-8)
-        target_link_libraries(pluginrack_app_tests PRIVATE userenv psapi)
+        target_link_libraries(pluginrack_app_tests PRIVATE userenv psapi mmdevapi)
     endif()
 
     # A single ctest entry: one command that runs every app behaviour test, so

@@ -9,7 +9,9 @@
 #include <atomic>
 #include <cmath>
 #include <immintrin.h>
+#if JUCE_WINDOWS
 #include <windows.h>
+#endif
 
 namespace {
 

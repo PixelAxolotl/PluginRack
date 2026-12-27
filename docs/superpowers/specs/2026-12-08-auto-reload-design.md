@@ -1,7 +1,7 @@
 # Auto reload once, isolate on repeat, manual reload button
 
 Date: 2026-12-08
-Status: proposed, awaiting approval
+Status: implemented (Settings "Auto-reload checked devices on error"; see DOCS.md)
 Scope: small change
 
 ## Intent and why

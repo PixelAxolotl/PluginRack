@@ -10,6 +10,9 @@
 #include <iostream>
 #include <memory>
 #include <unordered_map>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 #if JUCE_WINDOWS
  #ifndef NOMINMAX
@@ -19,6 +22,27 @@
   #define WIN32_LEAN_AND_MEAN
  #endif
  #include <windows.h>
+#else
+ #include "UiWindowX11.h"
+
+// The host's window logic is written against Win32 names. Off Windows these
+// aliases keep its state structs and signatures unchanged, and a window handle
+// carries an X11 window id (the value JUCE reports as a peer's native handle).
+using HWND = void*;
+using DWORD = unsigned long;
+using BOOL = int;
+struct RECT {
+    long left;
+    long top;
+    long right;
+    long bottom;
+};
+
+namespace {
+inline unsigned long xid(HWND window) {
+    return static_cast<unsigned long>(reinterpret_cast<std::uintptr_t>(window));
+}
+} // namespace
 #endif
 
 // The UI host process: owns the plugin instance and its editor window, and
@@ -104,7 +128,12 @@ void ungateEditorMoves(HWND h) {
 
 void setUiError(pluginHostIpc::UiSection& ui, const juce::String& text) {
     const auto clipped = text.substring(0, 511);
+#if JUCE_WINDOWS
     strncpy_s(ui.error, clipped.toRawUTF8(), _TRUNCATE);
+#else
+    std::memset(ui.error, 0, sizeof(ui.error));
+    std::strncpy(ui.error, clipped.toRawUTF8(), sizeof(ui.error) - 1);
+#endif
 }
 
 juce::String hwndText(HWND h) {
@@ -115,6 +144,7 @@ juce::String hwndText(HWND h) {
 // Tearing down a child window notifies its parent, which lives in another
 // process on a thread that never pumps — staying parented would wedge this
 // thread inside DestroyWindow. Detaching first makes destruction local.
+#if JUCE_WINDOWS
 void detachEditor(HWND editorHwnd) {
 #if JUCE_WINDOWS
     ungateEditorMoves(editorHwnd);
@@ -148,6 +178,23 @@ BOOL embedEditor(HWND editorHwnd, HWND parent, int x, int y, int w, int h,
                        | (showWindow ? SWP_SHOWWINDOW : 0));
     return previous != nullptr || setError == 0;
 }
+#else
+void detachEditor(HWND editorHwnd) {
+    if (editorHwnd != nullptr) uix11::detach(xid(editorHwnd));
+}
+
+// Reparents the editor's top-level window into the app's window. The X server
+// owns no frame style to swap, so this is a reparent, a move and an optional
+// map; `setError` carries the X error code when the server refuses.
+BOOL embedEditor(HWND editorHwnd, HWND parent, int x, int y, int w, int h, DWORD& setError,
+                 bool showWindow = true) {
+    int error = 0;
+    const bool ok = uix11::embed(xid(editorHwnd), xid(parent), x, y, w, h, showWindow, error);
+    setError = static_cast<DWORD>(error);
+    return ok ? 1 : 0;
+}
+
+#endif
 
 struct UiHostState;
 class UiAudioWorker;
@@ -279,6 +326,7 @@ void publishNaturalEditorSize(UiHostState& state) {
 // embedded), and nothing else would pull it back inside the bay: the app only
 // re-sends show when its own bay moves. Cheap enough for every timer tick -
 // one GetWindowRect against a cached RECT, and a SetWindowPos only on drift.
+#if JUCE_WINDOWS
 void enforceEmbeddedBounds(UiHostState& state) {
     if (!state.editorShown || state.editorHwnd == nullptr || state.embedParent == nullptr)
         return;
@@ -331,6 +379,26 @@ void enforceEmbeddedBounds(UiHostState& state) {
     }
 #endif
 }
+#else
+void enforceEmbeddedBounds(UiHostState& state) {
+    if (!state.editorShown || state.editorHwnd == nullptr || state.embedParent == nullptr)
+        return;
+    const auto window = xid(state.editorHwnd);
+    if (uix11::parentOf(window) != xid(state.embedParent)) return;
+    int left = 0;
+    int top = 0;
+    int right = 0;
+    int bottom = 0;
+    if (!uix11::rectInParent(window, left, top, right, bottom)) return;
+    if (left == state.embedRect.left && top == state.embedRect.top
+        && right == state.embedRect.right && bottom == state.embedRect.bottom)
+        return;
+    uix11::moveResize(window, static_cast<int>(state.embedRect.left),
+                      static_cast<int>(state.embedRect.top),
+                      static_cast<int>(state.embedRect.right - state.embedRect.left),
+                      static_cast<int>(state.embedRect.bottom - state.embedRect.top));
+}
+#endif
 
 // Mirrors RackView's component listener on the in-process editor: a plugin is
 // free to pick a new UI size once it is on screen, and the app has to be told
@@ -495,7 +563,11 @@ void stopAudioWorker(UiHostState& state) {
         // A plugin that will not leave processBlock cannot be safely torn
         // down: its instance is shared with this worker. Contain it by
         // terminating this helper process; the app sees the host die.
+#if JUCE_WINDOWS
         ::TerminateProcess(::GetCurrentProcess(), 1);
+#else
+        ::_exit(1);
+#endif
         return;
     }
     state.audioWorker.reset();
@@ -604,9 +676,11 @@ void serviceUiCommand(UiHostState& state) {
                 // the app thread while it waits for this command.
 #if JUCE_WINDOWS
                 const HostMoveGuard moveGuard;
-#endif
                 ::SetWindowPos(state.editorHwnd, nullptr, 0, 0, embedW, embedH,
                                SWP_NOZORDER | SWP_NOACTIVATE);
+#else
+                uix11::moveResize(xid(state.editorHwnd), 0, 0, embedW, embedH);
+#endif
             }
             // The rect the editor belongs on. A plugin that resizes or moves its
             // own window afterwards is put back here every timer tick
@@ -635,10 +709,14 @@ void serviceUiCommand(UiHostState& state) {
             // (Waveform: 0xC0000005 in its D3D teardown on hide).
 #if JUCE_WINDOWS
             const HostMoveGuard moveGuard;
-#endif
             ::SetWindowPos(state.editorHwnd, nullptr, -32000, -32000,
                            state.editor->getWidth(), state.editor->getHeight(),
                            SWP_NOACTIVATE | SWP_NOZORDER);
+#else
+            // No off-screen parking trick needed: an unmapped X window is
+            // simply not shown, and the next show maps it again.
+            uix11::unmap(xid(state.editorHwnd));
+#endif
             break;
         }
         case pluginHostIpc::UiOp::setState: {
@@ -720,6 +798,7 @@ void drainHostParameters(UiHostState& state) {
 // its own top-level window after the reveal must not keep the foreground.
 // Runs only for a short window after a reveal, so a real plugin dialog opened
 // later is left alone.
+#if JUCE_WINDOWS
 void restoreAppForeground(UiHostState& state) {
     if (state.keepForegroundUntilMs == 0 || state.embedParent == nullptr) return;
     const auto now = juce::Time::getMillisecondCounter();
@@ -735,6 +814,10 @@ void restoreAppForeground(UiHostState& state) {
     if (foregroundPid != ::GetCurrentProcessId()) return;
     ::SetForegroundWindow(state.embedParent);
 }
+#else
+// Focus handling is the window manager's job under X11: nothing to hand back.
+void restoreAppForeground(UiHostState&) {}
+#endif
 
 // Message-thread timer: services at most one command per tick. Every Win32
 // window call and every plugin call stays on the message thread; no worker
@@ -748,7 +831,14 @@ public:
         // The app owns the parent window. When it is gone the host has no
         // reason to live: stop the loop (run() then detaches and exits 0).
         // Never re-embed into a dead parent.
-        if (state_.requestedParent != nullptr && !::IsWindow(state_.requestedParent)) {
+#if JUCE_WINDOWS
+        const bool parentGone =
+            state_.requestedParent != nullptr && !::IsWindow(state_.requestedParent);
+#else
+        const bool parentGone = state_.requestedParent != nullptr
+                                && !uix11::windowExists(xid(state_.requestedParent));
+#endif
+        if (parentGone) {
             if (auto* mm = juce::MessageManager::getInstance()) mm->stopDispatchLoop();
             return;
         }
@@ -781,7 +871,11 @@ public:
             state_.steadyChecked = true;
             if (state_.embedParent != nullptr && state_.editorHwnd != nullptr
                 && state_.editor != nullptr
+#if JUCE_WINDOWS
                 && ::GetAncestor(state_.editorHwnd, GA_PARENT) != state_.embedParent) {
+#else
+                && uix11::parentOf(xid(state_.editorHwnd)) != xid(state_.embedParent)) {
+#endif
                 DWORD setError = 0;
                 embedEditor(state_.editorHwnd, state_.embedParent, state_.embedRect.left,
                             state_.embedRect.top,
@@ -845,8 +939,12 @@ int PluginUiHost::run(const pluginHostIpc::UiLaunch& launch) {
     auto* ui = static_cast<pluginHostIpc::UiSection*>(uiSection.data());
     // Record the pid before anything can go wrong, so a fault record always
     // names the process that died.
+#if JUCE_WINDOWS
     ui->hostPid.store(static_cast<std::uint32_t>(::GetCurrentProcessId()),
                       std::memory_order_release);
+#else
+    ui->hostPid.store(static_cast<std::uint32_t>(::getpid()), std::memory_order_release);
+#endif
 
     pluginHostIpc::NamedSection paramSection;
     if (!paramSection.open(paramName.toWideCharPointer(),
@@ -949,9 +1047,11 @@ int PluginUiHost::run(const pluginHostIpc::UiLaunch& launch) {
     // A plugin may call SetForegroundWindow from its own show/paint path; this
     // window must never take activation from the app it is docked into.
     // WS_EX_NOACTIVATE makes that call a no-op.
+#if JUCE_WINDOWS
     const auto editorExStyle = ::GetWindowLongPtrW(editorHwnd, GWL_EXSTYLE);
     ::SetWindowLongPtrW(editorHwnd, GWL_EXSTYLE,
                         editorExStyle | static_cast<LONG_PTR>(WS_EX_NOACTIVATE));
+#endif
     ui->editorHwnd.store(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(editorHwnd)),
                          std::memory_order_release);
     ui->editorWidth.store(editor->getWidth(), std::memory_order_release);
@@ -962,7 +1062,12 @@ int PluginUiHost::run(const pluginHostIpc::UiLaunch& launch) {
         DWORD setError = 0;
         const BOOL setOk = embedEditor(editorHwnd, wantParent, 0, 0, editor->getWidth(),
                                        editor->getHeight(), setError, false);
+#if JUCE_WINDOWS
         const HWND gotParent = ::GetParent(editorHwnd);
+#else
+        const HWND gotParent =
+            reinterpret_cast<HWND>(static_cast<std::uintptr_t>(uix11::parentOf(xid(editorHwnd))));
+#endif
         if (gotParent != wantParent) {
             detachEditor(editorHwnd);
             hostFail("embed verify failed: setParent=" + juce::String(static_cast<int>(setOk))
@@ -976,7 +1081,11 @@ int PluginUiHost::run(const pluginHostIpc::UiLaunch& launch) {
             std::memory_order_release);
     }
     // Keep the startup embed hidden until the first show supplies the bay rect.
+#if JUCE_WINDOWS
     ::ShowWindow(editorHwnd, SW_HIDE);
+#else
+    uix11::unmap(xid(editorHwnd));
+#endif
 
     ui->hostReady.store(pluginHostIpc::kUiReadyLoaded, std::memory_order_release);
     std::cout << "HOSTREADY " << launch.pluginFile.getFullPathName().toStdString() << "\n";

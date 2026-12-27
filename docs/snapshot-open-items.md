@@ -1,6 +1,6 @@
 # Snapshot open items
 
-Last updated: 2026-11-30
+Last updated: 2026-12-27 (entries are dated individually; the file header was stale)
 
 Open work after commits `200a484`, `3b54542`, and the earlier snapshot
 implementation. The feature is green; these are known limits, not unfinished
@@ -264,8 +264,8 @@ duplex erase in `setOutputDeviceImpl` uses the same pattern, and
 outside it. `removeChannel` and the scene restore already deferred their
 captures; their paths are unchanged.
 
-Pinned by `tests/test_underrun_paths.cpp` ("capture pruning never closes a
-device under the state lock"). Full suite after the fix: **571 test cases,
+Originally pinned by a source-text case in `tests/test_underrun_paths.cpp`
+(since deleted; the pin suite was removed after the 2026-12-10 review). Full suite after the fix: **571 test cases,
 1,151,729 assertions, all passed**. Nine headless `--recall-probe` runs,
 including the 8-channel `recall-8ch-test` save, completed with exit 0, zero
 render misses and zero input/output underruns. The `Staged recall test` runs

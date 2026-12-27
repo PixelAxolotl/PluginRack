@@ -1087,12 +1087,15 @@ void SettingsView::updateMeasurement(const AudioEngine::LatencyReport& report) {
         setDetail("Click sent out of " + clockDevice + ". Waiting for it on " + target + ".",
                   theme::dim());
     } else if (report.measuredValid) {
+        // measuredMs is input to output (click loop + read delay + plugins).
+        const auto loopText = juce::String((int)std::round(report.measuredLoopMs)) + " ms";
         measuredLabel.setText(juce::String((int)std::round(report.measuredMs)) + " ms",
                               juce::dontSendNotification);
         measuredLabel.setColour(juce::Label::textColourId, theme::green());
         setDetail(estimate.isEmpty()
-                      ? "Round trip through " + target
-                      : "Round trip through " + target + "  -  estimated " + estimate,
+                      ? "Click loop through " + target + ": " + loopText
+                      : "Click loop through " + target + ": " + loopText
+                            + "  -  input to output, estimated " + estimate,
                   theme::dim());
     } else if (report.measureFailed) {
         measuredLabel.setText("No return", juce::dontSendNotification);

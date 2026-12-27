@@ -1,7 +1,7 @@
 # Clock auto-reclaim on reconnect
 
 Date: 2026-11-22
-Status: proposed
+Status: implemented (see DOCS.md "Clock failover & auto-reclaim")
 
 ## Intent
 

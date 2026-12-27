@@ -99,6 +99,66 @@ jobs:
           CC: clang
           CXX: clang++
 
+  # The JUCE app on Linux: compiles the whole app, starts it headless, and runs
+  # the fault-containment self-tests (DSP child and X11 editor host) against the
+  # deliberately faulty test plugin. No audio hardware is needed.
+  app-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build libasound2-dev libfreetype-dev libfontconfig1-dev \
+            libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxext-dev libxi-dev libjack-jackd2-dev libpipewire-0.3-dev \
+            libgl-dev xvfb
+      - name: Cache pinned JUCE and VST3 SDK
+        id: sdk
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/JUCE
+            ${{ runner.temp }}/vst3sdk
+          key: juce-454fe891acc8204f99f4ef1e3a28c84b1a4da145-vst3-3cdf9ca5d1f5b1b21e0a86832aa4abe55607bd96-${{ runner.os }}
+      - name: Fetch pinned JUCE and VST3 SDK
+        if: steps.sdk.outputs.cache-hit != 'true'
+        run: |
+          git clone --filter=blob:none https://github.com/juce-framework/JUCE.git "$RUNNER_TEMP/JUCE"
+          git -C "$RUNNER_TEMP/JUCE" checkout 454fe891acc8204f99f4ef1e3a28c84b1a4da145
+          git clone --recurse-submodules https://github.com/steinbergmedia/vst3sdk.git "$RUNNER_TEMP/vst3sdk"
+          git -C "$RUNNER_TEMP/vst3sdk" checkout 3cdf9ca5d1f5b1b21e0a86832aa4abe55607bd96
+          git -C "$RUNNER_TEMP/vst3sdk" submodule update --init --recursive
+      - name: Configure
+        run: |
+          cmake -S . -B build/ci-app-linux -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DJUCE_DIR="$RUNNER_TEMP/JUCE" -DVST3_SDK_DIR="$RUNNER_TEMP/vst3sdk" \
+            -DPLUGINRACK_PATCH_JUCE_WASAPI_PROBE=OFF
+      - name: Build app and core tests
+        run: cmake --build build/ci-app-linux --target pluginrack_app pluginrack_tests
+      - name: Core tests
+        run: ./build/ci-app-linux/tests/pluginrack_tests
+      - name: Build the fault-test plugin
+        run: |
+          cmake -S tests/fault_plugin/standalone -B build/ci-fault -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DJUCE_DIR="$RUNNER_TEMP/JUCE"
+          cmake --build build/ci-fault --target pluginrack_fault_plugin_VST3
+      - name: Child-process and editor-host self-tests
+        run: |
+          app=$(find build/ci-app-linux/app -name PluginRack -type f | head -1)
+          plugin=$(find build/ci-fault -name PluginRackFault.vst3 -type d | head -1)
+          export PLUGINRACK_ENABLE_DIAGNOSTICS=1
+          for test in child-fault:crash child-fault:hang child-sidechain:sidechain \
+                      child-latency:latency child-parameters: child-null: ui-host-linux:; do
+            name=${test%%:*}; mode=${test##*:}
+            echo "== $name $mode"
+            PLUGINRACK_TEST_FAULT="$mode" xvfb-run -a "$app" "--test-$name" "$plugin"
+          done
+      - name: Headless start-up smoke
+        run: |
+          app=$(find build/ci-app-linux/app -name PluginRack -type f | head -1)
+          xvfb-run -a "$app" --screenshot "$RUNNER_TEMP/smoke.png"
+          test -s "$RUNNER_TEMP/smoke.png"
+
   app:
     runs-on: windows-2022
     steps:

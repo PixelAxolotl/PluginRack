@@ -57,7 +57,7 @@ juce::String deviceTypeName(std::string_view name) {
 
 // Whether this build can reach an ASIO driver at all. Asking the policy to
 // order a type we cannot create would just spend a failed probe.
-bool asioAvailable() {
+[[maybe_unused]] bool asioAvailable() {
 #if JUCE_ASIO
     return true;
 #else
@@ -119,10 +119,28 @@ std::unique_ptr<juce::AudioIODeviceType> createTypeInstance(const juce::String& 
         case pluginrack::DeviceBackend::Asio:
             return std::unique_ptr<juce::AudioIODeviceType>(
                 juce::AudioIODeviceType::createAudioIODeviceType_ASIO()); // null unless JUCE_ASIO
+        case pluginrack::DeviceBackend::Jack:
+            return std::unique_ptr<juce::AudioIODeviceType>(
+                juce::AudioIODeviceType::createAudioIODeviceType_JACK()); // null unless JUCE_JACK
+        case pluginrack::DeviceBackend::Alsa:
+            return std::unique_ptr<juce::AudioIODeviceType>(
+                juce::AudioIODeviceType::createAudioIODeviceType_ALSA());
         case pluginrack::DeviceBackend::Unknown:
             break;
     }
     return {};
+}
+
+// The backend order for a stream role on this platform: the Windows list of
+// WASAPI modes and ASIO there, JACK then ALSA elsewhere.
+std::vector<std::string_view> platformTypeOrder(pluginrack::StreamRole role,
+                                                bool preferExclusive) {
+#if JUCE_WINDOWS
+    return pluginrack::deviceTypeOrder(role, preferExclusive, asioAvailable());
+#else
+    juce::ignoreUnused(role, preferExclusive);
+    return pluginrack::posixDeviceTypeOrder();
+#endif
 }
 
 // Returns the type of this name registered with the manager, creating and
@@ -525,17 +543,18 @@ juce::String openWithPreferredType(juce::AudioDeviceManager& manager,
     // first while captures and extra outputs stay on shareable types.
     juce::String effectiveHint = preferredBackendHint;
     if (effectiveHint.isEmpty() && preferredDeviceName.isNotEmpty()) {
-        const auto policyOrder = pluginrack::deviceTypeOrder(role, preferExclusive, asioAvailable());
+        const auto policyOrder = platformTypeOrder(role, preferExclusive);
         effectiveHint = DeviceEnumeration::preferredTypeFor(wantInput, preferredDeviceName, policyOrder);
     }
     const auto hintStd = effectiveHint.toStdString();
     juce::StringArray typeOrder;
-    for (const auto name : pluginrack::deviceTypeOrderWithHint(
-             role, preferExclusive, asioAvailable(), hintStd))
+    for (const auto name : pluginrack::applyTypeHint(platformTypeOrder(role, preferExclusive),
+                                                     hintStd))
         typeOrder.add(deviceTypeName(name));
-    // The synthetic loopback type is only reachable by its own name: no
-    // backend order can select it, and its device name is unique.
-    if (wantInput && preferredDeviceName == WasapiLoopbackDevice::kDeviceName)
+    // The synthetic loopback type is only reachable by its own device names
+    // (the system tap or an "App audio: ..." tap): no backend order can select
+    // it, and those names are unique.
+    if (wantInput && wasapiloopback::isLoopbackDeviceName(preferredDeviceName.toStdString()))
         typeOrder.insert(0, WasapiLoopbackDeviceType::kTypeName);
 
     juce::AudioIODeviceType* chosenType = nullptr;
@@ -545,6 +564,10 @@ juce::String openWithPreferredType(juce::AudioDeviceManager& manager,
         auto* type = ensureTypeRegistered(manager, typeName);
         if (type == nullptr)
             continue; // platform without this type (or ASIO built without JUCE_ASIO)
+        // The per-app loopback list changes as apps start and stop, so the
+        // registered instance is rescanned before each lookup.
+        if (typeName == WasapiLoopbackDeviceType::kTypeName)
+            type->scanForDevices();
         auto deviceNames = type->getDeviceNames(wantInput);
         const bool hasDevice = preferredDeviceName.isEmpty()
                                    ? !deviceNames.isEmpty()
@@ -723,6 +746,23 @@ void restoreOriginalEndpointFormats() noexcept
 namespace DeviceThreading {
 namespace {
 std::atomic<bool> messageThreadIsJoining{false};
+
+struct PendingCall {
+    std::function<void()> fn;
+    // Whoever wins this runs fn; every other side leaves it alone, so the
+    // close happens exactly once.
+    std::atomic<bool> claimed{false};
+    juce::WaitableEvent finished{false};
+
+    void runIfUnclaimed() {
+        if (claimed.exchange(true)) return;
+        fn();
+        finished.signal();
+    }
+};
+
+juce::CriticalSection pendingLock;
+std::vector<std::shared_ptr<PendingCall>> pendingCalls;
 }
 
 void setMessageThreadJoining(bool joining) {
@@ -741,33 +781,34 @@ void runOnMessageThreadAndWait(const std::function<void()>& fn) {
         return;
     }
 
-    struct PendingCall {
-        std::function<void()> fn;
-        // Whoever wins this runs fn; the other side leaves it alone, so the
-        // close happens exactly once.
-        std::atomic<bool> claimed{false};
-        juce::WaitableEvent finished{false};
-    };
     auto call = std::make_shared<PendingCall>();
     call->fn = fn;
-    juce::MessageManager::callAsync([call] {
-        if (call->claimed.exchange(true)) return;
-        call->fn();
-        call->finished.signal();
-    });
+    {
+        const juce::ScopedLock lock(pendingLock);
+        pendingCalls.push_back(call);
+    }
+    juce::MessageManager::callAsync([call] { call->runIfUnclaimed(); });
 
     for (;;) {
-        if (call->finished.wait(50)) return;
+        if (call->finished.wait(50)) break;
         // The message thread is blocked joining a device worker and cannot
         // dispatch this. Closing here is the lesser evil: it is not inside the
         // device's own reopen callback, and the queued call is now a no-op.
-        if (messageThreadIsJoining.load(std::memory_order_acquire)
-            && !call->claimed.exchange(true)) {
-            call->fn();
-            call->finished.signal();
-            return;
-        }
+        if (messageThreadIsJoining.load(std::memory_order_acquire))
+            call->runIfUnclaimed();
     }
+    const juce::ScopedLock lock(pendingLock);
+    std::erase(pendingCalls, call);
+}
+
+void serviceMessageThreadCalls() {
+    if (!juce::MessageManager::existsAndIsCurrentThread()) return;
+    std::vector<std::shared_ptr<PendingCall>> calls;
+    {
+        const juce::ScopedLock lock(pendingLock);
+        calls = pendingCalls;
+    }
+    for (const auto& call : calls) call->runIfUnclaimed();
 }
 }
 
@@ -792,6 +833,10 @@ struct EnumerationSnapshot {
 // and the opener worker share this single-pass snapshot.
 juce::CriticalSection snapshotLock;
 EnumerationSnapshot snapshot;
+// Copy of the last finished scan. Its lock is never held across a scan.
+juce::CriticalSection publishedLock;
+EnumerationSnapshot published;
+std::atomic<bool> refreshQueued{false};
 
 const EnumerationSnapshot& ensureSnapshotLocked() {
     const auto now = juce::Time::currentTimeMillis();
@@ -890,18 +935,56 @@ const EnumerationSnapshot& ensureSnapshotLocked() {
     next.valid = true;
     snapshot = std::move(next);
     if (snapshot.defaultOutput.isNotEmpty()) rememberDefaultOutputName(snapshot.defaultOutput);
+    {
+        const juce::ScopedLock sl(publishedLock);
+        published = snapshot;
+    }
     return snapshot;
+}
+
+EnumerationSnapshot scanNow() {
+    const juce::ScopedLock sl(snapshotLock);
+    return ensureSnapshotLocked();
+}
+
+// A driver scan can take seconds, or hang on a device that is half gone, so the
+// message thread gets the last finished scan and a fresh one runs behind it.
+// Only before the first scan does it scan itself, and only if nobody else is.
+EnumerationSnapshot currentSnapshot() {
+    if (!juce::MessageManager::existsAndIsCurrentThread()) return scanNow();
+
+    EnumerationSnapshot last;
+    {
+        const juce::ScopedLock sl(publishedLock);
+        last = published;
+    }
+    if (!last.valid) {
+        const juce::ScopedTryLock sl(snapshotLock);
+        return sl.isLocked() ? ensureSnapshotLocked() : last;
+    }
+    if (juce::Time::currentTimeMillis() - last.timeMs >= kCacheTtlMs
+        && !refreshQueued.exchange(true)) {
+        juce::Thread::launch([] {
+           #if JUCE_WINDOWS
+            const auto comResult = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+           #endif
+            scanNow();
+            refreshQueued.store(false);
+           #if JUCE_WINDOWS
+            if (SUCCEEDED(comResult)) CoUninitialize();
+           #endif
+        });
+    }
+    return last;
 }
 } // namespace
 
 juce::StringArray inputs() {
-    const juce::ScopedLock sl(snapshotLock);
-    return ensureSnapshotLocked().inputs;
+    return currentSnapshot().inputs;
 }
 
 juce::StringArray outputs() {
-    const juce::ScopedLock sl(snapshotLock);
-    return ensureSnapshotLocked().outputs;
+    return currentSnapshot().outputs;
 }
 
 namespace {
@@ -952,8 +1035,7 @@ juce::StringArray outputsCached() {
 
 juce::StringArray asioDevices() {
 #if JUCE_ASIO
-    const juce::ScopedLock sl(snapshotLock);
-    return ensureSnapshotLocked().asio;
+    return currentSnapshot().asio;
 #else
     return {};
 #endif
@@ -968,9 +1050,9 @@ juce::String preferredTypeFor(bool wantInput,
                               const juce::String& deviceName,
                               const std::vector<std::string_view>& policyOrder) {
     if (deviceName.isEmpty() || policyOrder.empty()) return {};
-    const juce::ScopedLock sl(snapshotLock);
-    if (!snapshot.valid) return {};
-    const auto& map = wantInput ? snapshot.inputBackendsByName : snapshot.outputBackendsByName;
+    const juce::ScopedLock sl(publishedLock);
+    if (!published.valid) return {};
+    const auto& map = wantInput ? published.inputBackendsByName : published.outputBackendsByName;
     const auto it = map.find(deviceName);
     if (it == map.end()) return {};
 
