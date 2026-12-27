@@ -851,18 +851,8 @@ juce::String AudioEngine::setOutputDeviceImpl(std::uint32_t outputId, const juce
         {
             const juce::ScopedLock sl(stateLock);
             wasClock = (clockOutputId == outputId);
-            if (wasClock) {
-                // Dropping the clock also drops the duplex capture path.
-                duplexActive_.store(false, std::memory_order_release);
-                duplexDeviceName_.clear();
-                duplexInputBuffers_ = nullptr;
-                duplexInputBufferCount_ = 0;
-                for (auto& c : channels) {
-                    c->duplexInput = false;
-                    c->duplexInputChannels = 0;
-                }
-            }
             if (out->output != nullptr) {
+                out->output->setRenderActive(false);
                 // Keep the object alive: the lock-free render-miss path may
                 // still hold its raw pointer until the snapshot is rebuilt.
                 retiredPlayback = retireOutputLocked(std::move(out->output));
@@ -870,19 +860,9 @@ juce::String AudioEngine::setOutputDeviceImpl(std::uint32_t outputId, const juce
             out->outputDeviceName.clear();
             out->outputDeviceType.clear();
             out->outputError.clear();
-            if (wasClock) {
-                clockOutputId = 0;
-                for (auto& o2 : outputs) {
-                    if (o2->output != nullptr) {
-                        clockOutputId = o2->id;
-                        o2->output->setTargetFillBlocks(0);
-                        o2->output->setRenderActive(true);
-                        break;
-                    }
-                }
-            }
             publishRenderOutputsLocked();
         }
+        if (wasClock) giveUpClock();
         // Close outside stateLock: removing the callback can wait for an
         // in-flight callback that itself takes stateLock.
         if (retiredPlayback != nullptr) retiredPlayback->close();
@@ -1378,6 +1358,34 @@ juce::String AudioEngine::setOutputDeviceImpl(std::uint32_t outputId, const juce
     return {};
 }
 
+void AudioEngine::stopDuplexInputLocked() {
+    // A duplex clock also owned the capture callback. Its buffers stop updating
+    // (and may be freed with the device), so stop the channels reading them;
+    // they fall back to their own capture.
+    duplexActive_.store(false, std::memory_order_release);
+    duplexDeviceName_.clear();
+    duplexInputBuffers_ = nullptr;
+    duplexInputBufferCount_ = 0;
+    for (auto& c : channels) {
+        c->duplexInput = false;
+        c->duplexInputChannels = 0;
+    }
+}
+
+void AudioEngine::giveUpClock() {
+    {
+        const juce::ScopedLock lock(stateLock);
+        if (std::none_of(outputs.begin(), outputs.end(),
+                         [](const auto& output) { return output->output != nullptr; })) {
+            // No other output is open, so there is nothing to keep playing.
+            stopDuplexInputLocked();
+            clockOutputId = 0;
+            return;
+        }
+    }
+    handleClockLoss();
+}
+
 void AudioEngine::handleClockLoss() {
     std::vector<pluginrack::ClockCandidate> candidates;
     std::uint32_t lost = 0;
@@ -1418,17 +1426,7 @@ void AudioEngine::handleClockLoss() {
                 old->output->setRenderActive(false);
             }
         }
-        // A duplex clock also owned the capture callback. Its buffers stop
-        // updating (and may be freed with the device), so stop the channels
-        // reading them; they fall back to their own capture.
-        duplexActive_.store(false, std::memory_order_release);
-        duplexDeviceName_.clear();
-        duplexInputBuffers_ = nullptr;
-        duplexInputBufferCount_ = 0;
-        for (auto& c : channels) {
-            c->duplexInput = false;
-            c->duplexInputChannels = 0;
-        }
+        stopDuplexInputLocked();
         if (decision.action == pluginrack::ClockAction::Promote) {
             for (auto& output : outputs) {
                 if (output->id != decision.outputId || output->output == nullptr) continue;

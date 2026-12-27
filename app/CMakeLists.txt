@@ -308,6 +308,7 @@ if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
         tests/test_crash_labels.cpp
         tests/test_stream_sizing.cpp
         tests/test_device_threading.cpp
+        tests/test_device_changes.cpp
         tests/test_message_thread_open.cpp
         tests/test_render_stages.cpp
         tests/test_latency_readouts.cpp

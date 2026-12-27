@@ -2675,32 +2675,9 @@ juce::String AudioEngine::removeOutput(std::uint32_t outputId) {
         }
         clearSideChainRefsLocked(pluginrack::SideChainSource::Output, outputId);
         refreshLatencyAlignmentLocked();
-        if (wasClock) {
-            // The duplex callback left with this output: stop the channels from
-            // reading capture pointers that no longer update.
-            duplexActive_.store(false, std::memory_order_release);
-            duplexDeviceName_.clear();
-            duplexInputBuffers_ = nullptr;
-            duplexInputBufferCount_ = 0;
-            for (auto& c : channels) {
-                c->duplexInput = false;
-                c->duplexInputChannels = 0;
-            }
-            clockOutputId = 0;
-            for (auto& o2 : outputs) {
-                if (o2->output != nullptr) {
-                    clockOutputId = o2->id;
-                    // The hook is installed before every stream is opened; only
-                    // the role moves here. A clock renders and drains in the
-                    // same callback, so drop the independent-output headroom.
-                    o2->output->setTargetFillBlocks(0);
-                    o2->output->setRenderActive(true);
-                    break;
-                }
-            }
-        }
         publishRenderOutputsLocked();
     }
+    if (wasClock) giveUpClock();
     pruneWatchedDevices();
     if (removed != nullptr) {
         // Same rule as removeChannel: the strip is unlinked from the render

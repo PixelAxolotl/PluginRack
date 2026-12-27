@@ -2129,6 +2129,11 @@ private:
     // keep rendering on a free-running internal clock when none qualifies.
     // Called from the message-thread availability watchdog; never silent.
     void handleClockLoss();
+    // The clock output was removed or set to None: hands the clock over, or
+    // leaves the session without one when no other output is open.
+    void giveUpClock();
+    // Requires stateLock.
+    void stopDuplexInputLocked();
     void startInternalClock(int sampleRate);
     void stopInternalClock();
     // Records and persists what one endpoint cost and negotiated. Worker
