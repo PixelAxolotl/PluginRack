@@ -87,15 +87,13 @@ target_sources(pluginrack_app PRIVATE
     src/PluginHost.h
     src/PluginHostIpc.h
     src/PluginIpcLayout.h
-    src/PluginProcessHost.cpp
     src/PluginProcessHost.h
-    src/RestrictedHost.cpp
     src/RestrictedHost.h
-    src/PluginUiHost.cpp
     src/PluginUiHost.h
-    src/PluginUiHostClient.cpp
     src/PluginUiHostClient.h
     src/PluginLibrary.cpp
+    src/WasapiLoopbackCapture.cpp
+    src/WindowsEndpointFormat.cpp
     src/PluginLibrary.h
     src/PluginMenu.cpp
     src/PluginMenu.h
@@ -148,9 +146,7 @@ target_sources(pluginrack_app PRIVATE
     src/Theme.h
     src/ValueEditSlider.cpp
     src/ValueEditSlider.h
-    src/WasapiLoopbackCapture.cpp
     src/WasapiLoopbackCapture.h
-    src/WindowsEndpointFormat.cpp
     src/WindowsEndpointFormat.h
     src/WrappedLabel.h)
 
@@ -171,6 +167,35 @@ target_compile_definitions(pluginrack_app PRIVATE
 # ASIO as unavailable.
 if(EXISTS "${JUCE_DIR}/modules/juce_audio_devices/native/asio/iasiodrv.h")
     target_compile_definitions(pluginrack_app PRIVATE JUCE_ASIO=1)
+endif()
+
+# The Linux DSP child pumps JUCE's message queue by hand from RestrictedHost
+# (Windows pumps Win32 messages instead), which needs the modal-loop API.
+if(NOT WIN32)
+    target_compile_definitions(pluginrack_app PRIVATE JUCE_MODAL_LOOPS_PERMITTED=1)
+endif()
+
+# Plugin crash isolation: the child-process DSP host (PluginProcessHost,
+# RestrictedHost) and the out-of-process editor host (PluginUiHost) build
+# everywhere; the editor host embeds windows through Win32 or X11.
+target_sources(pluginrack_app PRIVATE
+    src/PluginProcessHost.cpp
+    src/RestrictedHost.cpp)
+target_sources(pluginrack_app PRIVATE
+    src/PluginUiHost.cpp
+    src/PluginUiHostClient.cpp)
+if(NOT WIN32)
+    # JACK (and PipeWire's JACK layer) is optional: JUCE needs the client
+    # header at compile time and loads the library at run time.
+    include(CheckIncludeFile)
+    check_include_file("jack/jack.h" PLUGINRACK_HAVE_JACK_HEADER)
+    if(PLUGINRACK_HAVE_JACK_HEADER)
+        target_compile_definitions(pluginrack_app PRIVATE JUCE_JACK=1)
+    endif()
+    # The editor host embeds the plugin's window through X11 (UiWindowX11.cpp).
+    find_package(X11 REQUIRED)
+    target_sources(pluginrack_app PRIVATE src/UiWindowX11.cpp src/UiWindowX11.h)
+    target_link_libraries(pluginrack_app PRIVATE X11::X11)
 endif()
 
 target_link_libraries(pluginrack_app PRIVATE

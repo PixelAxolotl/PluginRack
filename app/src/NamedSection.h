@@ -102,4 +102,110 @@ private:
 
 } // namespace pluginHostIpc
 
+#else // !_WIN32
+// POSIX: a named shared-memory region (shm_open + mmap). The creating handle
+// owns the name and unlinks it on close, so, as on Windows, the name stays
+// resolvable exactly as long as the creator keeps the section open, and
+// open() after the creator closed fails (ENOENT). Fresh regions are
+// zero-filled by ftruncate, like a pagefile-backed section.
+#include "PosixIpcName.h"
+
+#include <cerrno>
+#include <fcntl.h>
+#include <string>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace pluginHostIpc {
+
+class NamedSection {
+public:
+    NamedSection() = default;
+    ~NamedSection() { close(); }
+
+    NamedSection(const NamedSection&) = delete;
+    NamedSection& operator=(const NamedSection&) = delete;
+
+    bool create(const wchar_t* name, std::size_t bytes) {
+        close();
+        path_ = posixIpcName(name, "sec");
+        // A name left behind by an owner that was killed still holds that run's
+        // bytes (sequence counters, ready flags). A Windows section always starts
+        // zeroed, so remove any stale object and create a fresh one.
+        ::shm_unlink(path_.c_str());
+        fd_ = ::shm_open(path_.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
+        if (fd_ < 0) return fail();
+        if (::ftruncate(fd_, static_cast<off_t>(bytes)) != 0 || !map(bytes)) {
+            const int saved = errno;
+            ::close(fd_);
+            fd_ = -1;
+            ::shm_unlink(path_.c_str());
+            lastError = static_cast<unsigned long>(saved);
+            return false;
+        }
+        owner_ = true;
+        lastError = 0;
+        return true;
+    }
+
+    bool open(const wchar_t* name, std::size_t bytes) {
+        close();
+        path_ = posixIpcName(name, "sec");
+        fd_ = ::shm_open(path_.c_str(), O_RDWR, 0600);
+        if (fd_ < 0) return fail();
+        struct stat info{};
+        if (::fstat(fd_, &info) != 0 || static_cast<std::size_t>(info.st_size) < bytes
+            || !map(bytes)) {
+            const int saved = errno != 0 ? errno : EINVAL;
+            ::close(fd_);
+            fd_ = -1;
+            lastError = static_cast<unsigned long>(saved);
+            return false;
+        }
+        lastError = 0;
+        return true;
+    }
+
+    bool isOpen() const { return view_ != nullptr; }
+    void* data() const { return view_; }
+    unsigned long error() const { return lastError; }
+
+    void close() {
+        if (view_ != nullptr) {
+            ::munmap(view_, bytes_);
+            view_ = nullptr;
+        }
+        if (fd_ >= 0) {
+            ::close(fd_);
+            fd_ = -1;
+            if (owner_) ::shm_unlink(path_.c_str());
+        }
+        owner_ = false;
+        bytes_ = 0;
+    }
+
+private:
+    bool fail() {
+        lastError = static_cast<unsigned long>(errno);
+        return false;
+    }
+    bool map(std::size_t bytes) {
+        void* p = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd_, 0);
+        if (p == MAP_FAILED) return false;
+        view_ = p;
+        bytes_ = bytes;
+        return true;
+    }
+
+    int fd_ = -1;
+    void* view_ = nullptr;
+    std::size_t bytes_ = 0;
+    bool owner_ = false;
+    std::string path_;
+    unsigned long lastError = 0;
+};
+
+} // namespace pluginHostIpc
+
 #endif // _WIN32

@@ -16,6 +16,11 @@
 #include "PluginUiHost.h"
 #include "PluginUiHostClient.h"
 #include "RestrictedHost.h"
+#ifndef _WIN32
+#include "UiWindowX11.h"
+#include <csignal>
+#include <unistd.h>
+#endif
 #include "SceneBridge.h"
 #include "SliderTouch.h"
 #include "Theme.h"
@@ -67,6 +72,7 @@ private:
     double startMs = 0.0;
 };
 
+#if JUCE_WINDOWS
 // The crash handler runs while the heap may already be corrupt, so it must not
 // allocate before the report is on disk. The directory is resolved once at
 // startup and the report is built in a fixed buffer on the stack.
@@ -187,6 +193,8 @@ void writeCrashReport(void* exceptionInfo) {
     // there cannot cost us the report that is already on disk.
     if (loadingPlugin.isNotEmpty()) PluginLoadGuard::block(juce::File(loadingPlugin));
 }
+
+#endif // JUCE_WINDOWS (crash report writer)
 
 } // namespace
 
@@ -388,6 +396,7 @@ public:
             "--test-add",
             "--test-load-save",
             "--test-crash-report",
+            "--test-ui-host-linux",
             "--test-child-null",
             "--test-child-host",
             "--test-child-fault",
@@ -422,7 +431,9 @@ public:
     }
 
     void initialise(const juce::String& commandLine) override {
+#if JUCE_WINDOWS
         juce::SystemStats::setApplicationCrashHandler(&writeCrashReport);
+#endif
 
         // A previous run can have changed a Windows endpoint's default format
         // and died before shutdown. The restore itself opens no device, but it
@@ -433,8 +444,10 @@ public:
         // runs, so the handler never has to build a path after a fault.
         const auto logDirectory = pluginRackLogDirectory();
         logDirectory.createDirectory();
+#if JUCE_WINDOWS
         wcsncpy_s(gCrashDirectory, logDirectory.getFullPathName().toWideCharPointer(),
                   _TRUNCATE);
+#endif
 
         juce::StringArray args;
         args.addTokens(commandLine, true);
@@ -672,6 +685,7 @@ public:
             || args.contains("--test-child-parameters-many")
             || args.contains("--test-ui-host-embed") || args.contains("--test-ui-host-param")
             || args.contains("--test-ui-host-fault") || args.contains("--test-ui-host-audio")
+            || args.contains("--test-ui-host-linux")
             || args.contains("--test-plugin");
         if (!headlessDiagnostic) {
             juce::PropertiesFile::Options storageOptions;
@@ -804,6 +818,7 @@ public:
             });
         }
 
+#if JUCE_WINDOWS // raises a Win32 structured exception on purpose
         // Crash-report diagnostic: faults on purpose while an insert label is
         // published, so the report's plugin attribution can be verified end to
         // end. The crash is the test; there is no other effect.
@@ -820,6 +835,8 @@ public:
             ::RaiseException(0xC0000005u, 0, 0, nullptr);
             return; // not reached
         }
+
+#endif // JUCE_WINDOWS (crash-report diagnostic)
 
         // Child-host null test (phase 1 gate): renders the same deterministic
         // input through an in-process instance and through the child host, then
@@ -1115,6 +1132,11 @@ public:
                     if (i < 10
                         && (host.getLatencyRevision() != 0 || host.getLatencySamples() != 0))
                         earlyOk = false;
+                    // Pace the loop like a real audio callback (256 frames at
+                    // 48 kHz is 5.3 ms): the child learns of a latency change
+                    // through its message thread, which cannot run if the
+                    // blocks are submitted back to back.
+                    juce::Thread::sleep(5);
                 }
 
                 const auto revision = host.getLatencyRevision();
@@ -1226,6 +1248,7 @@ public:
             return;
         }
 
+#if JUCE_WINDOWS // the out-of-process editor host is Windows-only for now
         // UI host embed diagnostic: launches --plugin-ui-host for one bundle,
         // checks the editor stays hidden until the first show command, then
         // checks it is parented to a hidden test window. Also round-trips
@@ -1779,6 +1802,90 @@ public:
             // through its shared channel, so it must not open the audio rig.
             return;
         }
+
+#endif // JUCE_WINDOWS (UI host diagnostics)
+
+#if !JUCE_WINDOWS
+        // Editor-host diagnostic for Linux: starts the out-of-process editor host
+        // for one bundle under a plain X11 test window, checks the editor is
+        // parented hidden, shown at the requested bay, hidden again, and that
+        // the host process is gone after close. No devices or audio.
+        const int uiLinuxTestIndex = args.indexOf("--test-ui-host-linux");
+        if (uiLinuxTestIndex >= 0 && uiLinuxTestIndex + 1 < args.size()) {
+            const juce::File uiLinuxTestFile(args[uiLinuxTestIndex + 1].unquoted());
+            juce::Thread::launch([uiLinuxTestFile] {
+                const auto parent = uix11::createTestWindow(400, 300);
+                PluginUiHostClient client;
+                const auto finish = [&](bool passed, const juce::String& result) {
+                    client.close();
+                    uix11::destroyTestWindow(parent);
+                    juce::Logger::writeToLog("test-ui-host-linux: " + result);
+                    std::cout << result.toStdString() << "\n";
+                    std::cout.flush();
+                    ::exit(passed ? 0 : 1);
+                };
+                if (parent == 0) {
+                    finish(false, "FAIL - no X server to host the test window");
+                    return;
+                }
+                juce::String error;
+                const auto channel = juce::String("ui-linux-test-") + juce::String(static_cast<int>(::getpid()));
+                if (!client.start(uiLinuxTestFile, 0, channel, {},
+                                  reinterpret_cast<void*>(static_cast<std::uintptr_t>(parent)),
+                                  20000, error)) {
+                    finish(false, "FAIL - the editor host did not start: " + error);
+                    return;
+                }
+                const int hostPid = client.processId();
+                const auto editor = static_cast<unsigned long>(
+                    reinterpret_cast<std::uintptr_t>(client.editorHwnd()));
+                if (editor == 0 || client.editorWidth() <= 0 || client.editorHeight() <= 0) {
+                    finish(false, "FAIL - the host published no editor window or size");
+                    return;
+                }
+                if (uix11::parentOf(editor) != parent) {
+                    finish(false, "FAIL - the editor was not parented to the test window");
+                    return;
+                }
+                void* const parentHandle = reinterpret_cast<void*>(static_cast<std::uintptr_t>(parent));
+                if (!client.show(parentHandle, 7, 11, 160, 120, error)) {
+                    finish(false, "FAIL - show was refused: " + error);
+                    return;
+                }
+                // The reveal lands on the host's next timer tick.
+                juce::Thread::sleep(400);
+                int left = 0, top = 0, right = 0, bottom = 0;
+                if (!uix11::rectInParent(editor, left, top, right, bottom)
+                    || right - left <= 0 || bottom - top <= 0 || left < 0 || top < 0
+                    || right > 400 || bottom > 300) {
+                    finish(false, "FAIL - the editor is not inside the bay after show: "
+                                      + juce::String(left) + "," + juce::String(top) + " "
+                                      + juce::String(right) + "x" + juce::String(bottom));
+                    return;
+                }
+                if (!client.hide(error)) {
+                    finish(false, "FAIL - hide was refused: " + error);
+                    return;
+                }
+                const auto state = client.stateAsBase64(5000, error);
+                client.close();
+                bool gone = false;
+                for (int i = 0; i < 100 && hostPid > 0; ++i) {
+                    if (::kill(hostPid, 0) != 0) {
+                        gone = true;
+                        break;
+                    }
+                    juce::Thread::sleep(50);
+                }
+                finish(gone, juce::String(gone ? "PASS" : "FAIL - host process still alive")
+                                 + " - bay " + juce::String(left) + "," + juce::String(top) + " "
+                                 + juce::String(right - left) + "x" + juce::String(bottom - top)
+                                 + ", state " + juce::String(state.length()) + " chars");
+            });
+            return;
+        }
+#endif // !JUCE_WINDOWS
+
 
         // Child-host smoke test (fault containment phase 1): loads one VST3 in
         // the child process only, renders through the shared audio channel and

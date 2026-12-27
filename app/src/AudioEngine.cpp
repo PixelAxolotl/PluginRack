@@ -420,21 +420,18 @@ juce::File deviceCacheFile() {
 
 // The engine calls these templates from four units; instantiate every strip
 // kind once, here, so each caller links the same specialisation instead of
-// needing the definition in its own translation unit.
+// needing the definition in its own translation unit. (Bus is an alias of
+// Output, so it needs no instantiation of its own; GCC rejects the duplicate.)
 template void prepareStripProcessors(AudioEngine::Channel& strip, double sampleRate);
 template void prepareStripProcessors(AudioEngine::Output& strip, double sampleRate);
-template void prepareStripProcessors(AudioEngine::Bus& strip, double sampleRate);
 
 template bool ensureEffectForChainItem(AudioEngine::Channel& strip,
                                        const pluginrack::ChainItem& item);
 template bool ensureEffectForChainItem(AudioEngine::Output& strip,
                                        const pluginrack::ChainItem& item);
-template bool ensureEffectForChainItem(AudioEngine::Bus& strip,
-                                       const pluginrack::ChainItem& item);
 
 template bool healDanglingChainRows(AudioEngine::Channel& strip);
 template bool healDanglingChainRows(AudioEngine::Output& strip);
-template bool healDanglingChainRows(AudioEngine::Bus& strip);
 // Audio-thread half of auto mic trim: runs after the channel trim, so the
 // learner hears what the chain will hear. No allocation, no locks; the
 // message thread only touches the atomics.
