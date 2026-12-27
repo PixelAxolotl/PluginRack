@@ -32,6 +32,7 @@ PluginRack gives streamers, podcasters, musicians, and creators a Voicemeeter-st
 2. **Pick your audio devices**
    - Go to **Mixer** or **I/O** and click a strip's device label to choose your microphone/interface input or speaker/headphone output.
    - To capture what Windows is playing (game, browser, music), choose **System loopback (WASAPI)** on an input channel.
+   - To capture just one app, choose **App audio: <name>.exe (WASAPI)** on an input channel (Windows 11). The app must be playing audio to appear. It works whichever output the app uses, but the app still plays there as well, so mute it in the Windows volume mixer to avoid hearing it twice.
    - To send processed audio to OBS, Discord, or another app, select a third-party virtual audio cable (such as **VB-CABLE**) as an output strip, and choose that cable's matching recording device inside your other app.
 3. **Add effects and VST3 plugins**
    - Open **Racks** (or double-click any strip in **Mixer** / **I/O**).

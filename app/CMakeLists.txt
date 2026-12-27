@@ -147,6 +147,7 @@ target_sources(pluginrack_app PRIVATE
     src/ValueEditSlider.cpp
     src/ValueEditSlider.h
     src/WasapiLoopbackCapture.h
+    src/WasapiLoopbackNames.h
     src/WindowsEndpointFormat.h
     src/WrappedLabel.h)
 
@@ -221,6 +222,8 @@ if(MSVC)
     target_link_libraries(pluginrack_app PRIVATE userenv)
     # --recall-probe reports PeakWorkingSetSize via GetProcessMemoryInfo.
     target_link_libraries(pluginrack_app PRIVATE psapi)
+    # ActivateAudioInterfaceAsync (per-app loopback capture).
+    target_link_libraries(pluginrack_app PRIVATE mmdevapi)
     # DWMWA_USE_IMMERSIVE_DARK_MODE for native Windows titlebar theming.
     target_link_libraries(pluginrack_app PRIVATE dwmapi)
 endif()
@@ -268,6 +271,7 @@ if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
         tests/test_parameter_metadata.cpp
         tests/test_staged_commit.cpp
         tests/test_wasapi_loopback_decode.cpp
+        tests/test_wasapi_loopback_names.cpp
         tests/test_theme.cpp
         src/AudioEngine.cpp
         src/AudioEngineInternal.cpp
@@ -321,7 +325,7 @@ if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
 
     if(MSVC)
         target_compile_options(pluginrack_app_tests PRIVATE /W4 /WX /utf-8)
-        target_link_libraries(pluginrack_app_tests PRIVATE userenv psapi)
+        target_link_libraries(pluginrack_app_tests PRIVATE userenv psapi mmdevapi)
     endif()
 
     # A single ctest entry: one command that runs every app behaviour test, so

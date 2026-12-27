@@ -2,17 +2,25 @@
 
 #include <JuceHeader.h>
 
+#include "WasapiLoopbackNames.h"
+
 #include <atomic>
 #include <memory>
 
 // Capture-only loopback device. Windows builds get the real WASAPI reader
 // (see the .cpp); other platforms get a stub that reports "not supported".
+// The type lists the system tap plus one device per application that has an
+// audio session; an app device captures only that app (and its child
+// processes) through process loopback, whichever endpoint it plays to.
 class WasapiLoopbackDevice final : public juce::AudioIODevice
 {
 public:
-    static constexpr const char* kDeviceName = "System loopback (WASAPI)";
+    static constexpr const char* kDeviceName = wasapiloopback::kSystemName;
 
-    WasapiLoopbackDevice();
+    // `deviceName` is kDeviceName for the whole-system tap, or an
+    // "App audio: <exe> (WASAPI)" name (wasapiloopback::appDeviceName) for a
+    // single application's audio.
+    explicit WasapiLoopbackDevice (const juce::String& deviceName = kDeviceName);
     ~WasapiLoopbackDevice() override;
 
     juce::StringArray getOutputChannelNames() override;    juce::StringArray getInputChannelNames() override;
@@ -38,8 +46,11 @@ public:
 
 private:
     class Reader; // std::thread + COM pump, defined in the .cpp
+    struct Handles; // this device's audio client, defined in the .cpp
     void fireCallback (const float* const* inputs, int numInputs) noexcept;
     std::unique_ptr<Reader> reader_;
+    std::unique_ptr<Handles> h_;
+    juce::String targetExe_; // empty for the system tap
 
     juce::String lastError_;    juce::CriticalSection stateLock_;
     juce::AudioIODeviceCallback* callback_ = nullptr;
@@ -68,6 +79,7 @@ public:
                                        const juce::String& inputDeviceName) override;
 
 private:
+    juce::StringArray appDeviceNames_;
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (WasapiLoopbackDeviceType)
 };
 
