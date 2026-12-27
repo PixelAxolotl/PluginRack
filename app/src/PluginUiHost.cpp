@@ -437,6 +437,7 @@ public:
     explicit UiAudioWorker(UiHostState& state) : juce::Thread("UiAudioWorker"), state_(state) {}
 
     void run() override {
+        const juce::ScopedNoDenormals noDenormals;
         std::array<float, pluginHostIpc::kMaxBlockFrames * 2> interleaved{};
         // Matches the format run() adopted the host with; PluginHost owns
         // preparation, this only forwards a genuine format change.

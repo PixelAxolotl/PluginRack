@@ -579,7 +579,6 @@ int RestrictedHost::runHost(const juce::File& file, int pluginUniqueId,
     // Windows 11 cannot throttle this windowless process or stall it on
     // denormals while the parent's Pro Audio thread waits for a block.
     realtime::disableProcessPowerThrottling();
-    realtime::registerProAudioThread();
     const juce::ScopedNoDenormals noDenormals;
 
     // One audio loop and one control loop. The audio block runs on its own
@@ -588,6 +587,9 @@ int RestrictedHost::runHost(const juce::File& file, int pluginUniqueId,
     // and moving the control thread instead broke VST3 calls that require the
     // message thread. State-mutating control ops still gate against render.
     std::thread([&] {
+        // MMCSS applies to the thread that asks for it, so the render thread
+        // has to register itself. The control thread must not hold the class.
+        realtime::registerProAudioThread();
         for (;;) {
             if (::WaitForSingleObject(requestEvent.nativeHandle(), INFINITE)
                 == WAIT_OBJECT_0) {
