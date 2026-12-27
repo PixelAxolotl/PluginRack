@@ -110,6 +110,16 @@ public:
     static CrashRestore loadCrashedSession(
         const juce::File& scenesDirectory = getScenesDirectory());
 
+    // What a load or recall reports when it ends: the plugins it could not
+    // restore, or nothing. One of these instead when the rig that was playing is
+    // still the live one; kNotStarted is followed by the reason.
+    static constexpr const char* kLoadCancelled = "Load cancelled.";
+    static constexpr const char* kRecallCancelled = "Scene recall cancelled.";
+    static constexpr const char* kNotStarted = "Not started: ";
+    static bool rigWasReplaced(const juce::String& result);
+    // The reason after kNotStarted, or empty for any other result.
+    static juce::String whyNotStarted(const juce::String& result);
+
     // One-level undo entry: the live rig together with the save identity,
     // snapshots and dirty flag it belonged to. Restoring the rig alone would
     // leave Save pointed at whatever save was loaded since, so all of it is

@@ -1129,14 +1129,14 @@ MainComponent::MainComponent(AudioEngine* shared, bool controller)
             juce::ModalCallbackFunction::create(
                 [safe, target, done](int confirmed) mutable {
                     if (confirmed != 1) {
-                        if (*done) (*done)("Load cancelled.");
+                        if (*done) (*done)(SceneBridge::kLoadCancelled);
                         return;
                     }
                     if (safe == nullptr) return;
                     auto callback = *done;
                     const auto error =
                         safe->applySceneAsync(*target, true, std::move(callback));
-                    if (error.isNotEmpty() && *done) (*done)("Load failed: " + error);
+                    if (error.isNotEmpty()) safe->reportNotStarted(error, *done);
                 }));
         return juce::String();
     };
@@ -1319,7 +1319,7 @@ MainComponent::MainComponent(AudioEngine* shared, bool controller)
         };
     }
     toolbar.onCancelRestore = [this] {
-        if (audioEngine.cancelSceneRestore("Scene recall cancelled.")) {
+        if (audioEngine.cancelSceneRestore(SceneBridge::kRecallCancelled)) {
             juce::Logger::writeToLog("scene: recall cancelled by user");
         }
     };
@@ -3459,7 +3459,7 @@ void MainComponent::loadExampleRig(const guide::ExampleRig& example) {
                     if (safe == nullptr) return;
                     // Cancelled: the previous rig, identity, snapshots, dirty
                     // state and undo entry are all left untouched.
-                    if (!guide::exampleReplacedRig(pluginErrors.toStdString())) return;
+                    if (!SceneBridge::rigWasReplaced(pluginErrors)) return;
                     // An example is not a stored save: Save must ask for a name
                     // instead of overwriting the one that was loaded. The undo
                     // entry captured above still holds that identity.
@@ -3480,7 +3480,16 @@ void MainComponent::loadExampleRig(const guide::ExampleRig& example) {
 
 void MainComponent::recallScene(int index) {
     const auto error = recallSceneAt(index, {});
-    if (error.isNotEmpty()) showError(error);
+    if (error.isNotEmpty()) reportNotStarted(error, {});
+}
+
+void MainComponent::reportNotStarted(const juce::String& error,
+                                     const std::function<void(const juce::String&)>& onFinished) {
+    // The selector already moved to the snapshot that was picked. Left there,
+    // picking it again would do nothing.
+    refreshSceneSelector();
+    if (onFinished) onFinished(SceneBridge::kNotStarted + error);
+    else showError(error);
 }
 
 juce::String MainComponent::recallSceneAt(int index, std::function<void(const juce::String&)> onFinished) {
@@ -3500,13 +3509,14 @@ juce::String MainComponent::recallSceneAt(int index, std::function<void(const ju
                 [safe, index, finished = std::move(finished)](int confirmed) mutable {
                     if (safe == nullptr) return;
                     if (confirmed != 1) {
-                        if (finished) finished("Scene recall cancelled.");
+                        safe->refreshSceneSelector();
+                        if (finished) finished(SceneBridge::kRecallCancelled);
                         return;
                     }
                     safe->suppressRecallDirtyPrompt_ = true;
-                    const auto error = safe->recallSceneAt(index, std::move(finished));
+                    const auto error = safe->recallSceneAt(index, finished);
                     safe->suppressRecallDirtyPrompt_ = false;
-                    if (error.isNotEmpty()) safe->showError(error);
+                    if (error.isNotEmpty()) safe->reportNotStarted(error, finished);
                 }));
         return {};
     }
@@ -3610,7 +3620,7 @@ juce::String MainComponent::recallSceneAt(int index, std::function<void(const ju
                 if (safe == nullptr) return;
                 safe->recallInProgress_.store(false);
                 safe->toolbar.setRestoreActive(false);
-                if (pluginErrors.startsWith("Scene recall cancelled.")) {
+                if (!SceneBridge::rigWasReplaced(pluginErrors)) {
                     safe->refreshSceneSelector();
                     if (finished) finished(pluginErrors);
                     return;
@@ -3635,8 +3645,7 @@ juce::String MainComponent::recallSceneAt(int index, std::function<void(const ju
         if (startError.isNotEmpty()) {
             safe->recallInProgress_.store(false);
             safe->toolbar.setRestoreActive(false);
-            safe->refreshSceneSelector();
-            if (finishedCopy) finishedCopy(startError);
+            safe->reportNotStarted(startError, finishedCopy);
         }
     };
 
@@ -3653,7 +3662,7 @@ juce::String MainComponent::recallSceneAt(int index, std::function<void(const ju
                     if (safe == nullptr) return;
                     if (confirmed != 1) {
                         safe->refreshSceneSelector();
-                        if (cancelFinished) cancelFinished("Scene recall cancelled.");
+                        if (cancelFinished) cancelFinished(SceneBridge::kRecallCancelled);
                         return;
                     }
                     // Keep the slot and its saved state as a failed insert. The
@@ -3761,7 +3770,7 @@ juce::String MainComponent::recallSavedScene(const juce::String& saveName, int s
             juce::ModalCallbackFunction::create(
                 [safe, saveName, sceneIndex, done](int confirmed) mutable {
                     if (confirmed != 1) {
-                        if (*done) (*done)("Scene recall cancelled.");
+                        if (*done) (*done)(SceneBridge::kRecallCancelled);
                         return;
                     }
                     if (safe == nullptr) return;
@@ -3769,7 +3778,9 @@ juce::String MainComponent::recallSavedScene(const juce::String& saveName, int s
                     safe->suppressCrossSaveDirtyPrompt_ = true;
                     const auto error =
                         safe->recallSavedScene(saveName, sceneIndex, std::move(callback));
-                    if (error.isNotEmpty() && *done) (*done)("Scene recall failed: " + error);
+                    // Still set when the recall was refused before it got there.
+                    safe->suppressCrossSaveDirtyPrompt_ = false;
+                    if (error.isNotEmpty()) safe->reportNotStarted(error, *done);
                 }));
         return {};
     }
@@ -3818,7 +3829,7 @@ juce::String MainComponent::recallSavedScene(const juce::String& saveName, int s
             if (safe == nullptr) return;
             safe->recallInProgress_.store(false);
             safe->toolbar.setRestoreActive(false);
-            if (pluginErrors.startsWith("Scene recall cancelled.")) {
+            if (!SceneBridge::rigWasReplaced(pluginErrors)) {
                 safe->refreshSceneSelector();
                 if (finished) finished(pluginErrors);
                 return;
@@ -4079,7 +4090,7 @@ void MainComponent::undoLastLoad() {
     juce::Component::SafePointer<MainComponent> safe(this);
     const auto error = applySceneAsync(undo.scene, true, [safe, undo](const juce::String& pluginErrors) {
         if (safe == nullptr) return;
-        if (pluginErrors.startsWith("Scene recall cancelled.")) return;
+        if (!SceneBridge::rigWasReplaced(pluginErrors)) return;
         // The rig, save identity and snapshots come back together so Save
         // targets the old save (or asks for a name when it was unnamed).
         SceneBridge::applySessionUndo(undo, safe->activeSaveName_, safe->scenes_,
@@ -4125,7 +4136,7 @@ void MainComponent::loadScene(bool showMissingMessage) {
                                             [safe, defaultName](const juce::String& pluginErrors) {
         if (safe == nullptr) return;
         // A cancelled restore keeps the previous rig, identity and snapshots.
-        if (pluginErrors.startsWith("Scene recall cancelled.")) return;
+        if (!SceneBridge::rigWasReplaced(pluginErrors)) return;
         if (defaultName.isNotEmpty()) {
             // The startup scene becomes the active save, so Save overwrites it.
             safe->activeSaveName_ = defaultName;

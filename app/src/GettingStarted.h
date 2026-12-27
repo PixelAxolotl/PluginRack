@@ -306,11 +306,4 @@ inline ExampleRequest exampleRequest(bool isController, bool sessionWritesBlocke
     return ExampleRequest::Confirm;
 }
 
-// Whether a finished restore really replaced the rig. A cancelled recall (the
-// engine's reason string) leaves the rig, save identity and undo untouched;
-// a committed restore may still report plugin errors.
-inline bool exampleReplacedRig(const std::string& restoreResult) {
-    return restoreResult.rfind("Scene recall cancelled.", 0) != 0;
-}
-
 } // namespace guide

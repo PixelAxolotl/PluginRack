@@ -445,6 +445,10 @@ private:
     // recent load. One level only; it covers the "I loaded the wrong save"
     // mistake without introducing a full undo stack during a live session.
     void undoLastLoad();
+    // For a load or recall that is refused after its own dialog, when there is
+    // no caller left to return the error to.
+    void reportNotStarted(const juce::String& error,
+                          const std::function<void(const juce::String&)>& onFinished);
     // True while a staged restore owns the rig: a save then would capture the
     // half-replaced strips, so the caller shows the message and stops.
     bool refuseSaveWhileRestoring();
