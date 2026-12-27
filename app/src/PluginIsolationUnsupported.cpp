@@ -1,0 +1,1 @@
+int pluginrackIsolationStubPlaceholder = 0;

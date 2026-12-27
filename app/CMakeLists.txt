@@ -87,13 +87,9 @@ target_sources(pluginrack_app PRIVATE
     src/PluginHost.h
     src/PluginHostIpc.h
     src/PluginIpcLayout.h
-    src/PluginProcessHost.cpp
     src/PluginProcessHost.h
-    src/RestrictedHost.cpp
     src/RestrictedHost.h
-    src/PluginUiHost.cpp
     src/PluginUiHost.h
-    src/PluginUiHostClient.cpp
     src/PluginUiHostClient.h
     src/PluginLibrary.cpp
     src/PluginLibrary.h
@@ -148,9 +144,7 @@ target_sources(pluginrack_app PRIVATE
     src/Theme.h
     src/ValueEditSlider.cpp
     src/ValueEditSlider.h
-    src/WasapiLoopbackCapture.cpp
     src/WasapiLoopbackCapture.h
-    src/WindowsEndpointFormat.cpp
     src/WindowsEndpointFormat.h
     src/WrappedLabel.h)
 
@@ -171,6 +165,21 @@ target_compile_definitions(pluginrack_app PRIVATE
 # ASIO as unavailable.
 if(EXISTS "${JUCE_DIR}/modules/juce_audio_devices/native/asio/iasiodrv.h")
     target_compile_definitions(pluginrack_app PRIVATE JUCE_ASIO=1)
+endif()
+
+# Plugin crash isolation (child process + shared-memory transport) and the
+# WASAPI-specific pieces are Windows-only. Elsewhere PluginIsolationUnsupported.cpp
+# supplies inert stand-ins and plugins run in-process.
+if(WIN32)
+    target_sources(pluginrack_app PRIVATE
+        src/PluginProcessHost.cpp
+        src/RestrictedHost.cpp
+        src/PluginUiHost.cpp
+        src/PluginUiHostClient.cpp
+        src/WasapiLoopbackCapture.cpp
+        src/WindowsEndpointFormat.cpp)
+else()
+    target_sources(pluginrack_app PRIVATE src/PluginIsolationUnsupported.cpp)
 endif()
 
 target_link_libraries(pluginrack_app PRIVATE
