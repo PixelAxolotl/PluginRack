@@ -357,6 +357,10 @@ if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
     # CI does not depend on how the console-app artefact path is spelled.
     add_test(NAME pluginrack_app_tests COMMAND pluginrack_app_tests)
 
+    # Windows only from here: with the external VST3 SDK set above, this plugin
+    # does not compile on Linux, where CI builds it from
+    # tests/fault_plugin/standalone and runs the same diagnostics itself.
+    if(WIN32)
     # Deliberately faulty VST3 for the child-DSP containment diagnostic. It is
     # built only with the app tests: the shipped app never links it, and the
     # test needs a plugin whose audio callback can fault or wedge on demand.
@@ -501,6 +505,7 @@ if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
     get_property(app_tests DIRECTORY PROPERTY TESTS)
     list(FILTER app_tests INCLUDE REGEX "^pluginrack_(child_|ui_host_)")
     set_tests_properties(${app_tests} PROPERTIES ENVIRONMENT "PLUGINRACK_ISOLATED_TESTS=1")
+    endif() # WIN32
 elseif(PLUGINRACK_BUILD_APP_TESTS)
     message(WARNING "PLUGINRACK_BUILD_APP_TESTS ignored: Catch2 is not available")
 endif()

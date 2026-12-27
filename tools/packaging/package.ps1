@@ -39,6 +39,7 @@ param(
     [switch]$Installer,
     [switch]$Sign,
     [switch]$Release,
+    [switch]$AllowUnsigned,
     [switch]$Force
 )
 
@@ -438,8 +439,11 @@ if ($codeView.GuidHex -ne $pdbIdentity.GuidHex -or $codeView.Age -ne $pdbIdentit
     throw "PDB $symbols does not match $executable (CodeView GUID/age mismatch). Rebuild or use the PDB from the same build."
 }
 
-if ($Release -and -not $Sign) {
-    throw "Refusing to package a release unsigned. Pass -Sign with a protected signing certificate, or drop -Release for a local artifact."
+if ($AllowUnsigned -and -not $prerelease) {
+    throw "-AllowUnsigned is for pre-releases only; '$Version' is a stable version."
+}
+if ($Release -and -not $Sign -and -not $AllowUnsigned) {
+    throw "Refusing to package a release unsigned. Pass -Sign with a protected signing certificate, -AllowUnsigned for a pre-release, or drop -Release for a local artifact."
 }
 if ($Release -and -not $Installer) {
     throw "A release needs the x64 installer: pass -Installer."
@@ -560,6 +564,9 @@ try {
     $prereleaseNote = ""
     if ($prerelease) {
         $prereleaseNote = "> Pre-release build. Expect changes; keep a backup of important saves."
+    }
+    if ($AllowUnsigned -and -not $Sign) {
+        $prereleaseNote += "`n>`n> The Windows files are not code-signed. Windows may warn about an unknown publisher; check the download against SHA256SUMS.txt before running it."
     }
     $notes = $notesTemplate
     $notes = $notes.Replace("@VERSION@", $Version)

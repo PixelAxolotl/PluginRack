@@ -45,6 +45,11 @@ Windows system libraries
   psapi, dwmapi and the Windows SDK import libraries). They are provided by the
   operating system and are not redistributed with PluginRack.
 
+Linux system libraries
+  The Linux package links ALSA, FreeType, Fontconfig, libpipewire and the C and
+  C++ runtimes, and loads the X11 and JACK libraries when they are present. They
+  come from the distribution and are not redistributed with PluginRack.
+
 The CycloneDX SBOM produced by CI lists the resolved dependencies for each
 build. Other vendored or platform libraries keep their own notices; consult
 the SBOM and the corresponding source bundles before redistribution.
