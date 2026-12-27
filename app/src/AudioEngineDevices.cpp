@@ -409,8 +409,7 @@ juce::String AudioEngine::setChannelInputDeviceImpl(std::uint32_t channelId, con
     }
 
     // No usable capture yet (or it is too narrow): open one sized for all
-    // channels on this device. On failure every channel keeps its previous
-    // capture untouched.
+    // channels on this device.
     //
     // The capture being replaced has to be closed first: a driver hands an
     // endpoint out once, so opening the replacement while the old stream still
@@ -535,12 +534,17 @@ juce::String AudioEngine::setChannelInputDeviceImpl(std::uint32_t channelId, con
     if (openErr.isNotEmpty()) {
         // A refusal is terminal: the supervisor joins and reports this error.
         if (deadline) deadline->fail();
-        if (!forceReopen) {
+        {
             const juce::ScopedLock sl(stateLock);
-            if (!requireCurrentInput
-                || (channel->sourceKind != pluginrack::SourceKind::Recording
-                    && channel->inputDeviceName == deviceName))
-                channel->inputError = openErr;
+            for (auto& c : channels) {
+                // The previous capture is closed, so every strip on the device
+                // is silent now. A device that was only being picked is not the
+                // strip's own yet, but the refusal belongs to that strip too.
+                const bool silenced = c->sourceKind != pluginrack::SourceKind::Recording
+                                      && c->inputDeviceName == deviceName;
+                const bool picked = c.get() == channel && !requireCurrentInput;
+                if (silenced || picked) c->inputError = openErr;
+            }
         }
         if (capture != nullptr) releaseOffProbeThread(std::move(capture));
         return openErr;
