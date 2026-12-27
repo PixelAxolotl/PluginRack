@@ -85,12 +85,14 @@ target_sources(pluginrack_app PRIVATE
     src/ParameterMetadata.cpp
     src/ParameterMetadata.h
     src/PluginHost.cpp
+    src/ParameterEvents.h
     src/PluginHost.h
     src/PluginHostIpc.h
     src/PluginIpcLayout.h
     src/PluginProcessHost.h
     src/RestrictedHost.h
     src/PluginUiHost.h
+    src/UiParamListener.h
     src/PluginUiHostClient.h
     src/PluginLibrary.cpp
     src/WasapiLoopbackCapture.cpp
@@ -315,6 +317,7 @@ if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
         tests/test_level_meter.cpp
         tests/test_safety_warnings.cpp
         tests/test_parameter_metadata.cpp
+        tests/test_ui_param_listener.cpp
         tests/test_staged_commit.cpp
         tests/test_safe_mode.cpp
         tests/test_wasapi_loopback_decode.cpp

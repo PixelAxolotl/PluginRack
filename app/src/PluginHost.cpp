@@ -1,6 +1,7 @@
 #include "PluginHost.h"
 
 #include "AppPaths.h"
+#include "ParameterEvents.h"
 #include "PluginPrepare.h"
 #include "SafeMode.h"
 #include "Theme.h"
@@ -283,6 +284,7 @@ PluginHost::~PluginHost() {
 }
 
 void PluginHost::parameterValueChanged(int parameterIndex, float newValue) {
+    if (plugin != nullptr && isMeterTick(*plugin, parameterIndex)) return;
     // Called from the plugin's UI or audio thread. The counter is only read by
     // the message-thread autosave, so a relaxed increment is enough.
     parameterRevision_.fetch_add(1, std::memory_order_relaxed);
