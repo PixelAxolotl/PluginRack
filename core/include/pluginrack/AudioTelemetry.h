@@ -244,15 +244,24 @@ public:
         const double windowMs = windowMs_.load(std::memory_order_relaxed);
         if (windowStartMs_ < 0.0) windowStartMs_ = nowMs;
         if (nowMs - windowStartMs_ > windowMs) {
-            // Roll the window; only the new block survives the reset.
-            windowStartMs_ = nowMs;
-            underrunCount_ = 0;
+            // Underruns carry their own timestamps and age out one by one in
+            // prune(). The pinned time is a running total, so keep the window
+            // that just ended and fade it out over the next one.
+            const bool adjacent = nowMs - windowStartMs_ <= 2.0 * windowMs;
+            previousPinnedMs_ = adjacent ? pinnedMs_ : 0.0;
             pinnedMs_ = 0.0;
+            windowStartMs_ = nowMs;
         }
         if (lastBlockMs_ >= 0.0 && lastPinned_ && nowMs > lastBlockMs_) {
             pinnedMs_ += nowMs - lastBlockMs_;
         }
-        if (underrun && underrunCount_ < kMaxUnderrunEvents) {
+        if (underrun) {
+            // Full: the oldest event makes room, so the count stays current.
+            if (underrunCount_ == kMaxUnderrunEvents) {
+                std::move(underrunTimes_.begin() + 1, underrunTimes_.end(),
+                          underrunTimes_.begin());
+                --underrunCount_;
+            }
             underrunTimes_[static_cast<std::size_t>(underrunCount_)] = nowMs;
             ++underrunCount_;
         }
@@ -269,7 +278,10 @@ public:
         const double minutes = windowMs / 60000.0;
         result.underrunsPerMinute =
             minutes > 0.0 ? static_cast<double>(underrunCount_) / minutes : 0.0;
-        result.fillPinnedToEdgeMs = pinnedMs_ > windowMs ? windowMs : pinnedMs_;
+        const double previousShare =
+            std::clamp(1.0 - (nowMs - windowStartMs_) / windowMs, 0.0, 1.0);
+        result.fillPinnedToEdgeMs =
+            std::min(windowMs, pinnedMs_ + previousPinnedMs_ * previousShare);
         return result;
     }
 
@@ -283,6 +295,7 @@ public:
         error_.store(false, std::memory_order_relaxed);
         underrunCount_ = 0;
         pinnedMs_ = 0.0;
+        previousPinnedMs_ = 0.0;
         lastBlockMs_ = -1.0;
         lastPinned_ = false;
         windowStartMs_ = -1.0;
@@ -314,6 +327,7 @@ private:
     mutable int underrunCount_ = 0;
     std::atomic<bool> error_{false};
     mutable double pinnedMs_ = 0.0;
+    double previousPinnedMs_ = 0.0;
     mutable double lastBlockMs_ = -1.0;
     mutable bool lastPinned_ = false;
 };
