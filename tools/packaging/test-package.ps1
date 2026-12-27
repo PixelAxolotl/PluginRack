@@ -445,6 +445,12 @@ try {
     Assert-Fails "rejects an unsigned release" "Refusing to package a release unsigned" {
         & $packageScript @baseBeta -Version $testVersion -Release -OutputDir (Join-Path $work "case-unsigned-release")
     }
+    Assert-Fails "rejects -AllowUnsigned for a stable version" "pre-releases only" {
+        & $packageScript @base -AllowUnsigned -OutputDir (Join-Path $work "case-unsigned-stable")
+    }
+    Assert-Fails "an allowed unsigned release still needs the installer" "needs the x64 installer" {
+        & $packageScript @baseBeta -Version $testVersion -Release -AllowUnsigned -OutputDir (Join-Path $work "case-unsigned-no-installer")
+    }
     Assert-Fails "rejects a signed release without the installer" "needs the x64 installer" {
         & $packageScript @baseBeta -Version $testVersion -Release -Sign -OutputDir (Join-Path $work "case-release-no-installer")
     }
@@ -496,6 +502,12 @@ try {
     Assert-True "release notes name the version" ($notes -like "*$testVersion*") "release-notes.md does not mention $testVersion"
     Assert-True "release notes mark a pre-release" ($notes -like "*Pre-release build*") "a -beta version must be marked as a pre-release"
     Assert-True "release notes have no unresolved placeholders" ($notes -notmatch '@[A-Z_]+@')
+
+    Assert-True "a local package makes no signing claim" ($notes -notlike "*not code-signed*")
+    $outUnsigned = Join-Path $work "success-unsigned"
+    & $packageScript @baseBeta -Version $testVersion -AllowUnsigned -OutputDir $outUnsigned
+    $unsignedNotes = Get-Content -LiteralPath (Join-Path $outUnsigned "release-notes.md") -Raw
+    Assert-True "unsigned pre-release notes say so" ($unsignedNotes -like "*not code-signed*")
 
     # Stable version: no pre-release marker, no SBOM passed.
     $outStable = Join-Path $work "success-stable"
