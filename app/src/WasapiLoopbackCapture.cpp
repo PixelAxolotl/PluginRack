@@ -924,7 +924,7 @@ juce::String registerWith (juce::AudioDeviceManager& manager)
 }
 } // namespace WasapiLoopback
 
-#else // ! JUCE_WINDOWS
+#elif ! defined (PLUGINRACK_HAVE_PIPEWIRE) // no per-app capture backend on this build
 
 // Never instantiated off Windows; defined so the unique_ptrs can destroy.
 class WasapiLoopbackDevice::Reader {};

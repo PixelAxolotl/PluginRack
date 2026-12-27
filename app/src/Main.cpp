@@ -22,6 +22,7 @@
 #include <unistd.h>
 #endif
 #include "SceneBridge.h"
+#include "WasapiLoopbackCapture.h"
 #include "SliderTouch.h"
 #include "Theme.h"
 
@@ -409,6 +410,7 @@ public:
             "--test-ui-host-fault",
             "--test-ui-host-audio",
             "--test-plugin",
+            "--test-app-capture",
             "--recall-probe",
         };
         const auto args = juce::JUCEApplicationBase::getCommandLineParameterArray();
@@ -686,6 +688,7 @@ public:
             || args.contains("--test-ui-host-embed") || args.contains("--test-ui-host-param")
             || args.contains("--test-ui-host-fault") || args.contains("--test-ui-host-audio")
             || args.contains("--test-ui-host-linux")
+            || args.contains("--test-app-capture")
             || args.contains("--test-plugin");
         if (!headlessDiagnostic) {
             juce::PropertiesFile::Options storageOptions;
@@ -1092,6 +1095,57 @@ public:
                 const auto line = juce::String("SIDECHAIN left=") + juce::String(left)
                     + " right=" + juce::String(right);
                 finish(std::abs(left - 0.75f) < 0.01f && std::abs(right + 0.25f) < 0.01f, line);
+            });
+            return;
+        }
+
+        // Per-app capture diagnostic: opens the named "App audio: ..." device
+        // for two seconds and passes when the app's audio reached the callback.
+        // Needs a running audio server with that app playing, so it is for a
+        // person or a prepared machine, not for CI.
+        const int appCaptureIndex = args.indexOf("--test-app-capture");
+        if (appCaptureIndex >= 0 && appCaptureIndex + 1 < args.size()) {
+            const juce::String deviceName(args[appCaptureIndex + 1].unquoted());
+            juce::Thread::launch([deviceName] {
+                struct MeterCallback final : juce::AudioIODeviceCallback {
+                    void audioDeviceAboutToStart(juce::AudioIODevice*) override {}
+                    void audioDeviceStopped() override {}
+                    void audioDeviceIOCallbackWithContext(
+                        const float* const* inputs, int numInputs, float* const*, int,
+                        int numSamples, const juce::AudioIODeviceCallbackContext&) override {
+                        for (int ch = 0; ch < numInputs; ++ch)
+                            for (int i = 0; i < numSamples; ++i) {
+                                sumSquares += static_cast<double>(inputs[ch][i]) * inputs[ch][i];
+                                ++samples;
+                            }
+                        ++blocks;
+                    }
+                    std::atomic<double> sumSquares{0.0};
+                    std::atomic<std::int64_t> samples{0};
+                    std::atomic<int> blocks{0};
+                };
+                const auto finish = [](bool passed, const juce::String& result) {
+                    std::cout << result.toStdString() << "\n";
+                    std::cout.flush();
+                    ::exit(passed ? 0 : 1);
+                };
+                WasapiLoopbackDevice device(deviceName);
+                juce::BigInteger channels;
+                channels.setRange(0, 2, true);
+                const auto error = device.open(channels, {}, 48000.0, 480);
+                if (error.isNotEmpty()) {
+                    finish(false, "APPCAPTURE open failed: " + error);
+                    return;
+                }
+                MeterCallback meter;
+                device.start(&meter);
+                juce::Thread::sleep(2000);
+                device.stop();
+                device.close();
+                const auto count = meter.samples.load();
+                const double rms = count > 0 ? std::sqrt(meter.sumSquares.load() / static_cast<double>(count)) : 0.0;
+                finish(rms > 0.001, "APPCAPTURE blocks=" + juce::String(meter.blocks.load())
+                                        + " rms=" + juce::String(rms, 4));
             });
             return;
         }

@@ -183,7 +183,8 @@ void IoView::paint(juce::Graphics& g) {
     g.drawFittedText(
         "System loopback (WASAPI) is capture-only and never owns the clock. It captures "
         "the Windows default multimedia output, so playback sent to another endpoint can "
-        "read silence. \"App audio\" inputs capture one running app on any output (Windows 11); "
+        "read silence. \"App audio\" inputs capture one running app on any output (Windows 11, or "
+        "Linux with PipeWire); "
         "the app still plays on its own output unless you mute it in Windows. Restoring a "
         "rewritten endpoint format is unit-tested only.",
         noteBounds, juce::Justification::centredLeft, 3);
