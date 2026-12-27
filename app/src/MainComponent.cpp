@@ -1753,15 +1753,23 @@ void MainComponent::lookAndFeelChanged() {
 
 void MainComponent::paint(juce::Graphics& g) {
     g.fillAll(theme::bg());
+}
+
+void MainComponent::paintOverChildren(juce::Graphics&) {
     // Queue the audio startup only once the first frame has been drawn: a
     // restore running from the constructor paints nothing until it finishes.
-    queueDeferredStartup();
+    // Not from paint(): JUCE skips that one when opaque children cover the
+    // whole component, which they do here, and every launch then sat out the
+    // timer fallback. An off-screen snapshot has no peer and starts nothing.
+    if (!audioInitQueued_ && getPeer() != nullptr) queueDeferredStartup();
 }
 
 void MainComponent::queueDeferredStartup() {
     // The controller shares the main window's engine and never starts audio.
     if (!audioInitQueued_ && !isController_) {
         audioInitQueued_ = true;
+        // The openers need the device list; read it while the plugins load.
+        if (!safeMode::isEnabled()) DeviceEnumeration::refreshInBackground();
         juce::Component::SafePointer<MainComponent> safe(this);
         juce::MessageManager::callAsync([safe] {
             if (safe != nullptr) safe->initialiseAudio();

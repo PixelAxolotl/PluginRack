@@ -286,6 +286,8 @@ To build and copy `PluginRack.exe` (and `PluginRack.pdb`) directly to the reposi
 powershell -ExecutionPolicy Bypass -File .\tools\build-and-copy.ps1
 ```
 
+By default this builds only the app. Add `-Tests` to also build the core tests, the app tests and the fault-test plugin, and `-Jobs <n>` to set the number of compile jobs (the default is picked from the free CPU threads and memory).
+
 ---
 
 ## 3.3 Headless Rendering (`pluginrack-render`)
@@ -331,7 +333,7 @@ Disabled by default because they configure an additional VST3 target and JUCE te
 
 ```powershell
 cmake -B build/dev -DPLUGINRACK_BUILD_APP_TESTS=ON ...
-cmake --build build/dev --target pluginrack_app_tests
+cmake --build build/dev --target pluginrack_app_tests pluginrack_containment_tests
 ctest --test-dir build/dev -R "pluginrack_app_tests|pluginrack_child|pluginrack_ui_host" --output-on-failure
 ```
 

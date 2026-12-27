@@ -24,6 +24,13 @@ bool closesPromptly(Fn&& fn) {
 
 } // namespace
 
+TEST_CASE("a stream's device manager scans no backend until the opener picks one") {
+    // JUCE's own manager registers and scans all of them, ASIO included, which
+    // made every single open wait about a second.
+    StreamDeviceManager manager;
+    CHECK(manager.getAvailableDeviceTypes().isEmpty());
+}
+
 TEST_CASE("device teardown runs on the caller thread without a message loop") {
     // No message manager exists in this binary, so the marshal runs in place
     // on whichever thread calls it. The watchdog turns a regression (a wait

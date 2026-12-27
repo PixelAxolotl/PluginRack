@@ -2731,7 +2731,16 @@ bool AudioEngine::startChildInsert(const juce::File& file, int pluginUniqueId, d
     // thread only publishes via adoptPreparedChildHost.
     latencySamples = 0;
     auto host = std::make_unique<PluginProcessHost>();
-    if (!host->start(file, pluginUniqueId, rate, blockSize, error)) {
+    bool started = false;
+    {
+        // Loads run in parallel, but children are spawned one at a time: a
+        // spawn inherits every inheritable handle open at that moment, and a
+        // sibling holding this child's output pipe would keep it from closing.
+        static std::mutex spawnLock;
+        const std::lock_guard<std::mutex> lock(spawnLock);
+        started = host->start(file, pluginUniqueId, rate, blockSize, error);
+    }
+    if (!started) {
         host->killAndReap();
         return false;
     }
@@ -4544,6 +4553,30 @@ void AudioEngine::setSendGain(std::uint32_t channelId, std::uint32_t outputId, f
             return;
         }
     }
+    // The channel never fed this output: turning the send on makes the route,
+    // as setBusSend does for a bus. Off needs none.
+    if (gainDb <= kSendOffDb) return;
+    const juce::ScopedLock lock(stateLock);
+    addRouteLocked(channelId, outputId, gainDb, {});
+}
+
+void AudioEngine::addRouteLocked(std::uint32_t channelId, std::uint32_t outputId, float gainDb,
+                                 const pluginrack::Tap& tap) {
+    auto* channel = findChannel(channelId);
+    if (channel == nullptr || getOutputById(outputId) == nullptr) return;
+    if (routes.size() >= static_cast<std::size_t>(pluginrack::kMaxRoutes)) return;
+    auto route = std::make_unique<Route>();
+    route->channelId = channelId;
+    route->outputId = outputId;
+    route->sendGainDbL = gainDb;
+    route->sendGainDbR = gainDb;
+    route->tap = tap;
+    route->sendRampL.primeSilent();
+    route->sendRampR.primeSilent();
+    ensureTapPoint(*channel, tap);
+    routes.push_back(std::move(route));
+    refreshLatencyAlignmentLocked();
+    bumpStructureRevision();
 }
 
 void AudioEngine::setSendGainL(std::uint32_t channelId, std::uint32_t outputId, float gainDb) {
@@ -4586,21 +4619,7 @@ void AudioEngine::connectSend(std::uint32_t channelId, std::uint32_t outputId,
             return;
         }
     }
-    if (routes.size() >= static_cast<std::size_t>(pluginrack::kMaxRoutes)) {
-        return;
-    }
-    auto route = std::make_unique<Route>();
-    route->channelId = channelId;
-    route->outputId = outputId;
-    route->sendGainDbL = 0.0f;
-    route->sendGainDbR = 0.0f;
-    route->tap = tap;
-    route->sendRampL.primeSilent();
-    route->sendRampR.primeSilent();
-    ensureTapPoint(*findChannel(channelId), tap);
-    routes.push_back(std::move(route));
-    refreshLatencyAlignmentLocked();
-    bumpStructureRevision();
+    addRouteLocked(channelId, outputId, 0.0f, tap);
 }
 
 void AudioEngine::removeSend(std::uint32_t channelId, std::uint32_t outputId) {

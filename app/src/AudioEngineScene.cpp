@@ -664,38 +664,53 @@ juce::String AudioEngine::beginSceneRestore(const pluginrack::Scene& scene, bool
 bool AudioEngine::loadNextPendingInsert() {
     if (restoreJob_ == nullptr) return false;
     auto& job = *restoreJob_;
-    // A finished handshake waits for the message thread to publish it.
-    if (job.loading != nullptr) {
-        if (!job.loading->done.load(std::memory_order_acquire)) return true;
-        auto result = std::move(job.loading);
-        job.loading.reset();
-        if (result->error.isNotEmpty() || result->child == nullptr) {
-            job.errors += result->load.ownerName + ": " + result->error + "\n";
-        } else {
-            const juce::File file(result->load.insert->pluginPath);
-            result->load.insert->pluginHost.setPluginIdentity(
-                file, result->load.pluginUniqueId);
-            result->load.insert->pluginHost.prepareToPlay(job.sampleRate, job.bufferSize);
-            juce::String adoptError;
-            if (result->load.insert->pluginHost.adoptPreparedChildHost(
-                    std::move(result->child), job.sampleRate, job.bufferSize,
-                    result->latencySamples, adoptError)) {
-                result->load.insert->savedPluginState.clear();
-                result->load.insert->latencySamples.store(
-                    result->load.insert->pluginHost.getLatencySamples());
-            } else {
-                job.errors += result->load.ownerName + ": " + adoptError + "\n";
-            }
-        }
-        const auto total = restoreTotal_.load(std::memory_order_relaxed);
-        restoreDone_.store(total - static_cast<int>(job.pending.size()),
-                           std::memory_order_relaxed);
-        return true;
-    }
-    if (job.pending.empty()) return false;
     // Without the child flag the staged tick stays synchronous: only the
     // child path leaves the message thread.
-    if (!getChildProcessDsp()) return loadNextPendingInsertBlocking();
+    if (job.loading.empty() && !getChildProcessDsp()) return loadNextPendingInsertBlocking();
+    if (job.loading.empty() && job.pending.empty()) return false;
+
+    // Publish at most one finished handshake per turn, so the window keeps
+    // painting between plugins. Loads may finish in any order.
+    const auto finished = std::find_if(job.loading.begin(), job.loading.end(),
+                                       [](const std::shared_ptr<AsyncInsertLoad>& load) {
+                                           return load->done.load(std::memory_order_acquire);
+                                       });
+    if (finished != job.loading.end()) {
+        const auto result = std::move(*finished);
+        job.loading.erase(finished);
+        publishLoadedInsert(job, *result);
+    }
+    while (getChildProcessDsp() && !job.pending.empty()
+           && job.loading.size() < kMaxParallelInsertLoads)
+        startPendingInsertLoad(job);
+
+    restoreDone_.store(restoreTotal_.load(std::memory_order_relaxed)
+                           - static_cast<int>(job.pending.size() + job.loading.size()),
+                       std::memory_order_relaxed);
+    return true;
+}
+
+void AudioEngine::publishLoadedInsert(SceneRestoreJob& job, AsyncInsertLoad& result) {
+    auto& insert = *result.load.insert;
+    if (result.error.isNotEmpty() || result.child == nullptr) {
+        job.errors += result.load.ownerName + ": " + result.error + "\n";
+        return;
+    }
+    insert.pluginHost.setPluginIdentity(juce::File(insert.pluginPath),
+                                        result.load.pluginUniqueId);
+    insert.pluginHost.prepareToPlay(job.sampleRate, job.bufferSize);
+    juce::String adoptError;
+    if (!insert.pluginHost.adoptPreparedChildHost(std::move(result.child), job.sampleRate,
+                                                  job.bufferSize, result.latencySamples,
+                                                  adoptError)) {
+        job.errors += result.load.ownerName + ": " + adoptError + "\n";
+        return;
+    }
+    insert.savedPluginState.clear();
+    insert.latencySamples.store(insert.pluginHost.getLatencySamples());
+}
+
+void AudioEngine::startPendingInsertLoad(SceneRestoreJob& job) {
     PendingInsertLoad load = std::move(job.pending.front());
     job.pending.erase(job.pending.begin());
     const auto total = restoreTotal_.load(std::memory_order_relaxed);
@@ -706,7 +721,7 @@ bool AudioEngine::loadNextPendingInsert() {
                              + juce::String(started) + " of " + juce::String(total) + ")");
     auto result = std::make_shared<AsyncInsertLoad>();
     result->load = std::move(load);
-    job.loading = result;
+    job.loading.push_back(result);
     auto alive = prepareAliveToken_;
     const juce::File file(result->load.insert->pluginPath);
     const int uniqueId = result->load.pluginUniqueId;
@@ -722,7 +737,7 @@ bool AudioEngine::loadNextPendingInsert() {
         juce::String error;
         if (!AudioEngine::startChildInsert(file, uniqueId, rate, block,
                                            kChildInsertReadyTimeoutMs,
-                                           kChildInsertAdoptTimeoutMs, state, child, latency,
+                                           kRestoreInsertPrepareTimeoutMs, state, child, latency,
                                            error)) {
             child.reset();
         }
@@ -737,7 +752,6 @@ bool AudioEngine::loadNextPendingInsert() {
         result->error = error;
         result->done.store(true, std::memory_order_release);
     });
-    return true;
 }
 
 bool AudioEngine::loadNextPendingInsertBlocking() {
@@ -1474,7 +1488,7 @@ void AudioEngine::timerCallback() {
         stopTimer();
         return;
     }
-    // One plugin per turn: the message loop repaints between slow plugins.
+    // At most one plugin is published per turn: the message loop repaints between them.
     if (loadNextPendingInsert()) return;
     // A device job can start while the inserts load. Device workers hold bare
     // Channel*/Output* across blocking driver probes, so swapping the strips
@@ -1503,11 +1517,12 @@ void AudioEngine::timerCallback() {
 
 void AudioEngine::abortSceneRestore() {
     stopTimer();
-    if (restoreJob_ != nullptr && restoreJob_->loading != nullptr) {
-        // The worker owns its own shared copy: flag the load dead and drop
-        // the job without joining. The worker reaps its child once the
-        // blocking handshake returns.
-        restoreJob_->loading->cancelled.store(true, std::memory_order_release);
+    if (restoreJob_ != nullptr) {
+        // Each worker owns its own shared copy: flag the loads dead and drop
+        // the job without joining. A worker reaps its child once the blocking
+        // handshake returns.
+        for (const auto& load : restoreJob_->loading)
+            load->cancelled.store(true, std::memory_order_release);
     }
     restoreJob_.reset();
     restoreActive_.store(false, std::memory_order_release);

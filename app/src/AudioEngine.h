@@ -1339,6 +1339,8 @@ public:
     void setChannelLayout(std::uint32_t channelId, pluginrack::ChannelLayout layout);
     void setChannelInputChannels(std::uint32_t channelId, const std::vector<int>& inputChannels);
     void setChannelMapping(std::uint32_t channelId, pluginrack::ChannelLayout layout, const std::vector<int>& inputChannels);
+    // Creates the route when the channel does not feed that output yet, unless
+    // the gain is off.
     void setSendGain(std::uint32_t channelId, std::uint32_t outputId, float gainDb);
     void setSendGainL(std::uint32_t channelId, std::uint32_t outputId, float gainDb);
     void setSendGainR(std::uint32_t channelId, std::uint32_t outputId, float gainDb);
@@ -1721,9 +1723,9 @@ private:
         std::vector<std::uint32_t> outputIds;
         std::vector<std::uint32_t> busIds;
         std::vector<PendingInsertLoad> pending;
-        // The one in-flight async insert, if any. Empty while the message
-        // thread is idle and while the blocking drain runs.
-        std::shared_ptr<AsyncInsertLoad> loading;
+        // The in-flight async inserts, at most kMaxParallelInsertLoads. Empty
+        // while the message thread is idle and while the blocking drain runs.
+        std::vector<std::shared_ptr<AsyncInsertLoad>> loading;
         std::map<std::uint32_t, juce::String> desiredInputDevices;
         std::map<std::uint32_t, juce::String> desiredOutputDevices;
         juce::String errors;
@@ -1761,6 +1763,8 @@ private:
                                  std::unique_ptr<PluginProcessHost>& out, int& latencySamples,
                                  juce::String& error);
     bool loadNextPendingInsert();
+    void startPendingInsertLoad(SceneRestoreJob& job);
+    void publishLoadedInsert(SceneRestoreJob& job, AsyncInsertLoad& result);
     // The synchronous twin of the staged loader: pops one pending insert and
     // runs the same child handshake inline. restoreScene drains it; the async
     // timer never runs it. On the child path no app-side instance is ever
@@ -1771,6 +1775,11 @@ private:
     // the same state push and format publish.
     static constexpr int kChildInsertReadyTimeoutMs = 20000;
     static constexpr int kChildInsertAdoptTimeoutMs = 500;
+    // A staged restore starts a few children at once. They compete for the
+    // CPU while their plugins initialise, so the worker-side handshake gets a
+    // wider budget; nothing on the message thread waits for it.
+    static constexpr std::size_t kMaxParallelInsertLoads = 3;
+    static constexpr int kRestoreInsertPrepareTimeoutMs = 5000;
     bool loadNextPendingInsertBlocking();
     juce::String commitSceneRestore();
     // The two commit shapes. The dispatcher above picks one per job.
@@ -1819,6 +1828,9 @@ private:
     void bumpStructureRevision() noexcept {
         structureRevision_.fetch_add(1, std::memory_order_relaxed);
     }
+    // New fader-to-output send. stateLock must be held.
+    void addRouteLocked(std::uint32_t channelId, std::uint32_t outputId, float gainDb,
+                        const pluginrack::Tap& tap);
     // Device assignment with the startup guard and the stale-measurement reset
     // but no revision bump: the layout/mapping setters call it and bump once
     // for the whole logical edit, so it is not counted twice.

@@ -69,6 +69,41 @@ TEST_CASE("clearing solos releases every channel at once") {
     for (const auto& channel : engine.getChannels()) REQUIRE_FALSE(channel->soloed.get());
 }
 
+TEST_CASE("turning a send on creates the route when the channel has none") {
+    // The Rack's output buttons and "reset mix" both come through setSendGain.
+    // A channel that only fed a bus had no route to reuse, so the click did
+    // nothing at all.
+    pluginrack::Scene scene;
+    pluginrack::Channel channel;
+    channel.id = 1;
+    channel.name = "Input";
+    scene.channels.push_back(channel);
+    pluginrack::Output output;
+    output.id = 1;
+    output.name = "Main";
+    scene.outputs.push_back(output);
+    AudioEngine engine;
+    REQUIRE(engine.restoreScene(scene, false).isEmpty());
+    REQUIRE(engine.makeScene(false).routes.empty());
+
+    engine.setSendGain(1, 1, AudioEngine::kSendOffDb);
+    CHECK(engine.makeScene(false).routes.empty()); // off needs no route
+
+    const auto before = engine.getStructureRevision();
+    engine.setSendGain(1, 1, 0.0f);
+    CHECK(engine.getSendGain(1, 1) == 0.0f);
+    REQUIRE(engine.makeScene(false).routes.size() == 1);
+    CHECK(engine.getStructureRevision() == before + 1);
+
+    engine.setSendGain(1, 1, -6.0f); // reuses the route it made
+    CHECK(engine.makeScene(false).routes.size() == 1);
+    CHECK(engine.getSendGain(1, 1) == -6.0f);
+
+    engine.setSendGain(1, 99, 0.0f); // no such output
+    engine.setSendGain(99, 1, 0.0f); // no such channel
+    CHECK(engine.makeScene(false).routes.size() == 1);
+}
+
 TEST_CASE("disarming a track mid-take leaves the running take whole") {
     const juce::TemporaryFile temp("take");
     const auto folder = temp.getFile();

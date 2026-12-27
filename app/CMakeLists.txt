@@ -251,10 +251,35 @@ if(MSVC)
     target_compile_options(pluginrack_app PRIVATE /utf-8)
     # Keep symbols in every configuration: a crash report only names the module
     # and a code offset, and resolving it needs the matching PDB. The build
-    # script copies PluginRack.pdb next to the exe. Let the linker drop unreferenced
-    # code and fold identical COMDATs so the release binary stays lean.
-    target_compile_options(pluginrack_app PRIVATE /Zi)
+    # script copies PluginRack.pdb next to the exe. The compiler embeds them in
+    # each object (/Z7) and the linker writes the PDB: parallel compiles do not
+    # queue for one shared file, and a compiler cache can store the objects.
+    # Let the linker drop unreferenced code and fold identical COMDATs so the
+    # release binary stays lean.
+    set_target_properties(pluginrack_app PROPERTIES MSVC_DEBUG_INFORMATION_FORMAT Embedded)
     target_link_options(pluginrack_app PRIVATE /DEBUG /OPT:REF /OPT:ICF)
+endif()
+
+# Source options come after the target's, so these replace JUCE's /Ox or -O3.
+if(PLUGINRACK_SMALL_UI)
+    foreach(module core cryptography data_structures events graphics gui_basics gui_extra)
+        file(GLOB pluginrack_small_sources
+            "${JUCE_DIR}/modules/juce_${module}/*.cpp"
+            "${JUCE_DIR}/modules/juce_${module}/*.c")
+        set_property(SOURCE ${pluginrack_small_sources} APPEND PROPERTY
+            COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/O1,-Os>")
+    endforeach()
+endif()
+
+# JUCE's module sources must not see JuceHeader.h before their own code, so they
+# stay out of the precompiled header; only PluginRack's own sources use it. C++
+# only: JUCE also adds a few C files, which cannot include it.
+if(PLUGINRACK_PCH)
+    file(GLOB pluginrack_juce_sources "${JUCE_DIR}/modules/*/*.cpp")
+    set_source_files_properties(${pluginrack_juce_sources}
+        PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+    target_precompile_headers(pluginrack_app PRIVATE
+        "$<$<COMPILE_LANGUAGE:CXX>:<JuceHeader.h$<ANGLE-R>>")
 endif()
 
 # The core suite never runs app code. This target links JUCE and Catch2 so
@@ -348,6 +373,11 @@ if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
         juce::juce_recommended_warning_flags
         Catch2::Catch2WithMain)
 
+    if(PLUGINRACK_PCH)
+        target_precompile_headers(pluginrack_app_tests PRIVATE
+        "$<$<COMPILE_LANGUAGE:CXX>:<JuceHeader.h$<ANGLE-R>>")
+    endif()
+
     if(MSVC)
         target_compile_options(pluginrack_app_tests PRIVATE /W4 /WX /utf-8)
         target_link_libraries(pluginrack_app_tests PRIVATE userenv psapi mmdevapi)
@@ -390,9 +420,10 @@ if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
         juce::juce_audio_processors
         juce::juce_recommended_config_flags)
 
-    # CI builds `all`; the app-test target carries the dependency so the VST3
-    # exists before the containment test runs. The plugin stays out of the app.
-    add_dependencies(pluginrack_app_tests pluginrack_fault_plugin_VST3)
+    # Everything the containment tests below run. The app tests never load the
+    # fault plugin, so they do not build it. The plugin stays out of the app.
+    add_custom_target(pluginrack_containment_tests
+        DEPENDS pluginrack_app pluginrack_fault_plugin_VST3)
 
     # Executed containment tests: crash and wedge inside the plugin's audio
     # callback. Each must leave the insert dry, the parent alive, and every
