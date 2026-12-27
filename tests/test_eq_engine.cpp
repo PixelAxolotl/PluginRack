@@ -664,3 +664,30 @@ TEST_CASE("eq latency helper reports the delay line") {
     REQUIRE(eqLatencySamples(true, false, 5000.0f, 48000.0) == 48000);
 }
 
+
+TEST_CASE("eq delay switched back on does not replay old audio") {
+    EqEngine e;
+    e.prepare(48000.0);
+    auto bands = defaultEqBands();
+    for (auto& band : bands) band.enabled = false;
+    e.setBands(bands);
+
+    const auto run = [&e](float value, int frames) {
+        float peak = 0.0f;
+        for (int done = 0; done < frames; done += 512) {
+            std::vector<float> L(512, value);
+            std::vector<float> R(512, value);
+            e.process(L.data(), R.data(), 512);
+            for (const float v : L) peak = std::max(peak, std::fabs(v));
+        }
+        return peak;
+    };
+
+    e.setDelayMs(500.0f);
+    run(0.8f, 48000); // fill the line with loud audio
+    e.setDelayMs(0.0f);
+    run(0.0f, 48000); // glide out; the line stops running once it reaches 0
+    e.setDelayMs(500.0f);
+    // Only silence has gone in since: nothing else may come out.
+    REQUIRE(run(0.0f, 48000) == 0.0f);
+}

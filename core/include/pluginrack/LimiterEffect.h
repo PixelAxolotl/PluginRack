@@ -44,8 +44,13 @@ private:
     int delayCapacity_ = 0;
     int delayWrite_ = 0;
     float gain_ = 1.0f;
-    // Samples the gain must still be held before it may release.
-    int holdRemaining_ = 0;
+    // Sliding minimum of the gain needed by every sample still inside the
+    // look-ahead line: a ring of candidates, oldest and lowest first.
+    std::vector<float> windowGain_;
+    std::vector<std::uint32_t> windowAt_;
+    int windowHead_ = 0;
+    int windowCount_ = 0;
+    std::uint32_t frameCounter_ = 0;
     float reductionDb_ = 0.0f;
     // Windowed-sinc interpolation kernels the true-peak detector reads.
     float historyL_[kTruePeakTaps] = {};
@@ -55,6 +60,7 @@ private:
     bool truePeakKernelReady_ = false;
     void ensureDelay();
     void designTruePeakKernel();
+    float pushNeededGain(float needed, int lookahead) noexcept;
     int lookaheadSamples() const noexcept;
 };
 

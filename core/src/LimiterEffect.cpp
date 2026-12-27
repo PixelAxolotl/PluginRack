@@ -36,13 +36,19 @@ void LimiterProcessor::prepare(double sampleRate) {
 }
 
 void LimiterProcessor::setEffect(const LimiterEffect& effect) {
+    const bool waking = effect_.bypassed && !effect.bypassed;
     effect_ = effect;
     ensureDelay();
+    // The look-ahead line stands still while bypassed. Its content is as old
+    // as the bypass, so drop it instead of playing it back.
+    if (waking) reset();
 }
 
 void LimiterProcessor::reset() noexcept {
     gain_ = 1.0f; reductionDb_ = 0.0f;
-    holdRemaining_ = 0;
+    windowHead_ = 0;
+    windowCount_ = 0;
+    frameCounter_ = 0;
     delayWrite_ = 0;
     for (auto& v : delayL_) v = 0.0f;
     for (auto& v : delayR_) v = 0.0f;
@@ -95,8 +101,39 @@ void LimiterProcessor::ensureDelay() {
     if (need <= delayCapacity_) return;
     delayL_.assign(static_cast<std::size_t>(need), 0.0f);
     delayR_.assign(static_cast<std::size_t>(need), 0.0f);
+    windowGain_.assign(static_cast<std::size_t>(need), 1.0f);
+    windowAt_.assign(static_cast<std::size_t>(need), 0);
+    windowHead_ = 0;
+    windowCount_ = 0;
     delayCapacity_ = need;
     delayWrite_ = 0;
+}
+
+// Adds the gain the newest sample needs and returns the lowest gain any sample
+// still in the look-ahead line needs. Every sample enters and leaves the ring
+// once, so the cost per sample stays constant however long the look-ahead is.
+float LimiterProcessor::pushNeededGain(float needed, int lookahead) noexcept {
+    const int cap = delayCapacity_;
+    const std::uint32_t now = frameCounter_++;
+    const auto slot = [this, cap](int offset) {
+        const int index = windowHead_ + offset;
+        return static_cast<std::size_t>(index >= cap ? index - cap : index);
+    };
+    // Unsigned difference: correct across the counter's wrap.
+    while (windowCount_ > 0
+           && now - windowAt_[slot(0)] > static_cast<std::uint32_t>(lookahead)) {
+        if (++windowHead_ >= cap) windowHead_ = 0;
+        --windowCount_;
+    }
+    // Samples under the ceiling never bound the gain, so they are not stored:
+    // an empty ring means nothing in the line needs reduction.
+    if (needed >= 1.0f) return windowCount_ > 0 ? windowGain_[slot(0)] : 1.0f;
+    // An older sample that needs less reduction can never be the minimum again.
+    while (windowCount_ > 0 && windowGain_[slot(windowCount_ - 1)] >= needed) --windowCount_;
+    windowGain_[slot(windowCount_)] = needed;
+    windowAt_[slot(windowCount_)] = now;
+    ++windowCount_;
+    return windowGain_[slot(0)];
 }
 
 void LimiterProcessor::process(float* left, float* right, int frames) noexcept {
@@ -143,15 +180,13 @@ void LimiterProcessor::process(float* left, float* right, int frames) noexcept {
         }
         historyWrite_ = (historyWrite_ + 1) % kTruePeakTaps;
         const float needed = level > ceilingGain && level > 1.0e-8f ? ceilingGain / level : 1.0f;
-        const float targetGain = std::min(1.0f, needed);
         // Attack instantly (lookahead gives the warning). A peak seen now
-        // leaves the delay line `la` samples later, so the gain must stay
-        // down until then; only after that hold does it release slowly.
+        // leaves the delay line `la` samples later, so the gain may only rise
+        // as far as every peak still in the line allows. That holds it down
+        // for one peak and for a smaller one following it.
+        const float targetGain = pushNeededGain(std::min(1.0f, needed), la);
         if (targetGain <= gain_) {
             gain_ = targetGain;
-            holdRemaining_ = la;
-        } else if (holdRemaining_ > 0) {
-            --holdRemaining_;
         } else {
             gain_ += (targetGain - gain_) * release;
         }

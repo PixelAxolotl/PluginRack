@@ -323,3 +323,31 @@ TEST_CASE("RMS compressor still smooths gain with attack and release") {
     // 500 ms release: 50 ms later the gain is still well below unity.
     REQUIRE(quiet.back() < 0.05f * 0.8f);
 }
+
+TEST_CASE("gate opens at the attack time and not the release time") {
+    auto effect = gateSettings();
+    effect.attackMs = 1.0f;
+    effect.releaseMs = 200.0f;
+    pluginrack::DynamicsProcessor processor;
+    processor.prepare(48000.0);
+    processor.setEffect(effect);
+    std::vector<float> quiet(48000, 0.001f);
+    std::vector<float> quietR = quiet;
+    processor.process(quiet.data(), quietR.data(), static_cast<int>(quiet.size()));
+    REQUIRE(quiet.back() < 0.0001f); // closed
+
+    std::vector<float> loud(480, 0.5f); // 10 ms, ten attack times
+    std::vector<float> loudR = loud;
+    processor.process(loud.data(), loudR.data(), static_cast<int>(loud.size()));
+    REQUIRE(loud.back() > 0.45f);
+}
+
+TEST_CASE("an rms gate closes at the release time") {
+    auto effect = gateSettings();
+    effect.rmsDetector = true;
+    effect.attackMs = 0.1f;
+    effect.releaseMs = 300.0f;
+    const auto out = runGate(effect, 0.5f, 0.001f);
+    // 100 ms after the drop a 300 ms release is still well above the floor.
+    REQUIRE(out[static_cast<std::size_t>(4800 + 4800)] > 0.0005f);
+}
