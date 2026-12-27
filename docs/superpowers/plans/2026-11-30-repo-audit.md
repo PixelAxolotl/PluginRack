@@ -49,6 +49,8 @@ Expected at time of writing: 554 test cases / 1150322 assertions. If your count 
 
 ### 1.2 Child-process DSP (`--child-dsp`) — experimental, opt-in, not a default
 
+> **Update 2026-12-27:** stale. Child DSP has been the default since 2026-12-06 after the 30-run soak (see `docs/superpowers/HANDOFF.md` §1.2); `--in-process-dsp` restores the old mode.
+
 - `app/src/AudioEngine.h:908` documents it as "Fault containment (beta)". `MainComponent.cpp:315-319` enables it via `--child-dsp` → `audioEngine.setChildProcessDsp(true)`.
 - Param-edit transport since 2026-11-25 (`app/src/PluginParamMirror.h`) is wired, but the HANDOFF still lists **the Stage 2 30-run soak with zero crashes, the V9 rate/buffer sweep, V10 duplex and V7/V8 state round-trip from §11** as outstanding. Do not flip it to a default, persist a flag, or touch the scene schema before that.
 - `tests/test_plugin_ipc_layout.cpp` only pins the IPC byte-layout — it does not prove the child path end-to-end.
@@ -75,6 +77,8 @@ Expected at time of writing: 554 test cases / 1150322 assertions. If your count 
 `app/src/WindowsEndpointFormat.*` records the default format of a rewritten endpoint and restores it before devices open on next launch / at exit. Both the audit ledger and `docs/snapshot-open-items.md` say the **crash window needs a real endpoint test**: change format → crash the app before shutdown → relaunch → confirm the original format comes back. No test in the suite covers that path (it is process/hardware state).
 
 ### 1.6 No license file
+
+> **Update 2026-12-27:** stale. `LICENSE` and `NOTICE` exist and the README declares AGPL-3.0.
 
 README's last section says *"No license file is included in this repository. All rights are reserved by the repository owner unless a license is added."* and PRODUCT.md lists licensing as undecided. If the repo will ever be shared publicly, this is the single most visible omission; otherwise fix the README wording to say the repo is proprietary, not "no license file" (that reads as a mistake, not a policy).
 

@@ -1,7 +1,7 @@
 # Audio buses (DAW-style group / parallel buses)
 
 Date: 2026-11-23
-Status: awaiting approval
+Status: implemented (buses ship; see `SceneLimits.h` `kMaxBuses` and the I/O Buses tab)
 Schema: 9
 
 ## Intent and why

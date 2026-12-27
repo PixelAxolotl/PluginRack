@@ -1,6 +1,6 @@
 # Fault containment IPC — Phase 0 spec
 
-Status: **proposed, awaiting sign-off.** Phase 0 of
+Status: **implemented in part:** child-process DSP is the default (since 2026-12-06) with render-fault containment only; see `docs/superpowers/HANDOFF.md` §1.2. Originally: proposed, awaiting sign-off. Phase 0 of
 `docs/superpowers/plans/2026-11-13-plugin-fault-containment.md`. This document
 decides the contract; it contains no implementation plan beyond what Phase 1
 needs to start, and no code.

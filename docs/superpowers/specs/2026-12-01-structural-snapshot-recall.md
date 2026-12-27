@@ -1,6 +1,6 @@
 # Structural snapshot recall — per-strip staged swap
 
-Status: **proposed — spec for approval. No implementation yet.**
+Status: **implemented, opt-in (`--staged-recall`), closed no-go as a default after measurement; see `docs/superpowers/HANDOFF.md` §1.3.**
 Date: 2026-12-01
 Tracked as §1.3 of [`../plans/2026-11-30-repo-audit.md`](../plans/2026-11-30-repo-audit.md).
 Supersedes the "Structural recall staging" open item in

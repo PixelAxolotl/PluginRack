@@ -8,6 +8,13 @@ Test baseline on this tree: **621 cases / 800,007 assertions / 0 failures**, exi
 (`docs/review/2026-12-10/test-run-39f6959.txt`), plus a separate **10-case app suite** (64 assertions,
 all passing) that is not in that binary.
 
+> **Status note, 2026-12-27:** this review is a point-in-time record written against `39f6959`; its
+> "Bottom line", "Fix first" table and `test_underrun_paths.cpp` findings are stale. Since then the offline
+> renderer accepts a plugin factory (06-T1), CI uses `--no-tests=error --timeout 300` (11-T3), the mono-pan
+> and fade defects have executed tests (`app/tests/test_mono_routing.cpp`, `test_mono_output.cpp`,
+> `test_scene_fade.cpp`), and `test_underrun_paths.cpp` was deleted. Still open when last checked: E4
+> (`MultibandBand::kneeDb` is serialised but never read) and 11-T8 (`hang-load` is not registered as a test).
+
 ## Method
 
 Each domain was assigned to one reviewer that read every file in it, end to end, and wrote a report

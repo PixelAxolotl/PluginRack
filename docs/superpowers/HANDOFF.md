@@ -9,7 +9,7 @@ Anything here that disagrees with those two is stale.
 ## What the app is today
 
 A Windows x64 JUCE/VST3 mixer with seven views: **Rack**, **Mixer**, **I/O**,
-**Saves**, **Settings**, **Patches**, **Record** (uncompiled, see DOCS.md) (`AppView` in `app/src/MainComponent.h`).
+**Saves**, **Settings**, **Patches**, **Record** (`AppView` in `app/src/MainComponent.h`).
 Insert racks host up to 64 VST3 slots per strip in-process, with built-in EQ,
 Dynamics, Multiband, De-esser and Limiter in the same chain. Scenes are JSON and
 carry device, buffer, latency and plugin state.
@@ -30,7 +30,7 @@ cmake --build build/audit --parallel
 ```
 
 Last verified 2026-12-22: **737 test cases, 1633135 assertions** in the core
-suite and **67 cases / 6400 assertions** in `pluginrack_app_tests`, all passing
+suite and **68 cases** (assertion count not re-run) in `pluginrack_app_tests`, all passing
 (MSVC x64). The `core-linux` CI job keeps the core building with GCC/Clang.
 
 ## 2026-12-22 fix pass
@@ -112,10 +112,11 @@ closed as an endpoint/driver fault (2026-12-07), not an app defect. |
 | `AudioEngineLatency.cpp` | Latency profile and report, plugin latency polling, alignment and plan rebuilds, tap/strip latency. |
 | `AudioEngineInternal.h` / `.cpp` | Helpers shared across those units, in `namespace audioengine_detail`. |
 
-`tests/test_underrun_paths.cpp` reads all five engine sources through
-`readAudioEngineSource()`, so a function can move between them without failing a
-pin. That helper used to read one file name, which is what made this split
-risky in the first place.
+`tests/test_underrun_paths.cpp` (the old source-text pin suite, which read these
+sources through `readAudioEngineSource()`) has been deleted. Its one behavioural
+case lives on in `tests/test_device_open_gate.cpp`, and the engine behaviours it
+guarded are now covered by executed tests in `app/tests/`, so a function can
+move between these files without breaking a test.
 
 ## Retired documents
 
