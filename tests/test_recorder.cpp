@@ -1,6 +1,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_approx.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -447,6 +448,30 @@ TEST_CASE("recorder writes aligned tracks and keeps its track list fixed") {
         REQUIRE(mo.samples[i * 2 + 1] == b[i]);
     }
     fs::remove_all(dir);
+}
+
+TEST_CASE("the ring holds its seconds of audio whatever the block size") {
+    // The engine passes 8192 as the largest block but renders far smaller ones.
+    // Three seconds pushed at once stand in for a disk that stalls that long.
+    for (const int blockFrames : {128, 256, 480, 8192}) {
+        CAPTURE(blockFrames);
+        const auto dir = tempDir("stall" + std::to_string(blockFrames));
+        MultiTrackRecorder rec;
+        const std::vector<RecordTrackSpec> specs = {{RecordSourceKind::Channel, 1, "a", 1}};
+        const auto res = rec.start(dir.string(), specs, 48000, 8192, {}, 1700000000);
+        REQUIRE(res.ok);
+        const std::vector<float> one(static_cast<std::size_t>(blockFrames), 0.5f);
+        const int blocks = 3 * 48000 / blockFrames;
+        for (int k = 0; k < blocks; ++k)
+            rec.pushBlock(RecordSourceKind::Channel, 1, one.data(), one.data(), blockFrames);
+        CHECK(rec.droppedFrames() == 0);
+        REQUIRE(rec.stop());
+        const WavData a = readWav(fs::path(res.folder) / "a.wav");
+        REQUIRE(a.samples.size() == static_cast<std::size_t>(blocks * blockFrames));
+        CHECK(std::count_if(a.samples.begin(), a.samples.end(),
+                            [](float s) { return std::fabs(s - 0.5f) > 1.0e-3f; }) == 0);
+        fs::remove_all(dir);
+    }
 }
 
 TEST_CASE("overflowing rings keep tracks aligned with silence and report drops") {

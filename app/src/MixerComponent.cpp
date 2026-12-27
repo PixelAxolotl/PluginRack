@@ -968,7 +968,7 @@ void MixerComponent::OutputStrip::refreshControlValues() {
     follow(trimSlider, output.trimDb.get());
     muteButton.setToggleState(output.muted.get(), juce::dontSendNotification);
     recButton.setToggleState(output.recordArmed.get(), juce::dontSendNotification);
-    recButton.setButtonText(output.recordArmed.get() && audioEngine.isRecording()
+    recButton.setButtonText(!bus && audioEngine.isInRunningTake(pluginrack::RecordSourceKind::Output, output.id)
                                 ? juce::String::fromUTF8("\xe2\x97\x8f Rec") : "Rec");
 }
 

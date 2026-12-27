@@ -908,6 +908,11 @@ public:
     void interruptRecordingForReload();
     void interruptRecordingIfRateChanges(double newRate);
     bool isRecording() const { return recorder_.isRecording(); }
+    // Whether the running take has a track for this strip. Not the arm flag:
+    // that only picks the tracks of the next take.
+    bool isInRunningTake(pluginrack::RecordSourceKind kind, std::uint32_t id) const {
+        return recorder_.isRecording() && recorder_.trackIndexFor(kind, id) >= 0;
+    }
     // Frames recorded so far / frames lost to full rings, for the UI.
     double getRecordElapsedSeconds() const;
     std::uint64_t getRecordDroppedFrames() const { return recorder_.droppedFrames(); }

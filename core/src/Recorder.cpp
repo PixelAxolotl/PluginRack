@@ -142,6 +142,9 @@ std::uint64_t estimateBytesPerHour(int sampleRate, WavSampleFormat format,
 
 // ---- BlockRing ----------------------------------------------------------
 
+// Frames per ring slot of a take.
+constexpr int kRingSlotFrames = 128;
+
 void BlockRing::allocate(int slotCount, int maxFrames, int numChannels) {
     slots_ = std::max(2, slotCount);
     maxFrames_ = std::max(1, maxFrames);
@@ -293,13 +296,19 @@ MultiTrackRecorder::StartResult MultiTrackRecorder::start(
     }
 
     std::vector<std::unique_ptr<Track>> tracks;
+    // Every pushed block takes at least one slot, whatever its length. Slots the
+    // size of the largest block would hold only a fraction of a second at the
+    // small blocks a live device uses, so keep them short: the ring splits a
+    // longer block across several.
+    const int slotFrames = std::min(kRingSlotFrames, maxBlockFrames);
+    const int blockSlots = (maxBlockFrames + slotFrames - 1) / slotFrames;
     const int slots = std::max(
-        8, static_cast<int>(ringSeconds * sampleRate / static_cast<double>(maxBlockFrames)));
+        8 * blockSlots, static_cast<int>(ringSeconds * sampleRate / static_cast<double>(slotFrames)));
     for (std::size_t i = 0; i < specs.size(); ++i) {
         auto track = std::make_unique<Track>();
         track->spec = specs[i];
         track->spec.numChannels = specs[i].numChannels >= 2 ? 2 : 1;
-        track->ring.allocate(slots, maxBlockFrames, track->spec.numChannels);
+        track->ring.allocate(slots, slotFrames, track->spec.numChannels);
         track->scratch.assign(static_cast<std::size_t>(maxBlockFrames) *
                                   static_cast<std::size_t>(track->spec.numChannels),
                               0.0f);

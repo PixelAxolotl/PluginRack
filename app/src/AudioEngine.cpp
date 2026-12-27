@@ -1421,8 +1421,11 @@ void AudioEngine::render(int frames) {
         // the pan law, so every post-pan tap (bus sends, output routes) carries
         // true L and R. Pre-pan taps were already pushed during the chain run.
         // Pre-fader record tap: after the chain, before fader/mute/solo/pan.
+        // The recorder keeps the track list the take started with and ignores
+        // every other strip. The arm flag only picks the next take's tracks:
+        // checking it here would cut a hole that shifts the rest of the file.
         // A mono strip has no valid right channel yet, so it feeds left twice.
-        if (channel->recordArmed.get() && recorder_.isRecording()
+        if (recorder_.isRecording()
             && recorder_.tapPoint() == pluginrack::RecordTapPoint::PreFader) {
             const float* recLeft = channel->buffer.getReadPointer(0);
             recorder_.pushBlock(pluginrack::RecordSourceKind::Channel, channel->id, recLeft,
@@ -1448,7 +1451,7 @@ void AudioEngine::render(int frames) {
             monitorScratch.addFrom(0, 0, channel->buffer, 0, 0, frames);
             monitorScratch.addFrom(1, 0, channel->buffer, 1, 0, frames);
         }
-        if (channel->recordArmed.get() && recorder_.isRecording()
+        if (recorder_.isRecording()
             && recorder_.tapPoint() == pluginrack::RecordTapPoint::PostFader) {
             recorder_.pushBlock(pluginrack::RecordSourceKind::Channel, channel->id,
                                 channel->buffer.getReadPointer(0),
@@ -1982,7 +1985,7 @@ void AudioEngine::render(int frames) {
             bus.outputTapRing.push(bus.postFaderTap.getReadPointer(0),
                                    bus.postFaderTap.getReadPointer(1), frames);
         }
-        if (bus.recordArmed.get() && recorder_.isRecording()) {
+        if (recorder_.isRecording()) {
             recorder_.pushBlock(pluginrack::RecordSourceKind::Bus, bus.id,
                                 bus.buffer.getReadPointer(0), bus.buffer.getReadPointer(1),
                                 frames);
@@ -2193,7 +2196,7 @@ void AudioEngine::render(int frames) {
             output->postFaderTap.copyFrom(0, 0, output->buffer, 0, 0, frames);
             output->postFaderTap.copyFrom(1, 0, output->buffer, 1, 0, frames);
         }
-        if (output->recordArmed.get() && recorder_.isRecording()) {
+        if (recorder_.isRecording()) {
             recorder_.pushBlock(pluginrack::RecordSourceKind::Output, output->id,
                                 output->buffer.getReadPointer(0),
                                 output->buffer.getReadPointer(1), frames);
