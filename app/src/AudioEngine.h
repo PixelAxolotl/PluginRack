@@ -1581,9 +1581,8 @@ public:
         int remainingMs = 0;
     };
     // Guided search for the smallest buffer this device survives: it steps the
-    // size down one notch, watches for real audio events, and reverts to the
-    // starting size on the first failure. Every step goes through
-    // applyDeviceSettings, so a refused size still restores the previous one.
+    // size down one notch, watches for real audio events, and puts the sizes it
+    // found back on the first failure.
     void startLatencyProfile();
     void cancelLatencyProfile();
     // Call from a UI timer while the search is active.
@@ -2262,8 +2261,16 @@ private:
     pluginrack::LatencyProfile latencyProfile_;
     std::uint32_t latencyProfileLastMs_ = 0;
     std::uint64_t latencyProfileLastEvents_ = 0;
-    bool latencyProfileAwaitingOpen_ = false;
-    int latencyProfileRequested_ = 0;
+    // Devices are reopening, or did so a moment ago.
+    bool latencyProfileSettling_ = false;
+    std::uint32_t latencyProfileReopenedMs_ = 0;
+    std::size_t latencyProfileErrors_ = 0; // strips without their device so far
+    // The sizes to go back to.
+    int latencyProfileInputBuffer_ = 0;
+    int latencyProfileOutputBuffer_ = 0;
+    // Tells the search what was heard since the last look and does what it asks.
+    void advanceLatencyProfile(int events, double elapsedMs);
+    void restoreLatencyProfileBuffers();
     // Lock-free playback snapshot for the render-miss silence path. Slots are
     // published under stateLock and a replaced playback stays allocated in
     // retiredOutputs_ until reclaimRetiredOutputs() proves the audio thread

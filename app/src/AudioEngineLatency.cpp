@@ -35,6 +35,11 @@
 // the statements that read it spelled the way they always were.
 using audioengine_detail::kLatencyMeasureTimeoutMs;
 
+namespace {
+// How long reopened devices run before the buffer search listens to them.
+constexpr std::uint32_t kLatencyProfileSettleMs = 1000;
+}
+
 void AudioEngine::refreshLatencyAlignmentLocked() {
     for (auto& output : outputs) {
         output->cachedIncomingLatencySamples = 0;
@@ -488,74 +493,76 @@ void AudioEngine::republishPluginLatencies() {
 }
 
 void AudioEngine::startLatencyProfile() {
-    const auto diagnostics = getFifoDiagnostics();
-    latencyProfileLastEvents_ = diagnostics.inputUnderruns + diagnostics.inputOverruns
-                              + diagnostics.outputUnderruns + diagnostics.outputLowWatermarks
-                              + diagnostics.renderMisses;
     const int startBuffer = currentBufferSize > 0 ? currentBufferSize : 480;
+    // "Auto" would keep the size the search opened last, so going back to it
+    // means the size that is running now.
+    const auto settings = getDeviceSettings();
+    latencyProfileInputBuffer_ = settings.inputBuffer > 0 ? settings.inputBuffer : startBuffer;
+    latencyProfileOutputBuffer_ = settings.outputBuffer > 0 ? settings.outputBuffer : startBuffer;
+    latencyProfileErrors_ = getDeviceErrors().size();
     latencyProfile_.start(startBuffer, pluginrack::LatencyProfile::Config{});
-    latencyProfileLastMs_ = juce::Time::getMillisecondCounter();
-    latencyProfileAwaitingOpen_ = false;
-    (void) takeDeviceOpenErrors();
-    tickLatencyProfile();
+    advanceLatencyProfile(0, 0.0);
 }
 
 void AudioEngine::cancelLatencyProfile() {
     if (!latencyProfile_.status().active) return;
-    const int startBuffer = latencyProfile_.status().startBuffer;
     latencyProfile_.cancel();
-    latencyProfileAwaitingOpen_ = false;
-    if (startBuffer > 0) {
+    restoreLatencyProfileBuffers();
+}
+
+void AudioEngine::restoreLatencyProfileBuffers() {
+    auto settings = getDeviceSettings();
+    settings.inputBuffer = latencyProfileInputBuffer_;
+    settings.outputBuffer = latencyProfileOutputBuffer_;
+    applyDeviceSettings(settings);
+}
+
+void AudioEngine::advanceLatencyProfile(int events, double elapsedMs) {
+    using Action = pluginrack::LatencyProfile::Action;
+    const auto action = latencyProfile_.tick(events, elapsedMs);
+    if (action == Action::Apply) {
         auto settings = getDeviceSettings();
-        settings.inputBuffer = startBuffer;
-        settings.outputBuffer = startBuffer;
+        settings.inputBuffer = latencyProfile_.status().currentBuffer;
+        settings.outputBuffer = settings.inputBuffer;
         applyDeviceSettings(settings);
+        latencyProfileSettling_ = true;
+        latencyProfileReopenedMs_ = juce::Time::getMillisecondCounter();
+    } else if (action == Action::Revert) {
+        restoreLatencyProfileBuffers();
     }
 }
 
 AudioEngine::LatencyProfileState AudioEngine::tickLatencyProfile() {
     if (!latencyProfile_.status().active) return getLatencyProfileState();
 
+    // Reopening a device drops audio, whatever its size. Nothing counts until
+    // the devices have run again for a moment.
     const auto now = juce::Time::getMillisecondCounter();
-    const double elapsedMs = latencyProfileLastMs_ == 0
-                                 ? 0.0
-                                 : static_cast<double>(now - latencyProfileLastMs_);
-    latencyProfileLastMs_ = now;
+    if (isOpeningDevices()) {
+        latencyProfileSettling_ = true;
+        latencyProfileReopenedMs_ = now;
+    }
+    if (latencyProfileSettling_ && now - latencyProfileReopenedMs_ < kLatencyProfileSettleMs)
+        return getLatencyProfileState();
 
-    const auto diagnostics = getFifoDiagnostics();
-    const auto events = diagnostics.inputUnderruns + diagnostics.inputOverruns
-                      + diagnostics.outputUnderruns + diagnostics.outputLowWatermarks
-                      + diagnostics.renderMisses;
-    // A device reload can reset counters; never treat that as negative input.
-    const auto delta = events >= latencyProfileLastEvents_ ? events - latencyProfileLastEvents_ : 0;
+    const auto fifo = getFifoDiagnostics();
+    const auto events = fifo.inputUnderruns + fifo.inputOverruns + fifo.outputUnderruns
+                      + fifo.outputLowWatermarks + fifo.renderMisses;
+    if (std::exchange(latencyProfileSettling_, false)) {
+        latencyProfileLastMs_ = now;
+        latencyProfileLastEvents_ = events;
+        // The driver has the last word on the size. A step is refused when it
+        // cost a strip its device; one that was missing before proves nothing.
+        const auto errors = getDeviceErrors().size();
+        latencyProfile_.onApplied(currentBufferSize, errors > latencyProfileErrors_);
+        latencyProfileErrors_ = errors;
+    }
+    // A reopened stream counts from zero again; that is not a negative glitch.
+    const auto heard = events - juce::jmin(events, latencyProfileLastEvents_);
+    const auto elapsedMs = static_cast<double>(now - latencyProfileLastMs_);
     latencyProfileLastEvents_ = events;
-
-    // The step we applied last tick has finished opening: that is the only
-    // point where a refusal is attributable to this step.
-    if (latencyProfileAwaitingOpen_ && !isOpeningDevices()) {
-        latencyProfileAwaitingOpen_ = false;
-        const bool refused = !takeDeviceOpenErrors().isEmpty();
-        latencyProfile_.onApplied(latencyProfileRequested_, refused);
-    }
-
-    const auto action = latencyProfile_.tick(
-        static_cast<int>(juce::jmin<std::uint64_t>(delta, 1000)), elapsedMs);
-    if (action == pluginrack::LatencyProfile::Action::Apply) {
-        const int target = latencyProfile_.status().currentBuffer;
-        auto settings = getDeviceSettings();
-        settings.inputBuffer = target;
-        settings.outputBuffer = target;
-        latencyProfileRequested_ = target;
-        (void) takeDeviceOpenErrors();
-        applyDeviceSettings(settings);
-        latencyProfileAwaitingOpen_ = true;
-    } else if (action == pluginrack::LatencyProfile::Action::Revert) {
-        auto settings = getDeviceSettings();
-        const int target = latencyProfile_.status().startBuffer;
-        settings.inputBuffer = target;
-        settings.outputBuffer = target;
-        applyDeviceSettings(settings);
-    }
+    latencyProfileLastMs_ = now;
+    advanceLatencyProfile(static_cast<int>(juce::jmin<std::uint64_t>(heard, 1000)), elapsedMs);
     return getLatencyProfileState();
 }
 
