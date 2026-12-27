@@ -3,17 +3,27 @@
 #include <atomic>
 #include <string>
 #include <thread>
-
-#ifdef _WIN32
+#include <cerrno>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 #include "NamedEvent.h"
 #include "PluginIpcLayout.h"
 
 namespace {
 
+#ifdef _WIN32
+unsigned long currentPid() { return currentPid(); }
+constexpr unsigned long kNotFound = ERROR_FILE_NOT_FOUND;
+#else
+unsigned long currentPid() { return static_cast<unsigned long>(::getpid()); }
+constexpr unsigned long kNotFound = ENOENT;
+#endif
+
 std::wstring uniqueName(const wchar_t* prefix) {
     static std::atomic<unsigned> counter{0};
-    return std::wstring(prefix) + L"-" + std::to_wstring(::GetCurrentProcessId()) + L"-"
+    return std::wstring(prefix) + L"-" + std::to_wstring(currentPid()) + L"-"
            + std::to_wstring(++counter);
 }
 
@@ -78,10 +88,9 @@ TEST_CASE("opening an event that was never created reports file not found") {
     const auto name = uniqueName(L"PluginRackTest-MissingEvent");
     pluginHostIpc::NamedEvent missing;
     CHECK_FALSE(missing.open(name.c_str()));
-    CHECK(missing.error() == ERROR_FILE_NOT_FOUND);
+    CHECK(missing.error() == kNotFound);
 }
 
-#endif // _WIN32
 
 // PluginIpcLayout.h is JUCE-free and portable by design, and the packKeyBus
 // case below is not Windows-only: keep its include outside the guard so the
@@ -118,3 +127,45 @@ TEST_CASE("submit packs the key bus when the key is complete") {
     pluginHostIpc::packKeyBus(shortKey, keyL, keyR, kFrames - 1, kFrames, kFrames);
     CHECK(shortKey.keyChannels == 0u);
 }
+
+#ifndef _WIN32
+#include <sys/wait.h>
+
+// The plugin host is a separate process, so prove the primitives work across a
+// fork: the child opens the names the parent created and answers a request.
+TEST_CASE("a named event and section carry a request across processes") {
+    const auto eventName = uniqueName(L"PluginRackTest-XProcEvent");
+    const auto replyName = uniqueName(L"PluginRackTest-XProcReply");
+    pluginHostIpc::NamedEvent request;
+    pluginHostIpc::NamedEvent reply;
+    REQUIRE(request.create(eventName.c_str()));
+    REQUIRE(reply.create(replyName.c_str()));
+
+    const pid_t pid = ::fork();
+    REQUIRE(pid >= 0);
+    if (pid == 0) {
+        pluginHostIpc::NamedEvent childRequest;
+        pluginHostIpc::NamedEvent childReply;
+        const bool ok = childRequest.open(eventName.c_str()) && childReply.open(replyName.c_str())
+                        && childRequest.wait(5000) && childReply.signal();
+        ::_exit(ok ? 0 : 1);
+    }
+
+    CHECK(request.signal());
+    CHECK(reply.wait(5000));
+    int status = 0;
+    REQUIRE(::waitpid(pid, &status, 0) == pid);
+    CHECK(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
+}
+
+TEST_CASE("a second signal before the wait coalesces into one") {
+    const auto name = uniqueName(L"PluginRackTest-Coalesce");
+    pluginHostIpc::NamedEvent event;
+    REQUIRE(event.create(name.c_str()));
+    event.signal();
+    event.signal();
+    CHECK(event.wait(0));
+    CHECK_FALSE(event.wait(0));
+}
+#endif

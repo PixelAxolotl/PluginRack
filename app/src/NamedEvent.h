@@ -91,22 +91,109 @@ private:
 } // namespace pluginHostIpc
 
 #else // !_WIN32
-// Linux/macOS: the process-isolation transport is Windows-only for now. These
-// inert stand-ins let the shared headers compile; every operation fails, so a
-// caller can never believe it holds a live channel. The app runs plugins
-// in-process on these platforms (see MainComponent's child-process DSP switch).
+// POSIX: a named, auto-reset, cross-process event built on a named semaphore
+// capped at one token. signal() posts only when no token is pending (so a
+// second signal before a wait coalesces, as SetEvent does), wait() consumes the
+// token with a monotonic-clock timeout, and the creating handle unlinks the
+// name when it closes, mirroring "the name lives while the creator's handle
+// does". futex-backed on Linux, so a signal wakes the waiter immediately.
+#include "PosixIpcName.h"
+
+#include <cerrno>
+#include <cstdio>
+#include <ctime>
+#include <fcntl.h>
+#include <semaphore.h>
+#include <string>
+
 namespace pluginHostIpc {
 
 class NamedEvent {
 public:
-    bool create(const wchar_t*) { return false; }
-    bool open(const wchar_t*) { return false; }
-    bool isOpen() const { return false; }
-    bool signal() const { return false; }
-    bool reset() const { return false; }
-    bool wait(unsigned long) const { return false; }
-    unsigned long error() const { return 0; }
-    void close() {}
+    NamedEvent() = default;
+    ~NamedEvent() { close(); }
+
+    NamedEvent(const NamedEvent&) = delete;
+    NamedEvent& operator=(const NamedEvent&) = delete;
+
+    bool create(const wchar_t* name) {
+        close();
+        path_ = posixIpcName(name, "ev");
+        sem_ = ::sem_open(path_.c_str(), O_CREAT, 0600, 0u);
+        lastError = sem_ == SEM_FAILED ? static_cast<unsigned long>(errno) : 0ul;
+        if (sem_ == SEM_FAILED) {
+            sem_ = nullptr;
+            return false;
+        }
+        owner_ = true;
+        reset(); // opens-or-creates, then starts unsignalled
+        return true;
+    }
+
+    bool open(const wchar_t* name) {
+        close();
+        path_ = posixIpcName(name, "ev");
+        sem_ = ::sem_open(path_.c_str(), 0);
+        lastError = sem_ == SEM_FAILED ? static_cast<unsigned long>(errno) : 0ul;
+        if (sem_ == SEM_FAILED) {
+            sem_ = nullptr;
+            return false;
+        }
+        return true;
+    }
+
+    bool isOpen() const { return sem_ != nullptr; }
+
+    bool signal() const {
+        if (sem_ == nullptr) return false;
+        int pending = 0;
+        if (::sem_getvalue(sem_, &pending) != 0) return false;
+        if (pending > 0) return true; // already signalled: coalesce
+        return ::sem_post(sem_) == 0;
+    }
+
+    bool reset() const {
+        if (sem_ == nullptr) return false;
+        while (::sem_trywait(sem_) == 0) {
+        }
+        return true;
+    }
+
+    bool wait(unsigned long timeoutMs) const {
+        if (sem_ == nullptr) return false;
+        if (timeoutMs == 0) return ::sem_trywait(sem_) == 0;
+        timespec deadline{};
+        ::clock_gettime(CLOCK_MONOTONIC, &deadline);
+        // 0xFFFFFFFF is Windows' INFINITE; clamp so the arithmetic cannot overflow.
+        const unsigned long long ms = timeoutMs == 0xFFFFFFFFul ? 3153600000000ull : timeoutMs;
+        deadline.tv_sec += static_cast<time_t>(ms / 1000ull);
+        deadline.tv_nsec += static_cast<long>((ms % 1000ull) * 1000000ull);
+        if (deadline.tv_nsec >= 1000000000L) {
+            deadline.tv_sec += 1;
+            deadline.tv_nsec -= 1000000000L;
+        }
+        for (;;) {
+            if (::sem_clockwait(sem_, CLOCK_MONOTONIC, &deadline) == 0) return true;
+            if (errno != EINTR) return false;
+        }
+    }
+
+    unsigned long error() const { return lastError; }
+
+    void close() {
+        if (sem_ != nullptr) {
+            ::sem_close(sem_);
+            sem_ = nullptr;
+            if (owner_) ::sem_unlink(path_.c_str());
+        }
+        owner_ = false;
+    }
+
+private:
+    sem_t* sem_ = nullptr;
+    bool owner_ = false;
+    std::string path_;
+    unsigned long lastError = 0;
 };
 
 } // namespace pluginHostIpc
