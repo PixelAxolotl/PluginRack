@@ -809,20 +809,10 @@ MainComponent::MainComponent(AudioEngine* shared, bool controller)
     // side-chain no longer keeps a slot in-process: the child carries the key
     // with the block. --in-process-dsp keeps the old whole-app rendering for comparison.
     const bool inProcessDsp = args.contains("--in-process-dsp");
-#if JUCE_WINDOWS
     audioEngine.setChildProcessDsp(!inProcessDsp);
-#else
-    // The child-process transport is Windows-only for now (see
-    // PluginIsolationUnsupported.cpp): plugins always run in the app process.
-    audioEngine.setChildProcessDsp(false);
-#endif
-#if !JUCE_WINDOWS
-    juce::Logger::writeToLog("plugin: in-process DSP (process isolation is not available on this platform yet)");
-#else
     juce::Logger::writeToLog(inProcessDsp
                                  ? "plugin: in-process DSP requested via --in-process-dsp: plugin DSP and editors run in the app process, so a plugin fault can end the session"
                                  : "plugin: child DSP enabled (default)");
-#endif
     if (args.contains("--staged-recall")) {
         audioEngine.setStagedRecall(true);
         juce::Logger::writeToLog("scene: per-strip recall enabled via --staged-recall (debug)");

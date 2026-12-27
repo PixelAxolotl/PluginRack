@@ -1,69 +1,16 @@
-// Non-Windows stand-ins for the plugin crash-isolation layer.
+// Non-Windows stand-in for the out-of-process plugin editor host.
 //
-// On Windows a VST3 runs in a restricted child process (PluginProcessHost,
-// RestrictedHost) with its editor in a second one (PluginUiHost /
-// PluginUiHostClient), joined by named shared memory and events. That transport
-// has no POSIX implementation yet, so on Linux and macOS these classes compile
-// but refuse to start: every start()/beginStart() fails, which makes the host
-// fall back to running plugins in the app process (the same path as
-// --in-process-dsp). Nothing here may pretend a child exists.
-#include "PluginProcessHost.h"
+// The DSP child (PluginProcessHost / RestrictedHost) is portable, but the
+// editor child (PluginUiHost) embeds the plugin's window into the app's window
+// by HWND and has no X11/Wayland counterpart yet. PluginUiHostClient therefore
+// compiles but refuses to start: every start()/beginStart() fails, so editors
+// open in the app process. Nothing here may pretend a child exists.
 #include "PluginUiHostClient.h"
 
 namespace {
 const char* const kUnsupported =
     "plugin process isolation is not available on this platform yet";
 }
-
-// ---------------------------------------------------------------- PluginProcessHost
-
-PluginProcessHost::PluginProcessHost() = default;
-PluginProcessHost::~PluginProcessHost() = default;
-
-bool PluginProcessHost::start(const juce::File&, int, double, int, juce::String& error) {
-    error = kUnsupported;
-    return false;
-}
-bool PluginProcessHost::waitReady(int, juce::String& error) {
-    error = kUnsupported;
-    return false;
-}
-bool PluginProcessHost::setState(const juce::String&, int, juce::String& error, std::uint64_t) {
-    error = kUnsupported;
-    return false;
-}
-juce::String PluginProcessHost::getState(int, juce::String& error) {
-    error = kUnsupported;
-    return {};
-}
-bool PluginProcessHost::prepare(double, int, int, juce::String& error) {
-    error = kUnsupported;
-    return false;
-}
-int PluginProcessHost::latencySamples(int) { return 0; }
-bool PluginProcessHost::getParameters(int, juce::String&, juce::String& error) {
-    error = kUnsupported;
-    return false;
-}
-bool PluginProcessHost::submitBlock(const juce::AudioBuffer<float>&, int, double, int,
-                                    const float*, const float*, int) {
-    return false;
-}
-bool PluginProcessHost::fetchBlock(juce::AudioBuffer<float>&, int) { return false; }
-PluginProcessHost::ParameterPushResult PluginProcessHost::setParameter(std::uint32_t, float,
-                                                                      std::uint32_t) {
-    return {};
-}
-bool PluginProcessHost::isAlive() const { return false; }
-bool PluginProcessHost::isDead() const { return true; }
-int PluginProcessHost::exitCode() const { return -1; }
-int PluginProcessHost::childProcessId() const { return 0; }
-juce::String PluginProcessHost::lastKnownState() const { return {}; }
-std::int64_t PluginProcessHost::lastKnownStateAtMs() const { return 0; }
-std::uint64_t PluginProcessHost::paramProducerSeq() const { return 0; }
-std::uint64_t PluginProcessHost::paramGapCount() const { return 0; }
-juce::String PluginProcessHost::outputAfterExit() { return {}; }
-void PluginProcessHost::killAndReap() {}
 
 // ---------------------------------------------------------------- PluginUiHostClient
 

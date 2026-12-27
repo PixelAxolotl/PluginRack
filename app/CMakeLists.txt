@@ -169,13 +169,21 @@ if(EXISTS "${JUCE_DIR}/modules/juce_audio_devices/native/asio/iasiodrv.h")
     target_compile_definitions(pluginrack_app PRIVATE JUCE_ASIO=1)
 endif()
 
-# Plugin crash isolation (child process + shared-memory transport) and the
-# WASAPI-specific pieces are Windows-only. Elsewhere PluginIsolationUnsupported.cpp
-# supplies inert stand-ins and plugins run in-process.
+# The Linux DSP child pumps JUCE's message queue by hand from RestrictedHost
+# (Windows pumps Win32 messages instead), which needs the modal-loop API.
+if(NOT WIN32)
+    target_compile_definitions(pluginrack_app PRIVATE JUCE_MODAL_LOOPS_PERMITTED=1)
+endif()
+
+# Plugin crash isolation: the child-process DSP host (PluginProcessHost,
+# RestrictedHost) is portable. The out-of-process editor host is still
+# Windows-only; elsewhere PluginIsolationUnsupported.cpp stands in for it and
+# editors run in the app process.
+target_sources(pluginrack_app PRIVATE
+    src/PluginProcessHost.cpp
+    src/RestrictedHost.cpp)
 if(WIN32)
     target_sources(pluginrack_app PRIVATE
-        src/PluginProcessHost.cpp
-        src/RestrictedHost.cpp
         src/PluginUiHost.cpp
         src/PluginUiHostClient.cpp)
 else()
