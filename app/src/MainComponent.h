@@ -567,7 +567,7 @@ private:
     int availabilityTicks_ = 0;
     // Autosave is a debounce: the cheap poll notices an edit (a structural
     // change or a knob moved inside a plugin editor) and the scene is written
-    // once, kAutosaveIntervalMs after the last edit. The full-scene check is a
+    // once it has been quiet (see autosave::Schedule). The full-scene check is a
     // slow safety net for plugins that change state without notifying a
     // parameter. The saved fingerprint stops a redundant write when an edit is
     // undone back to what is already on disk.
@@ -577,11 +577,7 @@ private:
     // less often than the cheap structural pass; a hung plugin must not block
     // the message thread every 30 seconds.
     int fullSceneChecks_ = 0;
-    double lastSceneChangeMs_ = 0.0;
-    // First unsaved edit in the current streak. Caps the debounce so a live
-    // session that never goes quiet still autosaves.
-    double autosaveDueSinceMs_ = 0.0;
-    bool sceneChangedSinceSave_ = false;
+    autosave::Schedule autosaveSchedule_;
     // One staged state capture at a time: it spans several message turns, and
     // the 4 Hz timer would otherwise start a second one over the first.
     bool stateCaptureInFlight_ = false;

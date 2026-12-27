@@ -48,12 +48,8 @@ juce::File canonicalTrackFile(const juce::File& wav) {
     return toJuceFile(pluginrack::canonicalTrackFile(toFsPath(wav)));
 }
 
-// How long the scene must stay unchanged before the autosave writes it.
-// Debounced so a busy edit session produces one write, not one every 30 s.
-constexpr double kAutosaveIntervalMs = 30000.0;
-// Continuous fader/knob movement keeps resetting the debounce. Never let an
-// edit stay unautosaved longer than this, or a plugin crash can lose a set.
-constexpr double kAutosaveMaxStalenessMs = 120000.0;
+// How often the safety net looks for a change that nothing reported.
+constexpr double kFullSceneCheckIntervalMs = 30000.0;
 
 // Cheap change detection: serializes the scene structure without any plugin
 // state blobs. Once a second is enough to notice an edit and does not enter
@@ -1384,7 +1380,7 @@ MainComponent::MainComponent(AudioEngine* shared, bool controller)
     startTimerHz(4);
     const auto nowMs = juce::Time::getMillisecondCounterHiRes();
     nextScenePollMs_ = nowMs + kScenePollIntervalMs;
-    nextFullSceneCheckMs_ = nowMs + kAutosaveIntervalMs;
+    nextFullSceneCheckMs_ = nowMs + kFullSceneCheckIntervalMs;
     timerCallback(); // populate the toolbar readouts before the first tick
     setSize(1600, 900);
 }
@@ -1556,24 +1552,19 @@ void MainComponent::timerCallback() {
     toolbar.setSaveState(activeSaveName_, namedSaveDirty_);
 
     // Autosave is a debounce, not a repeating snapshot. The cheap poll runs at
-    // 1 Hz and only notices edits; the scene is captured and written once,
-    // kAutosaveIntervalMs after the last one. The slow full-scene check is a
-    // safety net for plugins that change state without a parameter callback.
+    // 1 Hz and only notices edits; the scene is captured and written once the
+    // schedule says so. The slow full-scene check is a safety net for plugins
+    // that change state without a parameter callback.
     // Time-based rather than tick-based so the early returns above cannot make
     // the interval drift. Single writer: the main window owns this.
     if (!second_window::canAutosaveFrom(!isController_)) return;
     pollSceneChanges();
     const auto nowMs = juce::Time::getMillisecondCounterHiRes();
     if (nowMs >= nextFullSceneCheckMs_) {
-        nextFullSceneCheckMs_ = nowMs + kAutosaveIntervalMs;
+        nextFullSceneCheckMs_ = nowMs + kFullSceneCheckIntervalMs;
         checkFullSceneSafetyNet();
     }
-    if (sceneChangedSinceSave_ &&
-        (nowMs - lastSceneChangeMs_ >= kAutosaveIntervalMs ||
-         (autosaveDueSinceMs_ > 0.0 &&
-          nowMs - autosaveDueSinceMs_ >= kAutosaveMaxStalenessMs))) {
-        autosaveIfChanged();
-    }
+    if (autosaveSchedule_.due(nowMs)) autosaveIfChanged();
     // Control-value convergence for the second window: a fader/knob drag
     // writes the engine but no view refresh, so the other window's strip
     // would sit stale until the next rebuild. Re-read both boards' values
@@ -1828,8 +1819,7 @@ void MainComponent::enableSafeModeForSession() {
         window->setName(safeMode::kWindowTitle);
     if (!newlyEnabled) return;
     PluginLibrary::getInstance().cancelScan();
-    sceneChangedSinceSave_ = false;
-    autosaveDueSinceMs_ = 0.0;
+    autosaveSchedule_.clear();
     juce::Logger::writeToLog("safe mode: enabled for this session; plugin scanning, "
                              "plugin loading, editors and session writes disabled");
     refreshSceneSelector();
@@ -1850,7 +1840,7 @@ void MainComponent::startSafeModeSession(const juce::String& reasonIn) {
     activeScene_ = -1;
     defaultScene_ = 0;
     activeSaveName_.clear();
-    sceneChangedSinceSave_ = false;
+    autosaveSchedule_.clear();
     namedSaveDirty_ = false;
     pendingPluginScan_.cancel();
     if (auto* window = findParentComponentOfClass<juce::DocumentWindow>())
@@ -2676,8 +2666,7 @@ void MainComponent::saveScene() {
         if (safe == nullptr) return;
         const auto error = safe->writeActiveDocumentFromBase(base, true);
         if (error.isEmpty()) {
-            safe->sceneChangedSinceSave_ = false;
-            safe->autosaveDueSinceMs_ = 0.0;
+            safe->autosaveSchedule_.clear();
             safe->namedSaveDirty_ = false;
             return;
         }
@@ -2723,7 +2712,7 @@ void MainComponent::saveScene() {
                                 safe->writeActiveDocumentFromBase(std::move(base), true);
                             if (retry.isNotEmpty()) safe->showError(retry);
                             else {
-                                safe->sceneChangedSinceSave_ = false;
+                                safe->autosaveSchedule_.clear();
                                 safe->namedSaveDirty_ = false;
                                 safe->refreshSceneSelector();
                                 safe->refreshViews();
@@ -2780,8 +2769,7 @@ void MainComponent::saveScenePrompt(const juce::String& initialName) {
                             safe->showError(error);
                             return;
                         }
-                        safe->sceneChangedSinceSave_ = false;
-                        safe->autosaveDueSinceMs_ = 0.0;
+                        safe->autosaveSchedule_.clear();
                         safe->namedSaveDirty_ = false;
                         safe->router.refreshViews();
                     });
@@ -2841,8 +2829,7 @@ void MainComponent::saveScenePrompt(const juce::String& initialName) {
                         safe->scenes_ = std::move(document.scenes);
                         safe->activeScene_ = document.activeScene;
                         safe->defaultScene_ = document.defaultScene;
-                        safe->sceneChangedSinceSave_ = false;
-                        safe->autosaveDueSinceMs_ = 0.0;
+                        safe->autosaveSchedule_.clear();
                         safe->namedSaveDirty_ = false;
                         safe->refreshSceneSelector();
                         safe->router.refreshSavesView();
@@ -3183,8 +3170,7 @@ void MainComponent::captureSnapshotWithLive(pluginrack::Scene liveScene) {
             safe->activeScene_ = index;
             safe->defaultScene_ = document->defaultScene;
             // The new scene mirrors the live mix, so there is nothing unsaved.
-            safe->sceneChangedSinceSave_ = false;
-            safe->autosaveDueSinceMs_ = 0.0;
+            safe->autosaveSchedule_.clear();
             safe->namedSaveDirty_ = false;
             safe->refreshSceneSelector();
             safe->router.refreshSavesView();
@@ -3537,7 +3523,7 @@ juce::String MainComponent::recallSceneAt(int index, std::function<void(const ju
     if (!diff.structural && !diff.valuesChanged) {
         // No audible difference: selecting the scene must not rebuild plugins.
         activeScene_ = index;
-        sceneChangedSinceSave_ = false;
+        autosaveSchedule_.clear();
         namedSaveDirty_ = false;
         refreshSceneSelector();
         if (isController_ && peer_ != nullptr) peer_->mirrorRecallFrom(*this);
@@ -4471,12 +4457,8 @@ void MainComponent::pollSceneChanges() {
     haveChangeBaseline_ = true;
     if (!changed) return;
 
-    lastSceneChangeMs_ = nowMs;
-    if (!sceneChangedSinceSave_) {
-        sceneChangedSinceSave_ = true;
-        autosaveDueSinceMs_ = nowMs;
+    if (autosaveSchedule_.edited(nowMs))
         juce::Logger::writeToLog("autosave: change detected, saving after 30 s of quiet");
-    }
     namedSaveDirty_ = true;
 }
 
@@ -4504,10 +4486,8 @@ void MainComponent::checkFullSceneSafetyNet() {
 
 void MainComponent::noteSafetyNetLook(const autosave::Observation& now) {
     if (!safetyNet_.changed(now)) return;
-    if (!sceneChangedSinceSave_) {
-        lastSceneChangeMs_ = juce::Time::getMillisecondCounterHiRes();
-        autosaveDueSinceMs_ = lastSceneChangeMs_;
-        sceneChangedSinceSave_ = true;
+    if (!autosaveSchedule_.pending()) {
+        autosaveSchedule_.edited(juce::Time::getMillisecondCounterHiRes());
         juce::Logger::writeToLog("autosave: scene changed without a parameter notification");
     }
     namedSaveDirty_ = true;
@@ -4552,9 +4532,7 @@ void MainComponent::armSessionAutosave() {
         peer_->armSessionAutosave();
         return;
     }
-    sceneChangedSinceSave_ = true;
-    lastSceneChangeMs_ = juce::Time::getMillisecondCounterHiRes();
-    autosaveDueSinceMs_ = lastSceneChangeMs_;
+    autosaveSchedule_.edited(juce::Time::getMillisecondCounterHiRes());
 }
 
 void MainComponent::captureRigInTurns(std::function<void(pluginrack::Scene)> onDone) {
@@ -4571,23 +4549,23 @@ void MainComponent::captureRigInTurns(std::function<void(pluginrack::Scene)> onD
 
 void MainComponent::finishAutosave(pluginrack::Scene scene, bool unchangedSinceCapture) {
     if (blocksSessionWrites()) {
-        sceneChangedSinceSave_ = false;
-        autosaveDueSinceMs_ = 0.0;
+        autosaveSchedule_.clear();
         juce::Logger::writeToLog("autosave skipped: session is read-only or recovery is pending");
         return;
     }
+    // An edit that landed during the capture is not in it and waits its turn.
+    const auto settle = [this, unchangedSinceCapture] {
+        if (unchangedSinceCapture) autosaveSchedule_.clear();
+        else autosaveSchedule_.restart(juce::Time::getMillisecondCounterHiRes());
+    };
     // This capture is also the newest full-scene observation, or the safety
     // net would report the just-saved scene as a change on its next run.
     const auto seen = autosave::observeFull(scene);
     safetyNet_.adopt(seen);
 
     if (lastSaved_ == seen.full) {
-        // The edit was undone back to what is already on disk. Only clear when
-        // nothing moved during the capture, or a newer edit is lost.
-        if (unchangedSinceCapture) {
-            sceneChangedSinceSave_ = false;
-            autosaveDueSinceMs_ = 0.0;
-        }
+        // The edit was undone back to what is already on disk.
+        settle();
         juce::Logger::writeToLog("autosave: scene matches the save, write skipped");
         return;
     }
@@ -4603,21 +4581,12 @@ void MainComponent::finishAutosave(pluginrack::Scene scene, bool unchangedSinceC
             autosaveFailureShown_ = true;
             showError("Auto-save failed: " + error);
         }
-        // Retry after another quiet interval instead of on every tick, and
-        // re-arm the staleness cap from now: left untouched, its clause retried
-        // on every 4 Hz tick; zeroed, a session that never pauses 30 s would
-        // lose the cap that saves it during continuous editing.
-        lastSceneChangeMs_ = juce::Time::getMillisecondCounterHiRes();
-        autosaveDueSinceMs_ = lastSceneChangeMs_;
+        // Retry after another quiet interval instead of on every tick.
+        autosaveSchedule_.restart(juce::Time::getMillisecondCounterHiRes());
         return;
     }
     lastSaved_ = seen.full;
-    // An edit that landed during the capture keeps the scene dirty; its own
-    // autosave follows.
-    if (unchangedSinceCapture) {
-        sceneChangedSinceSave_ = false;
-        autosaveDueSinceMs_ = 0.0;
-    }
+    settle();
     router.refreshSavesView();
     juce::Logger::writeToLog("autosave: wrote last scene");
 }

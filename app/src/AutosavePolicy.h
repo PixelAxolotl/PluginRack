@@ -7,10 +7,52 @@
 #include <optional>
 #include <string>
 
-// Decides whether the live rig differs from the one seen before. No JUCE
-// dependency, so the core suite pins it; MainComponent owns the timing and the
-// writes.
+// Decides whether the live rig differs from the one seen before, and when that
+// is due to be written. No JUCE dependency, so the core suite pins it;
+// MainComponent owns the clock and the writes.
 namespace autosave {
+
+// How long the rig must stay untouched before it is written, so a busy edit
+// session produces one write, not one every 30 s.
+constexpr double kQuietMs = 30000.0;
+// Continuous fader or knob movement never goes quiet. No edit waits longer than
+// this, or a plugin crash can lose a set.
+constexpr double kMaxWaitMs = 120000.0;
+
+// When the session is due to be written. Times are any steadily rising
+// millisecond clock.
+class Schedule {
+public:
+    // True for the first edit that is not on disk yet.
+    bool edited(double nowMs) {
+        lastEditMs_ = nowMs;
+        if (firstEditMs_.has_value()) return false;
+        firstEditMs_ = nowMs;
+        return true;
+    }
+
+    bool pending() const { return firstEditMs_.has_value(); }
+
+    bool due(double nowMs) const {
+        return firstEditMs_.has_value()
+            && (nowMs - lastEditMs_ >= kQuietMs || nowMs - *firstEditMs_ >= kMaxWaitMs);
+    }
+
+    // Everything is on disk.
+    void clear() { firstEditMs_.reset(); }
+
+    // Something is still not: the write failed, or an edit landed while the rig
+    // was being read. Both waits start over. Left running, the longer one would
+    // write again on every tick for as long as a control keeps moving.
+    void restart(double nowMs) {
+        clear();
+        edited(nowMs);
+    }
+
+private:
+    std::optional<double> firstEditMs_;
+    double lastEditMs_ = 0.0;
+};
 
 // FNV-1a and length of the serialized scene. The JSON embeds every plugin's
 // state blob and is only built for the comparison, so keep the digest cheap.

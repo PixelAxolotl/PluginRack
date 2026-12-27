@@ -48,6 +48,41 @@ pluginrack::Scene withoutPluginState(pluginrack::Scene scene) {
 
 } // namespace
 
+TEST_CASE("an edit is due once the rig has been quiet", "[autosave]") {
+    autosave::Schedule schedule;
+    CHECK_FALSE(schedule.pending());
+    CHECK_FALSE(schedule.due(1.0e9));
+
+    CHECK(schedule.edited(1000.0));
+    CHECK(schedule.pending());
+    CHECK_FALSE(schedule.due(30999.0));
+    CHECK(schedule.due(31000.0));
+
+    // A second edit starts the quiet time again.
+    CHECK_FALSE(schedule.edited(20000.0));
+    CHECK_FALSE(schedule.due(31000.0));
+    CHECK(schedule.due(50000.0));
+
+    schedule.clear();
+    CHECK_FALSE(schedule.pending());
+    CHECK_FALSE(schedule.due(1.0e9));
+}
+
+TEST_CASE("a control that never stops moving is saved every two minutes", "[autosave]") {
+    // The main window's timer runs four times a second, and an edit lands in
+    // every capture. The cap used to stay expired after the first save, so the
+    // rig was read and written on every tick from then on.
+    autosave::Schedule schedule;
+    int writes = 0;
+    for (double now = 0.0; now < 10.0 * 60.0 * 1000.0; now += 250.0) {
+        schedule.edited(now);
+        if (!schedule.due(now)) continue;
+        ++writes;
+        schedule.restart(now);
+    }
+    CHECK(writes == 4);
+}
+
 TEST_CASE("two captures of an idle rig have the same fingerprint", "[autosave]") {
     const auto first = autosave::observeFull(rig(1798384944866));
     const auto second = autosave::observeFull(rig(1798384950980));
