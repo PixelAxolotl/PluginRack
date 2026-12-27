@@ -816,9 +816,13 @@ MainComponent::MainComponent(AudioEngine* shared, bool controller)
     // PluginIsolationUnsupported.cpp): plugins always run in the app process.
     audioEngine.setChildProcessDsp(false);
 #endif
+#if !JUCE_WINDOWS
+    juce::Logger::writeToLog("plugin: in-process DSP (process isolation is not available on this platform yet)");
+#else
     juce::Logger::writeToLog(inProcessDsp
                                  ? "plugin: in-process DSP requested via --in-process-dsp: plugin DSP and editors run in the app process, so a plugin fault can end the session"
                                  : "plugin: child DSP enabled (default)");
+#endif
     if (args.contains("--staged-recall")) {
         audioEngine.setStagedRecall(true);
         juce::Logger::writeToLog("scene: per-strip recall enabled via --staged-recall (debug)");
