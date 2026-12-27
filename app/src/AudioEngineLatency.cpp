@@ -443,13 +443,15 @@ void AudioEngine::pollPluginLatencyChanges() {
     }
     if (changed.empty()) return;
 
-    // Probe outside the lock: a child-backed slot can wait on its process. On
-    // a failed probe the revision stays unseen, so the next tick retries
-    // instead of keeping a stale latency for the session.
+    // A child-backed slot has nothing to ask: its value came with the audio
+    // block that raised the revision. For the others, on a failed probe the
+    // revision stays unseen, so the next tick retries instead of keeping a
+    // stale latency for the session.
     bool refreshed = false;
     for (auto* insert : changed) {
         const auto revision = insert->pluginHost.getLatencyRevision();
-        if (!insert->pluginHost.refreshLatencyCache()) continue;
+        if (insert->pluginHost.rendererMode() != 1
+            && !insert->pluginHost.refreshLatencyCache()) continue;
         insert->latencySamples.store(insert->pluginHost.getLatencySamples());
         insert->seenLatencyRevision = revision;
         refreshed = true;
