@@ -10,6 +10,7 @@
 #include <atomic>
 #include <mutex>
 #include <chrono>
+#include <future>
 #include <thread>
 
 #if JUCE_WINDOWS
@@ -616,10 +617,12 @@ int RestrictedHost::runHost(const juce::File& file, int pluginUniqueId,
     // a slow getStateInformation used to hold the only thread and stall audio,
     // and moving the control thread instead broke VST3 calls that require the
     // message thread. State-mutating control ops still gate against render.
+    std::promise<void> renderReady;
     std::thread([&] {
         // MMCSS applies to the thread that asks for it, so the render thread
         // has to register itself. The control thread must not hold the class.
         realtime::registerProAudioThread();
+        renderReady.set_value();
         for (;;) {
 #if JUCE_WINDOWS
             const bool requested =
@@ -633,6 +636,9 @@ int RestrictedHost::runHost(const juce::File& file, int pluginUniqueId,
             }
         }
     }).detach();
+    // Registering can take a while. The app sends audio as soon as its first
+    // control request is answered, so answer none until blocks can be served.
+    renderReady.get_future().wait();
 
     // The main thread stays the JUCE message thread so VST3 prepare/state
     // calls work, and it pumps async plugin notifications (such as latency
