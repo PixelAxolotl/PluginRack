@@ -761,7 +761,7 @@ public:
         std::uint32_t maxInsertId = 0;
         juce::String maxInsertName;
         double maxInsertMs = 0.0;
-        bool valid = false;
+        bool valid = false; // false only when no open output owns the clock
         // Measured input-to-output latency: the click's loop plus the capture
         // read delay and plugin chain it never passes through. Comparable
         // with totalMs; unexpectedMs is their difference.
@@ -777,7 +777,6 @@ public:
     };
 
     struct FifoDiagnostics {
-        bool valid = false;
         std::uint64_t inputOverruns = 0;
         std::uint64_t inputUnderruns = 0;
         std::uint64_t inputDroppedFrames = 0;
@@ -787,10 +786,9 @@ public:
         std::uint64_t renderMisses = 0;
     };
 
-    // One try-lock read of strip counts and stream health, for diagnostics that
-    // must not take a blocking lock per strip.
+    // Strip counts and stream health in one read, for diagnostics that must not
+    // take a lock per strip.
     struct SupportSnapshot {
-        bool valid = false;
         int channels = 0;
         int outputs = 0;
         int inserts = 0;
@@ -1479,7 +1477,7 @@ public:
     // Lock-free mirror of getSampleRate for the UI timers. The engine rate is
     // published to atomicSampleRate_ wherever currentSampleRate is written
     // (the clock output's open path), so a view can follow it without taking
-    // stateLock; getLatencyReport() is a try-lock and can fail.
+    // stateLock.
     double getCurrentSampleRate() const noexcept {
         return atomicSampleRate_.load(std::memory_order_relaxed);
     }

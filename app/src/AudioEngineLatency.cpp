@@ -746,12 +746,11 @@ bool insertIsInChain(const Strip& strip, std::uint32_t insertId) {
 } // namespace
 
 AudioEngine::LatencyReport AudioEngine::getLatencyReport() const {
+    // These readers wait for the lock. render() holds it for the whole block, so
+    // under load a try-lock fails most of the time, and a report full of zeros
+    // reads as "no device" and as counters that went backwards.
+    const juce::ScopedLock lock(stateLock);
     LatencyReport report;
-    const juce::ScopedTryLock lock(stateLock);
-    if (!lock.isLocked()) {
-        report.valid = false;
-        return report;
-    }
 
     // A channel is an input path when it reads a capture ring or is fed by the
     // clock's duplex callback (which has no ring, so `input` is null).
@@ -922,22 +921,9 @@ AudioEngine::LatencyReport AudioEngine::getLatencyReport() const {
     report.inputBufferSize = inputBufferSize;
     report.outputBufferSize = outputBufferSize;
     report.sampleRate = sampleRate;
-    // Aggregate the FIFO counters directly: getFifoDiagnostics() takes its
-    // own try-lock on stateLock, which is already held here, so calling it
-    // would always fall through to zeros.
-    report.underruns = 0;
-    report.overruns = 0;
-    for (const auto& entry : inputCaptures_) {
-        if (entry.second.capture != nullptr) {
-            report.overruns += entry.second.capture->getInputOverruns();
-            report.underruns += entry.second.capture->getInputUnderruns();
-        }
-    }
-    for (const auto& output : outputs) {
-        if (output->output != nullptr) {
-            report.underruns += output->output->getOutputUnderruns();
-        }
-    }
+    const auto fifo = getFifoDiagnostics();
+    report.underruns = fifo.inputUnderruns + fifo.outputUnderruns;
+    report.overruns = fifo.inputOverruns;
     report.valid = valid;
     report.measuredValid = measuredValidNow;
     // The click leaves the clock output after every strip has run and is
@@ -963,12 +949,7 @@ AudioEngine::LatencyReport AudioEngine::getLatencyReport() const {
 
 AudioEngine::FifoDiagnostics AudioEngine::getFifoDiagnostics() const {
     FifoDiagnostics diagnostics;
-    const juce::ScopedTryLock lock(stateLock);
-    if (!lock.isLocked()) {
-        return diagnostics;
-    }
-    diagnostics.valid = true;
-
+    const juce::ScopedLock lock(stateLock);
     for (const auto& entry : inputCaptures_) {
         const auto& capture = entry.second.capture;
         if (capture != nullptr) {
@@ -992,8 +973,7 @@ AudioEngine::FifoDiagnostics AudioEngine::getFifoDiagnostics() const {
 
 AudioEngine::RenderStageSample AudioEngine::consumeRenderStageDiagnostics() {
     RenderStageSample sample;
-    const juce::ScopedTryLock lock(stateLock);
-    if (!lock.isLocked()) return sample;
+    const juce::ScopedLock lock(stateLock);
 
     // The publisher stores the peak last, so a peak that stays put across the
     // loads means the five values and the timestamp are one sample. If a newer
@@ -1084,8 +1064,7 @@ double AudioEngine::getMeasuredLatencyMs() const {
 AudioEngine::HighestLatencyInsert AudioEngine::getHighestLatencyInsert(std::uint32_t channelId) const {
     HighestLatencyInsert result;
     result.channelId = channelId;
-    const juce::ScopedTryLock lock(stateLock);
-    if (!lock.isLocked()) return result;
+    const juce::ScopedLock lock(stateLock);
     const Channel* ch = nullptr;
     for (const auto& c : channels) if (c->id == channelId) { ch = c.get(); break; }
     if (ch == nullptr) return result;

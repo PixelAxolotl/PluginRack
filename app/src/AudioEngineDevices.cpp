@@ -2217,9 +2217,7 @@ pluginrack::StreamHealth AudioEngine::getOutputHealth(std::uint32_t outputId) co
 
 AudioEngine::SupportSnapshot AudioEngine::getSupportSnapshot() const {
     SupportSnapshot snapshot;
-    const juce::ScopedTryLock lock(stateLock);
-    if (!lock.isLocked()) return snapshot;
-
+    const juce::ScopedLock lock(stateLock);
     const auto note = [&snapshot](pluginrack::StreamHealth health) {
         switch (health) {
             case pluginrack::StreamHealth::Green: ++snapshot.streamsGreen; break;
@@ -2239,7 +2237,6 @@ AudioEngine::SupportSnapshot AudioEngine::getSupportSnapshot() const {
         note(output->output != nullptr ? output->output->healthState()
                                        : pluginrack::StreamHealth::Green);
     }
-    snapshot.valid = true;
     return snapshot;
 }
 

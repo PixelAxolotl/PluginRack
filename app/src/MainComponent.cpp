@@ -2480,18 +2480,7 @@ void MainComponent::exportDiagnostics() {
     counters.appVersion = kAppVersion;
     counters.platform = juce::SystemStats::getOperatingSystemName().toStdString();
 
-    // Try-lock readers return invalid/zero data under contention; retry
-    // briefly on the message thread, then report the section as unavailable.
-    const auto readWithRetry = [](auto&& read) {
-        auto value = read();
-        for (int attempt = 1; attempt < 5 && !value.valid; ++attempt) {
-            juce::Thread::sleep(2);
-            value = read();
-        }
-        return value;
-    };
-
-    const auto latency = readWithRetry([this] { return audioEngine.getLatencyReport(); });
+    const auto latency = audioEngine.getLatencyReport();
     counters.latencyAvailable = latency.valid;
     if (latency.valid) {
         counters.sampleRate = latency.sampleRate;
@@ -2506,17 +2495,15 @@ void MainComponent::exportDiagnostics() {
         counters.deviceOverruns = latency.overruns;
     }
 
-    const auto fifo = readWithRetry([this] { return audioEngine.getFifoDiagnostics(); });
-    counters.fifoAvailable = fifo.valid;
-    if (fifo.valid) {
-        counters.inputOverruns = fifo.inputOverruns;
-        counters.inputUnderruns = fifo.inputUnderruns;
-        counters.inputDroppedFrames = fifo.inputDroppedFrames;
-        counters.outputUnderruns = fifo.outputUnderruns;
-        counters.outputDroppedFrames = fifo.outputDroppedFrames;
-        counters.outputLowWatermarks = fifo.outputLowWatermarks;
-        counters.renderMisses = fifo.renderMisses;
-    }
+    const auto fifo = audioEngine.getFifoDiagnostics();
+    counters.fifoAvailable = true;
+    counters.inputOverruns = fifo.inputOverruns;
+    counters.inputUnderruns = fifo.inputUnderruns;
+    counters.inputDroppedFrames = fifo.inputDroppedFrames;
+    counters.outputUnderruns = fifo.outputUnderruns;
+    counters.outputDroppedFrames = fifo.outputDroppedFrames;
+    counters.outputLowWatermarks = fifo.outputLowWatermarks;
+    counters.renderMisses = fifo.renderMisses;
 
     const auto render = audioEngine.getRenderTelemetry();
     counters.renderSamples = render.count;
@@ -2529,16 +2516,14 @@ void MainComponent::exportDiagnostics() {
     counters.partialRenders = render.partialRenders;
     counters.nonFiniteScrubs = render.nonFiniteScrubs;
 
-    const auto snapshot = readWithRetry([this] { return audioEngine.getSupportSnapshot(); });
-    counters.structureAvailable = snapshot.valid;
-    if (snapshot.valid) {
-        counters.channels = snapshot.channels;
-        counters.outputs = snapshot.outputs;
-        counters.inserts = snapshot.inserts;
-        counters.streamsGreen = snapshot.streamsGreen;
-        counters.streamsYellow = snapshot.streamsYellow;
-        counters.streamsRed = snapshot.streamsRed;
-    }
+    const auto snapshot = audioEngine.getSupportSnapshot();
+    counters.structureAvailable = true;
+    counters.channels = snapshot.channels;
+    counters.outputs = snapshot.outputs;
+    counters.inserts = snapshot.inserts;
+    counters.streamsGreen = snapshot.streamsGreen;
+    counters.streamsYellow = snapshot.streamsYellow;
+    counters.streamsRed = snapshot.streamsRed;
 
     const auto report = pluginrack::buildSupportReport(counters);
     fileChooser = std::make_unique<juce::FileChooser>(

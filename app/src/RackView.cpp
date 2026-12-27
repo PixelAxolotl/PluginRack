@@ -720,14 +720,7 @@ void RackView::refreshSlots() {
     // EQ/Dynamics pair. New channels start with defaultChain() == {}.
     const std::vector<pluginrack::ChainItem> noItems;
     const auto& items = chain != nullptr ? *chain : noItems;
-    // getLatencyReport uses a try-lock and returns a zeroed report under
-    // contention, which would hide every delay line until the next rebuild.
-    // Fall back to the engine rate (and 48 kHz) like PatchesView does.
-    const double reportRateHz = audioEngine.getLatencyReport().sampleRate;
-    const double engineRateHz = audioEngine.getSampleRate();
-    const double liveRateHz = reportRateHz > 0.0
-                                  ? reportRateHz
-                                  : (engineRateHz > 0.0 ? engineRateHz : 48000.0);
+    const double liveRateHz = audioEngine.getLatencyReport().sampleRate;
 
     int row = 0;
     int y = kSlotInset;
@@ -1271,11 +1264,7 @@ void RackView::timerCallback() {
         const auto now = juce::Time::getMillisecondCounter();
         if (lastLatencyRefreshMs == 0 || now - lastLatencyRefreshMs >= 250) {
             lastLatencyRefreshMs = now;
-            const double reportRateHz = audioEngine.getLatencyReport().sampleRate;
-            const double engineRateHz = audioEngine.getSampleRate();
-            const double rateHz = reportRateHz > 0.0
-                                      ? reportRateHz
-                                      : (engineRateHz > 0.0 ? engineRateHz : 48000.0);
+            const double rateHz = audioEngine.getLatencyReport().sampleRate;
             auto* ch = currentChannel();
             auto* out = currentOutput();
             if (eqCard != nullptr) {
@@ -1378,8 +1367,7 @@ void RackView::timerCallback() {
 
     // The cards follow the engine, not just the layout: the EQ panel and the
     // dynamics knobs edit these values while the list stays on screen. The
-    // rate is an atomic read: taking the latency report's try-lock here would
-    // silently fall back whenever the audio thread was mid-callback.
+    // rate is an atomic read, so this does not wait for the audio thread.
     const double liveRateHz = audioEngine.getCurrentSampleRate();
     const bool eqBypassed = selectedIsOutput
                                 ? (currentOutput() != nullptr && currentOutput()->eqBypassed.get())
