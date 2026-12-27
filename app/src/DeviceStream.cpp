@@ -1176,7 +1176,7 @@ juce::String InputCapture::open(const juce::String& preferredDeviceName,
     targetConfig.maxDelaySamples = juce::jmin(maxDelay, delayPlan_.blockFrames() * 8);
     delayTarget_.configure(targetConfig);
     delayTarget_.reset(delay);
-    openedAtMs_.store(juce::Time::getMillisecondCounter(), std::memory_order_relaxed);
+    playedFrames_ = 0;
     lastPlayed_[0] = 0.0f;
     lastPlayed_[1] = 0.0f;
     lastUnderrunEpoch_ = 0;
@@ -1325,29 +1325,26 @@ bool InputCapture::pull(juce::AudioBuffer<float>& dest, int frames,
     // or skip a whole block (the old "read the newest frames" behaviour).
     const auto written = totalWritten.load(std::memory_order_acquire);
     const auto window = readCursor.nextBlock(written, frames, epoch);
-    // Startup and a stopped/restarting device legitimately have less than one
-    // block of history; only a starved reader *after* the target delay was
-    // reached counts as a real underrun.
-    const auto targetDelay =
-        static_cast<std::uint64_t>(readDelaySamples.load(std::memory_order_relaxed));
-    // A one-block delay necessarily has less than a look-ahead sample on the
-    // first pull. Do not report that expected startup condition as a glitch.
-    const bool primedEnough = written >= targetDelay + static_cast<std::uint64_t>(frames);
-    if (window.underrun && window.fresh && primedEnough) {
-        inputUnderruns.fetch_add(1, std::memory_order_relaxed);
-    }
-    if (window.overrun && window.fresh) inputOverruns.fetch_add(1, std::memory_order_relaxed);
+    const int n = juce::jlimit(0, frames, window.available);
 
+    // Once per render epoch, however many channels share this capture.
     if (window.fresh) {
-        // One health sample per render epoch, even when several channels share
-        // this capture: the stream's health must not be multiplied by fan-out.
-        if (epoch != lastHealthEpoch_) {
-            lastHealthEpoch_ = epoch;
-            const double nowMs = static_cast<double>(juce::Time::getMillisecondCounter());
-            health_.onBlock(nowMs, window.underrun,
-                            window.underrun || window.overrun);
-            publishedHealth_.store(health_.health(nowMs), std::memory_order_relaxed);
+        // A device starts unevenly. What happens in its first half second says
+        // nothing about its health or about the margin the stream needs.
+        const double currentRate = sampleRate.load(std::memory_order_relaxed);
+        const bool settled = static_cast<double>(playedFrames_) >= 0.5 * currentRate;
+        if (n > 0) playedFrames_ += frames;
+        const bool starved = window.underrun && settled;
+        if (starved) inputUnderruns.fetch_add(1, std::memory_order_relaxed);
+        if (window.overrun) inputOverruns.fetch_add(1, std::memory_order_relaxed);
+        if (n < frames && settled) {
+            inputDroppedFrames.fetch_add((std::uint64_t)(frames - n),
+                                         std::memory_order_relaxed);
         }
+        const double nowMs = static_cast<double>(juce::Time::getMillisecondCounter());
+        health_.onBlock(nowMs, starved, n < frames || window.overrun);
+        publishedHealth_.store(health_.health(nowMs), std::memory_order_relaxed);
+
         const int currentDelay = readDelaySamples.load(std::memory_order_relaxed);
         // The cursor clamps `available` to one block whenever it can serve a
         // full window, so it cannot report how much history is left: deriving a
@@ -1355,27 +1352,14 @@ bool InputCapture::pull(juce::AudioBuffer<float>& dest, int frames,
         // Calm is therefore "no starvation and no overrun", which is exactly
         // what the controller needs; the cursor already steers clock drift
         // through its read ratio.
-        const double currentRate = sampleRate.load(std::memory_order_relaxed);
         const double blockMs = currentRate > 0.0
                                    ? static_cast<double>(frames) / currentRate * 1000.0
                                    : 0.0;
-        // The first half second is the device priming: a short window there is
-        // expected and says nothing about how much margin the stream needs.
-        const auto openedAt = openedAtMs_.load(std::memory_order_relaxed);
-        const bool settledIn = openedAt == 0
-                               || juce::Time::getMillisecondCounter() - openedAt > 500;
-        const bool starved = window.underrun && primedEnough && settledIn;
         const int nextDelay = delayTarget_.onBlock(currentDelay, starved, window.overrun,
                                                    0, blockMs);
         if (nextDelay != currentDelay) {
             readDelaySamples.store(nextDelay, std::memory_order_relaxed);
             readCursor.setTargetDelay(nextDelay);
-        }
-        if (starved) {
-            // The cursor drops to the writer position on a starvation, so the
-            // delay we just asked for does not exist yet. Re-prime it or every
-            // following block is short as well and the delay walks upward.
-            readCursor.requestReprime();
         }
     }
 
@@ -1383,20 +1367,19 @@ bool InputCapture::pull(juce::AudioBuffer<float>& dest, int frames,
     // designate the first full epoch after it as the ramp-in epoch. Both the
     // fresh and replayed pulls of that same epoch see the same value.
     if (window.fresh) {
-        if (window.underrun) {
+        if (n < frames) {
             lastUnderrunEpoch_ = epoch;
         } else if (lastUnderrunEpoch_ != 0 && epoch > lastUnderrunEpoch_) {
             fadeInEpoch_ = epoch;
             lastUnderrunEpoch_ = 0;
         }
     }
-    const bool applyFadeIn = !window.underrun && epoch == fadeInEpoch_;
+    const bool applyFadeIn = n == frames && epoch == fadeInEpoch_;
 
     latencySamples.store(deviceInputLatency.load(std::memory_order_relaxed) +
                              readDelaySamples.load(std::memory_order_relaxed),
                          std::memory_order_relaxed);
 
-    const int n = juce::jlimit(0, frames, juce::jmin(window.available, frames));
     const bool exact = window.ratio == 1.0 && window.fraction == 0.0;
     const int startIdx = capacity > 0 ? (int)(window.start % capacity) : 0;
     bool ok = true;
@@ -1471,10 +1454,6 @@ bool InputCapture::pull(juce::AudioBuffer<float>& dest, int frames,
     }
     if (missing)
         inputUnavailable_.store(true, std::memory_order_relaxed);
-    if (n < frames && primedEnough && window.fresh) {
-        inputDroppedFrames.fetch_add((std::uint64_t)(frames - n),
-                                     std::memory_order_relaxed);
-    }
 
     // Round-trip latency measurement: detect the injected impulse on input.
     if (latencyMeasureActive.load(std::memory_order_relaxed) &&

@@ -50,33 +50,49 @@ TEST_CASE("a one-block read delay is the smallest survivable target") {
     }
 }
 
-TEST_CASE("a re-prime restores the delay after a starvation") {
-    // A starvation leaves the cursor at the writer position. Without a re-prime
-    // the delay the owner asked for never exists, every later block is short,
-    // and an adaptive controller reads that as a new starvation every callback.
-    constexpr int kBlock = 128;
+TEST_CASE("a capture opened while audio runs waits for its delay") {
+    // One block plus headroom, the low-latency delay. Starting at the writer
+    // position instead left every block one look-ahead sample short.
     pluginrack::CaptureReadCursor cursor;
-    cursor.prepare(kCapacity, kBlock + 32);
+    cursor.prepare(kCapacity, kFrames + 32);
 
+    std::uint64_t written = 0;
+    for (std::uint64_t epoch = 1; epoch < 100; ++epoch) {
+        const auto window = cursor.nextBlock(written, kFrames, epoch);
+        REQUIRE_FALSE(window.underrun);
+        const bool delayBuilt = epoch > 2; // 0 and 256 samples are too few
+        REQUIRE(window.available == (delayBuilt ? kFrames : 0));
+        if (delayBuilt) REQUIRE(written - window.start == kFrames + 32);
+        written += static_cast<std::uint64_t>(kFrames);
+    }
+}
+
+TEST_CASE("a stalled writer is one underrun and stays silent") {
+    // Reading on from "delay behind the writer" replays the same samples for as
+    // long as the stall lasts, and counts every second block as a new underrun.
+    pluginrack::CaptureReadCursor cursor;
+    cursor.prepare(kCapacity, kFrames + 32);
     std::uint64_t written = 1000;
-    bool sawUnderrun = false;
-    for (std::uint64_t epoch = 1; epoch <= 3; ++epoch) {
-        const auto window = cursor.nextBlock(written, kBlock, epoch);
-        sawUnderrun = sawUnderrun || window.underrun;
-    }
-    REQUIRE(sawUnderrun);
+    std::uint64_t epoch = 1;
+    REQUIRE(cursor.nextBlock(written, kFrames, epoch++).available == kFrames);
 
-    cursor.setTargetDelay(2 * kBlock);
-    cursor.requestReprime();
-    written += 2000;
-
-    int underruns = 0;
-    for (std::uint64_t epoch = 4; epoch < 300; ++epoch) {
-        const auto window = cursor.nextBlock(written, kBlock, epoch);
-        underruns += window.underrun ? 1 : 0;
-        written += static_cast<std::uint64_t>(kBlock);
+    const auto starved = cursor.nextBlock(written, kFrames, epoch++);
+    REQUIRE(starved.underrun);
+    CHECK(starved.available == 32);
+    // The owner may ask for more margin after a starvation.
+    cursor.setTargetDelay(kFrames + 96);
+    for (int block = 0; block < 20; ++block) {
+        const auto window = cursor.nextBlock(written, kFrames, epoch++);
+        REQUIRE_FALSE(window.underrun);
+        REQUIRE(window.available == 0);
     }
-    CHECK(underruns == 0);
+
+    for (int block = 0; block < 300; ++block) {
+        written += static_cast<std::uint64_t>(kFrames);
+        const auto window = cursor.nextBlock(written, kFrames, epoch++);
+        REQUIRE_FALSE(window.underrun);
+        REQUIRE(written - window.start == kFrames + 96);
+    }
 }
 
 TEST_CASE("steady writer yields contiguous full blocks") {
@@ -161,6 +177,10 @@ TEST_CASE("repeated pulls in one epoch return the same window") {
 
     const auto first = cursor.nextBlock(written, kFrames, 1);
     const auto second = cursor.nextBlock(written, kFrames, 1);
+    // The owner counts glitches on fresh windows only: once per capture, not
+    // once per strip that shares it.
+    REQUIRE(first.fresh);
+    REQUIRE_FALSE(second.fresh);
     REQUIRE(first.start == second.start);
     REQUIRE(first.fraction == second.fraction);
     REQUIRE(first.ratio == second.ratio);

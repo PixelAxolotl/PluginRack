@@ -301,9 +301,10 @@ private:
     // Where the delay comes from: one place that knows the device buffer and
     // the final render block, so every load settles on the same value.
     pluginrack::InputDelayPlan delayPlan_;
-    // Starvation reports in the first half second are the device priming, not
-    // a sign the margin is too small; honouring them made loads inconsistent.
-    std::atomic<std::uint32_t> openedAtMs_{0};
+    // Frames played since the open. The first half second is the device
+    // starting up, not a sign of a sick stream or of a margin that is too
+    // small; honouring it made loads inconsistent. Reader-thread only.
+    std::int64_t playedFrames_ = 0;
     std::atomic<double> sampleRate{0.0};
     // Open/close run on device workers while the UI reads these.
     mutable juce::SpinLock textLock;
@@ -324,7 +325,6 @@ private:
     std::atomic<std::uint64_t> inputDroppedFrames{0};
     pluginrack::StreamHealthTracker health_;
     std::atomic<pluginrack::StreamHealth> publishedHealth_{pluginrack::StreamHealth::Green};
-    std::uint64_t lastHealthEpoch_ = 0;
     // Round-trip latency measurement support.
     std::atomic<bool> latencyMeasureActive{false};
     std::atomic<bool> latencyImpulseDetected{false};
