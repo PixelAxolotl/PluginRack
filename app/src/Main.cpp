@@ -449,7 +449,6 @@ public:
         // Restricted plugin host (fault containment): a VST3 runs here with
         // reduced rights, never in the main app. Launched only by
         // PluginProcessHost, which owns the argument layout (HostLaunch).
-#if JUCE_WINDOWS
         const auto launch = pluginHostIpc::HostLaunch::parse(args);
         if (launch.isValid()) {
             const int code = RestrictedHost::runHost(
@@ -459,6 +458,7 @@ public:
             return;
         }
 
+#if JUCE_WINDOWS
         // Out-of-process editor host: the plugin's editor runs here, embedded
         // in the app's window. Launched only by the UI client, which owns the
         // argument layout (UiLaunch).
@@ -813,7 +813,7 @@ public:
             });
         }
 
-#if JUCE_WINDOWS // isolation self-tests need the Windows child-process host
+#if JUCE_WINDOWS // raises a Win32 structured exception on purpose
         // Crash-report diagnostic: faults on purpose while an insert label is
         // published, so the report's plugin attribution can be verified end to
         // end. The crash is the test; there is no other effect.
@@ -830,6 +830,8 @@ public:
             ::RaiseException(0xC0000005u, 0, 0, nullptr);
             return; // not reached
         }
+
+#endif // JUCE_WINDOWS (crash-report diagnostic)
 
         // Child-host null test (phase 1 gate): renders the same deterministic
         // input through an in-process instance and through the child host, then
@@ -1125,6 +1127,11 @@ public:
                     if (i < 10
                         && (host.getLatencyRevision() != 0 || host.getLatencySamples() != 0))
                         earlyOk = false;
+                    // Pace the loop like a real audio callback (256 frames at
+                    // 48 kHz is 5.3 ms): the child learns of a latency change
+                    // through its message thread, which cannot run if the
+                    // blocks are submitted back to back.
+                    juce::Thread::sleep(5);
                 }
 
                 const auto revision = host.getLatencyRevision();
@@ -1236,6 +1243,7 @@ public:
             return;
         }
 
+#if JUCE_WINDOWS // the out-of-process editor host is Windows-only for now
         // UI host embed diagnostic: launches --plugin-ui-host for one bundle,
         // checks the editor stays hidden until the first show command, then
         // checks it is parented to a hidden test window. Also round-trips
@@ -1790,6 +1798,8 @@ public:
             return;
         }
 
+#endif // JUCE_WINDOWS (UI host diagnostics)
+
         // Child-host smoke test (fault containment phase 1): loads one VST3 in
         // the child process only, renders through the shared audio channel and
         // reports whether output is non-silent. With --kill-after-ms N it then
@@ -1982,8 +1992,6 @@ public:
             });
             return;
         }
-
-#endif // JUCE_WINDOWS: isolation self-tests (child host, UI host, crash report)
 
         // Plugin smoke test: loads one VST3 the way the Add-VST path does
         // (message thread, audio already running), reports the result and quits.
