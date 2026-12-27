@@ -1239,7 +1239,7 @@ void MainComponent::timerCallback() {
         juce::String tip;
         if (report.measuredValid) {
             latText = "LAT " + juce::String((int)std::round(report.measuredMs)) + " ms";
-            tip = "Measured round-trip: " + juce::String((int)std::round(report.measuredMs))
+            tip = "Measured input to output: " + juce::String((int)std::round(report.measuredMs))
                 + " ms (" + estimateTip + ")";
         } else {
             latText = "LAT ~" + juce::String((int)std::round(smoothedLatencyMs)) + " ms (est.)";
@@ -1650,7 +1650,7 @@ audioEngine.setOutputFeedbackSuppressors(outputId, pluginrack::defaultFeedbackSu
                      false, false, [] {});
         menu.addItem("Output FIFO " + ms(report.fifoMs), false, false, [] {});
         if (report.measuredValid) {
-            menu.addItem("Measured round-trip " + ms(report.measuredMs), false, false, [] {});
+            menu.addItem("Measured input to output " + ms(report.measuredMs), false, false, [] {});
         } else if (report.measureFailed) {
             menu.addItem("Measurement failed", false, false, [] {});
         }

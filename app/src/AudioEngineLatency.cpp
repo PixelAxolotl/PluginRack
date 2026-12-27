@@ -734,6 +734,17 @@ int stripMultibandLatencySamples(const Strip& strip, double sampleRate) {
 } // namespace
 
 
+namespace {
+// An insert that has no chain row does not run, so it adds no delay (the
+// render rule table, AudioEngine::chainItemLatencySamples, bills the same).
+template <typename Strip>
+bool insertIsInChain(const Strip& strip, std::uint32_t insertId) {
+    return std::any_of(strip.chain.begin(), strip.chain.end(), [insertId](const auto& item) {
+        return item.type == pluginrack::ChainItemType::Insert && item.id == insertId;
+    });
+}
+} // namespace
+
 AudioEngine::LatencyReport AudioEngine::getLatencyReport() const {
     LatencyReport report;
     const juce::ScopedTryLock lock(stateLock);
@@ -742,11 +753,30 @@ AudioEngine::LatencyReport AudioEngine::getLatencyReport() const {
         return report;
     }
 
+    // A channel is an input path when it reads a capture ring or is fed by the
+    // clock's duplex callback (which has no ring, so `input` is null).
+    const auto hasInputPath = [](const Channel& channel) {
+        return channel.input != nullptr || channel.duplexInput.get();
+    };
+    const bool measuredValidNow = latencyMeasuredValid_.load(std::memory_order_relaxed);
     const Channel* inputChannel = nullptr;
-    for (const auto& channel : channels) {
-        if (channel->input != nullptr) {
-            inputChannel = channel.get();
-            break;
+    // Once a measurement exists, the prediction must describe the device the
+    // click came back on, or measured and predicted would compare two
+    // different capture paths.
+    if (measuredValidNow && latencyListenDevice_.isNotEmpty()) {
+        for (const auto& channel : channels) {
+            if (hasInputPath(*channel) && channel->inputDeviceName == latencyListenDevice_) {
+                inputChannel = channel.get();
+                break;
+            }
+        }
+    }
+    if (inputChannel == nullptr) {
+        for (const auto& channel : channels) {
+            if (hasInputPath(*channel)) {
+                inputChannel = channel.get();
+                break;
+            }
         }
     }
 
@@ -763,9 +793,14 @@ AudioEngine::LatencyReport AudioEngine::getLatencyReport() const {
                     break;
                 }
             }
-            inputBufferSize = inputChannel->duplexInputChannels > 0
-                                  ? inputChannel->duplexInputChannels
-                                  : 0;
+            // The duplex device runs one buffer for both directions. (This
+            // used to be the physical channel count, which is not a size.)
+            for (const auto& output : outputs) {
+                if (output->id == clockOutputId && output->output != nullptr) {
+                    inputBufferSize = output->output->getBufferSize();
+                    break;
+                }
+            }
         } else if (inputChannel->input != nullptr) {
             inputDeviceSamples = inputChannel->input->getLatencySamples();
             inputReadDelaySamples = inputChannel->input->getReadDelaySamples();
@@ -779,8 +814,9 @@ AudioEngine::LatencyReport AudioEngine::getLatencyReport() const {
     int maxInsertSamples = 0;
     std::uint32_t maxInsertId = 0;
     juce::String maxInsertName;
-    if (inputChannel != nullptr && inputChannel->input != nullptr) {
+    if (inputChannel != nullptr) {
         for (const auto& insert : inputChannel->inserts) {
+            if (!insertIsInChain(*inputChannel, insert->id)) continue;
             const int insertSamples = insert->latencySamples.load();
             pluginSamples += insertSamples;
             if (insertSamples > maxInsertSamples) {
@@ -817,6 +853,7 @@ AudioEngine::LatencyReport AudioEngine::getLatencyReport() const {
                 clockTargetFillFrames = output->output->getTargetFillFrames();
                 report.clockDeviceType = output->outputDeviceType;
                 for (const auto& insert : output->inserts) {
+                    if (!insertIsInChain(*output, insert->id)) continue;
                     const int insertSamples = insert->latencySamples.load();
                     pluginSamples += insertSamples;
                     if (insertSamples > maxInsertSamples) {
@@ -902,13 +939,24 @@ AudioEngine::LatencyReport AudioEngine::getLatencyReport() const {
         }
     }
     report.valid = valid;
-    report.measuredValid = latencyMeasuredValid_.load(std::memory_order_relaxed);
-    report.measuredMs = report.measuredValid ? getMeasuredLatencyMs() : 0.0;
+    report.measuredValid = measuredValidNow;
+    // The click leaves the clock output after every strip has run and is
+    // timed on the capture clock from that instant, so the raw figure covers
+    // only output FIFO + output device + the cable + input device. A real
+    // signal also waits out the capture read delay and the plugin chain, which
+    // the click skips; add them (the same terms the prediction uses) so
+    // "measured" and "predicted" describe the same input-to-output path.
+    report.measuredLoopMs = report.measuredValid ? getMeasuredLatencyMs() : 0.0;
+    report.measuredMs = report.measuredValid
+        ? report.measuredLoopMs + report.inputFifoDelayMs + report.pluginMs
+        : 0.0;
     report.measureFailed = latencyMeasureFailed_.load(std::memory_order_relaxed);
     // What the model cannot explain: the part of the physical round trip that
     // is neither our queues nor the plugin chain. A large positive value is
     // the signature of hidden buffering (rate conversion, a virtual cable, a
-    // driver that reports a smaller period than it runs).
+    // driver that reports a smaller period than it runs). The shared terms
+    // cancel, so this is the click's loop minus the predicted device + FIFO
+    // terms.
     report.unexpectedMs = report.measuredValid ? report.measuredMs - report.totalMs : 0.0;
     return report;
 }
