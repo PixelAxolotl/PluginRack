@@ -68,6 +68,23 @@ TEST_CASE("an edit is due once the rig has been quiet", "[autosave]") {
     CHECK_FALSE(schedule.due(1.0e9));
 }
 
+TEST_CASE("a hurried write does not wait for quiet", "[autosave]") {
+    autosave::Schedule schedule;
+    schedule.hurry(1000.0);
+    CHECK(schedule.pending());
+    CHECK(schedule.due(1000.0));
+    // An edit right after a named save must not put the write off again.
+    schedule.edited(1100.0);
+    CHECK(schedule.due(1100.0));
+
+    schedule.restart(2000.0);
+    CHECK(schedule.pending());
+    CHECK_FALSE(schedule.due(2000.0));
+    schedule.hurry(2500.0);
+    schedule.clear();
+    CHECK_FALSE(schedule.due(1.0e9));
+}
+
 TEST_CASE("a control that never stops moving is saved every two minutes", "[autosave]") {
     // The main window's timer runs four times a second, and an edit lands in
     // every capture. The cap used to stay expired after the first save, so the

@@ -1175,6 +1175,8 @@ MainComponent::MainComponent(AudioEngine* shared, bool controller)
             activeScene_ = 0;
             namedSaveDirty_ = true;
         }
+        // last.json still names the old save as the one it came from.
+        autosaveSchedule_.hurry(juce::Time::getMillisecondCounterHiRes());
         refreshSceneSelector();
     };
     toolbar.onSave = [this] {
@@ -2662,12 +2664,11 @@ void MainComponent::saveScene() {
     }
     if (refuseWriteInSafeMode() || refuseSaveWhileRestoring()) return;
     juce::Component::SafePointer<MainComponent> safe(this);
-    captureLiveSceneAsync(audioEngine.makeScene(false), [safe](pluginrack::Scene base) mutable {
+    captureLiveSceneAsync([safe](pluginrack::Scene base, const CaptureMark& mark) mutable {
         if (safe == nullptr) return;
         const auto error = safe->writeActiveDocumentFromBase(base, true);
         if (error.isEmpty()) {
-            safe->autosaveSchedule_.clear();
-            safe->namedSaveDirty_ = false;
+            safe->noteNamedSaveWritten(mark);
             return;
         }
         // One damaged snapshot must not make the whole save read-only. Find
@@ -2695,7 +2696,7 @@ void MainComponent::saveScene() {
                         "\n\nDrop it and save the rest of this session?",
                     "Drop snapshot", "Cancel", nullptr,
                     juce::ModalCallbackFunction::create(
-                        [safe, invalid, base = std::move(base)](int confirmed) mutable {
+                        [safe, invalid, mark, base = std::move(base)](int confirmed) mutable {
                             if (confirmed != 1 || safe == nullptr) return;
                             if (invalid < 0 ||
                                 invalid >= static_cast<int>(safe->scenes_.size()))
@@ -2712,8 +2713,7 @@ void MainComponent::saveScene() {
                                 safe->writeActiveDocumentFromBase(std::move(base), true);
                             if (retry.isNotEmpty()) safe->showError(retry);
                             else {
-                                safe->autosaveSchedule_.clear();
-                                safe->namedSaveDirty_ = false;
+                                safe->noteNamedSaveWritten(mark);
                                 safe->refreshSceneSelector();
                                 safe->refreshViews();
                             }
@@ -2760,8 +2760,7 @@ void MainComponent::saveScenePrompt(const juce::String& initialName) {
                 clean.equalsIgnoreCase(safe->activeSaveName_)) {
                 // Unchanged name: overwrite the loaded save, live mix included.
                 safe->captureLiveSceneAsync(
-                    safe->audioEngine.makeScene(false),
-                    [safe](pluginrack::Scene base) mutable {
+                    [safe](pluginrack::Scene base, const CaptureMark& mark) mutable {
                         if (safe == nullptr) return;
                         const auto error =
                             safe->writeActiveDocumentFromBase(std::move(base), true);
@@ -2769,8 +2768,7 @@ void MainComponent::saveScenePrompt(const juce::String& initialName) {
                             safe->showError(error);
                             return;
                         }
-                        safe->autosaveSchedule_.clear();
-                        safe->namedSaveDirty_ = false;
+                        safe->noteNamedSaveWritten(mark);
                         safe->router.refreshViews();
                     });
                 delete w;
@@ -2779,8 +2777,7 @@ void MainComponent::saveScenePrompt(const juce::String& initialName) {
             const auto write = [safe, clean] {
                 if (safe == nullptr) return;
                 safe->captureLiveSceneAsync(
-                    safe->audioEngine.makeScene(false),
-                    [safe, clean](pluginrack::Scene base) mutable {
+                    [safe, clean](pluginrack::Scene base, const CaptureMark& mark) mutable {
                         if (safe == nullptr) return;
                         // A save taken from a loaded save keeps its snapshots.
                         // From an untitled session it starts with one Default
@@ -2829,8 +2826,7 @@ void MainComponent::saveScenePrompt(const juce::String& initialName) {
                         safe->scenes_ = std::move(document.scenes);
                         safe->activeScene_ = document.activeScene;
                         safe->defaultScene_ = document.defaultScene;
-                        safe->autosaveSchedule_.clear();
-                        safe->namedSaveDirty_ = false;
+                        safe->noteNamedSaveWritten(mark);
                         safe->refreshSceneSelector();
                         safe->router.refreshSavesView();
                         safe->refreshViews();
@@ -2880,12 +2876,12 @@ void MainComponent::captureSnapshot() {
         return;
     }
     juce::Component::SafePointer<MainComponent> safe(this);
-    captureLiveSceneAsync(audioEngine.makeScene(false), [safe](pluginrack::Scene live) {
-        if (safe != nullptr) safe->captureSnapshotWithLive(std::move(live));
+    captureLiveSceneAsync([safe](pluginrack::Scene live, const CaptureMark& mark) {
+        if (safe != nullptr) safe->captureSnapshotWithLive(std::move(live), mark);
     });
 }
 
-void MainComponent::captureSnapshotWithLive(pluginrack::Scene liveScene) {
+void MainComponent::captureSnapshotWithLive(pluginrack::Scene liveScene, const CaptureMark& mark) {
     if (isController_) {
         showError("Scenes save on the main window.");
         return;
@@ -2909,7 +2905,7 @@ void MainComponent::captureSnapshotWithLive(pluginrack::Scene liveScene) {
     w->addButton("Capture", 1, juce::KeyPress(juce::KeyPress::returnKey));
     w->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
     juce::Component::SafePointer<MainComponent> safe(this);
-    w->enterModalState(true, juce::ModalCallbackFunction::create([safe, w, live](int result) {
+    w->enterModalState(true, juce::ModalCallbackFunction::create([safe, w, live, mark](int result) {
         if (result != 1 || safe == nullptr) {
             delete w;
             return;
@@ -2939,7 +2935,7 @@ void MainComponent::captureSnapshotWithLive(pluginrack::Scene liveScene) {
         auto removalConfirmed = std::make_shared<bool>(false);
         auto capture = std::make_shared<std::function<void()>>();
         std::weak_ptr<std::function<void()>> weakCapture = capture;
-        *capture = [safe, sceneName, key, removalConfirmed, weakCapture, live] {
+        *capture = [safe, sceneName, key, removalConfirmed, weakCapture, live, mark] {
             if (safe == nullptr) return;
             // A snapshot changes only the scene list. The base (devices, input
             // mapping, audio tuning) comes from the stored save, so pressing
@@ -3170,8 +3166,7 @@ void MainComponent::captureSnapshotWithLive(pluginrack::Scene liveScene) {
             safe->activeScene_ = index;
             safe->defaultScene_ = document->defaultScene;
             // The new scene mirrors the live mix, so there is nothing unsaved.
-            safe->autosaveSchedule_.clear();
-            safe->namedSaveDirty_ = false;
+            safe->noteNamedSaveWritten(mark);
             safe->refreshSceneSelector();
             safe->router.refreshSavesView();
             safe->refreshViews();
@@ -3198,16 +3193,22 @@ juce::String MainComponent::writeActiveDocument(bool updateActiveScene) {
     return writeActiveDocumentFromBase(audioEngine.makeScene(), updateActiveScene);
 }
 
-void MainComponent::captureLiveSceneAsync(pluginrack::Scene partial,
-                                          std::function<void(pluginrack::Scene)> done) {
+void MainComponent::captureLiveSceneAsync(
+    std::function<void(pluginrack::Scene, const CaptureMark&)> done) {
+    CaptureMark mark;
+    mark.structureRevision = audioEngine.getStructureRevision();
+    mark.pluginRevision = audioEngine.getPluginEditRevision();
+    auto partial = audioEngine.makeScene(false);
+    mark.structure = autosave::fingerprintOf(partial);
     auto* progress = new juce::AlertWindow(
         "Saving", "Capturing plugin settings...", juce::MessageBoxIconType::NoIcon);
     progress->enterModalState(true, nullptr, false);
     audioEngine.captureScenePluginStates(
-        std::move(partial), [progress, done = std::move(done)](pluginrack::Scene scene) mutable {
+        std::move(partial),
+        [progress, mark, done = std::move(done)](pluginrack::Scene scene) mutable {
             progress->exitModalState(0);
             delete progress;
-            if (done) done(std::move(scene));
+            if (done) done(std::move(scene), mark);
         });
 }
 
@@ -3523,7 +3524,6 @@ juce::String MainComponent::recallSceneAt(int index, std::function<void(const ju
     if (!diff.structural && !diff.valuesChanged) {
         // No audible difference: selecting the scene must not rebuild plugins.
         activeScene_ = index;
-        autosaveSchedule_.clear();
         namedSaveDirty_ = false;
         refreshSceneSelector();
         if (isController_ && peer_ != nullptr) peer_->mirrorRecallFrom(*this);
@@ -4535,6 +4535,19 @@ void MainComponent::armSessionAutosave() {
     autosaveSchedule_.edited(juce::Time::getMillisecondCounterHiRes());
 }
 
+void MainComponent::noteNamedSaveWritten(const CaptureMark& saved) {
+    // Edits up to the capture are in the file; the next poll finds later ones.
+    lastStructure_ = saved.structure;
+    lastStructureRevision_ = saved.structureRevision;
+    lastPluginRevision_ = saved.pluginRevision;
+    haveChangeBaseline_ = true;
+    namedSaveDirty_ = false;
+    // The save went to its own file. Crash recovery restores last.json, links
+    // it to the save it names and offers to overwrite that save, so an older
+    // session left there would take this one's newer work with it.
+    autosaveSchedule_.hurry(juce::Time::getMillisecondCounterHiRes());
+}
+
 void MainComponent::captureRigInTurns(std::function<void(pluginrack::Scene)> onDone) {
     stateCaptureInFlight_ = true;
     juce::Component::SafePointer<MainComponent> safe(this);
@@ -4563,7 +4576,8 @@ void MainComponent::finishAutosave(pluginrack::Scene scene, bool unchangedSinceC
     const auto seen = autosave::observeFull(scene);
     safetyNet_.adopt(seen);
 
-    if (lastSaved_ == seen.full) {
+    auto session = std::make_pair(*seen.full, activeSaveName_);
+    if (lastSaved_ == session) {
         // The edit was undone back to what is already on disk.
         settle();
         juce::Logger::writeToLog("autosave: scene matches the save, write skipped");
@@ -4585,7 +4599,7 @@ void MainComponent::finishAutosave(pluginrack::Scene scene, bool unchangedSinceC
         autosaveSchedule_.restart(juce::Time::getMillisecondCounterHiRes());
         return;
     }
-    lastSaved_ = seen.full;
+    lastSaved_ = std::move(session);
     settle();
     router.refreshSavesView();
     juce::Logger::writeToLog("autosave: wrote last scene");

@@ -33,13 +33,23 @@ public:
 
     bool pending() const { return firstEditMs_.has_value(); }
 
+    // The file has to catch up at once, whatever is edited meanwhile.
+    void hurry(double nowMs) {
+        edited(nowMs);
+        overdue_ = true;
+    }
+
     bool due(double nowMs) const {
         return firstEditMs_.has_value()
-            && (nowMs - lastEditMs_ >= kQuietMs || nowMs - *firstEditMs_ >= kMaxWaitMs);
+            && (overdue_ || nowMs - lastEditMs_ >= kQuietMs
+                || nowMs - *firstEditMs_ >= kMaxWaitMs);
     }
 
     // Everything is on disk.
-    void clear() { firstEditMs_.reset(); }
+    void clear() {
+        firstEditMs_.reset();
+        overdue_ = false;
+    }
 
     // Something is still not: the write failed, or an edit landed while the rig
     // was being read. Both waits start over. Left running, the longer one would
@@ -52,6 +62,7 @@ public:
 private:
     std::optional<double> firstEditMs_;
     double lastEditMs_ = 0.0;
+    bool overdue_ = false;
 };
 
 // FNV-1a and length of the serialized scene. The JSON embeds every plugin's

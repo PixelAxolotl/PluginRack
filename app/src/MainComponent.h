@@ -7,6 +7,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <utility>
 
 #include "AudioEngine.h"
 #include "AutosavePolicy.h"
@@ -381,6 +382,14 @@ public:
     std::function<void()> onSceneListChanged;
 
 private:
+    // The live rig as one capture started reading it: what a save wrote, and
+    // the counters that tell which edits came later.
+    struct CaptureMark {
+        autosave::Fingerprint structure;
+        juce::uint64 structureRevision = 0;
+        juce::uint64 pluginRevision = 0;
+    };
+
     void saveScene();
     void saveSceneAs();
     void saveScenePrompt(const juce::String& initialName);
@@ -388,7 +397,7 @@ private:
     void finishAutosave(pluginrack::Scene scene, bool unchangedSinceCapture);
     // Snapshot: captures the live mix under a name into the active save.
     void captureSnapshot();
-    void captureSnapshotWithLive(pluginrack::Scene live);
+    void captureSnapshotWithLive(pluginrack::Scene live, const CaptureMark& mark);
     // Recalls a stored mix tree on top of the live device base.
     void recallScene(int index);
     // Shared by the toolbar selector and the Saves page. Returns the immediate
@@ -427,8 +436,8 @@ private:
     // freeze use captureLiveSceneAsync() first.
     juce::String writeActiveDocumentFromBase(pluginrack::Scene base, bool updateActiveScene);
     // Captures plugin state one insert at a time with a modal progress window.
-    void captureLiveSceneAsync(pluginrack::Scene partial,
-                               std::function<void(pluginrack::Scene)> done);
+    void captureLiveSceneAsync(
+        std::function<void(pluginrack::Scene, const CaptureMark&)> done);
     // Builds the document every write path uses: name, base and scenes with
     // references to strips the base no longer has already dropped.
     pluginrack::SceneDocument makeDocumentForWrite(pluginrack::Scene base) const;
@@ -475,6 +484,8 @@ private:
     void noteRigReplaced();
     // The live rig is newer than last.json, the file crash recovery restores.
     void armSessionAutosave();
+    // The active named save now holds the rig as it was at the mark.
+    void noteNamedSaveWritten(const CaptureMark& saved);
     // Reads every plugin's state one insert per message turn, so the window
     // keeps painting between plugins. onDone is skipped when another rig went
     // live meanwhile: what was read then mixes the two.
@@ -605,8 +616,9 @@ private:
     autosave::Fingerprint lastStructure_;
     juce::uint64 lastStructureRevision_ = 0;
     juce::uint64 lastPluginRevision_ = 0;
-    // What the last autosave wrote, and what the safety net saw last.
-    std::optional<autosave::Fingerprint> lastSaved_;
+    // The rig the last autosave wrote with the save it named as its source, and
+    // what the safety net saw last.
+    std::optional<std::pair<autosave::Fingerprint, juce::String>> lastSaved_;
     autosave::SafetyNet safetyNet_;
     // Startup: the audio restore is queued from the first paint, never from
     // the constructor, so the window is on screen before any device work.
