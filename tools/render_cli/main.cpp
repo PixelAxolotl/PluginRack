@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <filesystem>
@@ -151,7 +152,11 @@ int main(int argc, char** argv) {
 
     std::error_code sizeEc;
     const std::uintmax_t sceneSize = std::filesystem::file_size(scenePath, sizeEc);
-    if (sizeEc || !render_limits::sceneWithinLimit(static_cast<std::int64_t>(sceneSize))) {
+    if (sizeEc) {
+        std::cerr << "error: cannot open '" << scenePath << "': " << sizeEc.message() << "\n";
+        return 1;
+    }
+    if (!render_limits::sceneWithinLimit(static_cast<std::int64_t>(sceneSize))) {
         std::cerr << "error: scene file '" << scenePath
                   << "' is too large (limit "
                   << render_limits::kMaxSceneFileBytes / (1024 * 1024) << " MiB)\n";
@@ -183,7 +188,10 @@ int main(int argc, char** argv) {
                 if (std::isdigit(static_cast<unsigned char>(ch)) == 0) numeric = false;
             }
             if (numeric) {
-                index = std::stoi(sceneChoice);
+                // Out of range for an int is just an index no scene has.
+                const auto end = sceneChoice.data() + sceneChoice.size();
+                if (std::from_chars(sceneChoice.data(), end, index).ec != std::errc())
+                    index = -1;
             } else {
                 index = -1;
                 const auto key = pluginrack::sceneNameKey(sceneChoice);
