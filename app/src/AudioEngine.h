@@ -1339,6 +1339,8 @@ public:
     void setChannelLayout(std::uint32_t channelId, pluginrack::ChannelLayout layout);
     void setChannelInputChannels(std::uint32_t channelId, const std::vector<int>& inputChannels);
     void setChannelMapping(std::uint32_t channelId, pluginrack::ChannelLayout layout, const std::vector<int>& inputChannels);
+    // Creates the route when the channel does not feed that output yet, unless
+    // the gain is off.
     void setSendGain(std::uint32_t channelId, std::uint32_t outputId, float gainDb);
     void setSendGainL(std::uint32_t channelId, std::uint32_t outputId, float gainDb);
     void setSendGainR(std::uint32_t channelId, std::uint32_t outputId, float gainDb);
@@ -1826,6 +1828,9 @@ private:
     void bumpStructureRevision() noexcept {
         structureRevision_.fetch_add(1, std::memory_order_relaxed);
     }
+    // New fader-to-output send. stateLock must be held.
+    void addRouteLocked(std::uint32_t channelId, std::uint32_t outputId, float gainDb,
+                        const pluginrack::Tap& tap);
     // Device assignment with the startup guard and the stale-measurement reset
     // but no revision bump: the layout/mapping setters call it and bump once
     // for the whole logical edit, so it is not counted twice.
