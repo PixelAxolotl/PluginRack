@@ -2961,10 +2961,11 @@ void MainComponent::captureSnapshotWithLive(pluginrack::Scene liveScene, const C
                         " that no longer exist in the live rig. Remove them from the save? " +
                         "Scenes that use them will lose those strips.",
                     "Remove", "Cancel", nullptr,
+                    // The prompt outlives the dialog that owned this capture, so
+                    // it has to hold it: a weak reference left Remove doing nothing.
                     juce::ModalCallbackFunction::create(
-                        [weakCapture](int confirmed) {
-                            if (confirmed != 1) return;
-                            if (auto run = weakCapture.lock()) (*run)();
+                        [run = weakCapture.lock()](int confirmed) {
+                            if (confirmed == 1 && run != nullptr) (*run)();
                         }));
                 return;
             }
