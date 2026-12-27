@@ -1768,6 +1768,8 @@ void MainComponent::queueDeferredStartup() {
     // The controller shares the main window's engine and never starts audio.
     if (!audioInitQueued_ && !isController_) {
         audioInitQueued_ = true;
+        // The openers need the device list; read it while the plugins load.
+        if (!safeMode::isEnabled()) DeviceEnumeration::refreshInBackground();
         juce::Component::SafePointer<MainComponent> safe(this);
         juce::MessageManager::callAsync([safe] {
             if (safe != nullptr) safe->initialiseAudio();

@@ -14,6 +14,7 @@
 #include <cstring>
 #include <map>
 #include <vector>
+#include <utility>
 
 #if JUCE_WINDOWS
 #include <mmdeviceapi.h>
@@ -962,22 +963,28 @@ EnumerationSnapshot currentSnapshot() {
         const juce::ScopedTryLock sl(snapshotLock);
         return sl.isLocked() ? ensureSnapshotLocked() : last;
     }
-    if (juce::Time::currentTimeMillis() - last.timeMs >= kCacheTtlMs
-        && !refreshQueued.exchange(true)) {
-        juce::Thread::launch([] {
-           #if JUCE_WINDOWS
-            const auto comResult = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-           #endif
-            scanNow();
-            refreshQueued.store(false);
-           #if JUCE_WINDOWS
-            if (SUCCEEDED(comResult)) CoUninitialize();
-           #endif
-        });
+    if (juce::Time::currentTimeMillis() - last.timeMs >= kCacheTtlMs) {
+        refreshInBackground();
     }
     return last;
 }
 } // namespace
+
+// Coalesced: a driver scan on the message thread is what made device menus
+// stall, and one running scan answers everybody.
+void refreshInBackground() {
+    if (refreshQueued.exchange(true)) return;
+    juce::Thread::launch([] {
+       #if JUCE_WINDOWS
+        const auto comResult = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+       #endif
+        scanNow();
+        refreshQueued.store(false);
+       #if JUCE_WINDOWS
+        if (SUCCEEDED(comResult)) CoUninitialize();
+       #endif
+    });
+}
 
 juce::StringArray inputs() {
     return currentSnapshot().inputs;
@@ -986,22 +993,6 @@ juce::StringArray inputs() {
 juce::StringArray outputs() {
     return currentSnapshot().outputs;
 }
-
-namespace {
-// Coalesced background refresh for the cached getters below: a driver scan on
-// the message thread is what made device menus stall.
-void refreshSnapshotAsync() {
-    static std::atomic<bool> running{false};
-    if (running.exchange(true, std::memory_order_acq_rel)) return;
-    juce::Thread::launch([] {
-        {
-            const juce::ScopedLock sl(snapshotLock);
-            ensureSnapshotLocked();
-        }
-        running.store(false, std::memory_order_release);
-    });
-}
-} // namespace
 
 juce::StringArray inputsCached() {
     juce::StringArray cached;
@@ -1014,7 +1005,7 @@ juce::StringArray inputsCached() {
         stale = !valid || (juce::Time::currentTimeMillis() - snapshot.timeMs) >= kCacheTtlMs;
     }
     if (!valid) return inputs(); // first call ever: one scan, as today
-    if (stale) refreshSnapshotAsync();
+    if (stale) refreshInBackground();
     return cached;
 }
 
@@ -1029,7 +1020,7 @@ juce::StringArray outputsCached() {
         stale = !valid || (juce::Time::currentTimeMillis() - snapshot.timeMs) >= kCacheTtlMs;
     }
     if (!valid) return outputs();
-    if (stale) refreshSnapshotAsync();
+    if (stale) refreshInBackground();
     return cached;
 }
 
@@ -1087,7 +1078,7 @@ juce::String InputCapture::open(const juce::String& preferredDeviceName,
                                bool preferExclusive,
                                int capacityReserveFrames,
                                const juce::String& preferredBackendHint) {
-    close();
+    if (std::exchange(everOpened_, true)) close();
     {
         const juce::SpinLock::ScopedLockType lock(textLock);
         inputError.clear();
@@ -1591,7 +1582,8 @@ juce::String OutputPlayback::open(const juce::String& preferredDeviceName,
                                   pluginrack::StreamRole role,
                                   int duplexInputChannels,
                                   const juce::String& preferredBackendHint) {
-    close();
+    if (std::exchange(everOpened_, true)) close();
+    fullyClosed_.store(true, std::memory_order_release);
     closing_.store(false, std::memory_order_relaxed);
     deviceStopped_.store(false, std::memory_order_relaxed);
     lastCallbackMs.store(0, std::memory_order_relaxed);

@@ -37,7 +37,19 @@ juce::String defaultOutputNameCached();
 juce::String preferredTypeFor(bool wantInput,
                               const juce::String& deviceName,
                               const std::vector<std::string_view>& policyOrder);
+// Rescans on a background thread; returns at once. Startup calls it so the scan
+// is done by the time the plugins are loaded and the devices open.
+void refreshInBackground();
 }
+
+// JUCE's manager creates and scans every backend twice before it opens anything,
+// which costs about a second per stream once an ASIO driver is installed. A
+// stream uses one backend, so this one starts empty and the opener registers
+// only the type it picked.
+class StreamDeviceManager final : public juce::AudioDeviceManager {
+public:
+    void createAudioDeviceTypes(juce::OwnedArray<juce::AudioIODeviceType>&) override {}
+};
 
 // Closing an AudioDeviceManager deletes the underlying WASAPI device. That
 // device is also an AsyncUpdater: the driver's own thread can ask the message
@@ -260,7 +272,10 @@ public:
     void audioDeviceStopped() override;
 
 private:
-    juce::AudioDeviceManager manager;
+    StreamDeviceManager manager;
+    // A stream that never opened has nothing to close, and closing waits for
+    // the message thread.
+    bool everOpened_ = false;
     // Test stub for the driver side of applyBufferSize (see setTestDriverStub).
     std::optional<TestDriverStub> testDriverStub_;
     juce::AudioBuffer<float> storage;
@@ -467,7 +482,10 @@ public:
     void audioDeviceStopped() override;
 
 private:
-    juce::AudioDeviceManager manager;
+    StreamDeviceManager manager;
+    // A stream that never opened has nothing to close, and closing waits for
+    // the message thread.
+    bool everOpened_ = false;
     // Test stub for the driver side of applyBufferSize (see setTestDriverStub).
     std::optional<TestDriverStub> testDriverStub_;
     // Guards fifo/storage against close() racing a push from the clock
