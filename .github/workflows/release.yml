@@ -80,11 +80,13 @@ jobs:
           -DCMAKE_BUILD_TYPE=Release
           -DPLUGINRACK_BUILD_APP=ON
           -DPLUGINRACK_BUILD_APP_TESTS=ON
+          -DPLUGINRACK_SMALL_UI=ON
+          -DPLUGINRACK_PCH=OFF
           -DPLUGINRACK_PRERELEASE="$env:PLUGINRACK_PRERELEASE"
           -DJUCE_DIR="$env:JUCE_DIR"
           -DVST3_SDK_DIR="$env:VST3_SDK_DIR"
       - name: Build app and app tests
-        run: cmake --build build/release --parallel 4 --target pluginrack_app pluginrack_app_tests
+        run: cmake --build build/release --parallel 4 --target pluginrack_app pluginrack_app_tests pluginrack_containment_tests
       - name: Build core tests
         run: cmake --build build/release --parallel 4 --target pluginrack_tests
       - name: Run core tests
@@ -140,7 +142,7 @@ jobs:
           [[ "$GITHUB_REF_NAME" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)(-([0-9A-Za-z.-]+))?$ ]] || { echo "bad tag $GITHUB_REF_NAME"; exit 1; }
           cmake -S . -B build/release -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DPLUGINRACK_PRERELEASE="${BASH_REMATCH[3]}" \
-            -DPLUGINRACK_BUILD_APP_TESTS=ON \
+            -DPLUGINRACK_BUILD_APP_TESTS=ON -DPLUGINRACK_SMALL_UI=ON -DPLUGINRACK_PCH=OFF \
             -DJUCE_DIR="$RUNNER_TEMP/JUCE" -DVST3_SDK_DIR="$RUNNER_TEMP/vst3sdk" \
             -DPLUGINRACK_PATCH_JUCE_WASAPI_PROBE=OFF
           cmake --build build/release --target pluginrack_app pluginrack_app_tests pluginrack_tests
