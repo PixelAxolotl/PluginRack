@@ -133,6 +133,14 @@ public:
         return window;
     }
 
+    // Drops everything written so far. Reading starts again once a whole delay of
+    // new samples is there.
+    void restart(std::uint64_t written) noexcept {
+        primed_ = false;
+        lateFrames_ = 0;
+        resumeAt_ = static_cast<std::int64_t>(written) + targetDelay_ + levelSwing_;
+    }
+
     int capacity() const { return capacity_; }
     int targetDelay() const { return targetDelay_; }
 

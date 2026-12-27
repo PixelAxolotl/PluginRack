@@ -982,7 +982,7 @@ juce::String AudioEngine::setOutputDeviceImpl(std::uint32_t outputId, const juce
         prevOutput = std::move(out->output);
     }
     // Keep the old clock rendering while the new device opens: stopping it
-    // here would leave every other output's FIFO undrained for the whole
+    // here would leave every other output's queue unfed for the whole
     // open() (plus prepareToPlay) window. It is stopped at the hand-off
     // below, inside stateLock, so a second render hook never runs.
 
@@ -995,7 +995,7 @@ juce::String AudioEngine::setOutputDeviceImpl(std::uint32_t outputId, const juce
     auto* newPlayback = playbackHolder->get();
     // Every stream gets the same hook before open() starts its callback. Only
     // the stream holding the clock role is active, so a non-clock callback
-    // just drains its FIFO. Keeping the hook immutable means the audio thread
+    // just plays its queue. Keeping the hook immutable means the audio thread
     // never observes a torn std::function, and a clock hand-off is one atomic
     // store instead of a live closure assignment.
     newPlayback->setRenderHook([this](int n) { this->render(n); });
@@ -1010,19 +1010,9 @@ juce::String AudioEngine::setOutputDeviceImpl(std::uint32_t outputId, const juce
     const auto cachedCap = cachedCapabilities(openName);
     // Always offer the engine rate, including for the clock: exclusive-mode
     // WASAPI can only negotiate when a concrete sample rate is requested.
-    // The clock renders and drains in the same callback, so during the async
-    // startup open it needs almost no FIFO depth. A synchronous clock change
-    // (prepareToPlay before the hand-off) still keeps the full margin, since
-    // the device callbacks run while the FIFO is not being refilled.
-    int targetBlocks = 4;
-    int primeBlocks = 4;
-    if (isClock && openingDevices_.load(std::memory_order_relaxed)) {
-        targetBlocks = 1;
-        primeBlocks = minimalClockFifo_.load(std::memory_order_relaxed) ? 0 : 1;
-    } else if (!isClock) {
-        targetBlocks = lowLatencyOutputs_.load(std::memory_order_relaxed) ? 2 : 4;
-        primeBlocks = targetBlocks;
-    }
+    // The queue only counts while another output drives the engine, so the clock
+    // gets the same depth for the day it loses that role.
+    const int queueBlocks = lowLatencyOutputs_.load(std::memory_order_relaxed) ? 2 : 4;
     // Exclusive mode is limited to a standalone clock output. It is not safe
     // for non-clock outputs (which may share an endpoint) or for a clock whose
     // endpoint is also used by an input capture.
@@ -1049,7 +1039,7 @@ juce::String AudioEngine::setOutputDeviceImpl(std::uint32_t outputId, const juce
     // Duplex: when a capture is assigned to this same endpoint and the user
     // opted in, open both directions in one driver client. ASIO refuses a
     // second client on the same interface, and for any driver this removes the
-    // capture ring and the clock FIFO from the path.
+    // capture ring from the path.
     int duplexInputs = 0;
     std::vector<std::shared_ptr<InputCapture>> duplexRetiredCaptures;
     if (isClock && fullDuplexInput_.load(std::memory_order_relaxed)) {
@@ -1119,7 +1109,7 @@ juce::String AudioEngine::setOutputDeviceImpl(std::uint32_t outputId, const juce
         openBudget,
         [playbackHolder, prevHolder, retired = std::move(duplexRetiredCaptures), openResult,
          openName, backendHint, engineRate, outputBufferRequest,
-         targetBlocks, primeBlocks, preferExclusive, renderBlockFrames, role,
+         queueBlocks, preferExclusive, renderBlockFrames, role,
          duplexInputs, outputBufferFromCache]() mutable {
             // Release the retired captures before the duplex open so a
             // single-client driver does not see the old stream still holding
@@ -1132,7 +1122,7 @@ juce::String AudioEngine::setOutputDeviceImpl(std::uint32_t outputId, const juce
             juce::String err;
             const auto openStartMs = juce::Time::getMillisecondCounterHiRes();
             auto openErr = playback.open(openName, engineRate, err, outputBufferRequest,
-                                         targetBlocks, primeBlocks, preferExclusive,
+                                         queueBlocks, preferExclusive,
                                          renderBlockFrames, role, duplexInputs, backendHint);
             if (openErr.isNotEmpty() && outputBufferFromCache) {
                 // The driver will not take the size it negotiated last time.
@@ -1141,7 +1131,7 @@ juce::String AudioEngine::setOutputDeviceImpl(std::uint32_t outputId, const juce
                 err.clear();
                 openResult->droppedCachedBuffer = true;
                 openErr = playback.open(openName, engineRate, err, 0,
-                                        targetBlocks, primeBlocks, preferExclusive,
+                                        queueBlocks, preferExclusive,
                                         renderBlockFrames, role, duplexInputs, backendHint);
             }
             int usedDuplex = duplexInputs;
@@ -1151,7 +1141,7 @@ juce::String AudioEngine::setOutputDeviceImpl(std::uint32_t outputId, const juce
                 // still works.
                 err.clear();
                 openErr = playback.open(openName, engineRate, err, outputBufferRequest,
-                                        targetBlocks, primeBlocks, preferExclusive,
+                                        queueBlocks, preferExclusive,
                                         renderBlockFrames, role, 0, backendHint);
                 usedDuplex = 0;
             }
@@ -1322,6 +1312,7 @@ juce::String AudioEngine::setOutputDeviceImpl(std::uint32_t outputId, const juce
         displaced = std::move(out->output);
         if (displaced != nullptr) displaced->setRenderActive(false);
         out->output = std::move(*playbackHolder);
+        out->output->setRenderBlockFrames(maxBlockFrames_);
         if (isClock) {
             // Duplex: the callback now owns both directions, so hand render()
             // the capture pointers as they arrive.
@@ -1331,13 +1322,6 @@ juce::String AudioEngine::setOutputDeviceImpl(std::uint32_t outputId, const juce
                     duplexInputBufferCount_ = count;
                 });
             }
-            // A synchronous open (Apply, scene load, device change) primes the
-            // clock FIFO four blocks deep so the hand-off cannot starve. Once
-            // the hook below is running the clock renders and drains in the
-            // same callback, so that prime is pure latency: retarget it to the
-            // running depth (zero — the block pushed this callback is the
-            // block the device plays) and let the callback drop the backlog.
-            out->output->setTargetFillBlocks(0);
             out->output->setRenderActive(true);
         }
         out->outputDeviceName = deviceName;
@@ -1427,11 +1411,8 @@ void AudioEngine::handleClockLoss() {
             for (auto& output : outputs) {
                 if (output->id != decision.outputId || output->output == nullptr) continue;
                 // The promoted stream already owns an open device; it only
-                // needs to become the render driver. Its FIFO backlog was
-                // headroom for an independent output clock, so drop it to the
-                // clock's zero target instead of paying that latency forever.
-                output->output->setTargetFillBlocks(0);
-                // The hook was installed before the stream was opened.
+                // needs to become the render driver. The hook was installed
+                // before the stream was opened.
                 output->output->setRenderActive(true);
                 clockOutputId = output->id;
                 promotedName = output->outputDeviceName;
@@ -1618,15 +1599,8 @@ bool AudioEngine::maybeReclaimClock() {
                 if (output->output == nullptr) continue;
                 if (output->id == oldClockId && output->id != preferredId) {
                     output->output->setRenderActive(false);
-                    // Demoted outputs go back to the same headroom a normal
-                    // non-clock open uses, so Low Latency Mode keeps its depth.
-                    output->output->setTargetFillBlocks(
-                        lowLatencyOutputs_.load(std::memory_order_relaxed) ? 2 : 4);
                 } else if (output->id == preferredId) {
-                    // The hook was installed before open(); this stream was
-                    // inactive, so the depth and the role change together with
-                    // no callback rendering between them.
-                    output->output->setTargetFillBlocks(0);
+                    // The hook was installed before open().
                     output->output->setRenderActive(true);
                     output->outputError.clear();
                 }

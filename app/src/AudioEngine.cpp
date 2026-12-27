@@ -684,6 +684,7 @@ void AudioEngine::prepareToPlayImpl(int maxBlockFrames, bool openInputs) {
             meters.observeChannel(channel->id, 0.0f);
         }
         for (auto& output : outputs) {
+            if (output->output != nullptr) output->output->setRenderBlockFrames(maxBlockFrames_);
             output->buffer.setSize(2, maxBlockFrames_, false, true, true);
             output->buffer.clear();
             output->preInsertTap.setSize(2, maxBlockFrames_, false, true, true);
@@ -771,7 +772,7 @@ void AudioEngine::pushSilenceToOutputs(int frames) {
     if (frames <= 0) return;
     // Lock-free on purpose: this is the path taken when render() lost the
     // state lock, which means the message thread is holding it. Trying to
-    // acquire it here again would always fail and leave the output FIFO to
+    // acquire it here again would always fail and leave the output queues to
     // drain. Retired playbacks stay alive for the whole engine lifetime, and
     // a closed one ignores the push, so the raw pointers are safe.
     for (auto& slot : renderOutputs_) {
@@ -1012,11 +1013,12 @@ void AudioEngine::render(int frames) {
     const BriefTryLock lock(stateLock, juce::jlimit(1, 16, frames / 16));
     if (!lock.isLocked()) {
         renderMisses_.fetch_add(1, std::memory_order_relaxed);
-        // Keep every published output FIFO at its target fill. Previously this
-        // path tried to lock again and silently did nothing, so a UI-thread
-        // stall drained the FIFO, tripped the low-watermark counter, and then
-        // repeated the last block (an audible stutter). A clean faded dropout
-        // is the correct fallback; the next real block fades back in.
+        // Give every published output a silent block in place of this one.
+        // Previously this path tried to lock again and silently did nothing, so
+        // a UI-thread stall drained the queues, tripped the low-watermark
+        // counter, and then repeated the last block (an audible stutter). A
+        // clean faded dropout is the correct fallback; the next real block fades
+        // back in.
         pushSilenceToOutputs(frames);
         recordRenderTelemetry(frames, elapsedNanos(),
                               pluginrack::AudioTelemetry::flagRenderMiss, 0);
