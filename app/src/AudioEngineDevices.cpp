@@ -286,8 +286,13 @@ juce::String AudioEngine::setChannelInputDeviceImpl(std::uint32_t channelId, con
         capacityReserveFrames = juce::jmax(currentBufferSize, kProbeRenderBlockFrames);
     }
 
+    // A shared capture of one app dies with that app and nothing marks it
+    // dead, so picking the app again would reuse the stale stream. App taps are
+    // cheap to open, so they are always reopened rather than reused.
+    const bool appTap = !wasapiloopback::appExeFromName(deviceName.toStdString()).empty();
+
     std::shared_ptr<InputCapture> reuse;
-    if (!forceReopen) {
+    if (!forceReopen && !appTap) {
         const juce::ScopedLock sl(stateLock);
         const auto it = inputCaptures_.find(deviceName);
         // Compare against the ring the capture was actually sized for, not the
