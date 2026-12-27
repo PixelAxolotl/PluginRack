@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <numeric>
 
 namespace pluginrack {
 
@@ -33,33 +34,44 @@ public:
         deviceBufferFrames_ = std::max(1, deviceBufferFrames);
         config_.readDelayBlocks = std::max(1, config_.readDelayBlocks);
         config_.headroomSamples = std::max(0, config_.headroomSamples);
-        blockFrames_ = std::max(deviceBufferFrames_,
-                                provisionalRenderBlockFrames > 0 ? provisionalRenderBlockFrames
-                                                                 : deviceBufferFrames_);
+        renderBlockFrames_ = provisionalRenderBlockFrames > 0 ? provisionalRenderBlockFrames
+                                                              : deviceBufferFrames_;
         settle();
     }
 
     // The clock has finished negotiating. This is the authoritative block, and
     // it replaces any placeholder the open used.
     int applyRenderBlock(int renderBlockFrames) {
-        blockFrames_ = std::max(deviceBufferFrames_, std::max(1, renderBlockFrames));
+        renderBlockFrames_ = std::max(1, renderBlockFrames);
         settle();
         return delay_;
     }
 
-    int blockFrames() const noexcept { return blockFrames_; }
+    int blockFrames() const noexcept { return std::max(deviceBufferFrames_, renderBlockFrames_); }
     int delay() const noexcept { return delay_; }
 
+    // How far the amount of history swings to either side of its average: blocks
+    // of different sizes come in and go out in a pattern, not one for one.
+    int swing() const noexcept { return (deviceBufferFrames_ - commonStep()) / 2; }
+
     // The smallest delay this cursor can serve: one full block plus the
-    // look-ahead sample, rounded up by the headroom.
-    int floor() const noexcept { return blockFrames_ + config_.headroomSamples; }
+    // look-ahead sample, rounded up by the headroom. At the low end of the swing
+    // a render block has to be there too, and when neither size divides the
+    // other the pattern also shifts by up to one step as the clocks drift.
+    int floor() const noexcept {
+        const int step = commonStep();
+        const int shift = step < std::min(deviceBufferFrames_, renderBlockFrames_) ? step : 0;
+        return std::max(blockFrames(), renderBlockFrames_ + swing() + shift)
+               + config_.headroomSamples;
+    }
 
 private:
-    void settle() { delay_ = std::max(floor(), blockFrames_ * config_.readDelayBlocks); }
+    int commonStep() const noexcept { return std::gcd(deviceBufferFrames_, renderBlockFrames_); }
+    void settle() { delay_ = std::max(floor(), blockFrames() * config_.readDelayBlocks); }
 
     Config config_{};
     int deviceBufferFrames_ = 1;
-    int blockFrames_ = 1;
+    int renderBlockFrames_ = 1;
     int delay_ = 0;
 };
 

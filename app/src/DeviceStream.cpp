@@ -39,6 +39,39 @@ float fadeOutGain(int step, int length) {
     return 1.0f - fadeInGain(step, length);
 }
 
+// Reads the first `count` samples of a cursor window out of its ring. Off the
+// sample grid it draws a cubic curve through four samples: a straight line
+// between two dulls the treble for as long as clock drift is being corrected.
+void readWindow(const float* ring, int capacity,
+                const pluginrack::CaptureReadCursor::Window& window,
+                std::uint64_t written, int count, float* out) {
+    if (count <= 0) return;
+    const int startIndex = static_cast<int>(window.start % capacity);
+    if (window.ratio == 1.0 && window.fraction == 0.0) {
+        const int first = juce::jmin(count, capacity - startIndex);
+        std::memcpy(out, ring + startIndex, sizeof(float) * static_cast<std::size_t>(first));
+        std::memcpy(out + first, ring, sizeof(float) * static_cast<std::size_t>(count - first));
+        return;
+    }
+    // Neighbours outside the written samples repeat the last one inside: the
+    // producer may be filling the slot behind the newest sample right now.
+    const auto newest = static_cast<int>(static_cast<std::int64_t>(written) - 1 - window.start);
+    const int oldest = window.start > 0 ? -1 : 0;
+    const auto at = [&](int offset) {
+        int index = startIndex + juce::jlimit(oldest, newest, offset);
+        if (index < 0) index += capacity;
+        return ring[index < capacity ? index : index - capacity];
+    };
+    for (int s = 0; s < count; ++s) {
+        const double position = window.fraction + s * window.ratio;
+        const int base = static_cast<int>(position);
+        const float t = static_cast<float>(position - base);
+        const float a = at(base - 1), b = at(base), c = at(base + 1), d = at(base + 2);
+        out[s] = b + 0.5f * t * (c - a + t * (2.0f * a - 5.0f * b + 4.0f * c - d
+                                              + t * (3.0f * (b - c) + d - a)));
+    }
+}
+
 juce::String formatKhz(double rate) {
     double k = rate / 1000.0;
     if (std::abs(k - std::round(k)) < 0.001) {
@@ -1139,6 +1172,22 @@ juce::String InputCapture::open(const juce::String& preferredDeviceName,
         inputUnavailable_.store(true, std::memory_order_relaxed);
     }
 
+    prepareRing(renderBlockFrames, readDelayBlocks, capacityReserveFrames);
+    manager.addAudioCallback(this);
+    return {};
+}
+
+void InputCapture::openForTest(double rate, int inputs, int deviceBlock, int renderBlockFrames,
+                               int readDelayBlocks) {
+    sampleRate.store(rate, std::memory_order_relaxed);
+    deviceBufferSize.store(deviceBlock, std::memory_order_relaxed);
+    inputChannelCount_ = inputs;
+    prepareRing(renderBlockFrames, readDelayBlocks, 4096);
+}
+
+void InputCapture::prepareRing(int renderBlockFrames, int readDelayBlocks,
+                               int capacityReserveFrames) {
+    const int openedBuffer = deviceBufferSize.load(std::memory_order_relaxed);
     // The render consumes this capture in output-clock blocks, which may be
     // larger than the input device's own buffer (independent input/output
     // buffer settings). Size the history for the larger of the two so a
@@ -1169,6 +1218,7 @@ juce::String InputCapture::open(const juce::String& preferredDeviceName,
     readDelaySamples.store(delay, std::memory_order_relaxed);
     initialReadDelay_.store(delay, std::memory_order_relaxed);
     readCursor.prepare(capacity, delay, 0.005);
+    readCursor.setLevelSwing(delayPlan_.swing());
     pluginrack::DelayTargetController::Config targetConfig;
     targetConfig.blockFrames = juce::jmax(1, delayPlan_.blockFrames());
     targetConfig.minDelaySamples = delayPlan_.floor();
@@ -1177,8 +1227,8 @@ juce::String InputCapture::open(const juce::String& preferredDeviceName,
     delayTarget_.configure(targetConfig);
     delayTarget_.reset(delay);
     playedFrames_ = 0;
-    lastPlayed_[0] = 0.0f;
-    lastPlayed_[1] = 0.0f;
+    blockEnd_.assign(static_cast<std::size_t>(inputChannelCount_), 0.0f);
+    previousBlockEnd_ = blockEnd_;
     lastUnderrunEpoch_ = 0;
     fadeInEpoch_ = 0;
     latencySamples.store(deviceInputLatency.load(std::memory_order_relaxed) + delay,
@@ -1186,9 +1236,6 @@ juce::String InputCapture::open(const juce::String& preferredDeviceName,
     inputOverruns.store(0, std::memory_order_relaxed);
     inputUnderruns.store(0, std::memory_order_relaxed);
     inputDroppedFrames.store(0, std::memory_order_relaxed);
-
-    manager.addAudioCallback(this);
-    return {};
 }
 
 void InputCapture::close() {
@@ -1213,8 +1260,6 @@ void InputCapture::close() {
     totalWritten.store(0, std::memory_order_relaxed);
     capacity = 0;
     readCursor.reset();
-    lastPlayed_[0] = 0.0f;
-    lastPlayed_[1] = 0.0f;
     lastUnderrunEpoch_ = 0;
     fadeInEpoch_ = 0;
     readDelaySamples.store(0, std::memory_order_relaxed);
@@ -1224,21 +1269,23 @@ void InputCapture::close() {
 
 void InputCapture::applyRenderBlockFrames(int blockFrames) {
     if (capacity <= 0 || blockFrames <= 0) return;
+    const int current = readDelaySamples.load(std::memory_order_relaxed);
+    const auto maxDelay = juce::jmax(0, capacity - blockFrames - 2);
+    int delay = delayPlan_.applyRenderBlock(blockFrames);
+    readCursor.setLevelSwing(delayPlan_.swing());
     // A starvation already told us this device needs more than the minimum.
     // Re-settling would give that safety back and glitch again.
-    if (inputUnderruns.load(std::memory_order_relaxed) != 0) return;
-
-    const auto maxDelay = juce::jmax(0, capacity - blockFrames - 2);
-    const int delay = juce::jlimit(0, maxDelay, delayPlan_.applyRenderBlock(blockFrames));
-    if (delay == readDelaySamples.load(std::memory_order_relaxed)) return;
+    if (inputUnderruns.load(std::memory_order_relaxed) != 0) delay = juce::jmax(delay, current);
+    delay = juce::jlimit(0, maxDelay, delay);
+    if (delay == current) return;
 
     readDelaySamples.store(delay, std::memory_order_relaxed);
     readCursor.setTargetDelay(delay);
 
     pluginrack::DelayTargetController::Config config = delayTarget_.config();
-    config.blockFrames = juce::jmax(1, blockFrames);
+    config.blockFrames = delayPlan_.blockFrames();
     config.minDelaySamples = delayPlan_.floor();
-    config.maxDelaySamples = juce::jmin(maxDelay, blockFrames * 8);
+    config.maxDelaySamples = juce::jmin(maxDelay, delayPlan_.blockFrames() * 8);
     delayTarget_.configure(config);
     delayTarget_.reset(delay);
 }
@@ -1367,6 +1414,7 @@ bool InputCapture::pull(juce::AudioBuffer<float>& dest, int frames,
     // designate the first full epoch after it as the ramp-in epoch. Both the
     // fresh and replayed pulls of that same epoch see the same value.
     if (window.fresh) {
+        std::copy(blockEnd_.begin(), blockEnd_.end(), previousBlockEnd_.begin());
         if (n < frames) {
             lastUnderrunEpoch_ = epoch;
         } else if (lastUnderrunEpoch_ != 0 && epoch > lastUnderrunEpoch_) {
@@ -1380,8 +1428,6 @@ bool InputCapture::pull(juce::AudioBuffer<float>& dest, int frames,
                              readDelaySamples.load(std::memory_order_relaxed),
                          std::memory_order_relaxed);
 
-    const bool exact = window.ratio == 1.0 && window.fraction == 0.0;
-    const int startIdx = capacity > 0 ? (int)(window.start % capacity) : 0;
     bool ok = true;
     bool missing = false;
 
@@ -1395,55 +1441,31 @@ bool InputCapture::pull(juce::AudioBuffer<float>& dest, int frames,
             ok = false;
             continue;
         }
-        const float* ring = storage.getReadPointer(src);
         float* out = dest.getWritePointer(i);
-        if (exact) {
-            const int first = juce::jmin(n, capacity - startIdx);
-            if (first > 0) {
-                std::memcpy(out, ring + startIdx, sizeof(float) * (std::size_t)first);
-            }
-            if (n > first) {
-                std::memcpy(out + first, ring, sizeof(float) * (std::size_t)(n - first));
-            }
-        } else {
-            // Fractional read for clock drift: the cursor moves a fraction of
-            // a sample per block instead of jumping a whole block.
-            double pos = static_cast<double>(window.start) + window.fraction;
-            for (int s = 0; s < n; ++s) {
-                const auto base = (std::int64_t)std::floor(pos);
-                const float frac = static_cast<float>(pos - (double)base);
-                const int i0 = (int)(base % capacity);
-                // The last sample never interpolates toward base + 1: that
-                // slot can sit one past the published window (a short block,
-                // or a window whose available count ends exactly at n) where
-                // the producer may be overwriting it. Gate on the sample
-                // index, not on window.fraction - an underrun re-primes the
-                // cursor to an integer position, so the window fraction can
-                // be 0 while the accumulated per-sample fraction is ~1. When
-                // that fraction is 0 the clamp changes nothing.
-                const int i1 = (s == n - 1) ? i0 : ((i0 + 1 == capacity) ? 0 : i0 + 1);
-                const float v0 = ring[i0];
-                out[s] = v0 + (ring[i1] - v0) * frac;
-                pos += window.ratio;
-            }
-        }
+        readWindow(storage.getReadPointer(src), capacity, window, written, n, out);
 
         // A capture underrun fades the last real sample to silence instead of
         // ending in a hard step (or repeating the previous block), and the
-        // next complete block ramps back in.
+        // next complete block ramps back in. A window that skipped ahead blends
+        // over from where the previous one ended.
+        const float before = previousBlockEnd_[(size_t)src];
+        const int fade = juce::jmin(kDeclickSamples, frames);
         if (n < frames) {
-            const float last = n > 0 ? out[n - 1] : lastPlayed_[i];
+            const float last = n > 0 ? out[n - 1] : before;
             const int gap = frames - n;
             for (int s = 0; s < gap; ++s) {
                 out[n + s] = last * fadeOutGain(s, gap);
             }
         } else if (applyFadeIn) {
-            const int fade = juce::jmin(kDeclickSamples, frames);
             for (int s = 0; s < fade; ++s) {
                 out[s] *= fadeInGain(s, fade);
             }
+        } else if (window.jumped) {
+            for (int s = 0; s < fade; ++s) {
+                out[s] = before + (out[s] - before) * fadeInGain(s, fade);
+            }
         }
-        lastPlayed_[i] = out[frames - 1];
+        blockEnd_[(size_t)src] = out[frames - 1];
 
         // Mono (single physical channel): upmix to both L and R so that
         // panning works correctly (50/50 at center).

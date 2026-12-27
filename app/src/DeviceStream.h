@@ -202,6 +202,10 @@ public:
     // Test seam, message thread only: stub the driver side of applyBufferSize
     // (see TestDriverStub). Unset in production.
     void setTestDriverStub(std::optional<TestDriverStub> stub) { testDriverStub_ = stub; }
+    // Test seam: a running capture without a device. The test plays the driver
+    // and calls audioDeviceIOCallbackWithContext().
+    void openForTest(double rate, int inputs, int deviceBlock, int renderBlockFrames,
+                     int readDelayBlocks);
 
     // Total inputs the device itself provides; may exceed the channels the
     // opener requested. Atomic because the opener writes it on its worker
@@ -272,6 +276,9 @@ public:
     void audioDeviceStopped() override;
 
 private:
+    // Sizes the ring for the opened device and settles the read delay.
+    void prepareRing(int renderBlockFrames, int readDelayBlocks, int capacityReserveFrames);
+
     StreamDeviceManager manager;
     // A stream that never opened has nothing to close, and closing waits for
     // the message thread.
@@ -287,7 +294,10 @@ private:
     std::atomic<std::uint64_t> totalWritten{0};
     // Reader state (render/audio thread only).
     pluginrack::CaptureReadCursor readCursor;
-    float lastPlayed_[2] = {0.0f, 0.0f};
+    // Last sample every device input played in the current render pass and in the
+    // one before it. Fades start there, however the strips map the inputs.
+    std::vector<float> blockEnd_;
+    std::vector<float> previousBlockEnd_;
     // Declick: remember the epoch whose window was short and the next full
     // epoch that should ramp in. Epoch-scoped so every channel sharing this
     // capture receives the same fade.
