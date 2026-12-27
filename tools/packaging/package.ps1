@@ -308,7 +308,10 @@ function Resolve-InnoCompiler {
             $versionInfo = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($candidate)
             $major = $versionInfo.FileMajorPart
             $minor = $versionInfo.FileMinorPart
-            if ($major -lt 6 -or ($major -eq 6 -and $minor -lt 3)) {
+            # 0.0 means the file records no version, as with the Chocolatey launcher.
+            # The installer recipe then rejects an old compiler while compiling.
+            $known = $major -ne 0 -or $minor -ne 0
+            if ($known -and ($major -lt 6 -or ($major -eq 6 -and $minor -lt 3))) {
                 throw "Inno Setup 6.3 or newer is required to build the installer; found $major.$minor at $candidate."
             }
             return $candidate
