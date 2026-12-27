@@ -7,7 +7,7 @@
 
 namespace pluginrack {
 
-// Momentary loudness (LUFS-S) of one stereo strip. The signal runs through the
+// Momentary loudness (LUFS-M) of one stereo strip. The signal runs through the
 // BS.1770 K-weighting, is averaged over 400 ms and offset by the standard
 // -0.691 dB. The filters are rebuilt for the device sample rate from the
 // standard's analog prototypes (shelf 1682 Hz, +4 dB; high-pass 38 Hz), so a
@@ -45,7 +45,9 @@ public:
         double weighted = 0.0;
         weighted += accumulate(0, left, frames);
         weighted += accumulate(1, right, frames);
-        weighted /= static_cast<double>(frames) * 2.0;
+        // BS.1770 sums the channel powers, it does not average them: a stereo
+        // sine at -23 dBFS per side reads -23 LUFS (EBU Tech 3341, signal 1).
+        weighted /= static_cast<double>(frames);
         if (!std::isfinite(weighted)) {
             reset();
             lastBlockPower_ = 0.0;
@@ -60,7 +62,7 @@ public:
         return currentLufs();
     }
 
-    // Mean K-weighted power of the block most recently passed to process(),
+    // K-weighted power (both sides summed) of the block most recently passed to process(),
     // for gated loudness statistics built on top of this meter.
     double lastBlockPower() const noexcept { return lastBlockPower_; }
 

@@ -459,7 +459,11 @@ inline void runAutoTrim(AudioEngine::Channel& channel, int frames, double sample
         link.state.store(static_cast<int>(State::Interrupted), std::memory_order_release);
         return;
     }
-    link.learner.feed(channel.buffer.getReadPointer(0), channel.buffer.getReadPointer(1), frames);
+    // A mono strip carries its signal on the left. Some sources mirror it to
+    // the right, which would count the same signal twice.
+    const bool mono = channel.layout == pluginrack::ChannelLayout::Mono;
+    link.learner.feed(channel.buffer.getReadPointer(0),
+                      mono ? nullptr : channel.buffer.getReadPointer(1), frames);
     link.progress.store(link.learner.progress());
     if (!link.learner.complete()) return;
     const auto result = link.learner.result();
