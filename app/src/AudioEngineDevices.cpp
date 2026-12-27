@@ -151,9 +151,8 @@ void releaseOffProbeThreadAfter(const std::shared_ptr<std::atomic<bool>>& done, 
 
 juce::String AudioEngine::reassignChannelInputDevice(std::uint32_t channelId,
                                                      const juce::String& deviceName) {
-    if (isOpeningDevices()) {
-        return "Audio devices are still starting up. Try again in a moment.";
-    }
+    const DeviceClaim claim(*this, DeviceWork::inputPick);
+    if (!claim) return "Audio devices are still starting up. Try again in a moment.";
     const auto error = setChannelInputDeviceImpl(channelId, deviceName);
     // The previous figure described the previous capture chain.
     if (error.isEmpty()) resetLatencyMeasurement();
@@ -673,21 +672,12 @@ bool AudioEngine::installTestOutputPlayback(std::uint32_t outputId,
 }
 
 juce::String AudioEngine::setOutputDevice(std::uint32_t outputId, const juce::String& deviceName) {
-    // This path runs synchronously from a UI worker, unlike the device jobs,
-    // so it has to claim the device slot itself. Without it a timer callback
-    // can start a reload while the duplicate silence and the target open are
-    // still in flight, and two openers fight over the same Output.
-    if (changingDevice_.exchange(true, std::memory_order_acq_rel)) {
-        return "Audio devices are still starting up. Try again in a moment.";
-    }
-    if (openingDevices_.load(std::memory_order_acquire)) {
-        changingDevice_.store(false, std::memory_order_release);
-        return "Audio devices are still starting up. Try again in a moment.";
-    }
-    struct OpenClaim {
-        std::atomic<bool>& flag;
-        ~OpenClaim() { flag.store(false, std::memory_order_release); }
-    } openClaim{changingDevice_};
+    // This path runs synchronously from a UI worker, unlike the device jobs.
+    // Without the claim a timer callback could start a reload while the
+    // duplicate silence and the target open are still in flight, and two
+    // openers would fight over the same Output.
+    const DeviceClaim claim(*this, DeviceWork::outputChange);
+    if (!claim) return "Audio devices are still starting up. Try again in a moment.";
     bool targetExists = false;
     std::vector<std::uint32_t> duplicateOwners;
     {
@@ -1970,61 +1960,73 @@ bool AudioEngine::refreshDeviceAvailability() {
     return changed;
 }
 
-bool AudioEngine::startDeviceJob(std::function<void(const std::function<bool()>&)> job) {
-    if (changingDevice_.load(std::memory_order_acquire)) return false;
-    if (openingDevices_.exchange(true)) return false;
-    if (changingDevice_.load(std::memory_order_acquire)) {
-        openingDevices_.store(false, std::memory_order_release);
-        return false;
+bool AudioEngine::claimDevices(DeviceWork work) {
+    const juce::ScopedLock lock(deviceClaimLock_);
+    if (devicesShutDown_ || openingDevices_.load() || changingDevice_.load()) return false;
+    if (work != DeviceWork::inputPick && inputPicks_.load() > 0) return false;
+    switch (work) {
+        case DeviceWork::job:          openingDevices_.store(true); break;
+        case DeviceWork::outputChange: changingDevice_.store(true); break;
+        case DeviceWork::inputPick:    inputPicks_.fetch_add(1); break;
     }
+    return true;
+}
+
+bool AudioEngine::releaseDevices(DeviceWork work) {
+    const juce::ScopedLock lock(deviceClaimLock_);
+    switch (work) {
+        case DeviceWork::job:          openingDevices_.store(false); break;
+        case DeviceWork::outputChange: changingDevice_.store(false); break;
+        case DeviceWork::inputPick:    inputPicks_.fetch_sub(1); break;
+    }
+    if (!inputsReopenPending_ || !claimDevices(DeviceWork::job)) return false;
+    inputsReopenPending_ = false;
+    return true;
+}
+
+bool AudioEngine::startDeviceJob(DeviceJob job) {
+    if (!claimDevices(DeviceWork::job)) return false;
+    launchDeviceJob(std::move(job));
+    return true;
+}
+
+void AudioEngine::launchDeviceJob(DeviceJob job) {
     // Errors and the finished flag stay until the UI reads them: an input
     // reopen can start right behind a pass whose result is still unread.
     deviceOpenProgress_.store(0);
     deviceOpenTotal_.store(0);
     clearDeviceOpens();
 
-    if (deviceOpenThread_ != nullptr) {
-        // The previous run has finished (openingDevices_ was false); join it
-        // before handing the thread object to a fresh run.
-        deviceOpenThread_->stopThread(2000);
-        deviceOpenThread_.reset();
-    }
-    deviceOpenThread_ = std::make_unique<DeviceOpenThread>(std::move(job));
+    const juce::ScopedLock lock(deviceClaimLock_);
+    // The previous run has released its claim, so there is nothing to wait for.
+    if (deviceOpenThread_ != nullptr) deviceOpenThread_->stopThread(2000);
+    deviceOpenThread_ = std::make_unique<DeviceOpenThread>(
+        [this, job = std::move(job)](const std::function<bool()>& shouldExit) {
+            job(shouldExit);
+            for (;;) {
+                clearDeviceOpens();
+                // Published before the claim ends: the UI reads it after that.
+                deviceOpenFinished_.store(true, std::memory_order_release);
+                if (!releaseDevices(DeviceWork::job)) return;
+                if (!shouldExit()) prepareInputs();
+            }
+        });
     deviceOpenThread_->startThread();
-    return true;
 }
 
 void AudioEngine::reopenInputsAsync() {
     // The channel state already holds the new mapping; this only reopens the
     // shared capture (or widens it) for it. A capture open is a driver call
-    // that can block for seconds, so it runs on the device worker. When a job
-    // is already running, flag a second input pass for when it finishes
-    // rather than dropping the edit.
-    const auto job = [this](const std::function<bool()>& shouldExit) {
-        juce::ignoreUnused(shouldExit);
-        // A mapping edit that lands while this pass is already reading the
-        // channel state only sets the flag (startDeviceJob refuses a second
-        // worker), so keep going until no edit is pending.
-        do {
-            inputsReopenPending_.store(false, std::memory_order_acq_rel);
-            prepareInputs();
-        } while (inputsReopenPending_.load(std::memory_order_acquire));
-
-        clearDeviceOpens();
-        deviceOpenFinished_.store(true, std::memory_order_release);
-        openingDevices_.store(false, std::memory_order_release);
-
-        // Close the gap between the last check and releasing the worker slot:
-        // an edit there saw the worker busy, so its pass would otherwise wait
-        // for an unrelated device operation.
-        if (inputsReopenPending_.exchange(false, std::memory_order_acq_rel)) {
-            prepareInputs();
-            clearDeviceOpens();
-            deviceOpenFinished_.store(true, std::memory_order_release);
+    // that can block for seconds, so it runs on the device worker. While the
+    // devices are in use, whoever holds them runs this pass at the end.
+    {
+        const juce::ScopedLock lock(deviceClaimLock_);
+        if (!claimDevices(DeviceWork::job)) {
+            inputsReopenPending_ = true;
+            return;
         }
-    };
-    if (!startDeviceJob(job))
-        inputsReopenPending_.store(true, std::memory_order_release);
+    }
+    launchDeviceJob([this](const auto&) { prepareInputs(); });
 }
 
 void AudioEngine::openStripsDevicesAsync() {
@@ -2043,39 +2045,34 @@ void AudioEngine::openStripsDevicesNow(const std::function<bool()>& shouldExit, 
     const auto errors = openAllDevicesPass(shouldExit, forceInputs,
                                            allowClockReopenOnMessageThread);
     modeCacheBypass_.store(false, std::memory_order_relaxed);
-    clearDeviceOpens();
-    // A mapping edit arrived while this pass was running: the pass may have
-    // read the old channel state, so reopen the captures once more.
-    if (inputsReopenPending_.exchange(false, std::memory_order_acq_rel)) prepareInputs();
     juce::Logger::writeToLog(errors.isNotEmpty() ? "audio: devices open with errors\n" + errors
                                                  : juce::String("audio: devices open"));
 
-    {
-        const juce::ScopedLock lock(deviceOpenErrorsLock_);
-        deviceOpenErrors_ = errors;
-    }
-    // Publish completion before clearing the flag the UI uses to show progress.
-    deviceOpenFinished_.store(true, std::memory_order_release);
-    openingDevices_.store(false, std::memory_order_release);
+    const juce::ScopedLock lock(deviceOpenErrorsLock_);
+    deviceOpenErrors_ = errors;
 }
 
 void AudioEngine::stopDeviceOpenThread() {
-    if (deviceOpenThread_ != nullptr) {
-        // Device workers marshal their teardown onto this thread. While this
-        // thread is blocked joining them it cannot dispatch that work, so they
-        // must close in place: waiting on a queue we are not pumping would
-        // deadlock the shutdown.
-        const bool joiningFromMessageThread =
-            juce::MessageManager::existsAndIsCurrentThread();
-        if (joiningFromMessageThread) DeviceThreading::setMessageThreadJoining(true);
-        deviceOpenThread_->signalThreadShouldExit();
-        // Wait for an in-flight driver probe: the alternative is freeing the
-        // strips this thread is still reading.
-        deviceOpenThread_->stopThread(-1);
-        deviceOpenThread_.reset();
-        if (joiningFromMessageThread) DeviceThreading::setMessageThreadJoining(false);
+    {
+        const juce::ScopedLock lock(deviceClaimLock_);
+        devicesShutDown_ = true;
+        if (deviceOpenThread_ != nullptr) deviceOpenThread_->signalThreadShouldExit();
     }
-    openingDevices_.store(false);
+    // Device workers marshal their teardown onto this thread. While this
+    // thread is blocked joining them it cannot dispatch that work, so they
+    // must close in place: waiting on a queue we are not pumping would
+    // deadlock the shutdown.
+    const bool joiningFromMessageThread = juce::MessageManager::existsAndIsCurrentThread();
+    if (joiningFromMessageThread) DeviceThreading::setMessageThreadJoining(true);
+    // Wait for an in-flight driver probe, on the worker or on the thread of a
+    // device menu: the alternative is freeing the strips it is still reading.
+    for (;; juce::Thread::sleep(5)) {
+        const juce::ScopedLock lock(deviceClaimLock_);
+        if (!isOpeningDevices()) break;
+    }
+    if (deviceOpenThread_ != nullptr) deviceOpenThread_->stopThread(-1);
+    deviceOpenThread_.reset();
+    if (joiningFromMessageThread) DeviceThreading::setMessageThreadJoining(false);
 }
 
 juce::String AudioEngine::takeDeviceOpenErrors() {
@@ -2728,23 +2725,14 @@ void AudioEngine::reloadDevicesAsync(const std::vector<ReloadableDevice>& device
         // clock now, so the other devices do not stay silent until the next UI
         // availability poll.
         checkClockHealth();
-        // handleClockLoss above may have asked for an input reopen while this
-        // job owned the worker; run that pass here instead of dropping it.
-        if (inputsReopenPending_.exchange(false, std::memory_order_acq_rel)) prepareInputs();
-
-        clearDeviceOpens();
         modeCacheBypass_.store(false, std::memory_order_relaxed);
         if (failures.isEmpty())
             juce::Logger::writeToLog("audio: reloaded " + juce::String((int) devices.size())
                                      + " device(s)");
         else
             juce::Logger::writeToLog("audio: reload failed\n" + failures.joinIntoString("\n"));
-        {
-            const juce::ScopedLock lock(deviceOpenErrorsLock_);
-            deviceOpenErrors_ = failures.joinIntoString("\n");
-        }
-        deviceOpenFinished_.store(true, std::memory_order_release);
-        openingDevices_.store(false, std::memory_order_release);
+        const juce::ScopedLock lock(deviceOpenErrorsLock_);
+        deviceOpenErrors_ = failures.joinIntoString("\n");
     });
 }
 

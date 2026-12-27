@@ -840,7 +840,8 @@ public:
     void reopenInputsAsync();
     bool isOpeningDevices() const {
         return openingDevices_.load(std::memory_order_relaxed)
-            || changingDevice_.load(std::memory_order_relaxed);
+            || changingDevice_.load(std::memory_order_relaxed)
+            || inputPicks_.load(std::memory_order_relaxed) > 0;
     }
     int getDeviceOpenProgress() const { return deviceOpenProgress_.load(std::memory_order_relaxed); }
     int getDeviceOpenTotal() const { return deviceOpenTotal_.load(std::memory_order_relaxed); }
@@ -2079,9 +2080,38 @@ private:
                                     bool allowClockReopenOnMessageThread);
     void openStripsDevicesNow(const std::function<bool()>& shouldExit, bool forceInputs,
                               bool allowClockReopenOnMessageThread);
-    // Returns false when a job is already running; the caller then leaves its
-    // work to that job through inputsReopenPending_ (or simply retries later).
-    bool startDeviceJob(std::function<void(const std::function<bool()>&)> job);
+    // Who is opening devices. The openers keep bare Channel and Output pointers
+    // across driver calls, so nothing else may open a device or change the strips
+    // meanwhile. Input picks are the exception: several may run side by side.
+    enum class DeviceWork { job, outputChange, inputPick };
+    // Returns false while other work is in the way.
+    bool claimDevices(DeviceWork work);
+    // Returns true when an input pass was asked for meanwhile. The devices are
+    // then already claimed for it as a job, and the caller has to run that job.
+    bool releaseDevices(DeviceWork work);
+    // Holds the devices for a change that runs on the caller's thread.
+    class DeviceClaim {
+    public:
+        DeviceClaim(AudioEngine& engine, DeviceWork work)
+            : engine_(engine), work_(work), held_(engine.claimDevices(work)) {}
+        ~DeviceClaim() {
+            if (held_ && engine_.releaseDevices(work_))
+                engine_.launchDeviceJob([&engine = engine_](const auto&) { engine.prepareInputs(); });
+        }
+        DeviceClaim(const DeviceClaim&) = delete;
+        DeviceClaim& operator=(const DeviceClaim&) = delete;
+        explicit operator bool() const { return held_; }
+
+    private:
+        AudioEngine& engine_;
+        const DeviceWork work_;
+        const bool held_;
+    };
+    using DeviceJob = std::function<void(const std::function<bool()>&)>;
+    // Returns false, without running the job, while the devices are in use.
+    bool startDeviceJob(DeviceJob job);
+    // Runs a job for which the devices are already claimed.
+    void launchDeviceJob(DeviceJob job);
     // Tracks which endpoints are mid-open so the UI can show them all.
     void beginDeviceOpen(const juce::String& label);
     void endDeviceOpen(const juce::String& label);
@@ -2325,19 +2355,23 @@ private:
     // Background device opener (startup path). Kept last so its lifetime ends
     // before the strips it reports on.
     std::unique_ptr<DeviceOpenThread> deviceOpenThread_;
+    // Guards the claims below, the thread above and inputsReopenPending_. The
+    // flags are atomics only so that the busy checks need no lock.
+    juce::CriticalSection deviceClaimLock_;
     // Cleared in the destructor so a prepare callback posted from the device
     // worker cannot run against a destroyed engine.
     std::shared_ptr<std::atomic<bool>> prepareAliveToken_ =
         std::make_shared<std::atomic<bool>>(true);
     std::atomic<bool> openingDevices_{false};
-    // A synchronous single-output change (the device menu) claims this slot
-    // instead of openingDevices_. Public busy guards see either flag, while
-    // the startup-only size/prepare branches read openingDevices_ directly.
+    // Changes that run on the caller's thread (the device menus) instead of the
+    // device worker. The startup-only size/prepare branches read
+    // openingDevices_ directly.
     std::atomic<bool> changingDevice_{false};
-    // A mapping edit arrived while a device job was already running; that job
-    // may have read the old channel state, so the inputs get one more pass
-    // when it finishes instead of the edit being dropped.
-    std::atomic<bool> inputsReopenPending_{false};
+    std::atomic<int> inputPicks_{0};
+    // A mapping edit arrived while the devices were in use. That work may have
+    // read the old channel state, so the inputs get one more pass when it ends.
+    bool inputsReopenPending_ = false;
+    bool devicesShutDown_ = false; // the engine is going away: no new claims
     std::atomic<int> deviceOpenProgress_{0};
     std::atomic<int> deviceOpenTotal_{0};
     std::atomic<bool> deviceOpenFinished_{false};

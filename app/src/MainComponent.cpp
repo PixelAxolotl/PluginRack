@@ -1462,8 +1462,10 @@ void MainComponent::timerCallback() {
         const auto total = audioEngine.getDeviceOpenTotal();
         const auto done = audioEngine.getDeviceOpenProgress();
         const auto status = audioEngine.getDeviceOpenStatus();
-        juce::String text = "Starting audio... " + juce::String(done) + "/"
-                          + juce::String(total);
+        // A device picked from a menu is not a pass over all of them.
+        juce::String text = done < total ? "Starting audio... " + juce::String(done) + "/"
+                                               + juce::String(total)
+                                         : juce::String("Opening device...");
         if (status.isNotEmpty()) text += "  " + status;
         toolbar.setClockText(text, true);
     } else {
@@ -2277,6 +2279,13 @@ void MainComponent::showMenu() {
                                             "Reset", "Cancel", nullptr,
                                             juce::ModalCallbackFunction::create([this](int result) {
                                                 if (result != 1) return;
+                                                // A device can have started to open while the question
+                                                // was up. No strip can be added then, and the loops
+                                                // below would never end.
+                                                if (audioEngine.isOpeningDevices()) {
+                                                    showError("Audio is still starting up. Please try again in a moment.");
+                                                    return;
+                                                }
                                                 // Strips removed below own docked editors and open
                                                 // effect windows that hold Channel&/Output& refs:
                                                 // release them while the processors are still alive,

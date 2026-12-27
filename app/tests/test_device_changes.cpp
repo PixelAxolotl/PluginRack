@@ -1,5 +1,6 @@
 // Changing one device must leave the rest of the session working: the output
-// that takes over the clock renders at its own block size.
+// that takes over the clock renders at its own block size, an input reopen asked
+// for meanwhile still runs, and no strip goes away under the open.
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -9,11 +10,14 @@
 #include "DeviceNames.h"
 #include "DeviceStream.h"
 
+#include <atomic>
 #include <functional>
 #include <memory>
+#include <thread>
 
 namespace {
 
+const juce::String kMissing = "PluginRack test: no such device";
 const juce::String kFirst = "PluginRack test: first output";
 const juce::String kSecond = "PluginRack test: second output";
 
@@ -79,4 +83,42 @@ TEST_CASE("the next output plays on when the clock output is set to None") {
     REQUIRE(rig.engine.isClockOutput(rig.second));
     CHECK(rig.secondOutputLevel() > 0.1f);
     CHECK(rig.engine.getRenderTelemetry().oversizedBlocks == 0);
+}
+
+TEST_CASE("an input reopen asked for while an output changes still runs") {
+    TwoOutputs rig;
+    std::atomic<bool> entered{false};
+    std::atomic<bool> release{false};
+    addRunningOutput(rig.engine, 1, kSecond, 512, [&] {
+        entered = true;
+        while (!release) juce::Thread::sleep(1);
+    });
+    std::thread change([&] { rig.engine.setOutputDevice(rig.second, kSecond); });
+    for (int i = 0; i < 5000 && !entered; ++i) juce::Thread::sleep(1);
+
+    rig.engine.assignChannelInputDevice(rig.engine.getChannels().front()->id, kMissing);
+    rig.engine.reopenInputsAsync();
+    release = true;
+    change.join();
+    REQUIRE(entered);
+
+    // The pass tries the device, which does not exist, and says so.
+    for (int i = 0; i < 1000 && rig.engine.getDeviceErrors().empty(); ++i) juce::Thread::sleep(10);
+    CHECK(rig.engine.getDeviceErrors().size() == 1);
+}
+
+TEST_CASE("a strip stays in place while its input is being opened") {
+    AudioEngine engine;
+    const auto channelId = engine.addChannel();
+    std::atomic<bool> done{false};
+    std::thread pick([&] {
+        engine.setChannelInputDevice(channelId, kMissing);
+        done = true;
+    });
+    // The open keeps a bare pointer to the strip across the driver call.
+    bool refused = false;
+    while (!done && !refused)
+        refused = engine.isOpeningDevices() && engine.removeChannel(channelId).isNotEmpty();
+    pick.join();
+    CHECK(refused);
 }
