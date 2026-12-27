@@ -1,17 +1,27 @@
 #include <catch2/catch_test_macros.hpp>
 
-#ifdef _WIN32
-
 #include "NamedSection.h"
 
 #include <atomic>
 #include <string>
+#include <cerrno>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 namespace {
 
+#ifdef _WIN32
+unsigned long currentPid() { return currentPid(); }
+constexpr unsigned long kNotFound = ERROR_FILE_NOT_FOUND;
+#else
+unsigned long currentPid() { return static_cast<unsigned long>(::getpid()); }
+constexpr unsigned long kNotFound = ENOENT;
+#endif
+
 std::wstring uniqueName(const wchar_t* prefix) {
     static std::atomic<unsigned> counter{0};
-    return std::wstring(prefix) + L"-" + std::to_wstring(::GetCurrentProcessId()) + L"-"
+    return std::wstring(prefix) + L"-" + std::to_wstring(currentPid()) + L"-"
            + std::to_wstring(++counter);
 }
 
@@ -44,7 +54,7 @@ TEST_CASE("opening a name that was never created reports file not found") {
     const auto name = uniqueName(L"PluginRackTest-Missing");
     pluginHostIpc::NamedSection section;
     CHECK_FALSE(section.open(name.c_str(), 4096));
-    CHECK(section.error() == ERROR_FILE_NOT_FOUND);
+    CHECK(section.error() == kNotFound);
 }
 
 TEST_CASE("closing the owning section releases the name") {
@@ -55,7 +65,6 @@ TEST_CASE("closing the owning section releases the name") {
 
     pluginHostIpc::NamedSection later;
     CHECK_FALSE(later.open(name.c_str(), 4096));
-    CHECK(later.error() == ERROR_FILE_NOT_FOUND);
+    CHECK(later.error() == kNotFound);
 }
 
-#endif // _WIN32
