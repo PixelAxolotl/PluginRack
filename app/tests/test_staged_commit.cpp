@@ -1,8 +1,8 @@
 // Executed coverage for the scene-restore commit path. The core suite pins
 // this area only by reading app sources as text; nothing there runs it.
 // These cases run the real engine headlessly: no devices (openDevicesNow is
-// always false), no plugins (every insert stays empty so no child or
-// in-process instantiation can happen), no window.
+// always false), no window, and no plugin ever loads: the parallel-load cases
+// below spawn this test binary as the child host, which exits at once.
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -34,6 +34,14 @@ bool engineHasBus(AudioEngine& engine, std::uint32_t id) {
     return false;
 }
 
+// Pumps the message loop in short turns until the restore ends, 10 s at most.
+void pumpUntilRestored(AudioEngine& engine) {
+    const auto deadline = juce::Time::getMillisecondCounterHiRes() + 10000.0;
+    while (engine.isSceneRestoreActive()
+           && juce::Time::getMillisecondCounterHiRes() < deadline)
+        juce::MessageManager::getInstance()->runDispatchLoopUntil(20);
+}
+
 // Runs the async staged restore to completion on the message loop. Fails the
 // test when the restore is still active after the bound.
 juce::String runStagedRestore(AudioEngine& engine, const pluginrack::Scene& scene) {
@@ -47,7 +55,7 @@ juce::String runStagedRestore(AudioEngine& engine, const pluginrack::Scene& scen
     // A stopDispatchLoop would wedge the process: quitMessagePosted refuses
     // every later post, so a second staged run in the same binary could never
     // dispatch its timer again.
-    juce::MessageManager::getInstance()->runDispatchLoopUntil(10000);
+    pumpUntilRestored(engine);
     const bool stillActive = engine.isSceneRestoreActive();
     if (stillActive) engine.cancelSceneRestore("test timeout");
     if (stillActive) return "restore still active after 10 s";
@@ -61,7 +69,61 @@ const AudioEngine::Channel* findChannelIn(AudioEngine& engine, std::uint32_t id)
     return nullptr;
 }
 
+// One channel with `count` inserts whose child host can never become ready.
+pluginrack::Scene sceneWithFailingInserts(AudioEngine& engine, int count) {
+    auto scene = engine.makeScene(false);
+    auto& channel = scene.channels.front();
+    for (int i = 0; i < count; ++i) {
+        pluginrack::InsertSlot slot;
+        slot.id = static_cast<std::uint32_t>(100 + i);
+        slot.pluginPath = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                              .getChildFile("missing-" + juce::String(i) + ".vst3")
+                              .getFullPathName()
+                              .toStdString();
+        slot.pluginName = "Missing " + std::to_string(i);
+        slot.pluginState = "c2F2ZWQ=";
+        channel.inserts.push_back(slot);
+        channel.chain.push_back({pluginrack::ChainItemType::Insert, slot.id});
+    }
+    return scene;
+}
+
 } // namespace
+
+TEST_CASE("staged restore settles every parallel insert load before it commits") {
+    AudioEngine engine;
+    engine.setChildProcessDsp(true);
+    // More inserts than the parallel limit, so some wait for a free slot.
+    const auto scene = sceneWithFailingInserts(engine, 7);
+    const auto errors = runStagedRestore(engine, scene);
+    INFO(errors);
+    CHECK(juce::StringArray::fromLines(errors.trimEnd()).size() >= 7);
+    CHECK(engine.getSceneRestoreDone() == engine.getSceneRestoreTotal());
+    REQUIRE(engine.getChannels().front()->inserts.size() == 7);
+    // A failed insert keeps its place and its saved state for the next save.
+    for (std::size_t i = 0; i < 7; ++i) {
+        const auto& insert = *engine.getChannels().front()->inserts[i];
+        CHECK(insert.id == 100 + i);
+        CHECK(insert.savedPluginState == "c2F2ZWQ=");
+    }
+}
+
+TEST_CASE("cancelling a staged restore drops every in-flight insert load") {
+    AudioEngine engine;
+    engine.setChildProcessDsp(true);
+    const auto scene = sceneWithFailingInserts(engine, 7);
+    juce::String finished;
+    REQUIRE(engine.beginSceneRestore(scene, false,
+                                     [&](juce::String result) { finished = result; }, true)
+                .isEmpty());
+    // Two timer turns are enough to put loads in flight, not to finish seven.
+    juce::MessageManager::getInstance()->runDispatchLoopUntil(40);
+    REQUIRE(engine.isSceneRestoreActive());
+    CHECK(engine.cancelSceneRestore("cancelled"));
+    CHECK(finished == "cancelled");
+    CHECK_FALSE(engine.isSceneRestoreActive());
+    CHECK(engine.getChannels().front()->inserts.empty());
+}
 
 TEST_CASE("exact-match restore succeeds and is idempotent") {
     AudioEngine engine;
@@ -193,7 +255,7 @@ TEST_CASE("staged restore runs its pre-commit hook before the rig swaps") {
                 && engine.getChannels().front().get() == oldChannel;
         });
     REQUIRE(beginError.isEmpty());
-    juce::MessageManager::getInstance()->runDispatchLoopUntil(10000);
+    pumpUntilRestored(engine);
     REQUIRE_FALSE(engine.isSceneRestoreActive());
     CHECK(hookRan);
     CHECK(oldRigAliveInHook);

@@ -2731,7 +2731,16 @@ bool AudioEngine::startChildInsert(const juce::File& file, int pluginUniqueId, d
     // thread only publishes via adoptPreparedChildHost.
     latencySamples = 0;
     auto host = std::make_unique<PluginProcessHost>();
-    if (!host->start(file, pluginUniqueId, rate, blockSize, error)) {
+    bool started = false;
+    {
+        // Loads run in parallel, but children are spawned one at a time: a
+        // spawn inherits every inheritable handle open at that moment, and a
+        // sibling holding this child's output pipe would keep it from closing.
+        static std::mutex spawnLock;
+        const std::lock_guard<std::mutex> lock(spawnLock);
+        started = host->start(file, pluginUniqueId, rate, blockSize, error);
+    }
+    if (!started) {
         host->killAndReap();
         return false;
     }

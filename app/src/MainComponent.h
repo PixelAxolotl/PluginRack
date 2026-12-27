@@ -294,6 +294,7 @@ public:
 
     void resized() override;
     void paint(juce::Graphics& g) override;
+    void paintOverChildren(juce::Graphics& g) override;
     void lookAndFeelChanged() override;
     void selectView(AppView view);
     // Visual-diagnostics support for --screenshot; production UI does not
