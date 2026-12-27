@@ -1190,6 +1190,12 @@ juce::String AudioEngine::setOutputDeviceImpl(std::uint32_t outputId, const juce
         // timeout and the strip stays silent. The probe's references go to a
         // helper that waits for the open to stop, so this thread never runs a
         // stream destructor.
+        {
+            // The lock-free silence path still knows the old stream by address.
+            const juce::ScopedLock sl(stateLock);
+            if (*prevHolder != nullptr) retireOutputLocked(*prevHolder);
+            publishRenderOutputsLocked();
+        }
         if (deadline) deadline->fail();
         releaseOffProbeThreadAfter(openDone, std::move(prevHolder), std::move(playbackHolder));
         return openErr;
