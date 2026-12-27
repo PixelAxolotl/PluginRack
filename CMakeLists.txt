@@ -18,6 +18,16 @@ endif()
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 enable_testing()
+
+# Release packaging compiles JUCE's interface and utility modules for size.
+# Audio code (the app, the core and JUCE's audio modules) keeps full speed.
+# Link-time optimisation was measured too: it made the download larger.
+option(PLUGINRACK_SMALL_UI "Compile JUCE's non-audio modules for size" OFF)
+# Precompiled JUCE headers speed up local rebuilds. CI turns them off: compiler
+# caches do not mix well with them, and a build without them catches a source
+# that forgot an include.
+option(PLUGINRACK_PCH "Precompile the JUCE headers for the app targets" ON)
+
 add_subdirectory(core)
 add_subdirectory(tools)
 add_subdirectory(tests)

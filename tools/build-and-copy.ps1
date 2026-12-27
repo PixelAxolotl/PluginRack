@@ -1,3 +1,11 @@
+param(
+    # Also build the core tests, app tests and fault-test plugin. The default
+    # builds only the app, which is less than half the work.
+    [switch]$Tests,
+    # Compile jobs. 0 picks a number from the free CPU threads and memory.
+    [ValidateRange(0, 256)][int]$Jobs = 0
+)
+
 $ErrorActionPreference = "Stop"
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
@@ -128,7 +136,23 @@ if (Test-Path $cacheFile) {
     }
 }
 
-$command = "call `"$vcVars`" >nul && cd /d `"$repoRoot`" && `"$cmake`" --build build\dev --parallel 4"
+if ($Jobs -eq 0) {
+    # Leave two threads for the desktop. The JUCE units need close to 1 GB each,
+    # and a machine that starts paging builds slower than one with fewer jobs.
+    $byCpu = [Environment]::ProcessorCount - 2
+    $byMemory = $byCpu
+    try {
+        $freeKb = (Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).FreePhysicalMemory
+        $byMemory = [int][math]::Floor($freeKb / 1MB)
+    }
+    catch {
+        Write-Output "Warning: could not read free memory; using the CPU count alone"
+    }
+    $Jobs = [math]::Max(2, [math]::Min($byCpu, $byMemory))
+}
+$target = if ($Tests) { "all" } else { "pluginrack_app" }
+Write-Output "Building $target with $Jobs parallel jobs"
+$command = "call `"$vcVars`" >nul && cd /d `"$repoRoot`" && `"$cmake`" --build build\dev --parallel $Jobs --target $target"
 & $env:ComSpec /c $command
 if ($LASTEXITCODE -ne 0) {
     throw "Build failed with exit code $LASTEXITCODE"
