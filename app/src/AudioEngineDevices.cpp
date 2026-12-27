@@ -2957,16 +2957,21 @@ juce::String AudioEngine::openAllDevicesPass(const std::function<bool()>& should
                 // enumeration says is gone would otherwise sit in the driver
                 // for up to kDeviceOpenTimeoutMs.
                 const auto present = getAvailableInputDevices();
-                // The loopback pseudo-device is listed even when Windows
-                // enumeration failed, so a list made only of it proves nothing.
-                const bool listUsable =
-                    !present.isEmpty()
-                    && (present.size() > 1
-                        || present.indexOf(WasapiLoopbackDevice::kDeviceName, true) < 0);
+                // The loopback pseudo-devices (system tap, one per app) are
+                // listed even when Windows enumeration failed, so a list made
+                // only of them proves nothing.
+                bool listUsable = false;
+                for (const auto& listed : present)
+                    if (!wasapiloopback::isLoopbackDeviceName(listed.toStdString()))
+                        listUsable = true;
+                // An app tap is never failed from the cached list: apps start
+                // and stop between refreshes, and the opener rescans for them.
                 const bool absent = listUsable
                                     && present.indexOf(request.name, true) < 0
                                     && !isSystemDefaultName(request.name)
-                                    && !isSilentDeviceName(request.name);
+                                    && !isSilentDeviceName(request.name)
+                                    && !wasapiloopback::isLoopbackDeviceName(
+                                           request.name.toStdString());
                 if (absent) {
                     probe->result = kNoSuchDevice + request.name;
                     const juce::ScopedLock sl(stateLock);

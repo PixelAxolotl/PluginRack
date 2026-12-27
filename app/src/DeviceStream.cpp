@@ -536,9 +536,10 @@ juce::String openWithPreferredType(juce::AudioDeviceManager& manager,
     for (const auto name : pluginrack::applyTypeHint(platformTypeOrder(role, preferExclusive),
                                                      hintStd))
         typeOrder.add(deviceTypeName(name));
-    // The synthetic loopback type is only reachable by its own name: no
-    // backend order can select it, and its device name is unique.
-    if (wantInput && preferredDeviceName == WasapiLoopbackDevice::kDeviceName)
+    // The synthetic loopback type is only reachable by its own device names
+    // (the system tap or an "App audio: ..." tap): no backend order can select
+    // it, and those names are unique.
+    if (wantInput && wasapiloopback::isLoopbackDeviceName(preferredDeviceName.toStdString()))
         typeOrder.insert(0, WasapiLoopbackDeviceType::kTypeName);
 
     juce::AudioIODeviceType* chosenType = nullptr;
@@ -548,6 +549,10 @@ juce::String openWithPreferredType(juce::AudioDeviceManager& manager,
         auto* type = ensureTypeRegistered(manager, typeName);
         if (type == nullptr)
             continue; // platform without this type (or ASIO built without JUCE_ASIO)
+        // The per-app loopback list changes as apps start and stop, so the
+        // registered instance is rescanned before each lookup.
+        if (typeName == WasapiLoopbackDeviceType::kTypeName)
+            type->scanForDevices();
         auto deviceNames = type->getDeviceNames(wantInput);
         const bool hasDevice = preferredDeviceName.isEmpty()
                                    ? !deviceNames.isEmpty()
