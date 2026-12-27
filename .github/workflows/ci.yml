@@ -14,9 +14,22 @@ on:
       - "docs/**"
   pull_request:
 
+# A new push to a pull request replaces its running checks; nobody waits for the
+# result of a superseded commit. Runs on main and tags always finish.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Every build job keeps a compiler cache: JUCE and the other pinned dependencies
+# are most of the compile time and never change between pushes. CMake reads the
+# launcher from the environment, which also covers JUCE's nested helper build.
+# The release workflow deliberately builds without it.
 jobs:
   core:
     runs-on: windows-2022
+    env:
+      CMAKE_C_COMPILER_LAUNCHER: sccache
+      CMAKE_CXX_COMPILER_LAUNCHER: sccache
     # The SBOM is uploaded as a workflow artifact only. Release assets are
     # owned by release.yml, so this job only needs read access to checkout.
     permissions:
@@ -27,6 +40,12 @@ jobs:
       - uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
+      - name: Compiler cache
+        uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af # v1.2.28
+        with:
+          variant: sccache
+          key: core
+          max-size: 200M
       - uses: ./.github/actions/core-ci
         with:
           configure-args: -G Ninja
@@ -49,8 +68,16 @@ jobs:
   # host-only flag (or a Windows-only header) cannot creep back in.
   core-linux:
     runs-on: ubuntu-latest
+    env:
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
     steps:
       - uses: actions/checkout@v4
+      - name: Compiler cache
+        uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af # v1.2.28
+        with:
+          key: core-linux
+          max-size: 200M
       - uses: ./.github/actions/core-ci
         with:
           build-dir: build/ci-linux
@@ -73,6 +100,8 @@ jobs:
   core-sanitizers:
     runs-on: ubuntu-latest
     env:
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
       # AllocCounter.h swaps operator new/delete for malloc/free inside two
       # test TUs, so a block allocated by operator new in another TU is
       # freed through free() there. ASan reports that as an alloc-dealloc
@@ -87,6 +116,11 @@ jobs:
       # this runner; app tests under ASan need a Windows job, not this one.
       - name: Install clang and ninja
         run: sudo apt-get update && sudo apt-get install -y clang ninja-build
+      - name: Compiler cache
+        uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af # v1.2.28
+        with:
+          key: core-sanitizers
+          max-size: 300M
       - uses: ./.github/actions/core-ci
         with:
           build-dir: build/sanitizers
@@ -104,6 +138,9 @@ jobs:
   # deliberately faulty test plugin. No audio hardware is needed.
   app-linux:
     runs-on: ubuntu-latest
+    env:
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
     steps:
       - uses: actions/checkout@v4
       - name: Install build dependencies
@@ -112,6 +149,11 @@ jobs:
           sudo apt-get install -y ninja-build libasound2-dev libfreetype-dev libfontconfig1-dev \
             libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxext-dev libxi-dev libjack-jackd2-dev libpipewire-0.3-dev \
             libgl-dev xvfb
+      - name: Compiler cache
+        uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af # v1.2.28
+        with:
+          key: app-linux
+          max-size: 500M
       - name: Cache pinned JUCE and VST3 SDK
         id: sdk
         uses: actions/cache@v4
@@ -132,7 +174,7 @@ jobs:
         run: |
           cmake -S . -B build/ci-app-linux -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DJUCE_DIR="$RUNNER_TEMP/JUCE" -DVST3_SDK_DIR="$RUNNER_TEMP/vst3sdk" \
-            -DPLUGINRACK_BUILD_APP_TESTS=ON \
+            -DPLUGINRACK_BUILD_APP_TESTS=ON -DPLUGINRACK_PCH=OFF \
             -DPLUGINRACK_PATCH_JUCE_WASAPI_PROBE=OFF
       - name: Build app and tests
         run: cmake --build build/ci-app-linux --target pluginrack_app pluginrack_app_tests pluginrack_tests
@@ -166,14 +208,40 @@ jobs:
           xvfb-run -a "$app" --screenshot "$RUNNER_TEMP/smoke.png"
           test -s "$RUNNER_TEMP/smoke.png"
 
+  # The Windows app and its test binary each compile all of JUCE with their own
+  # settings, so they build side by side instead of one after the other. The
+  # core suite is not built here: the core job already runs it on Windows.
   app:
+    name: app (${{ matrix.name }})
     runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Executed crash/wedge containment against the in-repo fault VST3:
+          # the insert must go dry, stay dry, and return blocks inside the IPC
+          # deadline. Also the isolated editor and side-chain diagnostics.
+          - name: containment
+            target: pluginrack_containment_tests
+            tests: ^pluginrack_(child_|ui_host_)
+          - name: tests
+            target: pluginrack_app_tests
+            tests: ^pluginrack_app_tests$
+    env:
+      CMAKE_C_COMPILER_LAUNCHER: sccache
+      CMAKE_CXX_COMPILER_LAUNCHER: sccache
     steps:
       - uses: actions/checkout@v4
       - uses: seanmiddleditch/gha-setup-ninja@v4
       - uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
+      - name: Compiler cache
+        uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af # v1.2.28
+        with:
+          variant: sccache
+          key: app-${{ matrix.name }}
+          max-size: 500M
       - name: Cache pinned JUCE and VST3 SDK
         id: sdk
         uses: actions/cache@v4
@@ -221,20 +289,13 @@ jobs:
           -DCMAKE_BUILD_TYPE=Release
           -DPLUGINRACK_BUILD_APP=ON
           -DPLUGINRACK_BUILD_APP_TESTS=ON
+          -DPLUGINRACK_PCH=OFF
           -DJUCE_DIR="$env:JUCE_DIR"
           -DVST3_SDK_DIR="$env:VST3_SDK_DIR"
-      - name: Build app
-        run: cmake --build build/app --parallel 4
-      - name: Run app tests
-        run: ctest --test-dir build/app --output-on-failure --no-tests=error --timeout 300 -R pluginrack_app_tests
-      # Executed crash/wedge containment against the in-repo fault VST3: the
-      # insert must go dry, stay dry, and return blocks inside the IPC deadline.
-      - name: Run child fault-containment tests
-        run: ctest --test-dir build/app --output-on-failure --no-tests=error --timeout 300 -R pluginrack_child_fault
-      - name: Run isolated editor and side-chain containment tests
-        run: >
-          ctest --test-dir build/app --output-on-failure --no-tests=error --timeout 300
-          -R "pluginrack_ui_host|pluginrack_child_sidechain|pluginrack_child_latency|pluginrack_child_parameters"
+      - name: Build
+        run: cmake --build build/app --parallel 4 --target ${{ matrix.target }}
+      - name: Run tests
+        run: ctest --test-dir build/app --output-on-failure --no-tests=error --timeout 300 -R "${{ matrix.tests }}"
 
   # The packaging scripts decide what ships, so their checks run on every
   # change instead of only on a release tag. No build is needed: the checks
