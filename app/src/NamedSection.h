@@ -102,4 +102,19 @@ private:
 
 } // namespace pluginHostIpc
 
+#else // !_WIN32
+// See NamedEvent.h: inert stand-in until a POSIX shared-memory transport exists.
+namespace pluginHostIpc {
+
+class NamedSection {
+public:
+    bool create(const wchar_t*, std::size_t) { return false; }
+    bool open(const wchar_t*, std::size_t) { return false; }
+    bool isOpen() const { return false; }
+    void* data() const { return nullptr; }
+    void close() {}
+};
+
+} // namespace pluginHostIpc
+
 #endif // _WIN32

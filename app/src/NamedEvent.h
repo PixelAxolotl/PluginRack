@@ -90,4 +90,25 @@ private:
 
 } // namespace pluginHostIpc
 
+#else // !_WIN32
+// Linux/macOS: the process-isolation transport is Windows-only for now. These
+// inert stand-ins let the shared headers compile; every operation fails, so a
+// caller can never believe it holds a live channel. The app runs plugins
+// in-process on these platforms (see MainComponent's child-process DSP switch).
+namespace pluginHostIpc {
+
+class NamedEvent {
+public:
+    bool create(const wchar_t*) { return false; }
+    bool open(const wchar_t*) { return false; }
+    bool isOpen() const { return false; }
+    bool signal() const { return false; }
+    bool reset() const { return false; }
+    bool wait(unsigned long) const { return false; }
+    unsigned long error() const { return 0; }
+    void close() {}
+};
+
+} // namespace pluginHostIpc
+
 #endif // _WIN32
