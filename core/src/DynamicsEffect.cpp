@@ -104,6 +104,7 @@ void DynamicsProcessor::reset() noexcept {
     gain_ = 1.0f;
     changed_ = false;
     total_ = 1.0f;
+    before_ = 1.0f;
     offset_ = 0.0f;
     gateOpen_ = false;
     gateHoldRemaining_ = 0;
@@ -135,13 +136,18 @@ void DynamicsProcessor::processRun(float* left, float* right, int frames) noexce
 
 // The gain changes at once when the settings do, which clicks: a knob that is
 // turned would crackle. So the difference to the gain before fades out over the
-// new one. In and out of bypass goes the same way, as a gain of 1.
+// new one. In and out of bypass goes the same way, as a gain of 1. The new gain
+// can fall a long way meanwhile, so the sum stays between the two: with a fast
+// attack and much make-up it would end up below zero.
 void DynamicsProcessor::leadOver(float* gain, int frames) noexcept {
-    if (changed_) offset_ = total_ - gain[0];
+    if (changed_) {
+        before_ = total_;
+        offset_ = total_ - gain[0];
+    }
     changed_ = false;
     if (offset_ != 0.0f) {
         for (int i = 0; i < frames; ++i) {
-            gain[i] += offset_;
+            gain[i] = std::clamp(gain[i] + offset_, std::min(before_, gain[i]), std::max(before_, gain[i]));
             offset_ *= law_.fade;
         }
         if (std::fabs(offset_) < 1.0e-6f) offset_ = 0.0f;

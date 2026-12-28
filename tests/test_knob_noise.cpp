@@ -78,6 +78,38 @@ TEST_CASE("switching a compressor on and off does not click") {
     CHECK(crackleDb(processor, effect, [&](auto& e, float) { e.bypassed = ++block % 12 < 6; }) < kQuiet);
 }
 
+TEST_CASE("switching a compressor on during loud sound makes no burst") {
+    auto effect = defaultDynamicsEffects()[0];
+    effect.thresholdDb = -30.0f;
+    effect.ratio = 8.0f;
+    effect.attackMs = 1.0f;
+    effect.makeupDb = 18.0f;
+    effect.kneeDb = 0.0f;
+    for (const int from : {0, 30, 60, 90, 120, 150, 180, 210}) { // places in the wave
+        CAPTURE(from);
+        DynamicsProcessor processor;
+        processor.prepare(kRate);
+        effect.bypassed = true;
+        processor.setEffect(effect);
+        std::vector<float> dry(9600);
+        for (std::size_t i = 0; i < dry.size(); ++i)
+            dry[i] = 0.7f * static_cast<float>(std::sin(2.0 * dsp::kPi * 200.0 * (i + from) / kRate));
+        auto left = dry;
+        auto right = dry;
+        processor.process(left.data(), right.data(), 4800);
+        effect.bypassed = false;
+        processor.setEffect(effect);
+        processor.process(left.data() + 4800, right.data() + 4800, 4800);
+        for (std::size_t i = 4800; i < dry.size(); ++i) {
+            CAPTURE(i);
+            REQUIRE(left[i] * dry[i] >= 0.0f); // the gain is never negative
+        }
+        float loudest = 0.0f;
+        for (std::size_t i = 4800 + 96; i < dry.size(); ++i) loudest = std::max(loudest, std::fabs(left[i]));
+        REQUIRE(loudest <= 0.75f); // not above the sound without the compressor
+    }
+}
+
 TEST_CASE("a bypassed compressor leaves the signal alone once it has faded out") {
     DynamicsProcessor processor;
     processor.prepare(kRate);

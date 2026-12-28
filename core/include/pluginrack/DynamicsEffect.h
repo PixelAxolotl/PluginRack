@@ -98,7 +98,8 @@ private:
     Law law_;
     bool changed_ = false;
     float total_ = 1.0f;  // what the last sample was multiplied with
-    float offset_ = 0.0f; // what is left of the gain before the last change
+    float before_ = 1.0f; // the same, at the last change of a setting
+    float offset_ = 0.0f; // what is left of the difference to it
     float envelope_ = 0.0f;
     // Detector power for the RMS mode; unused (and untouched) by the peak path.
     float envelopeSquared_ = 0.0f;
