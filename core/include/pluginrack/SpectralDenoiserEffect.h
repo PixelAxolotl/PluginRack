@@ -8,6 +8,8 @@
 #include <cstdint>
 #include <vector>
 
+#include "pluginrack/Fft.h"
+
 namespace pluginrack {
 
 // 75% overlap at every size: one full frame of latency, no lookahead.
@@ -94,15 +96,10 @@ inline float spectralDenoiserTrimDb(const std::vector<float>& trims, int band) n
     return trims[static_cast<std::size_t>(band)];
 }
 
-// Interpolates the trim curve at an arbitrary frequency. Bands narrower than
-// the FFT resolution have no bin centre of their own, so their trims still
-// reach the surrounding bins through this curve.
-inline float spectralDenoiserTrimDbAt(const std::vector<float>& trims,
-                                      double frequencyHz,
-                                      double nyquistHz) noexcept {
-    if (trims.size() != static_cast<std::size_t>(kSpectralDenoiserTrimBandCount)
-        || !(nyquistHz > kSpectralDenoiserTrimLowHz)) {
-        return 0.0f;
+// Where a frequency sits on the trim curve: band centres are whole numbers.
+inline double spectralDenoiserTrimPosition(double frequencyHz, double nyquistHz) noexcept {
+    if (!(nyquistHz > kSpectralDenoiserTrimLowHz)) {
+        return 0.0;
     }
     const double span = std::log(nyquistHz / kSpectralDenoiserTrimLowHz);
     double position = 0.0;
@@ -113,9 +110,19 @@ inline float spectralDenoiserTrimDbAt(const std::vector<float>& trims,
     // Band b owns [b, b+1), so its value lives at the band centre (b + 0.5).
     // Interpolating through those points keeps each band's trim intact at its
     // centre while blending across the edges.
-    double curvePosition = position - 0.5;
-    curvePosition = std::clamp(curvePosition, 0.0,
-                               static_cast<double>(kSpectralDenoiserTrimBandCount - 1));
+    return std::clamp(position - 0.5, 0.0, static_cast<double>(kSpectralDenoiserTrimBandCount - 1));
+}
+
+// Interpolates the trim curve at an arbitrary frequency. Bands narrower than
+// the FFT resolution have no bin centre of their own, so their trims still
+// reach the surrounding bins through this curve.
+inline float spectralDenoiserTrimDbAt(const std::vector<float>& trims,
+                                      double frequencyHz,
+                                      double nyquistHz) noexcept {
+    if (trims.size() != static_cast<std::size_t>(kSpectralDenoiserTrimBandCount)) {
+        return 0.0f;
+    }
+    const double curvePosition = spectralDenoiserTrimPosition(frequencyHz, nyquistHz);
     const auto index = static_cast<std::size_t>(curvePosition);
     const auto next = std::min(index + 1,
                                static_cast<std::size_t>(kSpectralDenoiserTrimBandCount - 1));
@@ -222,7 +229,10 @@ private:
     void rebuildTrimGains();
     void updateSmoothing();
     void processFrame() noexcept;
-    void fft(std::vector<float>& re, std::vector<float>& im, bool inverse) const noexcept;
+    void overlapAdd(const float* left, const float* right, float scale) noexcept;
+    void analyseBins(bool sides) noexcept;
+    float smoothMask(const std::vector<float>& raw, std::vector<float>& frequency,
+                     std::vector<float>& smooth) const noexcept;
 
     double sampleRate_ = 48000.0;
     SpectralDenoiserEffect effect_{};
@@ -235,7 +245,9 @@ private:
     int overlapSize_ = kSpectralDenoiserDefaultFftSize * 4;
     std::size_t overlapMask_ = static_cast<std::size_t>(kSpectralDenoiserDefaultFftSize) * 4 - 1;
 
+    Fft fft_;
     std::vector<float> window_;
+    std::vector<float> synthesisWindow_; // with the scaling of overlap and transform
     std::vector<float> inputLeft_;
     std::vector<float> inputRight_;
     std::vector<float> overlapLeft_;
@@ -244,8 +256,13 @@ private:
     std::vector<float> imLeft_;
     std::vector<float> reRight_;
     std::vector<float> imRight_;
+    // One value per bin, with room for a last group of four.
+    std::vector<float> power_;
+    std::vector<float> powerLeft_;
+    std::vector<float> powerRight_;
     std::vector<float> noise_;
     std::vector<float> trimGain_;
+    std::vector<double> trimPosition_;
     std::vector<float> rawGain_;
     std::vector<float> frequencyGain_;
     std::vector<float> smoothGain_;
@@ -262,7 +279,8 @@ private:
     std::uint64_t inputSamples_ = 0;
     int hopCounter_ = 0;
     bool noiseSeeded_ = false;
-    float overlapNorm_ = 1.0f;
+    bool sidesInUse_ = false; // the masks per side run, not only the shared one
+    bool masksOpen_ = true;   // nothing is being held down any more
     float attackCoeff_ = 0.2f;
     float releaseCoeff_ = 0.05f;
     int learnTargetFrames_ = 375;
@@ -273,6 +291,8 @@ private:
     std::atomic<bool> profileReady_{false};
     std::atomic<float> currentReductionDb_{0.0f};
     std::array<std::atomic<float>, kSpectralDenoiserTrimBandCount> bandReductionDb_{};
+    // The bins on either side of each band's centre, for its reading.
+    std::array<double, kSpectralDenoiserTrimBandCount> bandPosition_{};
 };
 
 } // namespace pluginrack

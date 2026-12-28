@@ -80,6 +80,14 @@ struct Quad {
     friend Quad operator+(Quad a, Quad b) noexcept { return {_mm_add_ps(a.v, b.v)}; }
     friend Quad operator-(Quad a, Quad b) noexcept { return {_mm_sub_ps(a.v, b.v)}; }
     friend Quad operator*(Quad a, Quad b) noexcept { return {_mm_mul_ps(a.v, b.v)}; }
+    friend Quad operator/(Quad a, Quad b) noexcept { return {_mm_div_ps(a.v, b.v)}; }
+    // `yes` where a < b, else `no`.
+    static Quad whereLess(Quad a, Quad b, Quad yes, Quad no) noexcept {
+        const __m128 less = _mm_cmplt_ps(a.v, b.v);
+        return {_mm_or_ps(_mm_and_ps(less, yes.v), _mm_andnot_ps(less, no.v))};
+    }
+    // Where one of the two is not a number the result is `b`.
+    static Quad min(Quad a, Quad b) noexcept { return {_mm_min_ps(a.v, b.v)}; }
     static Quad max(Quad a, Quad b) noexcept { return {_mm_max_ps(a.v, b.v)}; }
     Quad sqrt() const noexcept { return {_mm_sqrt_ps(v)}; }
     Quad reversed() const noexcept { return {_mm_shuffle_ps(v, v, _MM_SHUFFLE(0, 1, 2, 3))}; }
@@ -108,6 +116,11 @@ struct Quad {
     friend Quad operator+(Quad a, Quad b) noexcept { return each([&](int i) { return a.v[i] + b.v[i]; }); }
     friend Quad operator-(Quad a, Quad b) noexcept { return each([&](int i) { return a.v[i] - b.v[i]; }); }
     friend Quad operator*(Quad a, Quad b) noexcept { return each([&](int i) { return a.v[i] * b.v[i]; }); }
+    friend Quad operator/(Quad a, Quad b) noexcept { return each([&](int i) { return a.v[i] / b.v[i]; }); }
+    static Quad whereLess(Quad a, Quad b, Quad yes, Quad no) noexcept {
+        return each([&](int i) { return a.v[i] < b.v[i] ? yes.v[i] : no.v[i]; });
+    }
+    static Quad min(Quad a, Quad b) noexcept { return each([&](int i) { return a.v[i] < b.v[i] ? a.v[i] : b.v[i]; }); }
     static Quad max(Quad a, Quad b) noexcept { return each([&](int i) { return a.v[i] > b.v[i] ? a.v[i] : b.v[i]; }); }
     Quad sqrt() const noexcept { return each([&](int i) { return std::sqrt(v[i]); }); }
     Quad reversed() const noexcept { return {{v[3], v[2], v[1], v[0]}}; }
