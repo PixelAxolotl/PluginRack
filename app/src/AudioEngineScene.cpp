@@ -1191,6 +1191,7 @@ juce::String AudioEngine::commitSceneRestoreWholeRig() {
         oldRoutes = std::move(routes);
         oldBuses = std::move(buses);
         oldBusSends = std::move(busSends);
+        droppedBusSendTaps_.clear();
         oldBusRoutes = std::move(busRoutes);
         oldBusBusSends = std::move(busBusSends);
         channels = std::move(mergedChannels);
@@ -1381,6 +1382,7 @@ juce::String AudioEngine::commitSceneRestorePerStrip() {
         oldRoutes = std::move(routes);
         oldBuses = std::move(buses);
         oldBusSends = std::move(busSends);
+        droppedBusSendTaps_.clear();
         oldBusRoutes = std::move(busRoutes);
         oldBusBusSends = std::move(busBusSends);
         outputs = std::move(mergedOutputs);

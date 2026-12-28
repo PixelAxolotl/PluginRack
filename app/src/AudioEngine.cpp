@@ -3562,6 +3562,10 @@ void AudioEngine::pruneDetachedSends() {
         if (feeds.size() != before) changed = true;
     };
     eraseSettled(routes);
+    // A send is switched off and on again from the Rack, which knows nothing of
+    // where it was patched.
+    for (const auto& send : busSends)
+        if (settled(send)) droppedBusSendTaps_[{send->channelId, send->busId}] = {send->tap, send->destTap};
     eraseSettled(busSends);
     eraseSettled(busRoutes);
     eraseSettled(busBusSends);
@@ -3588,8 +3592,20 @@ void AudioEngine::setBusSend(std::uint32_t channelId, std::uint32_t busId,
         return;
     }
     if (off || busSends.size() >= pluginrack::kMaxBusSends) return;
-    if (findChannel(channelId) == nullptr || getBusById(busId) == nullptr) return;
+    auto* const channel = findChannel(channelId);
+    auto* const bus = getBusById(busId);
+    if (channel == nullptr || bus == nullptr) return;
     auto send = std::make_unique<BusSend>();
+    if (const auto before = droppedBusSendTaps_.find({channelId, busId}); before != droppedBusSendTaps_.end()) {
+        // Not to a chain row that has gone meanwhile.
+        const auto still = [](const auto& chain, const pluginrack::Tap& tap) {
+            return tap.kind != pluginrack::Tap::Kind::Item || pluginrack::firstChainItemIndex(chain, tap) >= 0;
+        };
+        if (still(channel->chain, before->second.first)) send->tap = before->second.first;
+        if (still(bus->chain, before->second.second)) send->destTap = before->second.second;
+        ensureTapPoint(*channel, send->tap);
+        droppedBusSendTaps_.erase(before);
+    }
     send->channelId = channelId;
     send->busId = busId;
     send->sendGainDbL = gainDbL;

@@ -1819,6 +1819,10 @@ private:
     };
     LatencyPollTimer latencyPollTimer{*this};
     void pruneDetachedSends();
+    // Tap and landing of channel to bus sends that were switched off, by
+    // {channel, bus}. Under stateLock; a scene starts without any.
+    std::map<std::pair<std::uint32_t, std::uint32_t>, std::pair<pluginrack::Tap, pluginrack::Tap>>
+        droppedBusSendTaps_;
 
     template <typename Strip, typename Effect, typename Processor>
     void setStripEffects(Strip* (AudioEngine::*find)(std::uint32_t), std::uint32_t stripId,

@@ -104,6 +104,33 @@ TEST_CASE("turning a send on creates the route when the channel has none") {
     CHECK(engine.makeScene(false).routes.size() == 1);
 }
 
+TEST_CASE("a bus send that is switched off and on again keeps where it taps") {
+    auto scene = twoChannelScene();
+    EngineHarness harness(scene, kFrames);
+    auto& engine = harness.engine();
+    const auto bus = engine.addBus({});
+    engine.setBusSend(1, bus, 0.0f, 0.0f);
+    const pluginrack::Tap before{pluginrack::Tap::Kind::Input};
+    const pluginrack::Tap after{pluginrack::Tap::Kind::Output};
+    engine.setBusSendTap(1, bus, before);
+    engine.setBusSendDestTap(1, bus, after);
+
+    const auto toggle = [&] {
+        engine.setBusSend(1, bus, AudioEngine::kSendOffDb, AudioEngine::kSendOffDb);
+        for (int block = 0; block < 20; ++block) harness.renderBlock({level(0.5f)}); // fades out
+        juce::MessageManager::getInstance()->runDispatchLoopUntil(600);              // is cleared away
+        REQUIRE(engine.getBusSends().empty());
+        engine.setBusSend(1, bus, 0.0f, 0.0f);
+    };
+    toggle();
+    CHECK(engine.getBusSendTap(1, bus) == before);
+    CHECK(engine.getBusSendDestTap(1, bus) == after);
+    // The strip sends before its fader, so pulling that down changes nothing.
+    engine.setChannelGain(1, -60.0f);
+    for (int block = 0; block < 60; ++block) harness.renderBlock({level(0.5f)});
+    CHECK(harness.bus(0).getMagnitude(0, kFrames) > 0.4f);
+}
+
 TEST_CASE("adding or removing an effect leaves the others of its kind playing") {
     auto scene = twoChannelScene();
     auto echo = pluginrack::makeDefaultDelayEffect(5);
