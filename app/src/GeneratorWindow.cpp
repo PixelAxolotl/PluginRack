@@ -151,6 +151,13 @@ void GeneratorWindow::updateVisibility() {
     resized();
 }
 
+void GeneratorWindow::setEffect(const GeneratorEffect& newEffect) {
+    effect = newEffect;
+    syncControls();
+    updateVisibility();
+    presetSelector.refresh();
+}
+
 void GeneratorWindow::setBypassed(bool b) {
     effect.bypassed = b;
     enableButton.setToggleState(!b, juce::dontSendNotification);

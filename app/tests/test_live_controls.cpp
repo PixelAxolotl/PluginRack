@@ -8,6 +8,7 @@
 
 #include <JuceHeader.h>
 
+#include "EffectEdits.h"
 #include "MiniButton.h"
 #include "PluginMenu.h"
 #include "support/EngineHarness.h"
@@ -230,6 +231,57 @@ TEST_CASE("the denoiser stops playing only the noise when its editor goes") {
     const auto before = engine.getStructureRevision();
     engine.endDenoiserListen(channel, false);
     CHECK(engine.getStructureRevision() == before);
+}
+
+TEST_CASE("an open effect window follows what its strip holds") {
+    struct Window {
+        pluginrack::LimiterEffect effect;
+        int updates = 0;
+        const pluginrack::LimiterEffect& getEffect() const { return effect; }
+        void setEffect(const pluginrack::LimiterEffect& next) {
+            effect = next;
+            ++updates;
+        }
+    };
+    std::vector<pluginrack::LimiterEffect> strip{pluginrack::makeDefaultLimiterEffect(1),
+                                                 pluginrack::makeDefaultLimiterEffect(2)};
+    Window window{strip[1]};
+    effectedit::follow(&window, strip);
+    CHECK(window.updates == 0); // nothing changed, no knob is touched
+
+    strip[0].ceilingDb = -3.0f; // the other limiter of the strip
+    effectedit::follow(&window, strip);
+    CHECK(window.updates == 0);
+
+    // A snapshot changes it, then somebody turns one knob in the window.
+    strip[1].ceilingDb = -6.0f;
+    strip[1].bypassed = true;
+    effectedit::follow(&window, strip);
+    CHECK(window.updates == 1);
+    window.effect.releaseMs = 321.0f;
+    effectedit::applyEdit(strip, window.effect, false);
+    CHECK(strip[1].ceilingDb == -6.0f);
+    CHECK(strip[1].releaseMs == 321.0f);
+    CHECK(strip[1].bypassed);
+    CHECK(strip[0].ceilingDb == -3.0f);
+
+    strip.pop_back(); // removed, the window is about to close
+    effectedit::follow(&window, strip);
+    effectedit::follow(static_cast<Window*>(nullptr), strip);
+    CHECK(window.updates == 1);
+}
+
+TEST_CASE("a window that is still open keeps its analyzer running") {
+    // The Rack switches the analyzers of a strip off when it is left, also
+    // under a window that was opened from the mixer.
+    AudioEngine::AnalyzerTap tap;
+    std::vector<float> in(256, 0.5f), left(256), right(256);
+    tap.setMode(AudioEngine::AnalyzerTap::kOff);
+    tap.snapshotArmed(true, left.data(), right.data(), 256);
+    CHECK(tap.mode.get() == AudioEngine::AnalyzerTap::kPost);
+    tap.writeTap(true, in.data(), in.data(), 256);
+    tap.snapshotArmed(true, left.data(), right.data(), 256);
+    CHECK(left == in);
 }
 
 TEST_CASE("adding or removing an effect leaves the others of its kind playing") {

@@ -156,6 +156,12 @@ public:
     // Device state changed underneath the strips (a background open finished):
     // refresh the device readouts in place so a missing device shows red.
     void refreshDeviceStrips();
+    // Everything that shows a fader or an open effect window follows the engine.
+    void refreshControlValues() {
+        mixerView.refreshControlValues();
+        rackView.refreshControlValues();
+        ioView.refreshControlValues();
+    }
     // One cached-meter/device/routing snapshot per tick shared by every view's
     // warning bar; no scene capture and no audio/mix changes.
     void refreshWarnings();

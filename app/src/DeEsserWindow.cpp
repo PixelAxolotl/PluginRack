@@ -182,6 +182,12 @@ void DeEsserWindow::syncPresetLabel() {
 }
 
 void DeEsserWindow::setBypassed(bool b) { effect.bypassed = b; enableButton.setToggleState(!b, juce::dontSendNotification); }
+void DeEsserWindow::setEffect(const DeEsserEffect& newEffect) {
+    effect = newEffect;
+    syncControls();
+    setBypassed(effect.bypassed);
+    syncPresetLabel();
+}
 void DeEsserWindow::setAnalyzerMode(int m) { if (m == 0) stopTimer(); else startTimer(33); }
 
 void DeEsserWindow::timerCallback() {

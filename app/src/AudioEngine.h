@@ -181,6 +181,12 @@ public:
         // UI thread: copy the newest maxFrames samples (oldest first) of one
         // side into destL/destR; dest capacity is assumed to be maxFrames.
         void snapshot(bool postEq, float* destL, float* destR, int maxFrames) const noexcept;
+        // For a window that is open for longer: whoever else showed this tap
+        // (a rack card, the same window elsewhere) switches it off on leaving.
+        void snapshotArmed(bool postEq, float* destL, float* destR, int maxFrames) {
+            if (mode.get() != kPost) setMode(kPost);
+            snapshot(postEq, destL, destR, maxFrames);
+        }
 
         juce::AudioBuffer<float> pre;
         juce::AudioBuffer<float> post;

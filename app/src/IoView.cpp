@@ -160,6 +160,11 @@ void IoView::refreshDeviceStrips() {
     if (!busesDirty_) busesBoard.refreshStrips();
 }
 
+void IoView::refreshControlValues() {
+    // A tab that has to be rebuilt holds no strips.
+    for (auto* board : { &inputsBoard, &outputsBoard, &busesBoard }) board->refreshControlValues();
+}
+
 MixerComponent& IoView::activeBoard() {
     switch (currentTab) {
     case Tab::Inputs: return inputsBoard;

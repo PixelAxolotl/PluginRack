@@ -680,6 +680,14 @@ void FeedbackSuppressorWindow::syncControls() {
     graph.setNotches(lastNotches.data(), lastDepths.data(), lastNotchCount);
 }
 
+void FeedbackSuppressorWindow::setEffect(const FeedbackSuppressorEffect& newEffect) {
+    effect = newEffect;
+    syncControls();
+    graph.setInputSensitivityDb(effect.inputSensitivityDb);
+    setBypassed(effect.bypassed);
+    presetSelector.refresh();
+}
+
 void FeedbackSuppressorWindow::setBypassed(bool b) {
     effect.bypassed = b;
     enableButton.setToggleState(!b, juce::dontSendNotification);

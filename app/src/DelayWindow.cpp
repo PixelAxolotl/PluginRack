@@ -97,6 +97,13 @@ void DelayWindow::syncControls() {
     pingPongButton.setToggleState(effect.pingPong, juce::dontSendNotification);
 }
 
+void DelayWindow::setEffect(const pluginrack::DelayEffect& newEffect) {
+    effect = newEffect;
+    syncControls();
+    setBypassed(effect.bypassed); // draws the graph as well
+    presetSelector.refresh();
+}
+
 void DelayWindow::setBypassed(bool b) {
     effect.bypassed = b;
     graph.showDelay(effect);

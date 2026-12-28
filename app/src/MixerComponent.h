@@ -128,6 +128,7 @@ private:
         // accent bar paints from the live hue.
         void refreshColour();
         void openEqWindow();
+        void engageEq(); // see ChannelStrip
         void closeEqWindow();
         void closeAllEffectWindows();
         void openDynamicsWindow(pluginrack::DynamicsEffectType type);

@@ -74,6 +74,13 @@ void LimiterWindow::syncControls() {
 }
 
 void LimiterWindow::setBypassed(bool b) { effect.bypassed = b; enableButton.setToggleState(!b, juce::dontSendNotification); }
+void LimiterWindow::setEffect(const LimiterEffect& newEffect) {
+    effect = newEffect;
+    syncControls();
+    setBypassed(effect.bypassed);
+    presetSelector.refresh();
+    graph.repaint(); // the ceiling line
+}
 void LimiterWindow::setAnalyzerMode(int m) { if (m == 0) stopTimer(); else startTimer(kHistoryTickMs); }
 
 void LimiterWindow::timerCallback() {

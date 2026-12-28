@@ -69,6 +69,8 @@ public:
     void lookAndFeelChanged() override;
     void timerCallback() override;
     void setBypassed(bool b);
+    const pluginrack::SpectralDenoiserEffect& getEffect() const { return effect; }
+    void setEffect(const pluginrack::SpectralDenoiserEffect& newEffect); // see effectedit::follow
     void closeButtonPressed() override;
 
     std::function<void()> onClose;

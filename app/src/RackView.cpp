@@ -5,6 +5,7 @@
 #include <cstdlib>
 
 #include "EffectEdits.h"
+#include "OpenEffectWindows.h"
 #include "MultibandCurveComponent.h"
 #include "NativeThumbnail.h"
 #include "SafeMode.h"
@@ -3162,6 +3163,13 @@ void RackView::focusEq() {
             safe->audioEngine.setChannelEqBypassed(channelId, false);
             safe->audioEngine.setChannelEqDelay(channelId, delayMs);
         };
+        window->setPhaseFlip(ch->eqPhaseFlip.get());
+        window->applyPhaseFlip = [safe](bool flipped) {
+            if (safe == nullptr) return;
+            const auto channelId = safe->selectedChainId();
+            safe->audioEngine.setChannelEqBypassed(channelId, false);
+            safe->audioEngine.setChannelEqPhaseFlip(channelId, flipped);
+        };
         // Whole-EQ enable: seed from the channel's bypass flag, persist
         // clicks through the engine, and keep the card badge in step.
         window->setEqEnabled(!ch->eqBypassed.get());
@@ -3216,6 +3224,12 @@ void RackView::focusEq() {
             if (safe == nullptr) return;
             safe->audioEngine.setOutputEqBypassed(outputId, false);
             safe->audioEngine.setOutputEqDelay(outputId, delayMs);
+        };
+        window->setPhaseFlip(out->eqPhaseFlip.get());
+        window->applyPhaseFlip = [safe, outputId](bool flipped) {
+            if (safe == nullptr) return;
+            safe->audioEngine.setOutputEqBypassed(outputId, false);
+            safe->audioEngine.setOutputEqPhaseFlip(outputId, flipped);
         };
         // Whole-EQ enable, same contract as the channel branch above.
         window->setEqEnabled(!out->eqBypassed.get());
@@ -4722,6 +4736,13 @@ void RackView::refreshControlValues() {
         follow(gainSlider, out->gainDb.get());
         muteButton.setToggleState(out->muted.get(), juce::dontSendNotification);
     }
+    const auto followPanels = [this](const auto& strip) {
+        effectedit::followStrip(strip, eqWindow, dynamicsWindow, multibandWindow, deEsserWindow, limiterWindow,
+                                feedbackSuppressorWindow, spectralDenoiserWindow, generatorWindow,
+                                saturationWindow, reverbWindow, delayWindow);
+    };
+    if (ch != nullptr) followPanels(*ch);
+    else followPanels(*out);
 }
 
 void RackView::setRacksOnlyMode(bool racksOnly) {

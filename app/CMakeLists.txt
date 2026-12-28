@@ -41,6 +41,7 @@ target_sources(pluginrack_app PRIVATE
     src/DeviceMenu.cpp
     src/DeviceOpenGate.h
     src/EffectEdits.h
+    src/OpenEffectWindows.h
     src/InsertHost.h
     src/EffectGraphs.cpp
     src/EffectGraphs.h

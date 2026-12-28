@@ -373,6 +373,7 @@ void MultibandWindow::syncControls() {
     lookahead.setValue(effect.lookaheadMs, juce::dontSendNotification);
     soloButton.setToggleState(band.soloed, juce::dontSendNotification);
     muteButton.setToggleState(band.bypassed, juce::dontSendNotification);
+    autoMakeupButton.setToggleState(effect.autoMakeup, juce::dontSendNotification);
     bandLabel.setText("Band " + juce::String(selectedBand + 1) + " / "
                           + juce::String(static_cast<int>(effect.bands.size())),
                       juce::dontSendNotification);
@@ -382,6 +383,18 @@ void MultibandWindow::syncPresetLabel() {
     // The selector compares the settings with every preset and shows "Custom"
     // when none matches.
     presetSelector.refresh();
+}
+
+void MultibandWindow::setEffect(const pluginrack::MultibandEffect& newEffect) {
+    auto next = newEffect;
+    MultibandCurveComponent::normaliseEffect(next);
+    if (next == effect) return; // the strip keeps it as it was before that
+    effect = std::move(next);
+    selectedBand = juce::jlimit(0, static_cast<int>(effect.bands.size()) - 1, selectedBand);
+    setBypassed(effect.bypassed); // hands the curve the whole effect
+    curve.setSelectedBand(selectedBand);
+    syncControls();
+    syncPresetLabel();
 }
 
 void MultibandWindow::setBypassed(bool bypassed) {

@@ -557,6 +557,23 @@ void SpectralDenoiserWindow::syncControls() {
     speed.setValue(effect.speed, juce::dontSendNotification);
     stereoLink.setValue(effect.stereoLinkPercent, juce::dontSendNotification);
     learnLength.setValue(effect.learnSeconds, juce::dontSendNotification);
+    modeCombo.setSelectedId(effect.mode == pluginrack::SpectralDenoiserMode::Learn ? 2 : 1,
+                            juce::dontSendNotification);
+    const int fftSize = pluginrack::spectralDenoiserFftSizeOrDefault(effect.fftSize);
+    for (std::size_t i = 0; i < pluginrack::kSpectralDenoiserFftSizes.size(); ++i)
+        if (pluginrack::kSpectralDenoiserFftSizes[i] == fftSize)
+            fftCombo.setSelectedId(static_cast<int>(i) + 1, juce::dontSendNotification);
+    listenButton.setToggleState(effect.listen, juce::dontSendNotification);
+}
+
+void SpectralDenoiserWindow::setEffect(const pluginrack::SpectralDenoiserEffect& newEffect) {
+    if (learning) return; // the profile about to come in belongs to this one
+    effect = newEffect;
+    syncControls();
+    setBypassed(effect.bypassed);
+    profileView.repaint();
+    presetSelector.refresh();
+    refreshStatus();
 }
 
 void SpectralDenoiserWindow::refreshStatus() {

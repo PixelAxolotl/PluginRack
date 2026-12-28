@@ -36,6 +36,8 @@ public:
     // Device assignments changed in the engine (a background open finished);
     // update the strips in place instead of rebuilding them.
     void refreshDeviceStrips();
+    // See MixerComponent::refreshControlValues.
+    void refreshControlValues();
     // Stores the shared warning result and updates the active board only.
     void refreshWarnings(const pluginrack::SafetyWarnings& warnings);
 

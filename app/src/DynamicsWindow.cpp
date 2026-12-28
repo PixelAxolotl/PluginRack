@@ -423,11 +423,19 @@ void DynamicsWindow::setBypassed(bool bypassed) {
     curve.setEffect(effect);
 }
 
+void DynamicsWindow::setEffect(const pluginrack::DynamicsEffect& newEffect) {
+    effect = newEffect;
+    syncControls();
+    curve.setEffect(effect);
+    presetSelector.refresh();
+}
+
 void DynamicsWindow::setGate(const pluginrack::DynamicsEffect& newGate) {
     if (!hasGate) return;
     gateEffect = newGate;
     syncGateControls();
     curve.setGate(gateEffect, !gateEffect.bypassed);
+    gatePresetSelector.refresh();
 }
 
 void DynamicsWindow::syncGateControls() {
