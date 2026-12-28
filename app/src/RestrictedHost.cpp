@@ -473,7 +473,9 @@ int RestrictedHost::runHost(const juce::File& file, int pluginUniqueId,
                     reply = okReply();
                     break;
                 case pluginHostIpc::ControlOp::getParameters: {
-                    std::lock_guard<std::mutex> gate(audioGate);
+                    // No audio gate: names and texts come from the plugin's
+                    // controller, which hosts call while audio runs, and a long
+                    // list can take longer than a block.
                     const auto& parameters = plugin->getParameters();
                     if (parameters.size() > pluginrack::kMaxParameterMetadataEntries) {
                         status = pluginHostIpc::ControlStatus::refused;
