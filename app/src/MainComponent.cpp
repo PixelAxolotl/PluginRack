@@ -4020,6 +4020,7 @@ juce::String MainComponent::duplicateSceneInSave(const juce::String& saveName, i
     error = SceneBridge::saveDocumentNamed(*document, saveName);
     if (error.isNotEmpty()) return error;
     scenes_ = std::move(document->scenes);
+    defaultScene_ = document->defaultScene;
     if (activeScene_ > sceneIndex) ++activeScene_;
     refreshSceneSelector();
     router.refreshSavesView();
