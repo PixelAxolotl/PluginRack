@@ -1,7 +1,9 @@
 #pragma once
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <utility>
 
@@ -139,6 +141,19 @@ struct Quad {
     static void transpose(Quad (&rows)[4]) noexcept {
         _MM_TRANSPOSE4_PS(rows[0].v, rows[1].v, rows[2].v, rows[3].v);
     }
+    // The nearest whole numbers, and 2 to the power of whole numbers (-126 to 127).
+    Quad rounded() const noexcept { return {_mm_cvtepi32_ps(_mm_cvtps_epi32(v))}; }
+    static Quad powerOfTwo(Quad whole) noexcept {
+        return {_mm_castsi128_ps(_mm_slli_epi32(_mm_add_epi32(_mm_cvtps_epi32(whole.v), _mm_set1_epi32(127)), 23))};
+    }
+    // Takes positive values apart into mantissa * 2^exponent, the mantissa within
+    // half an octave of 1.
+    Quad mantissa(Quad& exponent) const noexcept {
+        const __m128i bits = _mm_castps_si128(v);
+        const __m128i e = _mm_srai_epi32(_mm_sub_epi32(bits, _mm_set1_epi32(kRootHalf)), 23);
+        exponent = {_mm_cvtepi32_ps(e)};
+        return {_mm_castsi128_ps(_mm_sub_epi32(bits, _mm_slli_epi32(e, 23)))};
+    }
 #else
     float v[4];
 
@@ -177,8 +192,46 @@ struct Quad {
         for (int a = 0; a < kSize; ++a)
             for (int b = a + 1; b < kSize; ++b) std::swap(rows[a].v[b], rows[b].v[a]);
     }
+    Quad rounded() const noexcept { return each([&](int i) { return std::nearbyint(v[i]); }); }
+    static Quad powerOfTwo(Quad whole) noexcept {
+        return each([&](int i) { return std::ldexp(1.0f, static_cast<int>(whole.v[i])); });
+    }
+    Quad mantissa(Quad& exponent) const noexcept {
+        return each([&](int i) {
+            const auto bits = std::bit_cast<std::int32_t>(v[i]);
+            const std::int32_t e = (bits - kRootHalf) >> 23;
+            exponent.v[i] = static_cast<float>(e);
+            return std::bit_cast<float>(bits - e * (1 << 23));
+        });
+    }
 #endif
+
+private:
+    static constexpr std::int32_t kRootHalf = 0x3f3504f3; // the bits of sqrt(0.5)
 };
+
+// Fitted, so that four values take the time of one from the library.
+// The logarithm to base 2 of positive values, to 1.1e-6.
+inline Quad log2(Quad x) noexcept {
+    const Quad one = Quad::all(1.0f);
+    Quad exponent = one;
+    const Quad m = x.mantissa(exponent);
+    const Quad t = (m - one) / (m + one);
+    const Quad z = t * t;
+    Quad p = Quad::all(0.431735724f);
+    for (const float c : {0.576714396f, 0.961798847f, 2.88539004f}) p = p * z + Quad::all(c);
+    return exponent + t * p;
+}
+// 2 to the power of x, to 1e-7 of the result. Works from -126 to 126.
+inline Quad exp2(Quad x) noexcept {
+    x = Quad::min(Quad::max(x, Quad::all(-126.0f)), Quad::all(126.0f));
+    const Quad whole = x.rounded();
+    const Quad f = x - whole;
+    Quad p = Quad::all(0.00015345811f);
+    for (const float c : {0.00133999309f, 0.00961848907f, 0.0555032864f, 0.240226462f, 0.693147182f, 1.0f})
+        p = p * f + Quad::all(c);
+    return p * Quad::powerOfTwo(whole);
+}
 
 // Copies `count` samples, with zero in place of those that are not finite.
 inline void copyFinite(const float* from, float* to, int count) noexcept {
