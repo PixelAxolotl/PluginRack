@@ -11,4 +11,9 @@ if(MSVC)
     target_compile_options(pluginrack_core PRIVATE /W4 /WX)
 else()
     target_compile_options(pluginrack_core PRIVATE -Wall -Wextra)
+    # GCC may fuse a product and a sum into one step that rounds once, where the
+    # processor allows it, and picks which product differently from one form of a
+    # filter to the next. The sound would depend on the compiler then. PUBLIC,
+    # because the filters are in headers.
+    target_compile_options(pluginrack_core PUBLIC -ffp-contract=off)
 endif()
