@@ -129,20 +129,10 @@ inline float applyBiquadSample(float x, const Biquad& c, float& s1, float& s2) n
     return y;
 }
 
-// Block form: the same recurrence and the same flushing contract, with the
-// state kept in registers and no isfinite/denormal branch per sample. On a
-// long block two predictable branches per state cost more than the filter
-// itself, so the state is checked once after the loop. If the state went
+// What a block filter does with its state after the loop. If the state went
 // non-finite during the block, everything it produced from then on is
 // unusable: scrub the non-finite samples instead of letting them spread.
-inline void applyBiquad(float* buf, int frames, const Biquad& c, float& s1, float& s2) noexcept {
-    for (int i = 0; i < frames; ++i) {
-        const float x = buf[i];
-        const float y = c.b0 * x + s1;
-        s1 = c.b1 * x - c.a1 * y + s2;
-        s2 = c.b2 * x - c.a2 * y;
-        buf[i] = y;
-    }
+inline void settleBlock(float* buf, int frames, float& s1, float& s2) noexcept {
     const bool poisoned = !std::isfinite(s1) || !std::isfinite(s2);
     flushState(s1);
     flushState(s2);
@@ -151,6 +141,56 @@ inline void applyBiquad(float* buf, int frames, const Biquad& c, float& s1, floa
             if (!std::isfinite(buf[i])) buf[i] = 0.0f;
         }
     }
+}
+
+// Block form: the same recurrence and the same flushing contract, without an
+// isfinite/denormal branch per sample. On a long block two predictable branches
+// per state cost more than the filter itself, so the state is checked once after
+// the loop. State and coefficients are local copies: a write to `buf` could
+// change them as far as the compiler knows, and it would go through memory for
+// every sample.
+inline void applyBiquad(float* buf, int frames, const Biquad& coeffs, float& s1, float& s2) noexcept {
+    const Biquad c = coeffs;
+    float z1 = s1;
+    float z2 = s2;
+    for (int i = 0; i < frames; ++i) {
+        const float x = buf[i];
+        const float y = c.b0 * x + z1;
+        z1 = c.b1 * x - c.a1 * y + z2;
+        z2 = c.b2 * x - c.a2 * y;
+        buf[i] = y;
+    }
+    s1 = z1;
+    s2 = z2;
+    settleBlock(buf, frames, s1, s2);
+}
+
+// Both channels in one go, sample for sample what two mono calls produce. Each
+// step of the recurrence waits for the one before, so the second channel is
+// almost free.
+inline void applyBiquad(float* left, float* right, int frames, const Biquad& c,
+                        float& s1L, float& s2L, float& s1R, float& s2R) noexcept {
+    const Pair b0 = Pair::both(c.b0);
+    const Pair b1 = Pair::both(c.b1);
+    const Pair b2 = Pair::both(c.b2);
+    const Pair a1 = Pair::both(c.a1);
+    const Pair a2 = Pair::both(c.a2);
+    Pair z1 = Pair::of(s1L, s1R);
+    Pair z2 = Pair::of(s2L, s2R);
+    for (int i = 0; i < frames; ++i) {
+        const Pair x = Pair::of(left[i], right[i]);
+        const Pair y = b0 * x + z1;
+        z1 = b1 * x - a1 * y + z2;
+        z2 = b2 * x - a2 * y;
+        left[i] = y.left();
+        right[i] = y.right();
+    }
+    s1L = z1.left();
+    s1R = z1.right();
+    s2L = z2.left();
+    s2R = z2.right();
+    settleBlock(left, frames, s1L, s2L);
+    settleBlock(right, frames, s1R, s2R);
 }
 
 // Frequency a filter may use at this rate: inside the caller's domain and

@@ -11,6 +11,8 @@ constexpr float kDelaySnapSamples = 0.01f;
 // Delay glide: one-pole with a 20 ms time constant, snapped to the target
 // once within a hundredth of a sample.
 constexpr double kDelaySmoothSeconds = 0.02;
+// -100 dBFS: what a flat band may still hold when it stops running.
+constexpr float kFadedOut = 1.0e-5f;
 
 bool paramsFinite(const EqBand& band) noexcept {
     return std::isfinite(band.freqHz) && std::isfinite(band.gainDb) && std::isfinite(band.q);
@@ -192,6 +194,8 @@ void EqEngine::rebuild() {
         if (!dsp::isFinite(filter.coeffs)) {
             continue;
         }
+        filter.flat = band.gainDb == 0.0f && band.type != EqType::HighPass
+                      && band.type != EqType::LowPass;
         // A stage that did not run until now still holds audio from the last
         // time it did, which would come out as a thump.
         clearState(filter, stagesBefore);
@@ -229,6 +233,19 @@ void EqEngine::clearState(BandFilter& filter, int fromStage) noexcept {
     }
 }
 
+// True once a flat band can stop running. After its gain went to 0 dB it still
+// rings out what it holds; cutting that short would click.
+bool EqEngine::fadeOut(BandFilter& filter) noexcept {
+    for (int stage = 0; stage < filter.stages; ++stage) {
+        for (const float state : {filter.s1L[stage], filter.s2L[stage],
+                                  filter.s1R[stage], filter.s2R[stage]}) {
+            if (std::fabs(state) > kFadedOut) return false;
+        }
+    }
+    clearState(filter);
+    return true;
+}
+
 void EqEngine::setPhaseFlip(bool flip) noexcept { phaseFlip_ = flip; }
 
 void EqEngine::process(float* L, float* R, int n) noexcept {
@@ -245,12 +262,14 @@ void EqEngine::process(float* L, float* R, int n) noexcept {
             continue;
         }
         BandFilter& f = filters_[i];
+        if (f.flat && fadeOut(f)) {
+            continue;
+        }
         // Cascade: each stage is the same biquad with its own state, so the
         // 1-stage path stays bit-identical to the old single-stage filter.
         for (int stage = 0; stage < f.stages; ++stage) {
             const auto s = static_cast<std::size_t>(stage);
-            dsp::applyBiquad(L, n, f.coeffs, f.s1L[s], f.s2L[s]);
-            dsp::applyBiquad(R, n, f.coeffs, f.s1R[s], f.s2R[s]);
+            dsp::applyBiquad(L, R, n, f.coeffs, f.s1L[s], f.s2L[s], f.s1R[s], f.s2R[s]);
         }
     }
     // Polarity flip: invert phase after the chain, even on a flat EQ so the

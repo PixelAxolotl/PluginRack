@@ -86,6 +86,7 @@ private:
     struct BandFilter {
         dsp::Biquad coeffs;
         int stages = 1;
+        bool flat = false; // a bell or shelf at 0 dB: passes the signal as it is
         float s1L[kMaxStages]{};
         float s2L[kMaxStages]{};
         float s1R[kMaxStages]{};
@@ -95,6 +96,7 @@ private:
     void rebuild();
     static void computeCoeffs(const EqBand& band, double sampleRate, BandFilter& out) noexcept;
     static void clearState(BandFilter& filter, int fromStage = 0) noexcept;
+    static bool fadeOut(BandFilter& filter) noexcept;
 
     bool delayActive() const noexcept;
     void ensureDelayLine();

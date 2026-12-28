@@ -619,6 +619,43 @@ TEST_CASE("eq band switched back on does not replay old audio") {
     }
 }
 
+TEST_CASE("eq band back at 0 dB rings out, then leaves the signal alone") {
+    constexpr int kFrames = 128;
+    auto bands = defaultEqBands();
+    for (auto& band : bands) band.enabled = band.type == EqType::Peak;
+    bands[3].gainDb = 12.0f;
+
+    EqEngine eq;
+    eq.prepare(48000.0);
+    eq.setBands(bands);
+    std::vector<float> in(kFrames);
+    std::vector<float> left(kFrames);
+    std::vector<float> right(kFrames);
+    double phase = 0.0;
+    float last = 0.0f;
+    const auto next = [&] {
+        for (auto& x : in) {
+            x = static_cast<float>(0.5 * std::sin(phase));
+            phase += 0.13;
+        }
+        left = in;
+        right = in;
+        eq.process(left.data(), right.data(), kFrames);
+    };
+    for (int block = 0; block < 40; ++block) next();
+    last = left.back();
+
+    bands[3].gainDb = 0.0f;
+    eq.setBands(bands);
+    next();
+    // Still ringing out: the step is no larger than the filter itself makes it.
+    REQUIRE(left != in);
+    REQUIRE(std::fabs(left.front() - last) < 0.5f);
+    for (int block = 0; block < 100; ++block) next();
+    REQUIRE(left == in);
+    REQUIRE(right == in);
+}
+
 TEST_CASE("eq prepare resets biquad states") {
     // A sample-rate change re-prepares every strip. Stale biquad state from
     // the old rate used to leak into the first block after prepare(); the
