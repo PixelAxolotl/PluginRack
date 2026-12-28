@@ -2508,6 +2508,16 @@ void AudioEngine::moveOutput(std::uint32_t outputId, int targetIndex) {
     bumpStructureRevision();
 }
 
+// A tap shorter than the block is skipped without a word, so a new strip needs
+// all of them, not only those it uses itself.
+template <class Strip>
+static void sizeStripBuffers(Strip& strip, int frames) {
+    for (auto* buffer : {&strip.buffer, &strip.preInsertTap, &strip.postFaderTap, &strip.sideChainPostTap}) {
+        buffer->setSize(2, frames);
+        buffer->clear();
+    }
+}
+
 std::uint32_t AudioEngine::addChannel() {
     if (isOpeningDevices()) return 0;
     double sampleRate = 48000.0;
@@ -2526,12 +2536,7 @@ std::uint32_t AudioEngine::addChannel() {
     channel->layout = pluginrack::ChannelLayout::Stereo;
     channel->inputChannels = {0, 1};
     channel->chain = defaultChain();
-    channel->buffer.setSize(2, blockSize);
-    channel->buffer.clear();
-    channel->preInsertTap.setSize(2, blockSize);
-    channel->preInsertTap.clear();
-    channel->postFaderTap.setSize(2, blockSize);
-    channel->postFaderTap.clear();
+    sizeStripBuffers(*channel, blockSize);
     channel->outputTapRing.prepare(pluginrack::kMaxTapDelaySamples + blockSize + 2);
     // Preallocate the EQ so internal bands match the member mirror: a strip
     // created mid-session is usable the moment the UI un-bypasses it.
@@ -2544,12 +2549,7 @@ std::uint32_t AudioEngine::addChannel() {
         const juce::ScopedLock lock(stateLock);
         if (channels.size() < pluginrack::kMaxChannels) {
             if (currentBufferSize != blockSize) {
-                channel->buffer.setSize(2, currentBufferSize);
-                channel->buffer.clear();
-                channel->preInsertTap.setSize(2, currentBufferSize);
-                channel->preInsertTap.clear();
-                channel->postFaderTap.setSize(2, currentBufferSize);
-                channel->postFaderTap.clear();
+                sizeStripBuffers(*channel, currentBufferSize);
                 channel->outputTapRing.prepare(pluginrack::kMaxTapDelaySamples + currentBufferSize + 2);
             }
             if (currentSampleRate != sampleRate) {
@@ -2598,8 +2598,7 @@ std::uint32_t AudioEngine::addOutput() {
     }
 
     auto output = std::make_unique<Output>();
-    output->buffer.setSize(2, blockSize);
-    output->buffer.clear();
+    sizeStripBuffers(*output, blockSize);
     output->chain = defaultChain();
     audioengine_detail::prepareStripProcessors(*output, sampleRate);
     output->eq.setBands(output->eqBands);
@@ -2609,10 +2608,7 @@ std::uint32_t AudioEngine::addOutput() {
     {
         const juce::ScopedLock lock(stateLock);
         if (outputs.size() < pluginrack::kMaxOutputs) {
-            if (currentBufferSize != blockSize) {
-                output->buffer.setSize(2, currentBufferSize);
-                output->buffer.clear();
-            }
+            if (currentBufferSize != blockSize) sizeStripBuffers(*output, currentBufferSize);
             if (currentSampleRate != sampleRate) {
                 audioengine_detail::prepareStripProcessors(*output, currentSampleRate);
             }
@@ -3449,12 +3445,7 @@ std::uint32_t AudioEngine::addBus(const juce::String& name) {
     }
 
     auto bus = std::make_unique<Bus>();
-    bus->buffer.setSize(2, blockSize);
-    bus->preInsertTap.setSize(2, blockSize);
-    bus->postFaderTap.setSize(2, blockSize);
-    bus->buffer.clear();
-    bus->preInsertTap.clear();
-    bus->postFaderTap.clear();
+    sizeStripBuffers(*bus, blockSize);
     bus->compensation.prepare(pluginrack::kMaxTapDelaySamples + blockSize + 2);
     bus->outputTapRing.prepare(pluginrack::kMaxTapDelaySamples + blockSize + 2);
     bus->chain = defaultChain();
@@ -3467,12 +3458,7 @@ std::uint32_t AudioEngine::addBus(const juce::String& name) {
         const juce::ScopedLock lock(stateLock);
         if (buses.size() < pluginrack::kMaxBuses) {
             if (currentBufferSize != blockSize) {
-                bus->buffer.setSize(2, currentBufferSize);
-                bus->preInsertTap.setSize(2, currentBufferSize);
-                bus->postFaderTap.setSize(2, currentBufferSize);
-                bus->buffer.clear();
-                bus->preInsertTap.clear();
-                bus->postFaderTap.clear();
+                sizeStripBuffers(*bus, currentBufferSize);
                 bus->compensation.prepare(pluginrack::kMaxTapDelaySamples + currentBufferSize + 2);
             }
             if (currentSampleRate != sampleRate) {

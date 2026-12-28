@@ -131,6 +131,28 @@ TEST_CASE("a bus send that is switched off and on again keeps where it taps") {
     CHECK(harness.bus(0).getMagnitude(0, kFrames) > 0.4f);
 }
 
+TEST_CASE("a new strip can key a plugin at once") {
+    using Source = pluginrack::SideChainSource;
+    EngineHarness harness(twoChannelScene(), kFrames);
+    auto& engine = harness.engine();
+    const auto tap = pluginrack::SideChainTap::PostFader;
+    const auto channel = engine.addChannel();
+    const auto output = engine.addOutput();
+    const auto bus = engine.addBus({});
+    engine.setBusSend(channel, bus, 0.0f, 0.0f);
+    engine.setSendGain(channel, output, 0.0f);
+    const auto fromChannel = harness.addSideChainProbe(1, Source::Channel, channel, tap);
+    const auto fromOutput = harness.addSideChainProbe(1, Source::Output, output, tap);
+    const auto fromBus = harness.addSideChainProbe(1, Source::Bus, bus, tap);
+    const std::vector<float> sound(kFrames, 0.5f);
+    for (int block = 0; block < 60; ++block) harness.renderBlock({level(0.0f), level(0.0f), {sound, sound}});
+    for (const auto probe : {fromChannel, fromOutput, fromBus}) {
+        const auto* key = harness.insertKey(1, probe);
+        REQUIRE(key != nullptr);
+        CHECK(key->getMagnitude(0, kFrames) > 0.3f);
+    }
+}
+
 TEST_CASE("adding or removing an effect leaves the others of its kind playing") {
     auto scene = twoChannelScene();
     auto echo = pluginrack::makeDefaultDelayEffect(5);
