@@ -11,6 +11,9 @@ using dsp::Quad;
 
 namespace {
 constexpr float kDbPerOctave = 6.0205999f;
+// Far above anything real. It keeps the square of a level finite, and a broken
+// sample does not hold the gain down for long.
+constexpr float kLoudest = 1.0e6f;
 } // namespace
 
 std::vector<DynamicsEffect> defaultDynamicsEffects() {
@@ -135,7 +138,8 @@ void DynamicsProcessor::processRun(float* left, float* right, int frames) noexce
                          sidechainR2_);
     float level[kRun];
     for (int i = 0; i < frames; i += Quad::kSize) {
-        Quad::max(Quad::load(heardL + i).abs(), Quad::load(heardR + i).abs()).store(level + i);
+        const Quad louder = Quad::max(Quad::load(heardL + i).abs(), Quad::load(heardR + i).abs());
+        Quad::min(louder, Quad::all(kLoudest)).store(level + i);
     }
 
     float gain[kRun];
