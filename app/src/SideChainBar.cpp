@@ -231,6 +231,7 @@ void SideChainBar::rebuildSourceIds() {
     } else if (source == pluginrack::SideChainSource::Output) {
         for (const auto& output : audioEngine.getOutputs()) {
             if (output == nullptr || output->id == 0) continue;
+            if (ownerKind == OwnerKind::Output && output->id == ownerId) continue;
             sourceIdCombo.addItem(outputName(*output), static_cast<int>(output->id));
         }
     } else if (source == pluginrack::SideChainSource::Bus) {

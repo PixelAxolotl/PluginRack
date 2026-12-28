@@ -114,6 +114,23 @@ TEST_CASE("the engine keeps EQ bands within what can be saved") {
     CHECK(pluginrack::validate(engine.makeScene()).empty());
 }
 
+TEST_CASE("a side chain without a usable source does not stop saving") {
+    using Source = pluginrack::SideChainSource;
+    AudioEngine engine;
+    const auto channel = engine.getChannels().front()->id;
+    const auto output = engine.getOutputs().front()->id;
+    const auto bus = engine.addBus({});
+    const auto tap = pluginrack::SideChainTap::PostFader;
+    const auto probe = engine.addTestSideChainProbe(channel, Source::Output, output, tap);
+    REQUIRE(pluginrack::validate(engine.makeScene()).empty());
+    for (const auto& [source, id] : {std::pair{Source::Bus, 0u}, std::pair{Source::Channel, channel}}) {
+        engine.setPluginSideChain(channel, probe, source, id, tap, 0.0f);
+        CHECK(pluginrack::validate(engine.makeScene()).empty());
+    }
+    engine.setPluginSideChain(channel, probe, Source::Bus, bus, tap, 0.0f);
+    CHECK(engine.getChannels().front()->inserts.front()->sideChainSource == Source::Bus);
+}
+
 TEST_CASE("deleting a watched strip drops its watch entry so the scene saves") {
     AudioEngine engine;
     engine.addChannel();

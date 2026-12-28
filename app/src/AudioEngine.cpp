@@ -3412,12 +3412,21 @@ void AudioEngine::setPluginBypassed(std::uint32_t channelId, std::uint32_t inser
     }
 }
 
+// The scene check refuses a key without a strip, or from the insert's own strip,
+// and then nothing can be saved any more.
+static bool isUsableKey(pluginrack::SideChainSource source, std::uint32_t sourceId,
+                        pluginrack::SideChainSource own, std::uint32_t ownId) {
+    return sourceId != 0 && !(source == own && sourceId == ownId);
+}
+
 void AudioEngine::setPluginSideChain(std::uint32_t channelId, std::uint32_t insertId,
                                      pluginrack::SideChainSource source, std::uint32_t sourceId,
                                      pluginrack::SideChainTap tap, float gainDb) {
     {
         const juce::ScopedLock lock(stateLock);
         if (auto* insert = findInsert(channelId, insertId)) {
+            if (!isUsableKey(source, sourceId, pluginrack::SideChainSource::Channel, channelId))
+                source = pluginrack::SideChainSource::None;
             insert->sideChainSource = source;
             insert->sideChainSourceId = source == pluginrack::SideChainSource::None ? 0 : sourceId;
             insert->sideChainTap = tap;
@@ -4341,6 +4350,9 @@ void AudioEngine::setOutputPluginSideChain(std::uint32_t outputId, std::uint32_t
     {
         const juce::ScopedLock lock(stateLock);
         if (auto* insert = findOutputInsert(outputId, insertId)) {
+            const auto own = getBusById(outputId) != nullptr ? pluginrack::SideChainSource::Bus
+                                                             : pluginrack::SideChainSource::Output;
+            if (!isUsableKey(source, sourceId, own, outputId)) source = pluginrack::SideChainSource::None;
             insert->sideChainSource = source;
             insert->sideChainSourceId = source == pluginrack::SideChainSource::None ? 0 : sourceId;
             insert->sideChainTap = tap;
