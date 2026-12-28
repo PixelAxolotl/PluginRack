@@ -42,6 +42,7 @@ private:
     void refreshReloadDevices();
     void pollAutoReload();
     void pushWatchedDevices();
+    void followUnstagedSettings(const AudioEngine::DeviceSettings& live);
     void syncWatchedFromEngine();
     void refreshListenChoices();
     void updateMeasurement(const AudioEngine::LatencyReport& report);

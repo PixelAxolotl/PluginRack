@@ -268,6 +268,7 @@ SettingsView::SettingsView(AudioEngine& engine)
     probeCapChannels.setRange(2.0, 64.0, 1.0);
     probeCapChannels.setValue(8.0, juce::dontSendNotification);
     probeCapChannels.setTextValueSuffix(" ch");
+    probeCapChannels.setScrollWheelEnabled(false); // like the boxes above
     probeCapChannels.setColour(juce::Slider::textBoxTextColourId, theme::text());
     probeCapChannels.setColour(juce::Slider::textBoxBackgroundColourId, theme::control());
     probeCapChannels.setColour(juce::Slider::textBoxOutlineColourId, theme::line());
@@ -726,6 +727,8 @@ void SettingsView::lookAndFeelChanged() {
 void SettingsView::refresh() {
     audioEngine.pollLatencyMeasurement();
     if (!dirty_) staged_ = audioEngine.getDeviceSettings();
+    latencyCompensationToggle.setToggleState(audioEngine.isLatencyCompensationEnabled(),
+                                             juce::dontSendNotification);
     // F02: surface a capped plan instead of silently claiming full alignment.
     latencyCompensationToggle.setTooltip(
         audioEngine.isLatencyCompensationIncomplete()
@@ -1004,8 +1007,18 @@ bool SettingsView::setWrappedText(WrappedLabel& label, const juce::String& text,
     return true;
 }
 
+// These act at once and never wait for Apply. A staged copy of them would put
+// the old value back.
+void SettingsView::followUnstagedSettings(const AudioEngine::DeviceSettings& live) {
+    staged_.autoReloadDevices = live.autoReloadDevices;
+    staged_.watchedDevices = live.watchedDevices;
+    staged_.rackThumbnailFps = live.rackThumbnailFps;
+    staged_.latencyCompensation = live.latencyCompensation;
+}
+
 void SettingsView::updatePendingState() {
     const auto applied = audioEngine.getDeviceSettings();
+    followUnstagedSettings(applied);
     // One comparison over one struct: every field the page can stage is part
     // of it, so a new setting cannot be forgotten here (the previous
     // hand-written list had already lost three).
@@ -1018,6 +1031,7 @@ void SettingsView::updatePendingState() {
 }
 
 void SettingsView::applyPending() {
+    followUnstagedSettings(audioEngine.getDeviceSettings());
     audioEngine.applyDeviceSettings(staged_);
     dirty_ = false;
     refresh();
