@@ -1177,12 +1177,10 @@ public:
     // True for the single output strip whose stream currently drives the
     // engine clock; the mixer paints its status dot blue.
     bool isClockOutput(std::uint32_t outputId) const;
+    // On the message thread these never wait for a scan: they return the last
+    // list and refresh it in the background when it is stale.
     juce::StringArray getAvailableInputDevices() const;
     juce::StringArray getAvailableOutputDevices() const;
-    // UI variants: never scan on the calling thread. They return the last
-    // snapshot and refresh it in the background when it is stale.
-    juce::StringArray getAvailableInputDevicesForUi() const;
-    juce::StringArray getAvailableOutputDevicesForUi() const;
     // ASIO drivers this build can reach; empty means "Force ASIO" is a no-op.
     juce::StringArray getAsioDeviceNames() const;
     // Points the clock output at the ASIO device that corresponds to the

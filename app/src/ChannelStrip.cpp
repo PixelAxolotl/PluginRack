@@ -91,7 +91,7 @@ ChannelStrip::ChannelStrip(MeterTicker& ticker, AudioEngine::Channel& channelSta
             if (safe != nullptr) safe->chooseRecording(file);
         };
         DeviceMenu::showDeviceMenu(true, deviceControl, current.deviceName,
-                                  audioEngine.getAvailableInputDevicesForUi(),
+                                  audioEngine.getAvailableInputDevices(),
                                   [engine, channelId, safe](juce::String chosen) {
             juce::Thread::launch([engine, channelId, chosen, safe] {
                 const auto err = engine->setChannelInputDevice(channelId, chosen);

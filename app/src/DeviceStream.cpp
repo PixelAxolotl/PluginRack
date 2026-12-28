@@ -853,7 +853,17 @@ namespace DeviceEnumeration {
 namespace {
 constexpr juce::int64 kCacheTtlMs = 5000;
 
+// What one backend offers.
+struct BackendDevices {
+    juce::StringArray inputs;
+    juce::StringArray outputs;
+    juce::String defaultOutput;
+    bool valid = false;
+};
+
 struct EnumerationSnapshot {
+    BackendDevices asioBackend;
+    std::uint64_t asioStamp = 0; // see asioRegistryStamp()
     juce::StringArray inputs;
     juce::StringArray outputs;
     juce::StringArray asio;
@@ -875,6 +885,24 @@ juce::CriticalSection publishedLock;
 EnumerationSnapshot published;
 std::atomic<bool> refreshQueued{false};
 
+#if JUCE_ASIO
+// Changes when an ASIO driver is installed or removed, 0 when unknown. JUCE looks
+// every driver up by walking all registered COM classes. That takes hundreds of
+// milliseconds of processor time, far too much for a list that is refreshed every
+// few seconds.
+std::uint64_t asioRegistryStamp() {
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"software\\asio", 0, KEY_READ, &key) != ERROR_SUCCESS)
+        return 0;
+    FILETIME changed{};
+    const auto result = RegQueryInfoKeyW(key, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                         nullptr, nullptr, nullptr, nullptr, &changed);
+    RegCloseKey(key);
+    if (result != ERROR_SUCCESS) return 0;
+    return (static_cast<std::uint64_t>(changed.dwHighDateTime) << 32) | changed.dwLowDateTime;
+}
+#endif
+
 const EnumerationSnapshot& ensureSnapshotLocked() {
     const auto now = juce::Time::currentTimeMillis();
     if (snapshot.valid && (now - snapshot.timeMs) < kCacheTtlMs) {
@@ -891,35 +919,52 @@ const EnumerationSnapshot& ensureSnapshotLocked() {
     const auto asioTypeName = deviceTypeName(pluginrack::DeviceTypeNames::asio);
 #endif
 
+    BackendDevices wasapi;
     for (auto* type : types) {
-        type->scanForDevices();
         const auto typeName = type->getTypeName();
-
-        for (const auto& name : type->getDeviceNames(true)) {
-            if (!next.inputs.contains(name)) next.inputs.add(name);
-            next.inputBackendsByName[name].addIfNotAlreadyThere(typeName);
-        }
-        const auto outputNames = type->getDeviceNames(false);
-        for (const auto& name : outputNames) {
-            if (!next.outputs.contains(name)) next.outputs.add(name);
-            next.outputBackendsByName[name].addIfNotAlreadyThere(typeName);
-        }
-        // WASAPI lists the Windows default render endpoint first.
         const bool sharedType = typeName == deviceTypeName(pluginrack::DeviceTypeNames::shared);
         const bool lowLatencyType =
             typeName == deviceTypeName(pluginrack::DeviceTypeNames::sharedLowLatency);
-        if ((sharedType || lowLatencyType) && (sharedType || next.defaultOutput.isEmpty())) {
-            const int defaultIndex = type->getDefaultDeviceIndex(false);
-            if (defaultIndex >= 0 && defaultIndex < outputNames.size())
-                next.defaultOutput = outputNames[defaultIndex];
+        // Windows Audio lists the same endpoints in each of its modes.
+        const bool wasapiType = sharedType || lowLatencyType
+            || typeName == deviceTypeName(pluginrack::DeviceTypeNames::exclusive);
+
+        BackendDevices found;
+        if (wasapiType && wasapi.valid) found = wasapi;
+#if JUCE_ASIO
+        if (typeName == asioTypeName) {
+            next.asioStamp = asioRegistryStamp();
+            if (next.asioStamp != 0 && next.asioStamp == snapshot.asioStamp
+                && !snapshot.asioBackend.outputs.isEmpty())
+                found = snapshot.asioBackend;
         }
+#endif
+        if (!found.valid) {
+            type->scanForDevices();
+            found.inputs = type->getDeviceNames(true);
+            found.outputs = type->getDeviceNames(false);
+            // WASAPI lists the Windows default render endpoint first.
+            found.defaultOutput = found.outputs[type->getDefaultDeviceIndex(false)];
+            found.valid = true;
+        }
+        if (wasapiType) wasapi = found;
+
+        for (const auto& name : found.inputs) {
+            if (!next.inputs.contains(name)) next.inputs.add(name);
+            next.inputBackendsByName[name].addIfNotAlreadyThere(typeName);
+        }
+        for (const auto& name : found.outputs) {
+            if (!next.outputs.contains(name)) next.outputs.add(name);
+            next.outputBackendsByName[name].addIfNotAlreadyThere(typeName);
+        }
+        if ((sharedType || lowLatencyType) && (sharedType || next.defaultOutput.isEmpty()))
+            next.defaultOutput = found.defaultOutput;
 
 #if JUCE_ASIO
         if (typeName == asioTypeName) {
             sawAsio = true;
-            auto asioNames = type->getDeviceNames(false);
-            if (asioNames.isEmpty()) asioNames = type->getDeviceNames(true);
-            for (const auto& name : asioNames) {
+            next.asioBackend = found;
+            for (const auto& name : found.outputs.isEmpty() ? found.inputs : found.outputs) {
                 if (!next.asio.contains(name)) next.asio.add(name);
             }
         }
@@ -1028,36 +1073,6 @@ juce::StringArray inputs() {
 
 juce::StringArray outputs() {
     return currentSnapshot().outputs;
-}
-
-juce::StringArray inputsCached() {
-    juce::StringArray cached;
-    bool valid = false;
-    bool stale = false;
-    {
-        const juce::ScopedLock sl(snapshotLock);
-        valid = snapshot.valid;
-        cached = snapshot.inputs;
-        stale = !valid || (juce::Time::currentTimeMillis() - snapshot.timeMs) >= kCacheTtlMs;
-    }
-    if (!valid) return inputs(); // first call ever: one scan, as today
-    if (stale) refreshInBackground();
-    return cached;
-}
-
-juce::StringArray outputsCached() {
-    juce::StringArray cached;
-    bool valid = false;
-    bool stale = false;
-    {
-        const juce::ScopedLock sl(snapshotLock);
-        valid = snapshot.valid;
-        cached = snapshot.outputs;
-        stale = !valid || (juce::Time::currentTimeMillis() - snapshot.timeMs) >= kCacheTtlMs;
-    }
-    if (!valid) return outputs();
-    if (stale) refreshInBackground();
-    return cached;
 }
 
 juce::StringArray asioDevices() {
