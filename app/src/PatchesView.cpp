@@ -117,6 +117,20 @@ juce::String chainItemLabel(const AudioEngine::Output& strip,
 }
 
 constexpr int kNoMatch = -1;
+
+// The level a dropped cable gives a connection: what a live one already has,
+// unity for a new or switched-off one.
+template <typename Sends, typename Match>
+std::pair<float, float> dropGains(const Sends& sends, Match match) {
+    for (const auto& send : sends) {
+        if (!match(*send)) continue;
+        const float left = send->sendGainDbL.get();
+        const float right = send->sendGainDbR.get();
+        if (left > AudioEngine::kSendOffDb || right > AudioEngine::kSendOffDb)
+            return {left, right};
+    }
+    return {0.0f, 0.0f};
+}
 } // namespace
 
 PatchesView::PatchesView(AudioEngine& engine) : audioEngine(engine) {
@@ -1012,15 +1026,23 @@ void PatchesView::canvasMouseUp(const juce::MouseEvent& e) {
         }
         if (target.valid && !target.toBus) {
             const int oi = target.index;
-            audioEngine.setBusRoute(node.id,
-                                    outputs[static_cast<std::size_t>(oi)].id, 0.0f, 0.0f);
+            const auto toId = outputs[static_cast<std::size_t>(oi)].id;
+            const auto [left, right] = dropGains(
+                audioEngine.getBusRoutes(), [&](const auto& route) {
+                    return route.busId == node.id && route.outputId == toId;
+                });
+            audioEngine.setBusRoute(node.id, toId, left, right);
             audioEngine.setBusRouteTap(node.id,
                                        outputs[static_cast<std::size_t>(oi)].id, tap);
             audioEngine.setBusRouteDestTap(
                 node.id, outputs[static_cast<std::size_t>(oi)].id, target.destTap);
         } else if (target.valid && target.toBus) {
             const auto toId = buses[static_cast<std::size_t>(target.index)].id;
-            audioEngine.setBusBusSend(node.id, toId, 0.0f, 0.0f);
+            const auto [left, right] = dropGains(
+                audioEngine.getBusBusSends(), [&](const auto& send) {
+                    return send.fromBusId == node.id && send.toBusId == toId;
+                });
+            audioEngine.setBusBusSend(node.id, toId, left, right);
             audioEngine.setBusBusSendTap(node.id, toId, tap);
             audioEngine.setBusBusSendDestTap(node.id, toId, target.destTap);
         }
@@ -1039,7 +1061,12 @@ void PatchesView::canvasMouseUp(const juce::MouseEvent& e) {
                 input.id, outputs[static_cast<std::size_t>(oi)].id, target.destTap);
         } else if (target.valid && target.toBus) {
             const int bi = target.index;
-            audioEngine.setBusSend(input.id, buses[static_cast<std::size_t>(bi)].id, 0.0f, 0.0f);
+            const auto toId = buses[static_cast<std::size_t>(bi)].id;
+            const auto [left, right] = dropGains(
+                audioEngine.getBusSends(), [&](const auto& send) {
+                    return send.channelId == input.id && send.busId == toId;
+                });
+            audioEngine.setBusSend(input.id, toId, left, right);
             audioEngine.setBusSendTap(input.id, buses[static_cast<std::size_t>(bi)].id, tap);
             audioEngine.setBusSendDestTap(
                 input.id, buses[static_cast<std::size_t>(bi)].id, target.destTap);

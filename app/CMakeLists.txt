@@ -331,6 +331,7 @@ if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
         tests/test_theme.cpp
         tests/test_live_controls.cpp
         tests/test_settings_page.cpp
+        tests/test_patches_view.cpp
         src/AudioEngine.cpp
         src/AudioEngineInternal.cpp
         src/AudioEngineScene.cpp
@@ -353,6 +354,7 @@ if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
         src/MeterTicker.cpp
         src/SafetyStatus.cpp
         src/SettingsView.cpp
+        src/PatchesView.cpp
         src/ParameterMetadata.cpp
         src/Theme.cpp)
 

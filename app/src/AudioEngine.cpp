@@ -4611,8 +4611,12 @@ void AudioEngine::connectSend(std::uint32_t channelId, std::uint32_t outputId,
     for (auto& route : routes) {
         if (route->channelId == channelId && route->outputId == outputId) {
             route->detached = false;
-            route->sendGainDbL = 0.0f;
-            route->sendGainDbR = 0.0f;
+            // A live route keeps its mix; one that is off starts at unity.
+            if (route->sendGainDbL.get() <= kSendOffDb
+                && route->sendGainDbR.get() <= kSendOffDb) {
+                route->sendGainDbL = 0.0f;
+                route->sendGainDbR = 0.0f;
+            }
             route->tap = tap;
             ensureTapPoint(*findChannel(channelId), tap);
             refreshLatencyAlignmentLocked();

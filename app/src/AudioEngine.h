@@ -1369,7 +1369,8 @@ public:
     void setSendGain(std::uint32_t channelId, std::uint32_t outputId, float gainDb);
     void setSendGainL(std::uint32_t channelId, std::uint32_t outputId, float gainDb);
     void setSendGainR(std::uint32_t channelId, std::uint32_t outputId, float gainDb);
-    // Patches drag-and-drop: create a 0 dB route if absent, then move its tap.
+    // Patches drag-and-drop: create a 0 dB route if absent or off, else keep its
+    // level, then move its tap.
     // removeSend erases the route so the output stops receiving the channel.
     void connectSend(std::uint32_t channelId, std::uint32_t outputId,
                      const pluginrack::Tap& tap);
