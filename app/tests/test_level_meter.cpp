@@ -113,6 +113,35 @@ TEST_CASE("level meter draws signal and returns to silence when it stops") {
     LevelMeter::setPeakHoldMs(previousHoldMs);
 }
 
+TEST_CASE("the sign of a level is not cut off") {
+    juce::ScopedJuceInitialiser_GUI gui;
+    const auto previousReadout = LevelMeter::readoutMode();
+    juce::Slider fader;
+    fader.setSliderStyle(juce::Slider::LinearVertical);
+    fader.setTextBoxStyle(juce::Slider::TextBoxAbove, false, 64, 40); // room for the readouts
+    fader.setBounds(50, 0, 60, 400);
+    MeterTicker ticker;
+    // What is drawn left of the first digit's place, above the bars. The frame
+    // is the same in both pictures.
+    juce::Atomic<float> level{0.0f}, off{0.0f}, loudness{-70.0f};
+    for (const auto readout : {LevelMeter::Readout::Rms, LevelMeter::Readout::Lufs}) {
+        LevelMeter::setReadoutMode(readout);
+        const auto edgeOf = [&](float gain, float lufs) {
+            level = gain;
+            loudness = lufs;
+            LevelMeter meter(ticker, fader, level, off, level, off, &loudness);
+            meter.setBounds(0, 0, LevelMeter::kPreferredWidth, 400);
+            const auto picture = paint(meter);
+            return picture.getClippedImage({0, 0, 3, 40}).createCopy();
+        };
+        CAPTURE(static_cast<int>(readout));
+        // "-Inf" is short and never reached the edge.
+        CHECK(differingPixels(edgeOf(0.0676f, -23.4f), edgeOf(0.0f, -70.0f)) == 0);
+        CHECK(differingPixels(edgeOf(0.0022f, -58.8f), edgeOf(0.0f, -70.0f)) == 0);
+    }
+    LevelMeter::setReadoutMode(previousReadout);
+}
+
 TEST_CASE("level meter registers with the ticker it is given") {
     juce::ScopedJuceInitialiser_GUI gui;
     MeterRig first;

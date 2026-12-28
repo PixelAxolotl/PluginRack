@@ -112,6 +112,22 @@ const TextArrangement& rightChannelLabel() {
     return label;
 }
 
+constexpr int kReadoutGap = 2; // between a value and its name
+
+// The digits of the readouts, narrow enough for the longest value to fit beside
+// the longest name. At its natural width "-23.4" does not: its sign is cut off,
+// and a level reads as positive.
+juce::Font readoutFont() {
+    static const juce::Font font = [] {
+        const auto natural = theme::ui::numberFont(9.0f);
+        const float needed = makeFontLabel(natural, "-23.4").bounds.getWidth();
+        const float room = static_cast<float>(LevelMeter::kPreferredWidth - 6 - kReadoutGap)
+                           - lufsNameLabel().bounds.getWidth();
+        return natural.withHorizontalScale(juce::jlimit(0.5f, 1.0f, room / needed));
+    }();
+    return font;
+}
+
 int yForLevel(juce::Rectangle<int> bar, float proportion) {
     return juce::jlimit(bar.getY(), bar.getBottom(),
                         juce::roundToInt(static_cast<float>(bar.getBottom())
@@ -202,7 +218,7 @@ void LevelMeter::refreshValueGlyphs(ValueGlyphs& cache, const juce::String& text
     if (cache.text == text) return;
     cache.text = text;
     cache.glyphs.clear();
-    cache.glyphs.addLineOfText(theme::ui::numberFont(9.0f), text, 0.0f, 0.0f);
+    cache.glyphs.addLineOfText(readoutFont(), text, 0.0f, 0.0f);
     cache.bounds = cache.glyphs.getBoundingBox(0, -1, true);
 }
 
@@ -275,7 +291,7 @@ void LevelMeter::paint(juce::Graphics& g) {
         const auto drawReadout = [&g](juce::Rectangle<int> row, const ValueGlyphs& value,
                                       const TextArrangement& name) {
             const int nameRight = row.getRight();
-            const int valueRight = nameRight - juce::roundToInt(name.bounds.getWidth()) - 3;
+            const int valueRight = nameRight - juce::roundToInt(name.bounds.getWidth()) - kReadoutGap;
             const auto place = [&row](const juce::Rectangle<float>& bounds, int right) {
                 return juce::AffineTransform::translation(
                     (float)right - bounds.getRight(),
