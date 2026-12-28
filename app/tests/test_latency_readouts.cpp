@@ -72,6 +72,18 @@ TEST_CASE("readouts wait for a running render instead of reading zeros") {
     CHECK(engine.getSupportSnapshot().channels == 1);
 }
 
+TEST_CASE("a block waits for a setter instead of being given up") {
+    // Up to a quarter of its own time: 85 ms here.
+    constexpr int frames = 16384;
+    AudioEngine engine;
+    engine.prepareToPlay(frames);
+    for (int i = 0; i < 5; ++i) {
+        const RunningRender running(engine, 2);
+        engine.render(frames);
+    }
+    CHECK(engine.getFifoDiagnostics().renderMisses == 0);
+}
+
 TEST_CASE("a device that was already missing does not end the buffer search") {
     AudioEngine engine;
     engine.prepareToPlay(kFrames);

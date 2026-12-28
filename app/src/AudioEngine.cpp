@@ -65,22 +65,20 @@ constexpr int kCutFadeSamples = 32;
 // A retired output stays allocated at least this long (see reclaimRetiredOutputs).
 constexpr std::uint32_t kRetiredOutputMinAgeMs = 5000;
 
-// render() must not block indefinitely, but giving up on the first failed
-// try turns an ordinary UI critical section (setters, EQ coefficient swaps)
-// into a dropped block and a permanently lower FIFO fill. Yield a handful of
-// times so short contention becomes a small render delay instead; a long
+// render() must not block indefinitely, but a block it gives up is a gap that
+// everybody hears, and a permanently lower FIFO fill. What the message thread
+// guards (a setter, new EQ coefficients, a strip swapped in) is over within a
+// fraction of a block, so it waits up to `patience` for that. A long
 // message-thread stall still falls through to the silence path.
 struct BriefTryLock {
-    BriefTryLock(juce::CriticalSection& section, int maxAttempts)
-        : lock(section), attempts(juce::jmax(1, maxAttempts)) {
-        if (lock.tryEnter()) {
-            held = true;
-            return;
-        }
-        for (int attempt = 0; attempt < attempts && !held; ++attempt) {
+    BriefTryLock(juce::CriticalSection& section, std::chrono::nanoseconds patience)
+        : lock(section), held(section.tryEnter()) {
+        if (held) return;
+        const auto giveUp = std::chrono::steady_clock::now() + patience;
+        do {
             juce::Thread::yield();
             held = lock.tryEnter();
-        }
+        } while (!held && std::chrono::steady_clock::now() < giveUp);
     }
     ~BriefTryLock() {
         if (held) lock.exit();
@@ -88,7 +86,6 @@ struct BriefTryLock {
     bool isLocked() const noexcept { return held; }
 
     juce::CriticalSection& lock;
-    int attempts = 1;
     bool held = false;
 };
 
@@ -1013,9 +1010,11 @@ void AudioEngine::render(int frames) {
         return static_cast<std::uint32_t>(juce::jlimit<std::int64_t>(0, 4'000'000'000, nanos));
     };
 
-    // Yield proportionally to the block budget: a 32-sample block cannot
-    // afford as many scheduler yields as a 512-sample one.
-    const BriefTryLock lock(stateLock, juce::jlimit(1, 16, frames / 16));
+    // A quarter of the block's own time: enough for any setter, and the mixing
+    // still fits into the rest.
+    const auto patience = static_cast<std::int64_t>(
+        0.25e9 * frames / juce::jmax(8000.0, atomicSampleRate_.load(std::memory_order_relaxed)));
+    const BriefTryLock lock(stateLock, std::chrono::nanoseconds(patience));
     if (!lock.isLocked()) {
         renderMisses_.fetch_add(1, std::memory_order_relaxed);
         // Give every published output a silent block in place of this one.
