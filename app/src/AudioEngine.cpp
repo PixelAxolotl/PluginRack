@@ -6106,11 +6106,15 @@ int AudioEngine::getOutputFeedbackNotches(std::uint32_t outputId, float* freqs,
 int AudioEngine::getOutputFeedbackNotches(std::uint32_t outputId, float* freqs,
                                           float* depthsDb, int max) const {
     const juce::ScopedLock lock(stateLock);
-    for (const auto& output : outputs) {
-        if (output->id == outputId && !output->feedbackSuppressorProcessors.empty())
-            return output->feedbackSuppressorProcessors.front().copyActiveNotches(
-                freqs, depthsDb, max);
-    }
-    return 0;
+    const auto notchesIn = [&](const auto& strips) {
+        for (const auto& strip : strips) {
+            if (strip->id == outputId && !strip->feedbackSuppressorProcessors.empty())
+                return strip->feedbackSuppressorProcessors.front().copyActiveNotches(freqs, depthsDb, max);
+        }
+        return 0;
+    };
+    // The windows of a bus ask here too; the two share one range of ids.
+    const int found = notchesIn(outputs);
+    return found > 0 ? found : notchesIn(buses);
 }
 

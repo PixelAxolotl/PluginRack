@@ -153,6 +153,30 @@ TEST_CASE("a new strip can key a plugin at once") {
     }
 }
 
+TEST_CASE("the notches of a bus can be shown like those of an output") {
+    EngineHarness harness(twoChannelScene(), kFrames);
+    auto& engine = harness.engine();
+    const auto bus = engine.addBus({});
+    engine.setBusSend(1, bus, 0.0f, 0.0f);
+    auto suppressor = pluginrack::makeDefaultFeedbackSuppressorEffect(1);
+    suppressor.detectionDelayMs = 0.0f;
+    engine.setOutputFeedbackSuppressors(bus, {suppressor});
+    engine.setOutputChain(bus, {{pluginrack::ChainItemType::FeedbackSuppressor, 1}});
+    float notches[8] = {};
+    int shown = 0;
+    for (int block = 0; block < 200 && shown == 0; ++block) {
+        std::vector<float> ringing(kFrames);
+        for (int i = 0; i < kFrames; ++i)
+            ringing[static_cast<std::size_t>(i)] =
+                0.4f * std::sin(juce::MathConstants<float>::twoPi * 1000.0f
+                                * static_cast<float>((block * kFrames + i) % 48000) / 48000.0f);
+        harness.renderBlock({{{ringing, ringing}}});
+        shown = engine.getOutputFeedbackNotches(bus, notches, 8);
+    }
+    REQUIRE(shown > 0);
+    CHECK(std::abs(notches[0] - 1000.0f) < 50.0f);
+}
+
 TEST_CASE("adding or removing an effect leaves the others of its kind playing") {
     auto scene = twoChannelScene();
     auto echo = pluginrack::makeDefaultDelayEffect(5);
