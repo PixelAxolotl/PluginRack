@@ -4999,11 +4999,23 @@ void AudioEngine::setOutputFeedbackSuppressorRtaWeighting(std::uint32_t outputId
     }
 }
 
+namespace {
+// A processor takes on any new settings but one: another transform size means
+// building the denoiser anew.
+template <typename Effect>
+bool processorFits(const Effect&, const Effect&) { return true; }
+bool processorFits(const pluginrack::SpectralDenoiserEffect& before,
+                   const pluginrack::SpectralDenoiserEffect& after) {
+    return pluginrack::spectralDenoiserFftSizeOrDefault(before.fftSize)
+        == pluginrack::spectralDenoiserFftSizeOrDefault(after.fftSize);
+}
+} // namespace
+
 // Gives a strip a new list of built-in effects of one kind. As many as before:
 // only their settings change. Otherwise the ones that stay keep their processor,
 // and with it their echo, their tail or their noise estimate. New ones are built
 // before the lock is taken. That takes up to a millisecond, and a mixer that
-// finds the lock taken plays a block of silence.
+// finds the lock taken for too long plays a block of silence.
 template <typename Strip, typename Effect, typename Processor>
 void AudioEngine::setStripEffects(Strip* (AudioEngine::*find)(std::uint32_t), std::uint32_t stripId,
                                   std::vector<Effect> Strip::*stored,
@@ -5019,7 +5031,19 @@ void AudioEngine::setStripEffects(Strip* (AudioEngine::*find)(std::uint32_t), st
         auto* strip = (this->*find)(stripId);
         if (strip == nullptr) return;
         auto& processors = strip->*running;
-        if (processors.size() == effects.size()) {
+        const auto& before = strip->*stored;
+        bool anyNew = processors.size() != effects.size() || before.size() != effects.size();
+        for (std::size_t i = 0; i < effects.size(); ++i) {
+            for (std::size_t j = 0; j < juce::jmin(before.size(), processors.size()); ++j) {
+                if (anyNew ? before[j].id == effects[i].id : j == i) from[i] = j;
+            }
+        }
+        for (std::size_t i = 0; i < effects.size(); ++i) {
+            if (from[i] == isNew || processorFits(before[from[i]], effects[i])) continue;
+            from[i] = isNew;
+            anyNew = true;
+        }
+        if (!anyNew) {
             strip->*stored = effects;
             for (std::size_t i = 0; i < effects.size(); ++i) processors[i].setEffect(effects[i]);
             // Bypass flags and look-ahead settings changed: the plan's step
@@ -5027,12 +5051,6 @@ void AudioEngine::setStripEffects(Strip* (AudioEngine::*find)(std::uint32_t), st
             rebuildRenderPlan(*strip, currentSampleRate);
             bumpStructureRevision();
             return;
-        }
-        const auto& before = strip->*stored;
-        for (std::size_t i = 0; i < effects.size(); ++i) {
-            for (std::size_t j = 0; j < juce::jmin(before.size(), processors.size()); ++j) {
-                if (before[j].id == effects[i].id) from[i] = j;
-            }
         }
         rate = currentSampleRate;
     }
