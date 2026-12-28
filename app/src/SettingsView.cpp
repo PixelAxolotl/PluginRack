@@ -12,11 +12,6 @@ namespace {
 constexpr int kBufferSizes[] = { 32, 64, 128, 256, 480, 512, 1024, 2048, 4096 };
 constexpr int kAutoBufferItemId = 1; // ComboBox ids must be non-zero.
 
-// Auto-reload pacing: a broken device gets three rounds five seconds apart,
-// then it stays down until the user reloads it or the error clears.
-constexpr std::uint32_t kAutoReloadCooldownMs = 5000;
-constexpr int kMaxAutoReloadRounds = 3;
-
 // Shared-mode default-format disclosure shown under the device reload
 // controls. A free function (not a member) because the view's header is
 // frozen for this change; the label itself is parented to the body in the
@@ -302,8 +297,9 @@ SettingsView::SettingsView(AudioEngine& engine)
         updatePendingState();
     };
     healthReloadToggle.setTooltip(
-        "Reopens a stream that stays yellow or red in the telemetry window, "
-        "using the same three attempts five seconds apart as a hard error.");
+        "Also reopens a checked device whose stream stays red for five seconds "
+        "or yellow for more than a minute, three times at most. Sound stops for "
+        "a moment each time.");
     healthReloadToggle.onClick = [this] {
         staged_.healthReload = healthReloadToggle.getToggleState();
         updatePendingState();
@@ -991,10 +987,6 @@ void SettingsView::refresh() {
                                        : "Last open: " + summary.joinIntoString("; "),
                                    theme::dim());
     }
-    // pollAutoReload() is not called here: timerCallback() drives it on every
-    // tick whether or not this page is on screen, so a refresh would only run
-    // it a second time on the same tick.
-
     // Wrapped lines decide the section heights, so only a change in one of them
     // is worth re-running the layout.
     if (relayout) layoutBodyToFit();
@@ -1147,6 +1139,7 @@ void SettingsView::refreshReloadDevices() {
     if (changed) {
         reloadDevices_ = devices;
         reloadDeviceToggles.clear();
+        selectedReloadDevices_.clear(); // the new boxes start unticked
         constexpr int rowHeight = 24;
         for (std::size_t i = 0; i < devices.size(); ++i) {
             auto* toggle = reloadDeviceToggles.add(new juce::ToggleButton(devices[i].label));
@@ -1181,18 +1174,10 @@ void SettingsView::pushWatchedDevices() {
 
 void SettingsView::syncWatchedFromEngine() {
     // The engine owns the selection: a scene load replaces it, and the checks
-    // here follow. Strip ids (not labels) are the identity, so a rename does
-    // not drop a device from the watch list.
-    const auto watched = audioEngine.getWatchedDevices();
+    // here follow.
     juce::StringArray labels;
-    for (const auto& device : reloadDevices_) {
-        for (const auto& entry : watched) {
-            if (entry.isInput == device.isInput && entry.stripId == device.stripId) {
-                labels.add(device.label);
-                break;
-            }
-        }
-    }
+    for (const auto& device : reloadDevices_)
+        if (audioEngine.isDeviceWatched(device)) labels.add(device.label);
 
     if (labels != selectedReloadDevices_) {
         selectedReloadDevices_ = labels;
@@ -1206,70 +1191,12 @@ void SettingsView::syncWatchedFromEngine() {
     autoReloadToggle.setEnabled(!audioEngine.isOpeningDevices());
 }
 
-void SettingsView::pollAutoReload() {
-    if (!audioEngine.getAutoReloadDevices() || audioEngine.isOpeningDevices()) return;
-
-    const auto watched = audioEngine.getWatchedDevices();
-    if (watched.empty()) return;
-    const auto now = juce::Time::getMillisecondCounter();
-    // Asked from the engine: the list on this page is only kept up to date
-    // while the page is on screen.
-    for (const auto& device : audioEngine.getReloadableDevices()) {
-        const std::pair<bool, std::uint32_t> key{device.isInput, device.stripId};
-        const bool isWatched = std::any_of(watched.begin(), watched.end(),
-                                           [&device](const pluginrack::WatchedDevice& entry) {
-                                               return entry.isInput == device.isInput
-                                                      && entry.stripId == device.stripId;
-                                           });
-        if (!isWatched) continue;
-
-        // Health-driven recovery: a starving stream is yellow/red before it
-        // raises a hard error, so the same bounded 3 x 5 s reload backoff now
-        // starts on the telemetry classification, not only on a driver error.
-        const auto health = device.isInput
-            ? audioEngine.getChannelHealth(device.stripId)
-            : audioEngine.getOutputHealth(device.stripId);
-        const bool healthFailing = audioEngine.getHealthReloadDevices()
-            && health != pluginrack::StreamHealth::Green;
-        const bool failing =
-            healthFailing
-            || (device.isInput
-                    ? audioEngine.getChannelDeviceState(device.stripId).error.isNotEmpty()
-                    : audioEngine.getOutputDeviceState(device.stripId).error.isNotEmpty());
-
-        auto& state = autoReloadState_[key];
-        if (!failing) {
-            state = {0, 0}; // healthy again: the next error starts over
-            continue;
-        }
-
-        // A device that is not installed cannot be reopened. Skip it without
-        // spending one of the bounded rounds, so re-plugging it retries at once.
-        const auto present = device.isInput ? audioEngine.getAvailableInputDevices()
-                                            : audioEngine.getAvailableOutputDevices();
-        if (!present.isEmpty() && present.indexOf(device.deviceName, true) < 0
-            && !isSystemDefaultName(device.deviceName)
-            && !isSilentDeviceName(device.deviceName))
-            continue;
-
-        if (state.second >= kMaxAutoReloadRounds) continue;
-        if (state.first != 0 && now - state.first < kAutoReloadCooldownMs) continue;
-        // One reopen at a time: the rest wait for the next tick instead of
-        // spending an attempt on a job the engine would refuse.
-        if (audioEngine.isOpeningDevices()) break;
-
-        state.first = now;
-        ++state.second;
-        audioEngine.reloadDevicesAsync({device});
-    }
-}
-
 void SettingsView::timerCallback() {
     // Background duties stay on while the page is hidden: the latency profile
     // has to finish measuring and a broken watched device has to be reopened
     // whether or not Settings is on screen.
     if (audioEngine.isLatencyProfileActive()) (void) audioEngine.tickLatencyProfile();
-    pollAutoReload();
+    audioEngine.pollAutoReload(juce::Time::getMillisecondCounter());
     // The full readout/layout refresh only matters on screen; becoming visible
     // runs it once (see visibilityChanged), so a hidden page costs one tick.
     if (!isShowing()) return;

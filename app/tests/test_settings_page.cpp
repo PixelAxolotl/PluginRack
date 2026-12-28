@@ -35,6 +35,9 @@ void click(juce::Button& b) {
     b.onClick();
 }
 
+const juce::String kInterface = "PluginRack test: interface";
+const juce::String kOther = "PluginRack test: other";
+
 } // namespace
 
 TEST_CASE("Apply keeps what was switched on the Settings page meanwhile") {
@@ -65,4 +68,37 @@ TEST_CASE("the latency compensation box follows a loaded session") {
     engine.setLatencyCompensationEnabled(false);
     page.refresh();
     CHECK_FALSE(box.getToggleState());
+}
+
+TEST_CASE("a watched device stays ticked when the device list changes") {
+    AudioEngine engine;
+    engine.getChannels().front()->inputDeviceName = kInterface;
+    SettingsView page(engine);
+    click(button(page, kInterface));
+    REQUIRE(engine.getWatchedDevices().size() == 1);
+    const auto other = engine.addChannel();
+    for (const auto& channel : engine.getChannels())
+        if (channel->id == other) channel->inputDeviceName = kOther;
+    page.refresh();
+    CHECK(button(page, kInterface).getToggleState());
+    CHECK_FALSE(button(page, kOther).getToggleState());
+}
+
+TEST_CASE("a watched input stays watched when its strips change places") {
+    AudioEngine engine;
+    const auto first = engine.getChannels().front()->id;
+    const auto second = engine.addChannel();
+    for (const auto& channel : engine.getChannels()) channel->inputDeviceName = kInterface;
+    SettingsView page(engine);
+    click(button(page, kInterface));
+    REQUIRE(engine.getWatchedDevices().size() == 1);
+    REQUIRE(engine.getWatchedDevices()[0].stripId == first);
+
+    engine.moveChannel(second, 0);
+    const auto devices = engine.getReloadableDevices();
+    REQUIRE(devices.size() == 1);
+    REQUIRE(devices[0].stripId == second);
+    CHECK(engine.isDeviceWatched(devices[0]));
+    page.refresh();
+    CHECK(button(page, kInterface).getToggleState());
 }

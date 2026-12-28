@@ -16,6 +16,7 @@
 #include <vector>
 
 #include <pluginrack/AudioTelemetry.h>
+#include <pluginrack/AutoReload.h>
 #include <pluginrack/ClockFailover.h>
 #include <pluginrack/DeviceCache.h>
 #include <pluginrack/EqEngine.h>
@@ -1032,8 +1033,8 @@ public:
     // rate change left missing. Cheap when nothing needs doing.
     void refreshPlaybackSources();
 
-    // Auto-reload: the watcher lives in Settings, but the flag and the watched
-    // strips are session state, so they belong to the engine that saves them.
+    // Auto-reload: the flag and the watched strips are session state, so they
+    // belong to the engine that saves them.
     void setAutoReloadDevices(bool enabled);
     bool getAutoReloadDevices() const { return autoReloadDevices_.load(); }
     // Rack insert thumbnails: takes effect on the next UI tick, never reopens
@@ -1087,6 +1088,12 @@ public:
         bool quiet = false;
     };
     std::vector<ReloadableDevice> getReloadableDevices() const;
+    // Several channels can share an input device and any of them may be the one
+    // that was watched, so an input counts by its device and an output by its strip.
+    bool isDeviceWatched(const ReloadableDevice& device) const;
+    // Message thread, a few times a second, from as many windows as there are:
+    // opens watched devices again that fail. See pluginrack::AutoReload.
+    void pollAutoReload(std::uint32_t nowMs);
     // Reopens one device on the background opener. If it refuses, the current
     // stream is kept (the old playback/capture is only replaced on success).
     void reloadDeviceAsync(const ReloadableDevice& device);
@@ -2438,6 +2445,7 @@ private:
     std::atomic<int> rackThumbnailFps_{15};
     juce::CriticalSection watchedDevicesLock_;
     std::vector<pluginrack::WatchedDevice> watchedDevices_;
+    std::map<juce::String, pluginrack::AutoReload> autoReloads_; // message thread
 
     // Round-trip latency measurement state.
     std::atomic<bool> latencyMeasureActive_{false};

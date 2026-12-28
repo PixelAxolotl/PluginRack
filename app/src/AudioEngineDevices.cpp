@@ -2424,6 +2424,52 @@ std::vector<AudioEngine::ReloadableDevice> AudioEngine::getReloadableDevices() c
     return devices;
 }
 
+bool AudioEngine::isDeviceWatched(const ReloadableDevice& device) const {
+    const auto watched = getWatchedDevices();
+    const auto isEntry = [&](std::uint32_t stripId) {
+        return std::any_of(watched.begin(), watched.end(), [&](const auto& entry) {
+            return entry.isInput == device.isInput && entry.stripId == stripId;
+        });
+    };
+    if (!device.isInput) return isEntry(device.stripId);
+    const juce::ScopedLock lock(stateLock);
+    return std::any_of(channels.begin(), channels.end(), [&](const auto& channel) {
+        return channel->inputDeviceName == device.deviceName && isEntry(channel->id);
+    });
+}
+
+void AudioEngine::pollAutoReload(std::uint32_t nowMs) {
+    if (!getAutoReloadDevices()) {
+        autoReloads_.clear();
+        return;
+    }
+    if (isOpeningDevices() || getWatchedDevices().empty()) return;
+    for (const auto& device : getReloadableDevices()) {
+        if (!isDeviceWatched(device)) continue;
+        const auto health = !getHealthReloadDevices() ? pluginrack::StreamHealth::Green
+                            : device.isInput          ? getChannelHealth(device.stripId)
+                                                      : getOutputHealth(device.stripId);
+        const bool error = (device.isInput ? getChannelDeviceState(device.stripId)
+                                           : getOutputDeviceState(device.stripId))
+                               .error.isNotEmpty();
+        auto& retry = autoReloads_[device.isInput ? "in " + device.deviceName
+                                                  : "out " + juce::String((int) device.stripId)];
+        if (!retry.due(error, health, nowMs)) continue;
+
+        // A device that is not installed cannot be reopened. Skip it without
+        // spending one of the bounded rounds, so re-plugging it retries at once.
+        const auto present = device.isInput ? getAvailableInputDevices() : getAvailableOutputDevices();
+        if (!present.isEmpty() && present.indexOf(device.deviceName, true) < 0
+            && !isSystemDefaultName(device.deviceName) && !isSilentDeviceName(device.deviceName))
+            continue;
+
+        // One at a time: the engine would refuse a second job meanwhile.
+        retry.started(nowMs);
+        reloadDevicesAsync({device});
+        return;
+    }
+}
+
 void AudioEngine::reloadDeviceAsync(const ReloadableDevice& device) {
     reloadDevicesAsync({device});
 }
