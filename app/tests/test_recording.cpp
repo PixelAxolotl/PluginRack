@@ -130,8 +130,10 @@ TEST_CASE("a take starts on the same block for strips and outputs") {
         if (strip.empty() && output.empty()) continue;
         ++heard;
         bool same = strip.size() == output.size();
-        // The last block may be cut short for one of the two.
-        for (std::size_t i = 0; same && i + 64 < strip.size(); ++i)
+        // The last block may be cut short for one of the two. The start is enough:
+        // this runs far faster than real time, and when more than two seconds
+        // pile up in front of the disk, each track loses what does not fit.
+        for (std::size_t i = 0; same && i + 64 < std::min<std::size_t>(strip.size(), 48000); ++i)
             same = std::abs(strip[i] - output[i]) < 1.0e-3f;
         if (!same) ++apart;
     }
