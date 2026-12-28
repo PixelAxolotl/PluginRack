@@ -137,7 +137,7 @@ void MultibandCurveComponent::setSelectedBand(int index) {
 }
 
 juce::Colour MultibandCurveComponent::bandColour(std::size_t index) {
-    static const juce::Colour colours[] = {
+    const juce::Colour colours[] = {
         theme::cyan(), theme::green(), theme::amber(), theme::violet(),
         theme::blue(), theme::pink()
     };
