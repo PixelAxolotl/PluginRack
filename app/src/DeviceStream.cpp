@@ -1150,6 +1150,7 @@ juce::String InputCapture::open(const juce::String& preferredDeviceName,
     if (activeType.isEmpty()) {
         return errorOut;
     }
+    pausesInSilence_ = activeType == WasapiLoopbackDeviceType::kTypeName;
 
     auto* dev = manager.getCurrentAudioDevice();
     if (dev == nullptr) {
@@ -1196,7 +1197,8 @@ juce::String InputCapture::open(const juce::String& preferredDeviceName,
 }
 
 void InputCapture::openForTest(double rate, int inputs, int deviceBlock, int renderBlockFrames,
-                               int readDelayBlocks) {
+                               int readDelayBlocks, bool pausesInSilence) {
+    pausesInSilence_ = pausesInSilence;
     sampleRate.store(rate, std::memory_order_relaxed);
     deviceBufferSize.store(deviceBlock, std::memory_order_relaxed);
     inputChannelCount_ = inputs;
@@ -1245,6 +1247,7 @@ void InputCapture::prepareRing(int renderBlockFrames, int readDelayBlocks,
     delayTarget_.configure(targetConfig);
     delayTarget_.reset(delay);
     playedFrames_ = 0;
+    gapFrames_ = -1;
     blockEnd_.assign(static_cast<std::size_t>(inputChannelCount_), 0.0f);
     previousBlockEnd_ = blockEnd_;
     lastUnderrunEpoch_ = 0;
@@ -1399,15 +1402,27 @@ bool InputCapture::pull(juce::AudioBuffer<float>& dest, int frames,
         const double currentRate = sampleRate.load(std::memory_order_relaxed);
         const bool settled = static_cast<double>(playedFrames_) >= 0.5 * currentRate;
         if (n > 0) playedFrames_ += frames;
-        const bool starved = window.underrun && settled;
+        bool starved = window.underrun && settled;
+        bool missing = n < frames && settled;
+        if (pausesInSilence_) {
+            // Windows sends no packets while no app plays. A gap is judged when
+            // it ends: only a short one was a late packet.
+            if (starved) gapFrames_ = 0;
+            starved = false;
+            missing = false;
+            if (gapFrames_ >= 0) {
+                if (n < frames) gapFrames_ += frames;
+                else starved = std::exchange(gapFrames_, -1) < 0.1 * currentRate;
+            }
+        }
         if (starved) inputUnderruns.fetch_add(1, std::memory_order_relaxed);
         if (window.overrun) inputOverruns.fetch_add(1, std::memory_order_relaxed);
-        if (n < frames && settled) {
+        if (missing) {
             inputDroppedFrames.fetch_add((std::uint64_t)(frames - n),
                                          std::memory_order_relaxed);
         }
         const double nowMs = static_cast<double>(juce::Time::getMillisecondCounter());
-        health_.onBlock(nowMs, starved, n < frames || window.overrun);
+        health_.onBlock(nowMs, starved, (n < frames && !pausesInSilence_) || window.overrun);
         publishedHealth_.store(health_.health(nowMs), std::memory_order_relaxed);
 
         const int currentDelay = readDelaySamples.load(std::memory_order_relaxed);

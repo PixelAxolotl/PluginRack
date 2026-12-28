@@ -136,3 +136,24 @@ TEST_CASE("a larger render block raises the delay of an input that ran dry befor
     rig.capture.applyRenderBlockFrames(1024);
     CHECK(rig.capture.getReadDelaySamples() >= 1024 + 32);
 }
+
+TEST_CASE("a loopback input may pause without being in trouble") {
+    // Windows sends nothing at all while no app plays on the captured device.
+    // Every pause used to count as a dropout and made the input a bit later.
+    InputRig rig(512, 480);
+    rig.capture.openForTest(kRate, 2, 512, 480, 1, /*pausesInSilence=*/true);
+    rig.run(1.0);
+    const int delay = rig.capture.getReadDelaySamples();
+    const auto pause = [&](int blocks) {
+        for (int block = 0; block < blocks; ++block) rig.render();
+        rig.run(1.0);
+    };
+    for (int round = 0; round < 5; ++round) pause(100);
+    CHECK(rig.capture.getInputUnderruns() == 0);
+    CHECK(rig.capture.getReadDelaySamples() == delay);
+    CHECK(rig.capture.healthState() == pluginrack::StreamHealth::Green);
+    // A packet that is merely late is still a dropout, and asks for more delay.
+    pause(4);
+    CHECK(rig.capture.getInputUnderruns() == 1);
+    CHECK(rig.capture.getReadDelaySamples() > delay);
+}

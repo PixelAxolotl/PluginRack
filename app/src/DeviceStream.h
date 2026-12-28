@@ -191,7 +191,7 @@ public:
     // Test seam: a running capture without a device. The test plays the driver
     // and calls audioDeviceIOCallbackWithContext().
     void openForTest(double rate, int inputs, int deviceBlock, int renderBlockFrames,
-                     int readDelayBlocks);
+                     int readDelayBlocks, bool pausesInSilence = false);
 
     // Total inputs the device itself provides; may exceed the channels the
     // opener requested. Atomic because the opener writes it on its worker
@@ -301,6 +301,10 @@ private:
     // starting up, not a sign of a sick stream or of a margin that is too
     // small; honouring it made loads inconsistent. Reader-thread only.
     std::int64_t playedFrames_ = 0;
+    // A loopback capture: nothing arrives while no app plays, which is no fault
+    // of the device and no reason for a longer delay.
+    bool pausesInSilence_ = false;
+    std::int64_t gapFrames_ = -1; // length of the running gap, -1 when there is none
     std::atomic<double> sampleRate{0.0};
     // Open/close run on device workers while the UI reads these.
     mutable juce::SpinLock textLock;
