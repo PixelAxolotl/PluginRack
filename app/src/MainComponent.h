@@ -531,6 +531,20 @@ private:
     // Loads a muted example rig after confirmation, through the same staged
     // restore (and one-level undo) a save load uses.
     void loadExampleRig(const guide::ExampleRig& example);
+    void resetToDefaults();
+    // The live rig no longer belongs to a save: Save asks for a name.
+    void leaveSave();
+    // Runs `proceed` at once, or after a yes when the save has unsaved changes.
+    void askBeforeDiscarding(const juce::String& action, std::function<void()> proceed);
+    // Edits are noticed on the main window only; the controller asks there.
+    void mirrorUnsavedMark() {
+        if (isController_ && peer_ != nullptr) namedSaveDirty_ = peer_->namedSaveDirty_;
+    }
+    // Only the main window can undo a load, so a recall from the controller is
+    // kept there too.
+    SceneBridge::SessionUndoSlot& undoSlot() {
+        return isController_ && peer_ != nullptr ? peer_->sessionUndo_ : sessionUndo_;
+    }
     void showAudioErrors();
     void refreshViews(bool rebuildMixer = true);
     // Releases both windows' docked editors and effect windows. Must run

@@ -12,6 +12,7 @@
 
 #include "AppLogos.h"
 #include "AppPaths.h"
+#include "DefaultRig.h"
 #include "PluginLibrary.h"
 #include "SafeMode.h"
 #include "SceneBridge.h"
@@ -1577,6 +1578,7 @@ void MainComponent::timerCallback() {
         activeScene_ = 0;
         refreshSceneSelector();
     }
+    mirrorUnsavedMark();
     toolbar.setSaveState(activeSaveName_, namedSaveDirty_);
 
     // Autosave is a debounce, not a repeating snapshot. The cheap poll runs at
@@ -2266,10 +2268,14 @@ void MainComponent::showMenu() {
     // never replaces the rig's identity (guarded in the functions too).
     sceneMenu.addItem("Save Scene As...", !isController_ && !blocksSessionWrites(), false,
                       [this] { saveSceneAs(); });
-    sceneMenu.addItem("Load Scene", !isController_, false, [this] { loadScene(true); });
+    sceneMenu.addItem("Load Scene", !isController_, false, [this] {
+        askBeforeDiscarding("Loading the scene", [this] { loadScene(true); });
+    });
     sceneMenu.addItem("Restore Scene Before Last Load",
                       !isController_ && sessionUndo_.available(), false,
-                      [this] { undoLastLoad(); });
+                      [this] {
+                          askBeforeDiscarding("Restoring the earlier scene", [this] { undoLastLoad(); });
+                      });
     sceneMenu.addItem("Open Scenes Folder", [this] {
         const auto dir = SceneBridge::getSceneFile().getParentDirectory();
         dir.createDirectory();
@@ -2284,138 +2290,7 @@ void MainComponent::showMenu() {
         });
         menu.addSeparator();
     }
-    menu.addItem("Reset to Defaults", [this] {
-        // A staged restore owns the live strips until its commit; mutating
-        // them now would be thrown away, and saveScene would refuse anyway.
-        if (refuseSaveWhileRestoring()) return;
-        if (audioEngine.isOpeningDevices()) {
-            showError("Audio is still starting up. Please try again in a moment.");
-            return;
-        }
-        juce::AlertWindow::showOkCancelBox(juce::MessageBoxIconType::QuestionIcon,
-                                            "PluginRack",
-                                            "Reset engine to defaults (1 channel, 3 outputs)?\n"
-                                            "Strip names, device assignments and watched streams are kept.",
-                                            "Reset", "Cancel", nullptr,
-                                            juce::ModalCallbackFunction::create([this](int result) {
-                                                if (result != 1) return;
-                                                // A device can have started to open while the question
-                                                // was up. No strip can be added then, and the loops
-                                                // below would never end.
-                                                if (audioEngine.isOpeningDevices()) {
-                                                    showError("Audio is still starting up. Please try again in a moment.");
-                                                    return;
-                                                }
-                                                // Strips removed below own docked editors and open
-                                                // effect windows that hold Channel&/Output& refs:
-                                                // release them while the processors are still alive,
-                                                // on both windows' boards. Release-only on purpose
-                                                // (see InsertHost.h).
-                                                releaseEditorsForSceneSwap();
-                                                std::vector<std::uint32_t> chIds;
-                                                for (const auto& c : audioEngine.getChannels()) chIds.push_back(c->id);
-                                                for (std::size_t i = 1; i < chIds.size(); ++i)
-                                                    (void)audioEngine.removeChannel(chIds[i]);
-                                                std::vector<std::uint32_t> outIds;
-                                                for (const auto& o : audioEngine.getOutputs()) outIds.push_back(o->id);
-                                                for (std::size_t i = 3; i < outIds.size(); ++i)
-                                                    audioEngine.removeOutput(outIds[i]);
-                                                while (audioEngine.getChannels().size() < 1) audioEngine.addChannel();
-                                                while (audioEngine.getOutputs().size() < 3) audioEngine.addOutput();
-                                                // Truncate keeps the first channel + first 3 outputs, so
-                                                // their inserts survive the reset: clear inserts and
-                                                // restore default bypassed EQ, then reset the survivors
-                                                // themselves to defaults (gains, trim, pan, mutes, solos,
-                                                // layouts, routes). Names and devices are kept.
-                                                for (const auto& c : audioEngine.getChannels()) {
-                                                    std::vector<std::uint32_t> insertIds;
-                                                    for (const auto& insert : c->inserts)
-                                                        insertIds.push_back(insert->id);
-                                                    for (const auto insertId : insertIds)
-                                                        audioEngine.removePlugin(c->id, insertId);
-                                                    audioEngine.setChannelEq(c->id, pluginrack::defaultEqBands());
-                                                    audioEngine.setChannelEqBypassed(c->id, true);
-                                                    audioEngine.setChannelEqDelay(c->id, 0.0f);
-                                                    audioEngine.setChannelEqRtaOffset(c->id, 0.0f);
-                                                    audioEngine.setChannelEqRtaWeighting(c->id, 0);
-                                                    audioEngine.setChannelMultibandRtaOffset(c->id, 0.0f);
-                                                    audioEngine.setChannelMultibandRtaWeighting(c->id, 0);
-                                                    audioEngine.setChannelDeEsserRtaOffset(c->id, 0.0f);
-                                                    audioEngine.setChannelDeEsserRtaWeighting(c->id, 0);
-                                                    audioEngine.setChannelFeedbackSuppressorRtaOffset(c->id, 0.0f);
-                                                    audioEngine.setChannelFeedbackSuppressorRtaWeighting(c->id, 0);
-                                                    audioEngine.setChannelEffects(c->id, pluginrack::defaultDynamicsEffects());
-                                                    audioEngine.setChannelMultiband(c->id, pluginrack::defaultMultibandEffects());
-                                                    audioEngine.setChannelDeEssers(c->id, pluginrack::defaultDeEsserEffects());
-                                                    audioEngine.setChannelLimiters(c->id, pluginrack::defaultLimiterEffects());
-audioEngine.setChannelFeedbackSuppressors(c->id, pluginrack::defaultFeedbackSuppressorEffects());
-                                                    audioEngine.setChannelSpectralDenoisers(c->id, {});
-                                                    audioEngine.setChannelGenerators(c->id, {});
-                                                    audioEngine.setChannelSaturations(c->id, {});
-                                                    audioEngine.setChannelReverbs(c->id, {});
-                                                    audioEngine.setChannelDelays(c->id, {});
-                                                    audioEngine.setChannelChain(c->id, AudioEngine::defaultChain());
-                                                    audioEngine.setChannelGain(c->id, 0.0f);
-                                                    audioEngine.setChannelTrim(c->id, 0.0f);
-                                                    audioEngine.setChannelPan(c->id, 0.0f);
-                                                    audioEngine.setChannelMuted(c->id, false);
-                                                    audioEngine.setChannelSoloed(c->id, false);
-                                                    audioEngine.setChannelMapping(c->id, pluginrack::ChannelLayout::Stereo, {0, 1});
-                                                }
-                                                for (std::size_t i = 0; i < audioEngine.getOutputs().size(); ++i) {
-                                                    const auto outputId = audioEngine.getOutputs()[i]->id;
-                                                    std::vector<std::uint32_t> insertIds;
-                                                    for (const auto& insert : audioEngine.getOutputs()[i]->inserts)
-                                                        insertIds.push_back(insert->id);
-                                                    for (const auto insertId : insertIds)
-                                                        audioEngine.removeOutputPlugin(outputId, insertId);
-                                                    audioEngine.setOutputEq(outputId, pluginrack::defaultEqBands());
-                                                    audioEngine.setOutputEqBypassed(outputId, true);
-                                                    audioEngine.setOutputEqDelay(outputId, 0.0f);
-                                                    audioEngine.setOutputEqRtaOffset(outputId, 0.0f);
-                                                    audioEngine.setOutputEqRtaWeighting(outputId, 0);
-                                                    audioEngine.setOutputMultibandRtaOffset(outputId, 0.0f);
-                                                    audioEngine.setOutputMultibandRtaWeighting(outputId, 0);
-                                                    audioEngine.setOutputDeEsserRtaOffset(outputId, 0.0f);
-                                                    audioEngine.setOutputDeEsserRtaWeighting(outputId, 0);
-                                                    audioEngine.setOutputFeedbackSuppressorRtaOffset(outputId, 0.0f);
-                                                    audioEngine.setOutputFeedbackSuppressorRtaWeighting(outputId, 0);
-                                                    audioEngine.setOutputEffects(outputId, pluginrack::defaultDynamicsEffects());
-                                                    audioEngine.setOutputMultiband(outputId, pluginrack::defaultMultibandEffects());
-                                                    audioEngine.setOutputDeEssers(outputId, pluginrack::defaultDeEsserEffects());
-                                                    audioEngine.setOutputLimiters(outputId, pluginrack::defaultLimiterEffects());
-audioEngine.setOutputFeedbackSuppressors(outputId, pluginrack::defaultFeedbackSuppressorEffects());
-                                                    audioEngine.setOutputSpectralDenoisers(outputId, {});
-                                                    audioEngine.setOutputGenerators(outputId, {});
-                                                    audioEngine.setOutputSaturations(outputId, {});
-                                                    audioEngine.setOutputReverbs(outputId, {});
-                                                    audioEngine.setOutputDelays(outputId, {});
-                                                    audioEngine.setOutputChain(outputId, AudioEngine::defaultChain());
-                                                    audioEngine.setOutputGain(outputId, 0.0f);
-                                                    audioEngine.setOutputMuted(outputId, false);
-                                                    audioEngine.setOutputLayout(outputId, pluginrack::ChannelLayout::Stereo);
-                                                    audioEngine.setOutputFlipped(outputId, false);
-                                                }
-                                                // Default routing: the channel is hot (0 dB) to the first
-                                                // output only, silent (-60 dB) elsewhere, so no stale Sub
-                                                // send survives the reset.
-                                                if (!audioEngine.getChannels().empty() && !audioEngine.getOutputs().empty()) {
-                                                    const auto firstOutId = audioEngine.getOutputs().front()->id;
-                                                    for (const auto& c : audioEngine.getChannels()) {
-                                                        for (const auto& o : audioEngine.getOutputs()) {
-                                                            audioEngine.setSendGain(c->id, o->id,
-                                                                o->id == firstOutId ? 0.0f : -60.0f);
-                                                        }
-                                                    }
-                                                }
-                                                // Resetting is not a scene recall: no stored
-                                                // scene describes the new default mix.
-                                                activeScene_ = -1;
-                                                refreshSceneSelector();
-                                                refreshViews();
-                                                saveScene();
-                                            }));
-    });
+    menu.addItem("Reset to Defaults", !isController_, false, [this] { resetToDefaults(); });
     menu.addSeparator();
     menu.addSectionHeader("Audio");
     menu.addItem(audioEngine.getClockDescription(), false, false, [] {});
@@ -3467,18 +3342,58 @@ void MainComponent::loadExampleRig(const guide::ExampleRig& example) {
                     // An example is not a stored save: Save must ask for a name
                     // instead of overwriting the one that was loaded. The undo
                     // entry captured above still holds that identity.
-                    safe->activeSaveName_.clear();
-                    safe->scenes_.clear();
-                    safe->activeScene_ = -1;
-                    safe->defaultScene_ = 0;
-                    safe->namedSaveDirty_ = false;
-                    safe->refreshSceneSelector();
-                    safe->router.refreshSavesView();
+                    safe->leaveSave();
                     if (pluginErrors.isNotEmpty())
                         safe->showError("The example loaded, but some plugins could not "
                                         "be restored:\n" + pluginErrors);
                 });
             if (error.isNotEmpty()) safe->showError(error);
+        }));
+}
+
+void MainComponent::leaveSave() {
+    activeSaveName_.clear();
+    scenes_.clear();
+    activeScene_ = -1;
+    defaultScene_ = 0;
+    namedSaveDirty_ = false;
+    refreshSceneSelector();
+    router.refreshSavesView();
+}
+
+void MainComponent::resetToDefaults() {
+    // A staged restore owns the live strips until its commit.
+    if (refuseSaveWhileRestoring()) return;
+    juce::Component::SafePointer<MainComponent> safe(this);
+    juce::AlertWindow::showOkCancelBox(
+        juce::MessageBoxIconType::QuestionIcon, "PluginRack",
+        "Reset engine to defaults (1 channel, 3 outputs)?\n"
+        "Strip names, device assignments and watched streams are kept.\n\n"
+        "Your saves are not changed. To go back: Scene > Restore Scene Before Last Load.",
+        "Reset", "Cancel", nullptr,
+        juce::ModalCallbackFunction::create([safe](int confirmed) {
+            if (confirmed != 1 || safe == nullptr) return;
+            const auto error = safe->applySceneAsync(
+                defaultRig(safe->audioEngine.makeScene(false)), /*openDevicesNow=*/true,
+                [safe](const juce::String& pluginErrors) {
+                    // Save asks for a name now, it must not replace the save
+                    // that was loaded.
+                    if (safe != nullptr && SceneBridge::rigWasReplaced(pluginErrors)) safe->leaveSave();
+                });
+            if (error.isNotEmpty()) safe->showError(error);
+        }));
+}
+
+void MainComponent::askBeforeDiscarding(const juce::String& action, std::function<void()> proceed) {
+    if (!namedSaveDirty_) return proceed();
+    juce::Component::SafePointer<MainComponent> safe(this);
+    juce::AlertWindow::showOkCancelBox(
+        juce::MessageBoxIconType::WarningIcon, "Unsaved changes",
+        "This save has changes that are not stored yet. " + action
+            + " will replace the live rig and discard them. Continue?",
+        "Discard and load", "Cancel", nullptr,
+        juce::ModalCallbackFunction::create([safe, proceed = std::move(proceed)](int confirmed) {
+            if (confirmed == 1 && safe != nullptr) proceed();
         }));
 }
 
@@ -3500,6 +3415,7 @@ juce::String MainComponent::recallSceneAt(int index, std::function<void(const ju
     if (index < 0 || index >= static_cast<int>(scenes_.size())) return "That snapshot no longer exists.";
     if (audioEngine.isSceneRestoreActive())
         return "The scene is still loading. Please try again in a moment.";
+    mirrorUnsavedMark();
     if (namedSaveDirty_ && !suppressRecallDirtyPrompt_ && index != activeScene_) {
         juce::Component::SafePointer<MainComponent> safe(this);
         const auto sceneName = juce::String(scenes_[static_cast<std::size_t>(index)].name);
@@ -3551,7 +3467,7 @@ juce::String MainComponent::recallSceneAt(int index, std::function<void(const ju
         // Value-only recall: the same plugin instances stay alive, so delay and
         // reverb tails, editors and latency readings survive. This is the
         // common fader/pan/EQ/plugin-knob case and needs no staged restore.
-        sessionUndo_.commit(captureUndoState(current));
+        undoSlot().commit(captureUndoState(current));
         const auto valueError = audioEngine.applySceneValues(target, current);
         activeScene_ = index;
         // The recalled mix is the new live state; if the process dies before
@@ -4173,9 +4089,9 @@ juce::String MainComponent::applySceneAsync(const pluginrack::Scene& scene, bool
     // cancelled restore or a failed start keeps the previous entry.
     if (captureUndo) {
         if (liveScene != nullptr)
-            sessionUndo_.beginRestore(captureUndoState(*liveScene));
+            undoSlot().beginRestore(captureUndoState(*liveScene));
         else if (!audioEngine.getChannels().empty() || !audioEngine.getOutputs().empty())
-            sessionUndo_.beginRestore(captureUndoState(audioEngine.makeScene()));
+            undoSlot().beginRestore(captureUndoState(audioEngine.makeScene()));
     }
     juce::Component::SafePointer<MainComponent> safe(this);
     const auto error = audioEngine.beginSceneRestore(
@@ -4183,7 +4099,7 @@ juce::String MainComponent::applySceneAsync(const pluginrack::Scene& scene, bool
         [safe, onFinished, captureUndo](juce::String pluginErrors) {
             if (safe != nullptr) {
                 safe->sceneLoading_.store(false);
-                safe->sessionUndo_.finishRestore(pluginErrors);
+                safe->undoSlot().finishRestore(pluginErrors);
                 if (SceneBridge::rigWasReplaced(pluginErrors)) {
                     safe->noteRigReplaced();
                     // The startup restores came from disk. A load or recall the
@@ -4200,7 +4116,7 @@ juce::String MainComponent::applySceneAsync(const pluginrack::Scene& scene, bool
         });
     if (error.isNotEmpty()) {
         sceneLoading_.store(false);
-        sessionUndo_.cancelRestore();
+        undoSlot().cancelRestore();
         return error;
     }
     return {};

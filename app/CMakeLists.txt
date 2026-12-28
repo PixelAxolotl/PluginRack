@@ -40,6 +40,7 @@ target_sources(pluginrack_app PRIVATE
     src/DeviceControl.h
     src/DeviceMenu.cpp
     src/DeviceOpenGate.h
+    src/DefaultRig.h
     src/EffectEdits.h
     src/OpenEffectWindows.h
     src/InsertHost.h
@@ -335,6 +336,7 @@ if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
         tests/test_settings_page.cpp
         tests/test_patches_view.cpp
         tests/test_record_page.cpp
+        tests/test_default_rig.cpp
         tests/test_page_return.cpp
         src/AudioEngine.cpp
         src/AudioEngineInternal.cpp
