@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <utility>
 #include <vector>
 
 #include "pluginrack/DeEsserEffect.h"
@@ -11,6 +12,7 @@
 #include "pluginrack/EqEngine.h"
 #include "pluginrack/FeedbackSuppressorEffect.h"
 #include "pluginrack/LimiterEffect.h"
+#include "pluginrack/LoudnessStats.h"
 #include "pluginrack/MultibandEffect.h"
 #include "pluginrack/ReverbEffect.h"
 #include "pluginrack/SaturationEffect.h"
@@ -125,5 +127,26 @@ TEST_CASE("a broken sample is silence to every effect") {
         processor.prepare(kRate);
         processor.setEffect(makeDefaultSpectralDenoiserEffect(1));
         brokenIsSilence(processor);
+    }
+}
+
+TEST_CASE("a broken sample does not decide the loudness of the whole programme") {
+    const auto loudness = [](float sample) {
+        ProgramLoudness meter;
+        std::vector<float> block(kBlock);
+        for (int b = 0; b < 1000; ++b) {
+            for (int i = 0; i < kBlock; ++i)
+                block[static_cast<std::size_t>(i)] =
+                    0.1f * static_cast<float>(std::sin(2.0 * dsp::kPi * 1000.0 * (b * kBlock + i) / kRate));
+            if (b == 100) block[5] = sample;
+            meter.process(block.data(), block.data(), kBlock, kRate);
+        }
+        return std::pair{meter.integratedLufs(), meter.momentaryLufs()};
+    };
+    const auto [integrated, momentary] = loudness(0.0f);
+    for (const float broken : {std::numeric_limits<float>::quiet_NaN(), 1.0e30f}) {
+        CAPTURE(broken);
+        CHECK(std::fabs(loudness(broken).first - integrated) < 0.1f);
+        CHECK(std::fabs(loudness(broken).second - momentary) < 0.1f);
     }
 }

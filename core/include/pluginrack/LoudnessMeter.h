@@ -46,7 +46,9 @@ public:
         // BS.1770 sums the channel powers, it does not average them: a stereo
         // sine at -23 dBFS per side reads -23 LUFS (EBU Tech 3341, signal 1).
         weighted /= static_cast<double>(frames);
-        if (!std::isfinite(weighted)) {
+        // Not a number, or louder than any sound: a plugin has blown up. Let in,
+        // one such block decides the integrated loudness for good.
+        if (!(weighted <= static_cast<double>(dsp::kLoudestSample) * dsp::kLoudestSample)) {
             reset();
             lastBlockPower_ = 0.0;
             return currentLufs();
