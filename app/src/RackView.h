@@ -268,19 +268,8 @@ private:
     std::uint32_t focusedInsertId = 0;
 
     // Channel selector
-    // A ComboBox takes its text font from the LookAndFeel, so scaling just this
-    // one control needs its own small override. Declared before the combo so it
-    // outlives it.
-    class SelectorLookAndFeel final : public juce::LookAndFeel_V4 {
-    public:
-        juce::Font getComboBoxFont(juce::ComboBox&) override {
-            return juce::Font(juce::FontOptions(15.0f, juce::Font::bold));
-        }
-        juce::Font getPopupMenuFont() override {
-            return juce::Font(juce::FontOptions(14.0f));
-        }
-    };
-    SelectorLookAndFeel selectorLookAndFeel;
+    // The channel selector is the page title, so its box reads larger
+    // ("fontPx" / "fontBold" are read by ConsoleLookAndFeel).
     juce::ComboBox channelCombo;
     juce::TextButton inputChip;
     bool inputEditing = false;

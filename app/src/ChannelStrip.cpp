@@ -132,7 +132,8 @@ ChannelStrip::ChannelStrip(MeterTicker& ticker, AudioEngine::Channel& channelSta
     inputComboA.setTooltip("Physical input for this channel (1-based)");
     inputComboB.setTooltip("Physical input for the right side (1-based)");
     const auto setupCombo = [this](juce::ComboBox& combo) {
-        combo.setLookAndFeel(&noArrowLookAndFeel);
+        combo.getProperties().set("noArrow", true);
+        combo.getProperties().set("fontPx", 11.0f);
         combo.onChange = [this] { applyInputMapping(); };
         addAndMakeVisible(combo);
     };
