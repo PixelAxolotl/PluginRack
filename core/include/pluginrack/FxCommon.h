@@ -18,6 +18,7 @@ inline constexpr float kDenormalFloor = 1.0e-20f;
 inline float flushDenormal(float v) noexcept {
     return (v > -kDenormalFloor && v < kDenormalFloor) ? 0.0f : v;
 }
+inline dsp::Pair flushDenormal(dsp::Pair v) noexcept { return v.orZeroBelow(kDenormalFloor); }
 inline dsp::Quad flushDenormal(dsp::Quad v) noexcept { return v.orZeroBelow(kDenormalFloor); }
 
 // A NaN or infinity must never reach a feedback ring: it would circulate

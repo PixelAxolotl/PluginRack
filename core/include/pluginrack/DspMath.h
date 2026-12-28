@@ -53,6 +53,11 @@ struct Pair {
     friend Pair operator+(Pair a, Pair b) noexcept { return {_mm_add_ps(a.v, b.v)}; }
     friend Pair operator-(Pair a, Pair b) noexcept { return {_mm_sub_ps(a.v, b.v)}; }
     friend Pair operator*(Pair a, Pair b) noexcept { return {_mm_mul_ps(a.v, b.v)}; }
+    // Zero where the magnitude is below `floor`.
+    Pair orZeroBelow(float floor) const noexcept {
+        const __m128 magnitude = _mm_andnot_ps(_mm_set1_ps(-0.0f), v);
+        return {_mm_and_ps(v, _mm_cmpge_ps(magnitude, _mm_set1_ps(floor)))};
+    }
 #else
     float l;
     float r;
@@ -63,6 +68,9 @@ struct Pair {
     friend Pair operator+(Pair a, Pair b) noexcept { return {a.l + b.l, a.r + b.r}; }
     friend Pair operator-(Pair a, Pair b) noexcept { return {a.l - b.l, a.r - b.r}; }
     friend Pair operator*(Pair a, Pair b) noexcept { return {a.l * b.l, a.r * b.r}; }
+    Pair orZeroBelow(float floor) const noexcept {
+        return {std::fabs(l) >= floor ? l : 0.0f, std::fabs(r) >= floor ? r : 0.0f};
+    }
 #endif
     static Pair both(float value) noexcept { return of(value, value); }
 };
