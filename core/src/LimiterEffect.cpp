@@ -215,9 +215,13 @@ void LimiterProcessor::processRun(float* left, float* right, int frames, float c
     highest.store(lanes);
     const float loudest = *std::max_element(std::begin(lanes), std::end(lanes));
 
+    // While the ceiling climbs, peaks over the one in use count already. With the
+    // gain let go, the next crest would cut it within one sample.
+    const float detect = fadeLeft_ > 0 ? std::min(ceiling, ceilingInUse()) : ceiling;
+
     // Most of the time nothing comes near the ceiling, not even between two
     // samples, and nothing in the line needs reduction any more.
-    const bool harmless = loudest * truePeakReach_ <= ceiling;
+    const bool harmless = loudest * truePeakReach_ <= detect;
     float level[kRun + Quad::kSize];
     if (!harmless) {
         // The detector reads the 4x interpolated peak, not just the sample peak,
@@ -260,7 +264,7 @@ void LimiterProcessor::processRun(float* left, float* right, int frames, float c
         // for one peak and for a smaller one following it.
         float highestPeak = 0.0f;
         if (!idle) {
-            const bool over = !harmless && level[i] > ceiling;
+            const bool over = !harmless && level[i] > detect;
             highestPeak = pushPeak(over ? level[i] : 0.0f, lookahead);
         }
         float now = ceiling;

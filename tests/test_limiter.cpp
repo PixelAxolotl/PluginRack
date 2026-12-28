@@ -266,6 +266,42 @@ TEST_CASE("lowering a limiter's ceiling into the sound does not click") {
     }
 }
 
+// A short release lets the gain go between two crests. The crest that passes the
+// climbing ceiling must not find it there.
+TEST_CASE("raising a limiter's ceiling with a short release does not click") {
+    constexpr int kEnd = 28800;
+    const double turn = 2.0 * pluginrack::dsp::kPi * 100.0 / 48000.0;
+    for (const float releaseMs : {1.0f, 5.0f}) {
+        for (const float lookaheadMs : {0.0f, 0.5f, 1.5f}) {
+            for (const float from : {-12.0f, -6.0f}) {
+                float biggest = 0.0f;
+                for (int moment = 0; moment < 48; ++moment) {
+                    auto effect = pluginrack::makeDefaultLimiterEffect();
+                    effect.ceilingDb = from;
+                    effect.lookaheadMs = lookaheadMs;
+                    effect.releaseMs = releaseMs;
+                    pluginrack::LimiterProcessor p;
+                    p.prepare(48000.0);
+                    p.setEffect(effect);
+                    const int at = 24000 + moment * 10;
+                    std::vector<float> L(kEnd);
+                    for (int i = 0; i < kEnd; ++i)
+                        L[i] = 1.1f * static_cast<float>(std::sin(turn * i));
+                    auto R = L;
+                    p.process(L.data(), R.data(), at);
+                    effect.ceilingDb = 0.0f;
+                    p.setEffect(effect);
+                    p.process(L.data() + at, R.data() + at, kEnd - at);
+                    for (int i = at; i < kEnd; ++i) biggest = std::max(biggest, std::fabs(L[i] - L[i - 1]));
+                }
+                CAPTURE(releaseMs, lookaheadMs, from, biggest);
+                // Twice the tone's own biggest step between two samples.
+                CHECK(biggest < 0.029f);
+            }
+        }
+    }
+}
+
 TEST_CASE("limiter leaving bypass does not replay the look-ahead line") {
     auto effect = pluginrack::makeDefaultLimiterEffect();
     effect.lookaheadMs = 10.0f;
