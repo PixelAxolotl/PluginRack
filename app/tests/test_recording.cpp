@@ -115,7 +115,8 @@ TEST_CASE("a take starts on the same block for strips and outputs") {
         }
     });
     int apart = 0;
-    for (int take = 0; take < 12; ++take) {
+    int heard = 0;
+    for (int take = 0; take < 200 && heard < 12; ++take) {
         const bool started = engine.startRecording().ok;
         std::this_thread::sleep_for(std::chrono::milliseconds(3));
         const bool stopped = engine.stopRecording();
@@ -125,7 +126,10 @@ TEST_CASE("a take starts on the same block for strips and outputs") {
         }
         const auto strip = leftOf(engine.getLastTakeFolder().getChildFile("Strip 1.wav"));
         const auto output = leftOf(engine.getLastTakeFolder().getChildFile("Main.wav"));
-        bool same = !strip.empty() && strip.size() == output.size();
+        // On a busy machine the engine may not have run at all in that time.
+        if (strip.empty() && output.empty()) continue;
+        ++heard;
+        bool same = strip.size() == output.size();
         // The last block may be cut short for one of the two.
         for (std::size_t i = 0; same && i + 64 < strip.size(); ++i)
             same = std::abs(strip[i] - output[i]) < 1.0e-3f;
@@ -133,5 +137,6 @@ TEST_CASE("a take starts on the same block for strips and outputs") {
     }
     quit.store(true);
     audio.join();
+    CHECK(heard == 12);
     CHECK(apart == 0);
 }
