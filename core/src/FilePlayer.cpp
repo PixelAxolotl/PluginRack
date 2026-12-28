@@ -214,6 +214,12 @@ bool FilePlayer::open(const std::string& path, int engineRate, int maxBlockFrame
     prefillSlots_ = std::max<std::size_t>(1, std::min<std::size_t>(slots_ / 2, 8));
     data_.assign(slots_ * 2 * static_cast<std::size_t>(kSlotFrames), 0.0f);
     meta_.assign(slots_, Slot{});
+    fadeFrames_ = std::max(1, engineRate / 200);
+    fade_.assign(4 * static_cast<std::size_t>(fadeFrames_), 0.0f);
+    tailPos_ = 0;
+    tailLen_ = 0;
+    fadeInPos_ = -1;
+    sounding_ = false;
 
     head_.store(0);
     tail_.store(0);
@@ -337,8 +343,46 @@ void FilePlayer::applyGroupCommand(std::uint64_t latched) noexcept {
     }
 }
 
-void FilePlayer::syncGeneration() noexcept {
-    const std::uint32_t gen = gen_.load(std::memory_order_acquire);
+// Keeps what would have been heard next, faded to nothing. The slots are read,
+// not popped, so a pause resumes where the position says.
+void FilePlayer::captureTail() noexcept {
+    float* tail = fade_.data();
+    float* next = tail + 2 * fadeFrames_;
+    int got = 0;
+    std::uint64_t time = playTime_;
+    const std::uint64_t head = head_.load(std::memory_order_acquire);
+    for (std::uint64_t at = tail_.load(std::memory_order_relaxed); at != head && got < fadeFrames_; ++at) {
+        const std::size_t index = static_cast<std::size_t>(at % slots_);
+        const Slot& slot = meta_[index];
+        // Stop where playback would: another position, the end or a gap.
+        if (slot.gen != consumerGen_ || slot.eos || slot.t0 > time) break;
+        if (slot.wraps && time == slot.t0 && !loop_.load(std::memory_order_acquire)) break;
+        const auto offset = static_cast<int>(time - slot.t0);
+        const int n = std::min(fadeFrames_ - got, slot.frames - offset);
+        if (n <= 0) continue;
+        const float* src = slotLeft(index);
+        std::copy_n(src + offset, n, next + got);
+        std::copy_n(src + kSlotFrames + offset, n, next + fadeFrames_ + got);
+        got += n;
+        time += static_cast<std::uint64_t>(n);
+    }
+    // A tail that is still running carries on underneath the new one.
+    const int kept = tailLen_ - tailPos_;
+    const float level = static_cast<float>(std::clamp(fadeInPos_, 0, fadeFrames_)) /
+                        static_cast<float>(fadeFrames_);
+    const float step = level / static_cast<float>(got + 1);
+    for (int side = 0; side < 2; ++side) {
+        float* out = tail + side * fadeFrames_;
+        const float* in = next + side * fadeFrames_;
+        std::copy(out + tailPos_, out + tailLen_, out);
+        std::fill(out + kept, out + fadeFrames_, 0.0f);
+        for (int i = 0; i < got; ++i) out[i] += in[i] * (step * static_cast<float>(got - i));
+    }
+    tailPos_ = 0;
+    tailLen_ = std::max(kept, got);
+}
+
+void FilePlayer::syncGeneration(std::uint32_t gen) noexcept {
     if (gen == consumerGen_) return;
     consumerGen_ = gen;
     playTime_ = 0;
@@ -357,13 +401,31 @@ void FilePlayer::pull(float* left, float* right, int frames) noexcept {
     if (PlaybackGroup* group = group_.load(std::memory_order_acquire)) {
         applyGroupCommand(group->latched());
     }
-    syncGeneration();
+    // Read once: a transport call during this block takes effect on the next.
+    const std::uint32_t gen = gen_.load(std::memory_order_acquire);
+    const bool playing = state() == State::Playing;
+    if (!playing || gen != consumerGen_) {
+        if (sounding_) captureTail(); // before the old position is thrown away
+        sounding_ = false;
+        fadeInPos_ = -1;
+    }
+    syncGeneration(gen);
 
     const auto silence = [&](int from) {
         if (from < frames) {
             std::memset(left + from, 0, static_cast<std::size_t>(frames - from) * sizeof(float));
             std::memset(right + from, 0, static_cast<std::size_t>(frames - from) * sizeof(float));
         }
+    };
+
+    const auto mixTail = [&] {
+        const int n = std::min(frames, tailLen_ - tailPos_);
+        const float* tail = fade_.data() + tailPos_;
+        for (int i = 0; i < n; ++i) {
+            left[i] += tail[i];
+            right[i] += tail[fadeFrames_ + i];
+        }
+        tailPos_ += n;
     };
 
     // Retire stale-generation slots so the reader never stalls behind them.
@@ -376,9 +438,10 @@ void FilePlayer::pull(float* left, float* right, int frames) noexcept {
         tail_.store(tail, std::memory_order_release);
     };
 
-    if (state() != State::Playing) {
+    if (!playing) {
         dropStale();
         silence(0);
+        mixTail();
         return;
     }
 
@@ -386,6 +449,7 @@ void FilePlayer::pull(float* left, float* right, int frames) noexcept {
     int produced = 0;
     std::uint64_t pos = position_.load(std::memory_order_relaxed);
     bool underran = false;
+    int heard = 0; // where the last run of file audio ends in this block
     std::uint64_t lostFrames = 0;
     while (produced < frames) {
         std::uint64_t tail = tail_.load(std::memory_order_relaxed);
@@ -462,7 +526,16 @@ void FilePlayer::pull(float* left, float* right, int frames) noexcept {
         std::memcpy(left + produced, src + offset, static_cast<std::size_t>(n) * sizeof(float));
         std::memcpy(right + produced, src + kSlotFrames + offset,
                     static_cast<std::size_t>(n) * sizeof(float));
+        if (fadeInPos_ < 0) {
+            fadeInPos_ = slot.filePos + static_cast<std::uint64_t>(offset) == 0 ? fadeFrames_ : 0;
+        }
+        for (int i = produced; fadeInPos_ < fadeFrames_ && i < produced + n; ++i, ++fadeInPos_) {
+            const float g = static_cast<float>(fadeInPos_) / static_cast<float>(fadeFrames_);
+            left[i] *= g;
+            right[i] *= g;
+        }
         produced += n;
+        heard = produced;
         playTime_ += static_cast<std::uint64_t>(n);
         pos = std::min<std::uint64_t>(slot.filePos + static_cast<std::uint64_t>(offset + n), length_);
         if (offset + n >= slot.frames) {
@@ -470,6 +543,8 @@ void FilePlayer::pull(float* left, float* right, int frames) noexcept {
         }
     }
     silence(produced);
+    sounding_ = heard == frames;
+    mixTail();
     position_.store(pos, std::memory_order_release);
     if (underran) {
         underruns_.fetch_add(1, std::memory_order_relaxed);

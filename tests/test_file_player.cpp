@@ -570,6 +570,9 @@ TEST_CASE("file player mono files feed both sides") {
     }
 }
 
+// Frames a pause, stop or seek fades over: 5 ms at 48 kHz.
+constexpr int kFade = 240;
+
 TEST_CASE("file player transport: pause, resume, stop, seek") {
     TempDir dir;
     const int frames = 20000;
@@ -587,18 +590,18 @@ TEST_CASE("file player transport: pause, resume, stop, seek") {
     player.pause();
     CHECK(player.state() == FilePlayer::State::Paused);
     Pulled silent = pullPaced(player, 500, 250);
-    CHECK(std::all_of(silent.left.begin(), silent.left.end(), [](float v) { return v == 0.0f; }));
+    CHECK(std::all_of(silent.left.begin() + kFade, silent.left.end(), [](float v) { return v == 0.0f; }));
     CHECK(player.positionFrames() == 1000);
 
     player.play(); // resume exactly where it paused
     Pulled b = pullPaced(player, 500, 250);
-    for (std::size_t i = 0; i < 500; ++i) REQUIRE(b.left[i] == signal[1000 + i]);
+    for (std::size_t i = kFade; i < 500; ++i) REQUIRE(b.left[i] == signal[1000 + i]);
 
     player.seek(7000);
     CHECK(player.positionFrames() == 7000);
     REQUIRE(waitFor([&] { return player.isReady(); }));
     Pulled c = pullPaced(player, 600, 200);
-    for (std::size_t i = 0; i < 600; ++i) REQUIRE(c.left[i] == signal[7000 + i]);
+    for (std::size_t i = kFade; i < 600; ++i) REQUIRE(c.left[i] == signal[7000 + i]);
     CHECK(player.positionFrames() == 7600);
     CHECK(player.underrunCount() == 0); // a seek's pre-roll is not an underrun
 
@@ -607,8 +610,8 @@ TEST_CASE("file player transport: pause, resume, stop, seek") {
     CHECK(player.positionFrames() == 0);
     REQUIRE(waitFor([&] { return player.isReady(); }));
     player.play();
-    Pulled d = pullPaced(player, 300, 300);
-    for (std::size_t i = 0; i < 300; ++i) REQUIRE(d.left[i] == signal[i]);
+    Pulled d = pullPaced(player, 300, 300); // what was stopped fades out underneath
+    for (std::size_t i = kFade; i < 300; ++i) REQUIRE(d.left[i] == signal[i]);
 
     // Seeking past the end clamps; the player ends cleanly.
     player.seek(999999);
@@ -620,8 +623,8 @@ TEST_CASE("file player transport: pause, resume, stop, seek") {
     CHECK(player.state() == FilePlayer::State::Ended);
     player.play(); // restarts from the top
     REQUIRE(waitFor([&] { return player.isReady(); }));
-    Pulled e = pullPaced(player, 100, 100);
-    for (std::size_t i = 0; i < 100; ++i) REQUIRE(e.left[i] == signal[i]);
+    Pulled e = pullPaced(player, 400, 100);
+    for (std::size_t i = kFade; i < 400; ++i) REQUIRE(e.left[i] == signal[i]);
 }
 
 TEST_CASE("file player loops seamlessly") {
@@ -822,13 +825,13 @@ TEST_CASE("players started together by a group stay sample-aligned") {
     runBlocks(2, oa, ob, oc);
     CHECK(pa.state() == FilePlayer::State::Paused);
     CHECK(pb.state() == FilePlayer::State::Paused);
-    CHECK(std::all_of(oa.begin(), oa.end(), [](float v) { return v == 0.0f; }));
+    CHECK(std::all_of(oa.begin() + kFade, oa.end(), [](float v) { return v == 0.0f; }));
     CHECK(pa.positionFrames() == pb.positionFrames());
 
     CHECK(group.playAll(std::uint64_t{12345}, 5.0));
     oa.clear(); ob.clear(); oc.clear();
     runBlocks(10, oa, ob, oc);
-    for (std::size_t i = 0; i < oa.size(); ++i) {
+    for (std::size_t i = kFade; i < oa.size(); ++i) {
         REQUIRE(oa[i] == a[12345 + i]);
         REQUIRE(ob[i] == b[12345 + i]);
     }
@@ -958,4 +961,134 @@ TEST_CASE("turning loop on after the reader reached the end still loops") {
         player.pull(l.data(), r.data(), 256);
     }
     CHECK(player.state() == FilePlayer::State::Playing);
+}
+
+namespace {
+
+// Half scale on every frame, so a jump in what comes out is a click.
+std::string writeDc(const TempDir& dir, const std::string& name, float value) {
+    const std::string path = dir.file(name);
+    const std::vector<float> dc(48000, value);
+    REQUIRE(writeStreaming(path, dc, 1, 48000, WavSampleFormat::Float32));
+    return path;
+}
+
+float largestStep(const std::vector<float>& v) {
+    float step = 0.0f;
+    for (std::size_t i = 1; i < v.size(); ++i) step = std::max(step, std::fabs(v[i] - v[i - 1]));
+    return step;
+}
+
+// Appends `blocks` blocks of 64, shorter than a fade.
+void pullBlocks(FilePlayer& player, int blocks, std::vector<float>& out) {
+    const Pulled got = pullPaced(player, blocks * 64, 64);
+    out.insert(out.end(), got.left.begin(), got.left.end());
+}
+
+constexpr float kSmooth = 0.005f; // half scale over 5 ms is about 0.002 a frame
+
+} // namespace
+
+TEST_CASE("pausing, resuming, seeking and stopping a recording do not click") {
+    TempDir dir;
+    FilePlayer player;
+    REQUIRE(player.open(writeDc(dir, "dc.wav", 0.5f), 48000, 512));
+    REQUIRE(waitFor([&] { return player.isReady(); }));
+    player.play();
+    std::vector<float> out;
+    pullBlocks(player, 20, out);
+    CHECK(out.front() == 0.5f); // from frame 0 the file starts as it is
+
+    const auto step = [&](const char* what, const std::function<void()>& act) {
+        const std::size_t from = out.size() - 1;
+        act();
+        pullBlocks(player, 1, out);
+        REQUIRE(waitFor([&] { return player.isReady(); }));
+        pullBlocks(player, 10, out);
+        const std::vector<float> part(out.begin() + static_cast<std::ptrdiff_t>(from), out.end());
+        INFO(what << ": largest step " << largestStep(part));
+        CHECK(largestStep(part) < kSmooth);
+    };
+    step("pause", [&] { player.pause(); });
+    CHECK(player.positionFrames() == 20 * 64);
+    CHECK(out.back() == 0.0f);
+    step("resume", [&] { player.play(); });
+    CHECK(out.back() == 0.5f);
+    step("seek", [&] { player.seek(20000); });
+    CHECK(out.back() == 0.5f);
+    step("stop", [&] { player.stop(); });
+    CHECK(out.back() == 0.0f);
+    CHECK(player.positionFrames() == 0);
+    CHECK(player.underrunCount() == 0);
+}
+
+TEST_CASE("a pause with little queued fades what there is") {
+    TempDir dir;
+    FilePlayer player;
+    REQUIRE(player.open(writeDc(dir, "dc.wav", 0.5f), 48000, 1024, nullptr, 0.5));
+    REQUIRE(waitFor([&] { return player.queuedSlots() >= 8; }));
+    player.holdReader(true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    player.play();
+    std::vector<float> l(1024);
+    std::vector<float> r(1024);
+    const int queued = static_cast<int>(player.queuedSlots()) * FilePlayer::kSlotFrames;
+    for (int left = queued - 100; left > 0; left -= 1024) {
+        player.pull(l.data(), r.data(), std::min(left, 1024));
+    }
+    player.pause();
+    player.pull(l.data(), r.data(), 256);
+    std::vector<float> out{0.5f};
+    out.insert(out.end(), l.begin(), l.begin() + 256);
+    CHECK(out[1] > 0.45f);
+    CHECK(out[100] > 0.0f);
+    CHECK(out[101] == 0.0f);
+    CHECK(largestStep(out) < 2.0f * kSmooth);
+}
+
+TEST_CASE("a group fades its members on the same block") {
+    TempDir dir;
+    FilePlayer pa;
+    FilePlayer pb;
+    REQUIRE(pa.open(writeDc(dir, "a.wav", 0.5f), 48000, 512));
+    REQUIRE(pb.open(writeDc(dir, "b.wav", -0.5f), 48000, 512));
+    PlaybackGroup group;
+    group.add(pa);
+    group.add(pb);
+    CHECK(group.playAll(std::uint64_t{1000}, 5.0));
+
+    std::vector<float> a{0.0f};
+    std::vector<float> b{0.0f};
+    const auto run = [&](int blocks) {
+        std::vector<float> l(64);
+        std::vector<float> r(64);
+        for (int i = 0; i < blocks; ++i) {
+            const auto fed = [](const FilePlayer& p) { return p.queuedSlots() >= 2 || !p.isPlaying(); };
+            REQUIRE(waitFor([&] { return fed(pa) && fed(pb); }));
+            group.beginBlock();
+            pa.pull(l.data(), r.data(), 64);
+            a.insert(a.end(), l.begin(), l.end());
+            pb.pull(l.data(), r.data(), 64);
+            b.insert(b.end(), l.begin(), l.end());
+        }
+    };
+    const auto check = [&] {
+        for (std::size_t i = 0; i < a.size(); ++i) REQUIRE(a[i] == -b[i]);
+        INFO("largest step " << largestStep(a));
+        CHECK(largestStep(a) < kSmooth);
+    };
+    run(10); // a start in the middle fades in
+    check();
+    group.pauseAll();
+    run(10);
+    CHECK(a.back() == 0.0f);
+    CHECK(pa.positionFrames() == 1000 + 10 * 64);
+    check();
+    CHECK(group.playAll(5.0));
+    run(10);
+    check();
+    group.stopAll();
+    run(10);
+    CHECK(a.back() == 0.0f);
+    check();
 }

@@ -103,6 +103,10 @@ class PlaybackGroup;
 // without advancing the clock (not an underrun) unless the start was
 // group-triggered (see PlaybackGroup), where the clock runs from the trigger.
 //
+// So that the transport does not click, about 5 ms of the file go on fading out
+// after a pause, stop or seek, and playback that starts anywhere but at frame 0
+// fades in as long. From frame 0 the samples are the file's own.
+//
 // Transport calls are message-thread (play/pause/stop/seek/setLoop); pull() and
 // the group hook are audio-thread. open()/close() must not overlap pull().
 class FilePlayer {
@@ -187,7 +191,8 @@ private:
 
     void readerLoop();
     void requestSeek(std::uint64_t frame) noexcept;
-    void syncGeneration() noexcept;
+    void syncGeneration(std::uint32_t gen) noexcept;
+    void captureTail() noexcept;
     float* slotLeft(std::size_t index) noexcept {
         return data_.data() + index * 2 * static_cast<std::size_t>(kSlotFrames);
     }
@@ -221,6 +226,13 @@ private:
     std::uint64_t playTime_ = 0;
     bool gotData_ = false;
     std::uint64_t appliedGroupSeq_ = 0;
+    // Four rows of fadeFrames_: the fading tail (left, right), then scratch.
+    std::vector<float> fade_;
+    int fadeFrames_ = 1;
+    int tailPos_ = 0;
+    int tailLen_ = 0;
+    int fadeInPos_ = -1;    // -1 until the first sample of a start is known
+    bool sounding_ = false; // the last block ended on the file, not on silence
 
     std::unique_ptr<WavFileStream> stream_;
     std::thread thread_;
