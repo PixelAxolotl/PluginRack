@@ -137,6 +137,18 @@ TEST_CASE("turning a limiter's input does not crackle") {
           < kQuiet);
 }
 
+TEST_CASE("turning a limiter's ceiling does not crackle") {
+    LimiterProcessor processor;
+    processor.prepare(kRate);
+    auto effect = makeDefaultLimiterEffect(1);
+    effect.inputGainDb = 18.0f;
+    effect.ceilingDb = -6.0f;
+    const auto crackle = [&](auto turn) { return crackleDb(processor, effect, turn); };
+    CHECK(crackle([](auto&, float) {}) < kQuiet);
+    CHECK(crackle([](auto& e, float x) { e.ceilingDb = -12.0f * x; }) < kQuiet);
+    CHECK(crackle([](auto& e, float x) { e.ceilingDb = 12.0f * x - 12.0f; }) < kQuiet);
+}
+
 TEST_CASE("turning a multiband's knobs does not crackle") {
     MultibandProcessor processor;
     processor.prepare(kRate, kBlock);

@@ -10,6 +10,10 @@ namespace pluginrack {
 
 using dsp::Quad;
 
+namespace {
+constexpr double kCeilingFadeSeconds = 0.005;
+} // namespace
+
 LimiterEffect makeDefaultLimiterEffect(std::uint32_t id) {
     LimiterEffect effect;
     effect.id = id;
@@ -36,6 +40,7 @@ void LimiterProcessor::prepare(double sampleRate) {
     ensureDelay();
     designTruePeakKernel();
     input_.setTime(sampleRate_, 10.0f);
+    fadeLength_ = std::max(1, static_cast<int>(sampleRate_ * kCeilingFadeSeconds));
     reset();
 }
 
@@ -50,6 +55,8 @@ void LimiterProcessor::setEffect(const LimiterEffect& effect) {
 
 void LimiterProcessor::reset() noexcept {
     input_.reset();
+    ceiling_ = 0.0f;
+    fadeLeft_ = 0;
     gain_ = 1.0f; reductionDb_ = 0.0f;
     windowHead_ = 0;
     windowCount_ = 0;
@@ -108,7 +115,7 @@ void LimiterProcessor::ensureDelay() {
     if (need <= delayCapacity_) return;
     delayL_.assign(static_cast<std::size_t>(need), 0.0f);
     delayR_.assign(static_cast<std::size_t>(need), 0.0f);
-    windowGain_.assign(static_cast<std::size_t>(need), 1.0f);
+    windowPeak_.assign(static_cast<std::size_t>(need), 0.0f);
     windowAt_.assign(static_cast<std::size_t>(need), 0);
     windowHead_ = 0;
     windowCount_ = 0;
@@ -116,10 +123,10 @@ void LimiterProcessor::ensureDelay() {
     delayWrite_ = 0;
 }
 
-// Adds the gain the newest sample needs and returns the lowest gain any sample
-// still in the look-ahead line needs. Every sample enters and leaves the ring
-// once, so the cost per sample stays constant however long the look-ahead is.
-float LimiterProcessor::pushNeededGain(float needed, int lookahead) noexcept {
+// Adds the newest sample's peak, 0 when it is under the ceiling, and returns the
+// highest peak still in the look-ahead line. Every sample enters and leaves the
+// ring once, so the cost per sample stays constant however long the look-ahead is.
+float LimiterProcessor::pushPeak(float peak, int lookahead) noexcept {
     const int cap = delayCapacity_;
     const std::uint32_t now = frameCounter_++;
     const auto slot = [this, cap](int offset) {
@@ -134,13 +141,20 @@ float LimiterProcessor::pushNeededGain(float needed, int lookahead) noexcept {
     }
     // Samples under the ceiling never bound the gain, so they are not stored:
     // an empty ring means nothing in the line needs reduction.
-    if (needed >= 1.0f) return windowCount_ > 0 ? windowGain_[slot(0)] : 1.0f;
-    // An older sample that needs less reduction can never be the minimum again.
-    while (windowCount_ > 0 && windowGain_[slot(windowCount_ - 1)] >= needed) --windowCount_;
-    windowGain_[slot(windowCount_)] = needed;
+    if (peak <= 0.0f) return windowCount_ > 0 ? windowPeak_[slot(0)] : 0.0f;
+    // An older sample with a lower peak can never be the maximum again.
+    while (windowCount_ > 0 && windowPeak_[slot(windowCount_ - 1)] <= peak) --windowCount_;
+    windowPeak_[slot(windowCount_)] = peak;
     windowAt_[slot(windowCount_)] = now;
     ++windowCount_;
-    return windowGain_[slot(0)];
+    return windowPeak_[slot(0)];
+}
+
+// The ceiling for the next sample. It moves over a few milliseconds: at once,
+// a peak that was under the old one would be cut within a single sample.
+float LimiterProcessor::ceilingInUse() const noexcept {
+    const float left = static_cast<float>(fadeLeft_) / static_cast<float>(fadeLength_);
+    return ceiling_ + (ceilingFrom_ - ceiling_) * left * left * (3.0f - 2.0f * left);
 }
 
 void LimiterProcessor::process(float* left, float* right, int frames) noexcept {
@@ -148,7 +162,14 @@ void LimiterProcessor::process(float* left, float* right, int frames) noexcept {
     if (delayCapacity_ <= 0) ensureDelay();
     if (truePeakReach_ <= 0.0f) designTruePeakKernel();
     input_.setTarget(dsp::dbToGain(std::clamp(fx::sanitize(effect_.inputGainDb), -48.0f, 48.0f)));
-    const float ceilingGain = dsp::dbToGain(std::clamp(effect_.ceilingDb, -12.0f, 0.0f));
+    const float ceilingGain = dsp::dbToGain(std::clamp(fx::sanitize(effect_.ceilingDb), -12.0f, 0.0f));
+    if (ceiling_ == 0.0f) ceiling_ = ceilingGain;
+    else if (ceiling_ != ceilingGain) {
+        // From wherever a fade still under way has got to.
+        ceilingFrom_ = ceilingInUse();
+        ceiling_ = ceilingGain;
+        fadeLeft_ = fadeLength_;
+    }
     const float release = dsp::smoothingCoeff(sampleRate_, std::clamp(effect_.releaseMs, 1.0f, 2000.0f));
     const int la = lookaheadSamples();
     for (int count = 0; frames > 0; frames -= count, left += count, right += count) {
@@ -237,11 +258,21 @@ void LimiterProcessor::processRun(float* left, float* right, int frames, float c
         // leaves the delay line `lookahead` samples later, so the gain may only
         // rise as far as every peak still in the line allows. That holds it down
         // for one peak and for a smaller one following it.
-        float targetGain = 1.0f;
+        float highestPeak = 0.0f;
         if (!idle) {
-            const bool over = !harmless && level[i] > ceiling && level[i] > 1.0e-8f;
-            targetGain = pushNeededGain(over ? std::min(1.0f, ceiling / level[i]) : 1.0f, lookahead);
+            const bool over = !harmless && level[i] > ceiling;
+            highestPeak = pushPeak(over ? level[i] : 0.0f, lookahead);
         }
+        float now = ceiling;
+        if (fadeLeft_ > 0) {
+            const float before = ceilingInUse();
+            --fadeLeft_;
+            now = ceilingInUse();
+            // A gain still being let go comes down with what the peaks ask for,
+            // or it would only move in steps, at the next crest.
+            if (now < before && highestPeak > now) gain *= now / std::min(before, highestPeak);
+        }
+        const float targetGain = highestPeak > now ? now / highestPeak : 1.0f;
         gain = targetGain <= gain ? targetGain : gain + (targetGain - gain) * release;
         left[i] = ringL[read] * gain;
         right[i] = ringR[read] * gain;
