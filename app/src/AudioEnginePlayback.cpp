@@ -336,6 +336,8 @@ void AudioEngine::refreshPlaybackSources() {
     struct Job {
         std::uint32_t id = 0;
         juce::File file;
+        double seconds = 0.0;
+        bool playing = false;
     };
     std::vector<Job> jobs;
     double rate = 0.0;
@@ -353,9 +355,19 @@ void AudioEngine::refreshPlaybackSources() {
             const bool needs = channel->player != nullptr
                                    ? channel->player->engineRate() != want
                                    : channel->playbackError.isEmpty();
-            if (needs) jobs.push_back({channel->id, juce::File(juce::String(channel->playbackFile))});
+            if (!needs) continue;
+            Job job{channel->id, juce::File(juce::String(channel->playbackFile))};
+            if (channel->player != nullptr) {
+                // All of them stop on this block: opening the files takes a
+                // while, and the tracks of a take must go on in step.
+                job.seconds = channel->player->positionSeconds();
+                job.playing = channel->player->isPlaying();
+                channel->player->pause();
+            }
+            jobs.push_back(std::move(job));
         }
     }
+    std::vector<std::shared_ptr<pluginrack::FilePlayer>> resume;
     for (const auto& job : jobs) {
         juce::String error;
         std::shared_ptr<pluginrack::FilePlayer> fresh;
@@ -374,13 +386,9 @@ void AudioEngine::refreshPlaybackSources() {
             retired = std::move(channel->player);
             if (fresh != nullptr) {
                 fresh->setLoop(channel->playbackLoop);
-                if (retired != nullptr) {
-                    // Carry the position and play state across a rate change.
-                    const double seconds = retired->positionSeconds();
-                    const bool wasPlaying = retired->isPlaying();
-                    fresh->seek(static_cast<std::uint64_t>(seconds * fresh->engineRate()));
-                    if (wasPlaying) fresh->play();
-                }
+                // Carry the position and play state across a rate change.
+                fresh->seek(static_cast<std::uint64_t>(std::llround(job.seconds * fresh->engineRate())));
+                if (job.playing) resume.push_back(fresh);
                 playbackGroup_.add(*fresh);
             }
             if (retired != nullptr) playbackGroup_.remove(*retired);
@@ -389,4 +397,11 @@ void AudioEngine::refreshPlaybackSources() {
         }
         retired.reset();
     }
+    if (resume.empty()) return;
+    const auto ready = [](const auto& player) { return player->isReady(); };
+    for (int wait = 0; wait < 100 && !std::all_of(resume.begin(), resume.end(), ready); ++wait)
+        juce::Thread::sleep(5);
+    // render() cannot run in between, so they start on the same block.
+    const juce::ScopedLock lock(stateLock);
+    for (const auto& player : resume) player->play();
 }
