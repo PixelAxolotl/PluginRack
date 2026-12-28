@@ -312,19 +312,23 @@ juce::Array<juce::File> AudioEngine::listRecordedTakes(int maxTakes) const {
         if (recordFolder_.isNotEmpty() && root.isDirectory()) {
             // Any folder holding WAV files is a take: the recorder adds "_2" to
             // a name already used, and the Record tab lets takes be renamed.
+            // The listing brings each folder's time along; the patch bay comes
+            // here every two seconds, and asking the disk again for every
+            // comparison took most of that.
+            std::vector<std::pair<juce::Time, juce::File>> found;
             for (const auto& entry : juce::RangedDirectoryIterator(root, false, "*", juce::File::findDirectories)) {
                 const auto folder = entry.getFile();
                 for (const auto& wav : juce::RangedDirectoryIterator(folder, false, "*.wav")) {
                     juce::ignoreUnused(wav);
-                    takeCache_.add(folder);
+                    found.emplace_back(entry.getModificationTime(), folder);
                     break;
                 }
             }
-            std::sort(takeCache_.begin(), takeCache_.end(), [](const juce::File& a, const juce::File& b) {
-                const auto ta = a.getLastModificationTime();
-                const auto tb = b.getLastModificationTime();
-                return ta != tb ? ta > tb : a.getFileName() > b.getFileName();
+            std::sort(found.begin(), found.end(), [](const auto& a, const auto& b) {
+                return a.first != b.first ? a.first > b.first
+                                          : a.second.getFileName() > b.second.getFileName();
             });
+            for (const auto& take : found) takeCache_.add(take.second);
         }
     }
     auto takes = takeCache_;
