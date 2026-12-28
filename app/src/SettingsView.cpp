@@ -1196,8 +1196,11 @@ void SettingsView::pollAutoReload() {
     if (!audioEngine.getAutoReloadDevices() || audioEngine.isOpeningDevices()) return;
 
     const auto watched = audioEngine.getWatchedDevices();
+    if (watched.empty()) return;
     const auto now = juce::Time::getMillisecondCounter();
-    for (const auto& device : reloadDevices_) {
+    // Asked from the engine: the list on this page is only kept up to date
+    // while the page is on screen.
+    for (const auto& device : audioEngine.getReloadableDevices()) {
         const std::pair<bool, std::uint32_t> key{device.isInput, device.stripId};
         const bool isWatched = std::any_of(watched.begin(), watched.end(),
                                            [&device](const pluginrack::WatchedDevice& entry) {
@@ -1205,15 +1208,6 @@ void SettingsView::pollAutoReload() {
                                                       && entry.stripId == device.stripId;
                                            });
         if (!isWatched) continue;
-
-        // A device that is not installed cannot be reopened. Skip it without
-        // spending one of the bounded rounds, so re-plugging it retries at once.
-        const auto present = device.isInput ? audioEngine.getAvailableInputDevices()
-                                            : audioEngine.getAvailableOutputDevices();
-        if (!present.isEmpty() && present.indexOf(device.deviceName, true) < 0
-            && !isSystemDefaultName(device.deviceName)
-            && !isSilentDeviceName(device.deviceName))
-            continue;
 
         // Health-driven recovery: a starving stream is yellow/red before it
         // raises a hard error, so the same bounded 3 x 5 s reload backoff now
@@ -1234,6 +1228,16 @@ void SettingsView::pollAutoReload() {
             state = {0, 0}; // healthy again: the next error starts over
             continue;
         }
+
+        // A device that is not installed cannot be reopened. Skip it without
+        // spending one of the bounded rounds, so re-plugging it retries at once.
+        const auto present = device.isInput ? audioEngine.getAvailableInputDevices()
+                                            : audioEngine.getAvailableOutputDevices();
+        if (!present.isEmpty() && present.indexOf(device.deviceName, true) < 0
+            && !isSystemDefaultName(device.deviceName)
+            && !isSilentDeviceName(device.deviceName))
+            continue;
+
         if (state.second >= kMaxAutoReloadRounds) continue;
         if (state.first != 0 && now - state.first < kAutoReloadCooldownMs) continue;
         // One reopen at a time: the rest wait for the next tick instead of
