@@ -2,12 +2,12 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
 
+#include "pluginrack/CopyableAtomic.h"
 #include "pluginrack/Fft.h"
 
 namespace pluginrack {
@@ -188,11 +188,6 @@ inline int spectralDenoiserLatencySamples(const SpectralDenoiserEffect& effect) 
 // per-side masks that use the same noise estimate.
 class SpectralDenoiserProcessor {
 public:
-    SpectralDenoiserProcessor() = default;
-    SpectralDenoiserProcessor(const SpectralDenoiserProcessor& other);
-    SpectralDenoiserProcessor& operator=(const SpectralDenoiserProcessor& other);
-    ~SpectralDenoiserProcessor() = default;
-
     void prepare(double sampleRate);
     void setEffect(const SpectralDenoiserEffect& effect);
     void process(float* left, float* right, int frames) noexcept;
@@ -284,13 +279,13 @@ private:
     float attackCoeff_ = 0.2f;
     float releaseCoeff_ = 0.05f;
     int learnTargetFrames_ = 375;
-    std::atomic<int> learnFrames_{0};
+    CopyableAtomic<int> learnFrames_{0};
 
-    std::atomic<bool> learnRequest_{false};
-    std::atomic<bool> learning_{false};
-    std::atomic<bool> profileReady_{false};
-    std::atomic<float> currentReductionDb_{0.0f};
-    std::array<std::atomic<float>, kSpectralDenoiserTrimBandCount> bandReductionDb_{};
+    CopyableAtomic<bool> learnRequest_{false};
+    CopyableAtomic<bool> learning_{false};
+    CopyableAtomic<bool> profileReady_{false};
+    CopyableAtomic<float> currentReductionDb_{0.0f};
+    std::array<CopyableAtomic<float>, kSpectralDenoiserTrimBandCount> bandReductionDb_{};
     // The bins on either side of each band's centre, for its reading.
     std::array<double, kSpectralDenoiserTrimBandCount> bandPosition_{};
 };

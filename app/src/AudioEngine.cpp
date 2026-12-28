@@ -30,6 +30,7 @@
 #include <mutex>
 #include <set>
 #include <thread>
+#include <utility>
 
 #if JUCE_WINDOWS
  #include <objbase.h>
@@ -4999,208 +5000,142 @@ void AudioEngine::setOutputFeedbackSuppressorRtaWeighting(std::uint32_t outputId
     }
 }
 
+// Gives a strip a new list of built-in effects of one kind. As many as before:
+// only their settings change. Otherwise the ones that stay keep their processor,
+// and with it their echo, their tail or their noise estimate. New ones are built
+// before the lock is taken. That takes up to a millisecond, and a mixer that
+// finds the lock taken plays a block of silence.
+template <typename Strip, typename Effect, typename Processor>
+void AudioEngine::setStripEffects(Strip* (AudioEngine::*find)(std::uint32_t), std::uint32_t stripId,
+                                  std::vector<Effect> Strip::*stored,
+                                  std::vector<Processor> Strip::*running,
+                                  const std::vector<Effect>& effects) {
+    constexpr auto isNew = static_cast<std::size_t>(-1);
+    // Holds the replaced processors in the end, to free them without the lock.
+    std::vector<Processor> next;
+    std::vector<std::size_t> from(effects.size(), isNew);
+    double rate = 0.0;
+    {
+        const juce::ScopedLock lock(stateLock);
+        auto* strip = (this->*find)(stripId);
+        if (strip == nullptr) return;
+        auto& processors = strip->*running;
+        if (processors.size() == effects.size()) {
+            strip->*stored = effects;
+            for (std::size_t i = 0; i < effects.size(); ++i) processors[i].setEffect(effects[i]);
+            // Bypass flags and look-ahead settings changed: the plan's step
+            // indices and the strip latency billing must follow.
+            rebuildRenderPlan(*strip, currentSampleRate);
+            bumpStructureRevision();
+            return;
+        }
+        const auto& before = strip->*stored;
+        for (std::size_t i = 0; i < effects.size(); ++i) {
+            for (std::size_t j = 0; j < juce::jmin(before.size(), processors.size()); ++j) {
+                if (before[j].id == effects[i].id) from[i] = j;
+            }
+        }
+        rate = currentSampleRate;
+    }
+    next.resize(effects.size());
+    const auto buildNew = [&] {
+        for (std::size_t i = 0; i < effects.size(); ++i) {
+            if (from[i] != isNew) continue;
+            next[i].prepare(rate);
+            next[i].setEffect(effects[i]);
+        }
+    };
+    buildNew();
+
+    const juce::ScopedLock lock(stateLock);
+    auto* strip = (this->*find)(stripId);
+    if (strip == nullptr) return;
+    if (std::exchange(rate, currentSampleRate) != currentSampleRate) buildNew();
+    auto& processors = strip->*running;
+    for (std::size_t i = 0; i < effects.size(); ++i) {
+        if (from[i] == isNew) continue;
+        next[i] = std::move(processors[from[i]]);
+        next[i].setEffect(effects[i]);
+    }
+    processors.swap(next);
+    strip->*stored = effects;
+    rebuildRenderPlan(*strip, currentSampleRate);
+    bumpStructureRevision();
+}
+
 void AudioEngine::setChannelEffects(
     std::uint32_t channelId, const std::vector<pluginrack::DynamicsEffect>& effects) {
-    const juce::ScopedLock lock(stateLock);
-    auto* channel = findChannel(channelId);
-    if (channel == nullptr) return;
-    channel->effects = effects;
-    // Rebuild only when the count changes: recreating the processors resets
-    // their envelopes, which clicks on every knob move.
-    if (channel->effectProcessors.size() == effects.size()) {
-        for (std::size_t i = 0; i < effects.size(); ++i)
-            channel->effectProcessors[i].setEffect(effects[i]);
-        // Bypass flags and look-ahead settings changed: the plan's step indices
-        // and the strip latency billing must follow.
-        rebuildRenderPlan(*channel, currentSampleRate);
-        bumpStructureRevision();
-        return;
-    }
-    channel->effectProcessors.clear();
-    channel->effectProcessors.reserve(effects.size());
-    for (const auto& effect : effects) {
-        pluginrack::DynamicsProcessor processor;
-        processor.prepare(currentSampleRate);
-        processor.setEffect(effect);
-        channel->effectProcessors.push_back(std::move(processor));
-    }
-    rebuildRenderPlan(*channel, currentSampleRate);
-    bumpStructureRevision();
+    setStripEffects(&AudioEngine::findChannel, channelId, &Channel::effects, &Channel::effectProcessors, effects);
 }
-
 void AudioEngine::setOutputEffects(
     std::uint32_t outputId, const std::vector<pluginrack::DynamicsEffect>& effects) {
-    const juce::ScopedLock lock(stateLock);
-    auto* output = findOutput(outputId);
-    if (output == nullptr) return;
-    output->effects = effects;
-    if (output->effectProcessors.size() == effects.size()) {
-        for (std::size_t i = 0; i < effects.size(); ++i)
-            output->effectProcessors[i].setEffect(effects[i]);
-        rebuildRenderPlan(*output, currentSampleRate);
-        bumpStructureRevision();
-        return;
-    }
-    output->effectProcessors.clear();
-    output->effectProcessors.reserve(effects.size());
-    for (const auto& effect : effects) {
-        pluginrack::DynamicsProcessor processor;
-        processor.prepare(currentSampleRate);
-        processor.setEffect(effect);
-        output->effectProcessors.push_back(std::move(processor));
-    }
-    rebuildRenderPlan(*output, currentSampleRate);
-    bumpStructureRevision();
+    setStripEffects(&AudioEngine::findOutput, outputId, &Output::effects, &Output::effectProcessors, effects);
 }
-
-template <typename Effect, typename Processor>
-void syncNewEffects(const std::vector<Effect>& effects,
-                    std::vector<Effect>& stored, std::vector<Processor>& processors,
-                    double rate) {
-    stored = effects;
-    if (processors.size() == effects.size()) {
-        for (std::size_t i = 0; i < effects.size(); ++i) processors[i].setEffect(effects[i]);
-        return;
-    }
-    processors.clear();
-    processors.reserve(effects.size());
-    for (const auto& effect : effects) {
-        Processor processor;
-        processor.prepare(rate);
-        processor.setEffect(effect);
-        processors.push_back(std::move(processor));
-    }
-}
-
 void AudioEngine::setChannelMultiband(std::uint32_t channelId, const std::vector<pluginrack::MultibandEffect>& effects) {
-    const juce::ScopedLock lock(stateLock);
-    auto* channel = findChannel(channelId);
-    if (channel == nullptr) return;
-    syncNewEffects(effects, channel->multibandEffects, channel->multibandProcessors, currentSampleRate);
-    rebuildRenderPlan(*channel, currentSampleRate);
-    bumpStructureRevision();
+    setStripEffects(&AudioEngine::findChannel, channelId, &Channel::multibandEffects,
+                    &Channel::multibandProcessors, effects);
 }
 void AudioEngine::setOutputMultiband(std::uint32_t outputId, const std::vector<pluginrack::MultibandEffect>& effects) {
-    const juce::ScopedLock lock(stateLock);
-    auto* output = findOutput(outputId);
-    if (output == nullptr) return;
-    syncNewEffects(effects, output->multibandEffects, output->multibandProcessors, currentSampleRate);
-    rebuildRenderPlan(*output, currentSampleRate);
-    bumpStructureRevision();
+    setStripEffects(&AudioEngine::findOutput, outputId, &Output::multibandEffects,
+                    &Output::multibandProcessors, effects);
 }
 void AudioEngine::setChannelDeEssers(std::uint32_t channelId, const std::vector<pluginrack::DeEsserEffect>& effects) {
-    const juce::ScopedLock lock(stateLock);
-    auto* channel = findChannel(channelId);
-    if (channel == nullptr) return;
-    syncNewEffects(effects, channel->deEsserEffects, channel->deEsserProcessors, currentSampleRate);
-    rebuildRenderPlan(*channel, currentSampleRate);
-    bumpStructureRevision();
+    setStripEffects(&AudioEngine::findChannel, channelId, &Channel::deEsserEffects,
+                    &Channel::deEsserProcessors, effects);
 }
 void AudioEngine::setOutputDeEssers(std::uint32_t outputId, const std::vector<pluginrack::DeEsserEffect>& effects) {
-    const juce::ScopedLock lock(stateLock);
-    auto* output = findOutput(outputId);
-    if (output == nullptr) return;
-    syncNewEffects(effects, output->deEsserEffects, output->deEsserProcessors, currentSampleRate);
-    rebuildRenderPlan(*output, currentSampleRate);
-    bumpStructureRevision();
+    setStripEffects(&AudioEngine::findOutput, outputId, &Output::deEsserEffects,
+                    &Output::deEsserProcessors, effects);
 }
 void AudioEngine::setChannelLimiters(std::uint32_t channelId, const std::vector<pluginrack::LimiterEffect>& effects) {
-    const juce::ScopedLock lock(stateLock);
-    auto* channel = findChannel(channelId);
-    if (channel == nullptr) return;
-    syncNewEffects(effects, channel->limiterEffects, channel->limiterProcessors, currentSampleRate);
-    rebuildRenderPlan(*channel, currentSampleRate);
-    bumpStructureRevision();
+    setStripEffects(&AudioEngine::findChannel, channelId, &Channel::limiterEffects,
+                    &Channel::limiterProcessors, effects);
 }
 void AudioEngine::setOutputLimiters(std::uint32_t outputId, const std::vector<pluginrack::LimiterEffect>& effects) {
-    const juce::ScopedLock lock(stateLock);
-    auto* output = findOutput(outputId);
-    if (output == nullptr) return;
-    syncNewEffects(effects, output->limiterEffects, output->limiterProcessors, currentSampleRate);
-    rebuildRenderPlan(*output, currentSampleRate);
-    bumpStructureRevision();
+    setStripEffects(&AudioEngine::findOutput, outputId, &Output::limiterEffects,
+                    &Output::limiterProcessors, effects);
 }
 void AudioEngine::setChannelFeedbackSuppressors(std::uint32_t channelId, const std::vector<pluginrack::FeedbackSuppressorEffect>& effects) {
-    const juce::ScopedLock lock(stateLock);
-    auto* channel = findChannel(channelId);
-    if (channel == nullptr) return;
-    syncNewEffects(effects, channel->feedbackSuppressorEffects, channel->feedbackSuppressorProcessors, currentSampleRate);
-    rebuildRenderPlan(*channel, currentSampleRate);
-    bumpStructureRevision();
+    setStripEffects(&AudioEngine::findChannel, channelId, &Channel::feedbackSuppressorEffects,
+                    &Channel::feedbackSuppressorProcessors, effects);
 }
 void AudioEngine::setOutputFeedbackSuppressors(std::uint32_t outputId, const std::vector<pluginrack::FeedbackSuppressorEffect>& effects) {
-    const juce::ScopedLock lock(stateLock);
-    auto* output = findOutput(outputId);
-    if (output == nullptr) return;
-    syncNewEffects(effects, output->feedbackSuppressorEffects, output->feedbackSuppressorProcessors, currentSampleRate);
-    rebuildRenderPlan(*output, currentSampleRate);
-    bumpStructureRevision();
+    setStripEffects(&AudioEngine::findOutput, outputId, &Output::feedbackSuppressorEffects,
+                    &Output::feedbackSuppressorProcessors, effects);
 }
 void AudioEngine::setChannelSpectralDenoisers(std::uint32_t channelId, const std::vector<pluginrack::SpectralDenoiserEffect>& effects) {
-    const juce::ScopedLock lock(stateLock);
-    auto* channel = findChannel(channelId);
-    if (channel == nullptr) return;
-    syncNewEffects(effects, channel->spectralDenoiserEffects, channel->spectralDenoiserProcessors, currentSampleRate);
-    rebuildRenderPlan(*channel, currentSampleRate);
-    bumpStructureRevision();
+    setStripEffects(&AudioEngine::findChannel, channelId, &Channel::spectralDenoiserEffects,
+                    &Channel::spectralDenoiserProcessors, effects);
 }
 void AudioEngine::setOutputSpectralDenoisers(std::uint32_t outputId, const std::vector<pluginrack::SpectralDenoiserEffect>& effects) {
-    const juce::ScopedLock lock(stateLock);
-    auto* output = findOutput(outputId);
-    if (output == nullptr) return;
-    syncNewEffects(effects, output->spectralDenoiserEffects, output->spectralDenoiserProcessors, currentSampleRate);
-    rebuildRenderPlan(*output, currentSampleRate);
-    bumpStructureRevision();
+    setStripEffects(&AudioEngine::findOutput, outputId, &Output::spectralDenoiserEffects,
+                    &Output::spectralDenoiserProcessors, effects);
 }
 void AudioEngine::setChannelGenerators(std::uint32_t channelId, const std::vector<pluginrack::GeneratorEffect>& effects) {
-    const juce::ScopedLock lock(stateLock);
-    auto* channel = findChannel(channelId);
-    if (channel == nullptr) return;
-    syncNewEffects(effects, channel->generatorEffects, channel->generatorProcessors, currentSampleRate);
-    rebuildRenderPlan(*channel, currentSampleRate);
-    bumpStructureRevision();
+    setStripEffects(&AudioEngine::findChannel, channelId, &Channel::generatorEffects,
+                    &Channel::generatorProcessors, effects);
 }
 void AudioEngine::setOutputGenerators(std::uint32_t outputId, const std::vector<pluginrack::GeneratorEffect>& effects) {
-    const juce::ScopedLock lock(stateLock);
-    auto* output = findOutput(outputId);
-    if (output == nullptr) return;
-    syncNewEffects(effects, output->generatorEffects, output->generatorProcessors, currentSampleRate);
-    rebuildRenderPlan(*output, currentSampleRate);
-    bumpStructureRevision();
+    setStripEffects(&AudioEngine::findOutput, outputId, &Output::generatorEffects,
+                    &Output::generatorProcessors, effects);
 }
 
 void AudioEngine::setChannelSaturations(std::uint32_t channelId, const std::vector<pluginrack::SaturationEffect>& effects) {
-    const juce::ScopedLock lock(stateLock);
-    auto* channel = findChannel(channelId);
-    if (channel == nullptr) return;
-    syncNewEffects(effects, channel->saturationEffects, channel->saturationProcessors, currentSampleRate);
-    rebuildRenderPlan(*channel, currentSampleRate);
-    bumpStructureRevision();
+    setStripEffects(&AudioEngine::findChannel, channelId, &Channel::saturationEffects,
+                    &Channel::saturationProcessors, effects);
 }
 void AudioEngine::setOutputSaturations(std::uint32_t outputId, const std::vector<pluginrack::SaturationEffect>& effects) {
-    const juce::ScopedLock lock(stateLock);
-    auto* output = findOutput(outputId);
-    if (output == nullptr) return;
-    syncNewEffects(effects, output->saturationEffects, output->saturationProcessors, currentSampleRate);
-    rebuildRenderPlan(*output, currentSampleRate);
-    bumpStructureRevision();
+    setStripEffects(&AudioEngine::findOutput, outputId, &Output::saturationEffects,
+                    &Output::saturationProcessors, effects);
 }
 
 void AudioEngine::setChannelReverbs(std::uint32_t channelId, const std::vector<pluginrack::ReverbEffect>& effects) {
-    const juce::ScopedLock lock(stateLock);
-    auto* channel = findChannel(channelId);
-    if (channel == nullptr) return;
-    syncNewEffects(effects, channel->reverbEffects, channel->reverbProcessors, currentSampleRate);
-    rebuildRenderPlan(*channel, currentSampleRate);
-    bumpStructureRevision();
+    setStripEffects(&AudioEngine::findChannel, channelId, &Channel::reverbEffects,
+                    &Channel::reverbProcessors, effects);
 }
 void AudioEngine::setOutputReverbs(std::uint32_t outputId, const std::vector<pluginrack::ReverbEffect>& effects) {
-    const juce::ScopedLock lock(stateLock);
-    auto* output = findOutput(outputId);
-    if (output == nullptr) return;
-    syncNewEffects(effects, output->reverbEffects, output->reverbProcessors, currentSampleRate);
-    rebuildRenderPlan(*output, currentSampleRate);
-    bumpStructureRevision();
+    setStripEffects(&AudioEngine::findOutput, outputId, &Output::reverbEffects,
+                    &Output::reverbProcessors, effects);
 }
 
 namespace {
@@ -5215,20 +5150,12 @@ std::size_t denoiserIndex(const Effects& effects, const Processors& processors, 
 } // namespace
 
 void AudioEngine::setChannelDelays(std::uint32_t channelId, const std::vector<pluginrack::DelayEffect>& effects) {
-    const juce::ScopedLock lock(stateLock);
-    auto* channel = findChannel(channelId);
-    if (channel == nullptr) return;
-    syncNewEffects(effects, channel->delayEffects, channel->delayProcessors, currentSampleRate);
-    rebuildRenderPlan(*channel, currentSampleRate);
-    bumpStructureRevision();
+    setStripEffects(&AudioEngine::findChannel, channelId, &Channel::delayEffects,
+                    &Channel::delayProcessors, effects);
 }
 void AudioEngine::setOutputDelays(std::uint32_t outputId, const std::vector<pluginrack::DelayEffect>& effects) {
-    const juce::ScopedLock lock(stateLock);
-    auto* output = findOutput(outputId);
-    if (output == nullptr) return;
-    syncNewEffects(effects, output->delayEffects, output->delayProcessors, currentSampleRate);
-    rebuildRenderPlan(*output, currentSampleRate);
-    bumpStructureRevision();
+    setStripEffects(&AudioEngine::findOutput, outputId, &Output::delayEffects,
+                    &Output::delayProcessors, effects);
 }
 
 void AudioEngine::startChannelDenoiserLearn(std::uint32_t channelId, std::uint32_t effectId) {

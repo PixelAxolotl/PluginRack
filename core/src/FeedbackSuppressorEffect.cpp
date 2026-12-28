@@ -58,68 +58,6 @@ float dynamicDepthDb(float maxDepthDb, float peakDbfs, float gateDb,
 }
 } // namespace
 
-FeedbackSuppressorProcessor::FeedbackSuppressorProcessor(
-    const FeedbackSuppressorProcessor& other) {
-    *this = other;
-}
-
-FeedbackSuppressorProcessor& FeedbackSuppressorProcessor::operator=(
-    const FeedbackSuppressorProcessor& other) {
-    if (this == &other) return *this;
-    sampleRate_ = other.sampleRate_;
-    effect_ = other.effect_;
-    notches_ = other.notches_;
-    candidates_ = other.candidates_;
-    attackStep_ = other.attackStep_;
-    releaseStep_ = other.releaseStep_;
-    holdSamples_ = other.holdSamples_;
-    detectorHighPass_ = other.detectorHighPass_;
-    detectorLowPass_ = other.detectorLowPass_;
-    for (std::size_t i = 0; i < publishedFreqs_.size(); ++i)
-        publishedFreqs_[i].store(
-            other.publishedFreqs_[i].load(std::memory_order_relaxed),
-            std::memory_order_relaxed);
-    for (std::size_t i = 0; i < publishedDepths_.size(); ++i)
-        publishedDepths_[i].store(
-            other.publishedDepths_[i].load(std::memory_order_relaxed),
-            std::memory_order_relaxed);
-    publishedCount_.store(other.publishedCount_.load(std::memory_order_relaxed),
-                          std::memory_order_relaxed);
-    analysisBuffer_ = other.analysisBuffer_;
-    analysisWrite_ = other.analysisWrite_;
-    analysisCount_ = other.analysisCount_;
-    framesSinceAnalysis_ = other.framesSinceAnalysis_;
-    fftReal_ = other.fftReal_;
-    fftImag_ = other.fftImag_;
-    mags_ = other.mags_;
-    fftLowReal_ = other.fftLowReal_;
-    fftLowImag_ = other.fftLowImag_;
-    magsLow_ = other.magsLow_;
-    highWindow_ = other.highWindow_;
-    lowWindow_ = other.lowWindow_;
-    highFft_ = other.highFft_;
-    lowFft_ = other.lowFft_;
-    peaks_ = other.peaks_;
-    detections_ = other.detections_;
-    analysisPass_ = other.analysisPass_;
-    reductionDb_ = other.reductionDb_;
-    resting_ = other.resting_;
-    sensitivityLinear_ = other.sensitivityLinear_;
-    gateOpen_ = other.gateOpen_;
-    gateEnergy_ = other.gateEnergy_;
-    gateWrite_ = other.gateWrite_;
-    gateWindow_ = other.gateWindow_;
-    gateEnergySum_ = other.gateEnergySum_;
-    gateOpenEnergy_ = other.gateOpenEnergy_;
-    gateCloseEnergy_ = other.gateCloseEnergy_;
-    gateCloseDwell_ = other.gateCloseDwell_;
-    gateResetDwell_ = other.gateResetDwell_;
-    gateClosedSamples_ = other.gateClosedSamples_;
-    gateFilled_ = other.gateFilled_;
-    stats_ = other.stats_;
-    return *this;
-}
-
 FeedbackSuppressorEffect makeDefaultFeedbackSuppressorEffect(std::uint32_t id) {
     FeedbackSuppressorEffect effect;
     effect.id = id;

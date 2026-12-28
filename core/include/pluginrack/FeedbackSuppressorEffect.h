@@ -2,12 +2,12 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <utility>
 #include <vector>
 
+#include "pluginrack/CopyableAtomic.h"
 #include "pluginrack/DspMath.h"
 #include "pluginrack/Fft.h"
 
@@ -144,13 +144,6 @@ std::vector<FeedbackSuppressorEffect> defaultFeedbackSuppressorEffects();
 
 class FeedbackSuppressorProcessor {
 public:
-    FeedbackSuppressorProcessor() = default;
-    // The published-notch atomics make the implicit copy/move operations
-    // deleted, but MixerEngine stores these in a growing std::vector. Copy the
-    // audio state explicitly instead; this only happens when the engine
-    // rebuilds a strip, never on the render thread.
-    FeedbackSuppressorProcessor(const FeedbackSuppressorProcessor& other);
-    FeedbackSuppressorProcessor& operator=(const FeedbackSuppressorProcessor& other);
     void prepare(double sampleRate);
     void setEffect(const FeedbackSuppressorEffect& effect);
     void process(float* left, float* right, int frames) noexcept;
@@ -241,9 +234,9 @@ private:
     float attackStep_ = 1.0f;
     float releaseStep_ = 1.0f;
     int holdSamples_ = 0;
-    std::array<std::atomic<float>, kMaxNotches> publishedFreqs_{};
-    std::array<std::atomic<float>, kMaxNotches> publishedDepths_{};
-    std::atomic<int> publishedCount_{0};
+    std::array<CopyableAtomic<float>, kMaxNotches> publishedFreqs_{};
+    std::array<CopyableAtomic<float>, kMaxNotches> publishedDepths_{};
+    CopyableAtomic<int> publishedCount_{0};
     // One ring per input channel: the low band compares per-channel power so
     // anti-phase feedback cannot cancel in a mono sum.
     std::array<std::vector<float>, 2> analysisBuffer_;

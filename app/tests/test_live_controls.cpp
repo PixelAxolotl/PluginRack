@@ -104,6 +104,41 @@ TEST_CASE("turning a send on creates the route when the channel has none") {
     CHECK(engine.makeScene(false).routes.size() == 1);
 }
 
+TEST_CASE("adding or removing an effect leaves the others of its kind playing") {
+    auto scene = twoChannelScene();
+    auto echo = pluginrack::makeDefaultDelayEffect(5);
+    echo.timeMs = 100.0f;
+    echo.feedback = 0.0f;
+    echo.mix = 1.0f;
+    auto other = pluginrack::makeDefaultDelayEffect(6);
+    other.mix = 0.0f;
+    scene.channels[0].chain = {{pluginrack::ChainItemType::Delay, 5}};
+    pluginrack::Route route;
+    route.channelId = 1;
+    route.outputId = 1;
+    scene.routes.push_back(route);
+
+    using Effects = std::vector<pluginrack::DelayEffect>;
+    for (const auto& [before, after] : {std::pair<Effects, Effects>{{echo}, {other, echo}},
+                                        std::pair<Effects, Effects>{{other, echo}, {echo}}}) {
+        scene.channels[0].delayEffects = before;
+        EngineHarness harness(scene, kFrames);
+        // The smoothers settle, then a click goes in.
+        for (int block = 0; block < 200; ++block) harness.renderBlock({});
+        auto click = level(0.0f);
+        click[0][0] = 1.0f;
+        harness.renderBlock({click});
+        harness.engine().setChannelDelays(1, after);
+        // It comes back a tenth of a second later.
+        float loudest = 0.0f;
+        for (int block = 0; block < 30; ++block) {
+            harness.renderBlock({});
+            loudest = juce::jmax(loudest, harness.output(0).getMagnitude(0, 0, kFrames));
+        }
+        REQUIRE(loudest > 0.2f);
+    }
+}
+
 TEST_CASE("disarming a track mid-take leaves the running take whole") {
     const juce::TemporaryFile temp("take");
     const auto folder = temp.getFile();

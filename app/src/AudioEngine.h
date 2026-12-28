@@ -1811,6 +1811,10 @@ private:
     LatencyPollTimer latencyPollTimer{*this};
     void pruneDetachedSends();
 
+    template <typename Strip, typename Effect, typename Processor>
+    void setStripEffects(Strip* (AudioEngine::*find)(std::uint32_t), std::uint32_t stripId,
+                         std::vector<Effect> Strip::*stored, std::vector<Processor> Strip::*running,
+                         const std::vector<Effect>& effects);
     Channel* findChannel(std::uint32_t channelId);
     // Locked copy of a recording channel's player (null when it has none).
     std::shared_ptr<pluginrack::FilePlayer> findPlayer(std::uint32_t channelId) const;
