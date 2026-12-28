@@ -125,8 +125,8 @@ void DeEsserProcessor::process(float* left, float* right, int frames) noexcept {
     float gain = gain_;
     // Sanitize at the door: one non-finite sample used to poison the envelope
     // and gain forever (and stay in the split forever).
-    dsp::copyFinite(left, left, frames);
-    dsp::copyFinite(right, right, frames);
+    dsp::copySound(left, left, frames);
+    dsp::copySound(right, right, frames);
     const auto run = [&](auto isSplit) {
         for (int i = 0; i < frames; ++i) {
             const Pair in = Pair::of(left[i], right[i]);

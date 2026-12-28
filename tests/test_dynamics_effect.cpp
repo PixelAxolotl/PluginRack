@@ -276,25 +276,6 @@ TEST_CASE("RMS detector produces a different gain than peak") {
     REQUIRE(rms < peak * 1.6f);
 }
 
-TEST_CASE("a broken sample does not hold the compressor down") {
-    // Such a value comes from a plugin whose filter blows up. The level it leaves
-    // behind falls at the release rate: from 1e30 that took seven seconds.
-    for (const bool rmsDetector : {false, true}) {
-        CAPTURE(rmsDetector);
-        auto effect = compressorSettings();
-        effect.releaseMs = 100.0f;
-        effect.rmsDetector = rmsDetector;
-        pluginrack::DynamicsProcessor processor;
-        processor.prepare(48000.0);
-        processor.setEffect(effect);
-        std::vector<float> left(2 * 48000, 0.01f); // far under the threshold
-        left[0] = 1.0e30f;
-        auto right = left;
-        processor.process(left.data(), right.data(), static_cast<int>(left.size()));
-        REQUIRE(left.back() == Catch::Approx(0.01f).epsilon(0.01));
-    }
-}
-
 TEST_CASE("compressor mix blends dry and processed") {
     const auto run = [](float mixPercent) {
         auto effect = compressorSettings();

@@ -151,6 +151,10 @@ void LimiterProcessor::process(float* left, float* right, int frames) noexcept {
     const int la = lookaheadSamples();
     for (int count = 0; frames > 0; frames -= count, left += count, right += count) {
         count = std::min(frames, kRun);
+        // Sanitize before the delay ring: one NaN would otherwise circulate
+        // through the look-ahead line long after the input is clean again.
+        dsp::copySound(left, left, count);
+        dsp::copySound(right, right, count);
         for (int i = 0; i < count; ++i) left[i] *= inputGain;
         for (int i = 0; i < count; ++i) right[i] *= inputGain;
         processRun(left, right, count, ceilingGain, release, la);
@@ -170,9 +174,7 @@ void LimiterProcessor::processRun(float* left, float* right, int frames, float c
         float* now() noexcept { return samples + kTruePeakTaps; }
         Line(const float* before, const float* in, int count) noexcept {
             std::copy_n(before, kTruePeakTaps, samples);
-            // Sanitize before the delay ring: one NaN would otherwise circulate
-            // through the look-ahead line long after the input is clean again.
-            dsp::copyFinite(in, now(), count);
+            std::copy_n(in, count, now());
             std::fill_n(now() + count, Quad::kSize, 0.0f);
         }
     };

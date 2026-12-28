@@ -4,7 +4,6 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
-#include <limits>
 #include <utility>
 
 #if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
@@ -28,6 +27,12 @@ inline constexpr float kGainFloor = 1.0e-8f;
 // Coefficients are recomputed per band on the message thread only, but state
 // can still decay into denormals or be poisoned by a non-finite input sample.
 inline constexpr float kDenormalFloor = 1.0e-30f;
+
+// No sound is louder than this: it is +60 dBFS. A sample beyond it comes from a
+// plugin whose filter has blown up, and effects take it for silence like one that
+// is not a number. Let in, it rings on in filters, levels and echoes for seconds.
+inline constexpr float kLoudestSample = 1000.0f;
+inline float soundOrSilence(float x) noexcept { return std::fabs(x) <= kLoudestSample ? x : 0.0f; }
 
 inline float dbToGain(float db) noexcept { return std::pow(10.0f, db / 20.0f); }
 
@@ -133,9 +138,9 @@ struct Quad {
         const __m128 magnitude = _mm_andnot_ps(_mm_set1_ps(-0.0f), v);
         return {_mm_and_ps(v, _mm_cmpge_ps(magnitude, _mm_set1_ps(floor)))};
     }
-    Quad finiteOrZero() const noexcept {
+    Quad soundOrSilence() const noexcept {
         const __m128 magnitude = _mm_andnot_ps(_mm_set1_ps(-0.0f), v);
-        return {_mm_and_ps(v, _mm_cmple_ps(magnitude, _mm_set1_ps(std::numeric_limits<float>::max())))};
+        return {_mm_and_ps(v, _mm_cmple_ps(magnitude, _mm_set1_ps(kLoudestSample)))};
     }
     // Swaps rows and columns.
     static void transpose(Quad (&rows)[4]) noexcept {
@@ -185,8 +190,8 @@ struct Quad {
     Quad orZeroBelow(float floor) const noexcept {
         return each([&](int i) { return std::fabs(v[i]) >= floor ? v[i] : 0.0f; });
     }
-    Quad finiteOrZero() const noexcept {
-        return each([&](int i) { return std::isfinite(v[i]) ? v[i] : 0.0f; });
+    Quad soundOrSilence() const noexcept {
+        return each([&](int i) { return dsp::soundOrSilence(v[i]); });
     }
     static void transpose(Quad (&rows)[4]) noexcept {
         for (int a = 0; a < kSize; ++a)
@@ -233,11 +238,12 @@ inline Quad exp2(Quad x) noexcept {
     return p * Quad::powerOfTwo(whole);
 }
 
-// Copies `count` samples, with zero in place of those that are not finite.
-inline void copyFinite(const float* from, float* to, int count) noexcept {
+// Copies `count` samples, with silence in place of those that are broken. Every
+// effect lets its input in this way.
+inline void copySound(const float* from, float* to, int count) noexcept {
     int n = 0;
-    for (; n + Quad::kSize <= count; n += Quad::kSize) Quad::load(from + n).finiteOrZero().store(to + n);
-    for (; n < count; ++n) to[n] = std::isfinite(from[n]) ? from[n] : 0.0f;
+    for (; n + Quad::kSize <= count; n += Quad::kSize) Quad::load(from + n).soundOrSilence().store(to + n);
+    for (; n < count; ++n) to[n] = soundOrSilence(from[n]);
 }
 
 // Transposed direct form II coefficients (a0 normalised to 1).

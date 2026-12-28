@@ -354,8 +354,8 @@ void MultibandProcessor::processChunk(float* left, float* right, int frames) noe
         float* const r = right + from;
         float* const dryL = dryL_.data() + from;
         float* const dryR = dryR_.data() + from;
-        dsp::copyFinite(l, l, count);
-        dsp::copyFinite(r, r, count);
+        dsp::copySound(l, l, count);
+        dsp::copySound(r, r, count);
 
         // The current input (post trim) drives the detectors; the wet and dry
         // paths both come off the delay line so lookahead keeps them aligned

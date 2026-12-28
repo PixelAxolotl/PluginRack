@@ -332,8 +332,8 @@ void SaturationProcessor::process(float* left, float* right, int frames) noexcep
         drive_.next(gain, count);
         Line<kRun, kMemory> inLeft(channels_[0].input);
         Line<kRun, kMemory> inRight(channels_[1].input);
-        dsp::copyFinite(left, inLeft.now(), count);
-        dsp::copyFinite(right, inRight.now(), count);
+        dsp::copySound(left, inLeft.now(), count);
+        dsp::copySound(right, inRight.now(), count);
         float outLeft[padded(kRun)];
         float outRight[padded(kRun)];
         drive(channels_[0], inLeft.now(), gain, outLeft, count);

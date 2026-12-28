@@ -252,6 +252,10 @@ void EqEngine::process(float* L, float* R, int n) noexcept {
     if (n <= 0) {
         return;
     }
+    if (activeMask_ != 0 || delayActive()) {
+        dsp::copySound(L, L, n);
+        dsp::copySound(R, R, n);
+    }
     // The delay runs ahead of the band chain and independently of it: a
     // flat EQ still aligns time, and a delayed EQ keeps its tail.
     if (delayActive()) {

@@ -11,9 +11,6 @@ using dsp::Quad;
 
 namespace {
 constexpr float kDbPerOctave = 6.0205999f;
-// Far above anything real. It keeps the square of a level finite, and a broken
-// sample does not hold the gain down for long.
-constexpr float kLoudest = 1.0e6f;
 } // namespace
 
 std::vector<DynamicsEffect> defaultDynamicsEffects() {
@@ -42,7 +39,7 @@ void DynamicsProcessor::setEffect(const DynamicsEffect& effect) {
 
 void DynamicsProcessor::rebuild() noexcept {
     const bool gate = effect_.type == DynamicsEffectType::Gate;
-    law_.inputGain = dsp::dbToGain(effect_.inputGainDb);
+    law_.inputGain = std::isfinite(effect_.inputGainDb) ? dsp::dbToGain(effect_.inputGainDb) : 0.0f;
     law_.makeup = dsp::dbToGain(effect_.makeupDb);
     // A non-finite setting falls back to fully processed so it cannot leak an
     // unsanitised dry sample past the input scrub.
@@ -116,16 +113,14 @@ void DynamicsProcessor::process(float* left, float* right, int frames) noexcept 
 }
 
 void DynamicsProcessor::processRun(float* left, float* right, int frames) noexcept {
-    // A single non-finite sample (or non-finite trim) must not poison the
-    // envelope for the rest of the session: silence it at the door.
-    dsp::copyFinite(left, left, frames);
-    dsp::copyFinite(right, right, frames);
+    // A single broken sample must not poison the envelope for the rest of the
+    // session: silence it at the door.
+    dsp::copySound(left, left, frames);
+    dsp::copySound(right, right, frames);
     float inL[kRun];
     float inR[kRun];
     for (int i = 0; i < frames; ++i) inL[i] = left[i] * law_.inputGain;
     for (int i = 0; i < frames; ++i) inR[i] = right[i] * law_.inputGain;
-    dsp::copyFinite(inL, inL, frames);
-    dsp::copyFinite(inR, inR, frames);
 
     // The detector hears the louder side. The high-pass shapes what it hears
     // only: the audio path is untouched.
@@ -138,8 +133,7 @@ void DynamicsProcessor::processRun(float* left, float* right, int frames) noexce
                          sidechainR2_);
     float level[kRun];
     for (int i = 0; i < frames; i += Quad::kSize) {
-        const Quad louder = Quad::max(Quad::load(heardL + i).abs(), Quad::load(heardR + i).abs());
-        Quad::min(louder, Quad::all(kLoudest)).store(level + i);
+        Quad::max(Quad::load(heardL + i).abs(), Quad::load(heardR + i).abs()).store(level + i);
     }
 
     float gain[kRun];

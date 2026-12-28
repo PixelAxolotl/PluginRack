@@ -307,8 +307,8 @@ void ReverbProcessor::processRun(float* left, float* right, int count) noexcept 
     float inL[kRun];
     float inR[kRun];
     float mono[kRun];
-    dsp::copyFinite(left, inL, count);
-    dsp::copyFinite(right, inR, count);
+    dsp::copySound(left, inL, count);
+    dsp::copySound(right, inR, count);
     for (int n = 0; n < count; ++n) mono[n] = (inL[n] + inR[n]) * 0.5f;
     preDelay_.put(mono, count);
     float feed[kPadded];

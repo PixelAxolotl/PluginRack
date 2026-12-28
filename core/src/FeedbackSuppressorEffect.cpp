@@ -1037,8 +1037,8 @@ void FeedbackSuppressorProcessor::process(float* left, float* right, int frames)
         const int most = std::min(kRun, frames - done);
         // Sanitize at the read: a single non-finite sample used to enter
         // the notch biquads and the analysis history and never leave.
-        dsp::copyFinite(left + done, inL, most);
-        dsp::copyFinite(right + done, inR, most);
+        dsp::copySound(left + done, inL, most);
+        dsp::copySound(right + done, inR, most);
         // Stops where the next pass is due, so the passes keep their distance
         // whatever the block size is. Confirmation and Hold count passes.
         const int count = runGate(inL, inR, most);

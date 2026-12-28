@@ -309,14 +309,8 @@ void SpectralDenoiserProcessor::process(float* left, float* right, int frames) n
     const bool listen = effect_.listen && !effect_.bypassed;
 
     for (int i = 0; i < frames; ++i) {
-        float l = left[i];
-        float r = right[i];
-        if (!std::isfinite(l)) {
-            l = 0.0f;
-        }
-        if (!std::isfinite(r)) {
-            r = 0.0f;
-        }
+        const float l = dsp::soundOrSilence(left[i]);
+        const float r = dsp::soundOrSilence(right[i]);
 
         // The slot about to be overwritten still holds the input from one frame
         // ago, which is exactly the dry signal at the reported latency.
