@@ -1256,9 +1256,7 @@ juce::String AudioEngine::setOutputDeviceImpl(std::uint32_t outputId, const juce
             // limiter look-ahead). Recompute it here so the first block at the
             // new rate already compensates correctly; prepareToPlayImpl
             // refreshes it again once the processors are re-prepared.
-            for (auto& channel : channels) rebuildRenderPlan(*channel, newRate);
-            for (auto& output : outputs) rebuildRenderPlan(*output, newRate);
-            for (auto& bus : buses) rebuildRenderPlan(*bus, newRate);
+            rebuildAllRenderPlansLocked(newRate);
         }
         // A real device owns the clock again: the free-running fallback must
         // not keep rendering in parallel with it.

@@ -417,12 +417,6 @@ void AudioEngine::refreshLatencyAlignmentLocked() {
                                          std::memory_order_relaxed);
 }
 
-void AudioEngine::rebuildAllRenderPlansLocked() {
-    for (auto& channel : channels) rebuildRenderPlan(*channel, currentSampleRate);
-    for (auto& output : outputs) rebuildRenderPlan(*output, currentSampleRate);
-    for (auto& bus : buses) rebuildRenderPlan(*bus, currentSampleRate);
-}
-
 void AudioEngine::pollPluginLatencyChanges() {
     reclaimRetiredOutputs();
     std::vector<InsertSlot*> changed;
@@ -459,7 +453,7 @@ void AudioEngine::pollPluginLatencyChanges() {
     if (!refreshed) return;
 
     const juce::ScopedLock lock(stateLock);
-    rebuildAllRenderPlansLocked();
+    rebuildAllRenderPlansLocked(currentSampleRate);
 }
 
 void AudioEngine::republishPluginLatencies() {
@@ -491,7 +485,7 @@ void AudioEngine::republishPluginLatencies() {
     if (!changed) return;
 
     const juce::ScopedLock lock(stateLock);
-    rebuildAllRenderPlansLocked();
+    rebuildAllRenderPlansLocked(currentSampleRate);
 }
 
 void AudioEngine::startLatencyProfile() {

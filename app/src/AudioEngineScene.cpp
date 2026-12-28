@@ -1182,9 +1182,7 @@ juce::String AudioEngine::commitSceneRestoreWholeRig() {
         // The staged strips were built without a plan: resolve every chain and
         // side-chain source now, before the clock hook resumes and render() can
         // walk them. This also recomputes each tap point's billed latency.
-        for (auto& channel : channels) rebuildRenderPlan(*channel, restoreRate);
-        for (auto& output : outputs) rebuildRenderPlan(*output, restoreRate);
-        for (auto& bus : buses) rebuildRenderPlan(*bus, restoreRate);
+        rebuildAllRenderPlansLocked(restoreRate);
         refreshAllSideChainCachesLocked();
         meters.setTargets(job.channelIds.data(), job.channelIds.size(),
                           job.outputIds.data(), job.outputIds.size(),
@@ -1371,9 +1369,7 @@ juce::String AudioEngine::commitSceneRestorePerStrip() {
         // Every plan caches route and tap indexes into the vectors just
         // replaced, so all of them are re-resolved. Only the strip *element*
         // swap is per strip; plan resolution never is.
-        for (auto& channel : channels) rebuildRenderPlan(*channel, restoreRate);
-        for (auto& output : outputs) rebuildRenderPlan(*output, restoreRate);
-        for (auto& bus : buses) rebuildRenderPlan(*bus, restoreRate);
+        rebuildAllRenderPlansLocked(restoreRate);
         refreshAllSideChainCachesLocked();
         meters.setTargets(job.channelIds.data(), job.channelIds.size(),
                           job.outputIds.data(), job.outputIds.size(),

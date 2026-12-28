@@ -1859,7 +1859,12 @@ private:
     // the full list).
     void rebuildRenderPlan(Channel& channel, double sampleRate);
     void rebuildRenderPlan(Output& output, double sampleRate);
-    void rebuildAllRenderPlansLocked();
+    // Every strip at once. The alignment between strips is worked out one time at
+    // the end, not once per strip: audio waits while this runs.
+    void rebuildAllRenderPlansLocked(double sampleRate);
+    // The strip's own part of a rebuild, without that alignment.
+    template <typename Strip>
+    void rebuildStripPlan(Strip& strip, double sampleRate);
     // Retargets every patch tap that names a row this output/bus strip no
     // longer has: destination taps fall back to the pre-chain sum, source
     // taps to post-fader, so no patch names a dead row (the latency refresh

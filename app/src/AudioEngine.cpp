@@ -482,25 +482,31 @@ std::vector<pluginrack::ChainItem> AudioEngine::defaultChain() {
     return {};
 }
 
-void AudioEngine::rebuildRenderPlan(Channel& channel, double sampleRate) {
-    audioengine_detail::buildRenderPlan(channel);
+template <typename Strip>
+void AudioEngine::rebuildStripPlan(Strip& strip, double sampleRate) {
+    audioengine_detail::buildRenderPlan(strip);
     const double rate = sampleRate > 0.0 ? sampleRate : 48000.0;
-    channel.cachedChainLatencySamples = chainLatencySamples(channel, rate);
-    channel.cachedAlignmentLatencySamples = alignmentLatencySamples(channel, rate);
-    for (auto& point : channel.tapPoints) {
-        point.cachedLatencySamples = tapLatencySamples(channel, point.tap, rate);
+    strip.cachedChainLatencySamples = chainLatencySamples(strip, rate);
+    strip.cachedAlignmentLatencySamples = alignmentLatencySamples(strip, rate);
+    for (auto& point : strip.tapPoints) {
+        point.cachedLatencySamples = tapLatencySamples(strip, point.tap, rate);
     }
+}
+
+void AudioEngine::rebuildRenderPlan(Channel& channel, double sampleRate) {
+    rebuildStripPlan(channel, sampleRate);
     refreshLatencyAlignmentLocked();
 }
 
 void AudioEngine::rebuildRenderPlan(Output& output, double sampleRate) {
-    audioengine_detail::buildRenderPlan(output);
-    const double rate = sampleRate > 0.0 ? sampleRate : 48000.0;
-    output.cachedChainLatencySamples = chainLatencySamples(output, rate);
-    output.cachedAlignmentLatencySamples = alignmentLatencySamples(output, rate);
-    for (auto& point : output.tapPoints) {
-        point.cachedLatencySamples = tapLatencySamples(output, point.tap, rate);
-    }
+    rebuildStripPlan(output, sampleRate);
+    refreshLatencyAlignmentLocked();
+}
+
+void AudioEngine::rebuildAllRenderPlansLocked(double sampleRate) {
+    for (auto& channel : channels) rebuildStripPlan(*channel, sampleRate);
+    for (auto& output : outputs) rebuildStripPlan(*output, sampleRate);
+    for (auto& bus : buses) rebuildStripPlan(*bus, sampleRate);
     refreshLatencyAlignmentLocked();
 }
 
@@ -730,9 +736,7 @@ void AudioEngine::prepareToPlayImpl(int maxBlockFrames, bool openInputs) {
         // New rate: every plan's cached latency (insert reports, EQ delay,
         // limiter look-ahead) and every side-chain source is re-resolved while
         // the strips are already sized for the new block.
-        for (auto& channel : channels) rebuildRenderPlan(*channel, prepareRate);
-        for (auto& output : outputs) rebuildRenderPlan(*output, prepareRate);
-        for (auto& bus : buses) rebuildRenderPlan(*bus, prepareRate);
+        rebuildAllRenderPlansLocked(prepareRate);
         for (auto& route : routes) {
             route->sendRampL.reset();
             route->sendRampR.reset();
@@ -3198,7 +3202,6 @@ void AudioEngine::removeChannelChainItem(std::uint32_t channelId, pluginrack::Ch
     // The row left the chain: the plan and the latency it bills both change.
     // The join indexes cached in the sends point at the rebuilt joins.
     rebuildRenderPlan(*channel, currentSampleRate);
-    refreshLatencyAlignmentLocked();
     bumpStructureRevision();
 }
 
@@ -3338,7 +3341,6 @@ void AudioEngine::removeOutputChainItem(std::uint32_t outputId, pluginrack::Chai
     });
     pruneDeadTapPoints(output->tapPoints, output->chain);
     rebuildRenderPlan(*output, currentSampleRate);
-    refreshLatencyAlignmentLocked();
     bumpStructureRevision();
 }
 
@@ -3360,7 +3362,6 @@ void AudioEngine::setChannelChain(std::uint32_t channelId,
         }
         pruneDeadTapPoints(channel->tapPoints, channel->chain);
         rebuildRenderPlan(*channel, currentSampleRate);
-        refreshLatencyAlignmentLocked();
         bumpStructureRevision();
     }
 }
@@ -3376,7 +3377,6 @@ void AudioEngine::setOutputChain(std::uint32_t outputId,
         });
         pruneDeadTapPoints(output->tapPoints, output->chain);
         rebuildRenderPlan(*output, currentSampleRate);
-        refreshLatencyAlignmentLocked();
         bumpStructureRevision();
     }
 }
@@ -3391,7 +3391,6 @@ void AudioEngine::moveChannelChainItem(std::uint32_t channelId, pluginrack::Chai
     // A move changes which row owns an Item tap and the order the latency is
     // billed in.
     rebuildRenderPlan(*channel, currentSampleRate);
-    refreshLatencyAlignmentLocked();
     bumpStructureRevision();
 }
 
@@ -4311,7 +4310,6 @@ void AudioEngine::moveOutputChainItem(std::uint32_t outputId, pluginrack::ChainI
     auto& chain = output->chain;
     pluginrack::moveChainItem(chain, item, targetIndex);
     rebuildRenderPlan(*output, currentSampleRate);
-    refreshLatencyAlignmentLocked();
     bumpStructureRevision();
 }
 
