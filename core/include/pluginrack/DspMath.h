@@ -3,6 +3,11 @@
 #include <algorithm>
 #include <cmath>
 
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#include <emmintrin.h>
+#define PLUGINRACK_SSE2 1
+#endif
+
 namespace pluginrack::dsp {
 
 // One home for the scalar maths every effect used to copy: dB conversion,
@@ -31,6 +36,34 @@ inline float gainToDb(float gain) noexcept {
 inline float smoothingCoeff(double sampleRateHz, float ms) noexcept {
     return 1.0f - std::exp(-1.0f / (static_cast<float>(sampleRateHz) * std::max(ms, 0.1f) * 0.001f));
 }
+
+// The left and the right value side by side: one operation works on both. Each
+// lane computes what the same expression on a float would.
+struct Pair {
+#ifdef PLUGINRACK_SSE2
+    __m128 v;
+
+    static Pair of(float left, float right) noexcept {
+        return {_mm_unpacklo_ps(_mm_set_ss(left), _mm_set_ss(right))};
+    }
+    float left() const noexcept { return _mm_cvtss_f32(v); }
+    float right() const noexcept { return _mm_cvtss_f32(_mm_shuffle_ps(v, v, 1)); }
+    friend Pair operator+(Pair a, Pair b) noexcept { return {_mm_add_ps(a.v, b.v)}; }
+    friend Pair operator-(Pair a, Pair b) noexcept { return {_mm_sub_ps(a.v, b.v)}; }
+    friend Pair operator*(Pair a, Pair b) noexcept { return {_mm_mul_ps(a.v, b.v)}; }
+#else
+    float l;
+    float r;
+
+    static Pair of(float left, float right) noexcept { return {left, right}; }
+    float left() const noexcept { return l; }
+    float right() const noexcept { return r; }
+    friend Pair operator+(Pair a, Pair b) noexcept { return {a.l + b.l, a.r + b.r}; }
+    friend Pair operator-(Pair a, Pair b) noexcept { return {a.l - b.l, a.r - b.r}; }
+    friend Pair operator*(Pair a, Pair b) noexcept { return {a.l * b.l, a.r * b.r}; }
+#endif
+    static Pair both(float value) noexcept { return of(value, value); }
+};
 
 // Transposed direct form II coefficients (a0 normalised to 1).
 struct Biquad {

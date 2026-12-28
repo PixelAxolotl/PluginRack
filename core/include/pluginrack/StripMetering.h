@@ -21,18 +21,17 @@ public:
     void process(const float* left, const float* right, int frames,
                  double sampleRate) noexcept {
         if (frames <= 0) return;
-        const float truePeakNow = truePeak_.process(left, right, frames, sampleRate);
-        float samplePeak = 0.0f;
-        for (int i = 0; i < frames; ++i) {
-            if (left != nullptr) samplePeak = std::max(samplePeak, std::fabs(left[i]));
-            if (right != nullptr) samplePeak = std::max(samplePeak, std::fabs(right[i]));
-        }
-        clip_.observe(samplePeak, truePeakNow);
         // Release at 20 dB/s like MeterBank, so a 30 Hz UI never misses a peak
         // that fell between two of its reads.
         const double release =
             sampleRate > 0.0 ? std::pow(10.0, -static_cast<double>(frames) / sampleRate) : 0.0;
-        heldTruePeak_ = std::max(truePeakNow, static_cast<float>(heldTruePeak_ * release));
+        const float held = static_cast<float>(heldTruePeak_ * release);
+        // Only a peak that clips or that is above the held one changes anything.
+        const float truePeakNow =
+            truePeak_.process(left, right, frames, sampleRate, std::min(held, 0.999f));
+        // The true peak is never below the sample peak.
+        clip_.observe(truePeakNow, truePeakNow);
+        heldTruePeak_ = std::max(truePeakNow, held);
         truePeakValue_.store(heldTruePeak_, std::memory_order_relaxed);
         correlationValue_.store(correlator_.process(left, right, frames, sampleRate),
                                 std::memory_order_relaxed);
