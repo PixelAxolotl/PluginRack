@@ -53,3 +53,12 @@ TEST_CASE("an output keeps a queue only while another one drives the engine") {
     playback.setRenderActive(true);
     CHECK(playback.getTargetFillFrames() == 0);
 }
+
+TEST_CASE("an output that got another size than requested is not reopened for it") {
+    OutputPlayback playback;
+    playback.setTestOpenState(48000.0, 480, 2, 0, /*requestedBuffer=*/128);
+    CHECK(playback.suitsBufferRequest(0));   // Auto takes what runs
+    CHECK(playback.suitsBufferRequest(480));
+    CHECK(playback.suitsBufferRequest(128)); // asking again changes nothing
+    CHECK_FALSE(playback.suitsBufferRequest(256));
+}

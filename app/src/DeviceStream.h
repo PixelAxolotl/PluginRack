@@ -368,6 +368,12 @@ public:
 
     double getSampleRate() const { return sampleRate.load(std::memory_order_relaxed); }
     int getBufferSize() const { return bufferSize.load(std::memory_order_relaxed); }
+    // Whether this stream is what an open with this request would get. A device
+    // may run another size than it was asked for, and asking again changes nothing.
+    bool suitsBufferRequest(int requested) const {
+        return requested == 0 || requested == getBufferSize()
+               || requested == requestedBufferSize_.load(std::memory_order_relaxed);
+    }
     int getFillFrames() const { return fillFrames.load(std::memory_order_relaxed); }
     // The queue depth this stream holds, 0 while it drives the engine itself.
     int getTargetFillFrames() const {
@@ -448,9 +454,11 @@ public:
     void setTestDriverStub(std::optional<TestDriverStub> stub) { testDriverStub_ = stub; }
     // Test seam, message thread only: seed the open-state getters without a
     // device so the engine's in-place buffer path can be driven in tests.
-    void setTestOpenState(double rate, int buffer, int channels, int firstChannel = 0) {
+    void setTestOpenState(double rate, int buffer, int channels, int firstChannel = 0,
+                          int requestedBuffer = 0) {
         sampleRate.store(rate, std::memory_order_relaxed);
         bufferSize.store(buffer, std::memory_order_relaxed);
+        requestedBufferSize_.store(requestedBuffer, std::memory_order_relaxed);
         currentNumOutputChannels.store(channels, std::memory_order_relaxed);
         pairOffset_ = juce::jmax(0, firstChannel);
         fullyClosed_.store(false, std::memory_order_relaxed);
@@ -511,6 +519,7 @@ private:
     std::atomic<std::uint64_t> totalWritten_{0};
     BlockTail ringTail_;
     std::atomic<int> bufferSize{256};
+    std::atomic<int> requestedBufferSize_{0};
     std::atomic<int> renderBlock_{0};
     std::atomic<int> queueBlocks_{4};
     std::atomic<double> sampleRate{0.0};

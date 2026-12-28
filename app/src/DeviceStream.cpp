@@ -1651,6 +1651,7 @@ juce::String OutputPlayback::open(const juce::String& preferredDeviceName,
     }
 
     sampleRate.store(actual, std::memory_order_relaxed);
+    requestedBufferSize_.store(requestedBufferSize, std::memory_order_relaxed);
     duplex_.store(duplexInputChannels > 0, std::memory_order_relaxed);
     if (duplex_.load(std::memory_order_relaxed)) {
         duplexInputChannels_.store(static_cast<int>(dev->getInputChannelNames().size()),

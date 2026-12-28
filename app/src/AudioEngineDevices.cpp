@@ -878,8 +878,7 @@ juce::String AudioEngine::setOutputDeviceImpl(std::uint32_t outputId, const juce
             && out->outputDeviceName == deviceName
             && out->output->getSampleRate() > 0.0
             && out->output->getSampleRate() == (engineRate > 0.0 ? engineRate : currentSampleRate)
-            && (requestedOutputBufferSize_ == 0
-                || out->output->getBufferSize() == requestedOutputBufferSize_)
+            && out->output->suitsBufferRequest(requestedOutputBufferSize_)
             && out->output->getNumDeviceOutputChannels()
                    >= (out->layout == pluginrack::ChannelLayout::Mono ? 1 : 2)
             && out->output->getFirstChannel() == pairOffset) {

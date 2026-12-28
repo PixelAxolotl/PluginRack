@@ -873,7 +873,7 @@ std::uint32_t AudioEngine::carryOverSceneDevicesLocked(
                 // The clock defined the engine block: only an identical buffer
                 // keeps the render ceiling valid without a re-prepare.
                 if (pb->getBufferSize() != liveBuffer) continue;
-            } else if (requestedOut != 0 && pb->getBufferSize() != requestedOut) {
+            } else if (!pb->suitsBufferRequest(requestedOut)) {
                 continue; // the user asked for another size: reopen
             }
             out->output = std::move(it->playback);
