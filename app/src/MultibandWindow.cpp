@@ -439,7 +439,7 @@ void MultibandWindow::timerCallback() {
         // with the band's attack/release (and hold) so the amber curve follows
         // the audio instead of snapping to the static law.
         const auto& band = effect.bands[b];
-        float targetDb = MultibandCurveComponent::compressionGainDb(
+        float targetDb = effect.bypassed ? 0.0f : MultibandCurveComponent::compressionGainDb(
             bandLevelDb, band, effect.inputGainDb);
         const bool engaged = band.rangeDb < 0.0f ? targetDb < 0.0f
                            : band.rangeDb > 0.0f ? targetDb > 0.0f : false;

@@ -90,9 +90,10 @@ void LimiterWindow::timerCallback() {
             peak = std::max(peak, std::max(std::fabs(left[i]), std::fabs(right[i])));
         return 20.0f * std::log10(std::max(peak, 1.0e-8f));
     };
-    const float inputDb = measurePeakDb(preTapL, preTapR) + effect.inputGainDb;
+    // Switched off, it applies neither the gain nor a reduction.
+    const float inputDb = measurePeakDb(preTapL, preTapR) + (effect.bypassed ? 0.0f : effect.inputGainDb);
     const float outputDb = measurePeakDb(postTapL, postTapR);
-    const float reductionDb = std::max(0.0f, inputDb - outputDb);
+    const float reductionDb = effect.bypassed ? 0.0f : std::max(0.0f, inputDb - outputDb);
     levelHistory.push(inputDb, reductionDb, outputDb);
     levelHistory.copyOrderedTo(std::span<float>(historyInput),
                                std::span<float>(historyReduction),
