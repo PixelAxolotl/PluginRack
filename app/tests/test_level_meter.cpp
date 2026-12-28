@@ -121,6 +121,55 @@ TEST_CASE("level meter draws signal and returns to silence when it stops") {
     LevelMeter::setPeakHoldMs(previousHoldMs);
 }
 
+TEST_CASE("a meter's numbers can be read, and show every peak") {
+    juce::ScopedJuceInitialiser_GUI gui;
+    juce::Slider fader;
+    fader.setSliderStyle(juce::Slider::LinearVertical);
+    fader.setTextBoxStyle(juce::Slider::TextBoxAbove, false, 64, 40); // room for the readouts
+    fader.setBounds(50, 0, 60, 400);
+    MeterTicker ticker;
+    juce::Atomic<float> peak{0.0f}, rms{0.0f};
+    LevelMeter meter(ticker, fader, peak, peak, rms, rms);
+    meter.setBounds(0, 0, LevelMeter::kPreferredWidth, 400);
+    meter.setStereo(false);
+    const auto number = [&meter] { return paint(meter).getClippedImage({0, 0, 44, 40}).createCopy(); };
+    const auto beatUntilPrint = [&] {
+        const auto before = number();
+        for (int beats = 1; beats <= 10; ++beats) {
+            meter.advance();
+            if (differingPixels(number(), before) > 0) return beats;
+        }
+        return 0;
+    };
+
+    // It changes with every third beat, however much the level moves.
+    peak = 0.9f;
+    REQUIRE(beatUntilPrint() > 0);
+    peak = 0.0f; // falls from here on, a different number at every beat
+    for (int i = 0; i < 5; ++i) CHECK(beatUntilPrint() == 3);
+
+    // A single loud beat between two prints is not missed: the number is that
+    // of the peak, not of what is left of it a beat or two later.
+    for (int i = 0; i < 100; ++i) meter.advance();
+    const auto silent = number();
+    for (int offset = 0; offset < 3; ++offset) {
+        for (int i = 0; i < 100; ++i) meter.advance();
+        REQUIRE(differingPixels(number(), silent) == 0);
+        for (int i = 0; i < offset; ++i) meter.advance();
+        peak = 0.5f;
+        meter.advance();
+        peak = 0.0f;
+        int beats = 0;
+        while (differingPixels(number(), silent) == 0 && ++beats < 4) meter.advance();
+        const auto seen = number();
+        peak = 0.5f;
+        for (int i = 0; i < 3; ++i) meter.advance();
+        CAPTURE(offset, beats);
+        CHECK(differingPixels(number(), seen) == 0);
+        peak = 0.0f;
+    }
+}
+
 TEST_CASE("the sign of a level is not cut off") {
     juce::ScopedJuceInitialiser_GUI gui;
     const auto previousReadout = LevelMeter::readoutMode();

@@ -94,15 +94,21 @@ private:
             int hold = -1;         // the held line, -1 when there is none
             bool operator==(const Bar&) const = default;
         };
+        struct Readouts {
+            Label peakLabel = Label::Peak, levelLabel = Label::Rms;
+            int peakTenths = 0, levelTenths = 0;
+            bool operator==(const Readouts&) const = default;
+        };
         std::array<Bar, 2> bars;
-        Label peakLabel = Label::Peak, levelLabel = Label::Rms;
-        int peakTenths = 0, levelTenths = 0;
+        Readouts readouts;
         int correlation = 0;
         bool outOfPhase = false;
         bool clipped = false;
         bool operator==(const Picture&) const = default;
     };
     Picture look(const Layout& at) const;
+    // The peak the readout is about: true or sample peak, of the louder side.
+    float peakNow() const;
     // Takes over the current values at once and draws everything again.
     void refresh();
 
@@ -146,10 +152,17 @@ private:
     LoudnessView loudnessView = LoudnessView::Momentary;
     Layout layout;
     Picture shown;
+    // Numbers that change with every beat cannot be read, and printing them is
+    // most of the work. So they follow every third beat, not all meters on the
+    // same one, with the highest peak since the last time.
+    static constexpr int kBeatsPerPrint = 3;
+    int beatsSincePrint = 0;
+    float highestSincePrint = 0.0f;
 
     inline static std::atomic<int> peakHoldMsValue{500};
     inline static std::atomic<int> readoutModeValue{0};
     inline static std::atomic<bool> showTruePeakValue{false};
+    inline static int madeSoFar = 0;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(LevelMeter)
 };

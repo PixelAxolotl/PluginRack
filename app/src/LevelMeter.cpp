@@ -169,6 +169,7 @@ LevelMeter::LevelMeter(MeterTicker& meterTicker, juce::Slider& faderToFollow,
                "peak, the clip marker to clear it (it also clears itself after a few seconds). "
                "The thin bar under the readouts is stereo phase correlation: right of "
                "centre is in phase, left of centre (red) is out of phase. Right-click for more.");
+    beatsSincePrint = madeSoFar++ % kBeatsPerPrint;
     ticker.add(*this);
 }
 
@@ -199,6 +200,7 @@ void LevelMeter::setStereo(bool shouldBeStereo) {
 }
 
 void LevelMeter::refresh() {
+    highestSincePrint = 0.0f;
     layout = measure();
     shown = look(layout);
     repaint();
@@ -248,6 +250,11 @@ LevelMeter::Layout LevelMeter::measure() const {
     return at;
 }
 
+float LevelMeter::peakNow() const {
+    if (extraMeters != nullptr && showTruePeak()) return displayedTruePeak;
+    return stereo ? juce::jmax(displayedPeakL, displayedPeakR) : displayedPeakL;
+}
+
 LevelMeter::Picture LevelMeter::look(const Layout& at) const {
     Picture picture;
     const auto barAt = [](juce::Rectangle<int> bar, float rms, float peak, float held) {
@@ -267,23 +274,20 @@ LevelMeter::Picture LevelMeter::look(const Layout& at) const {
     if (!at.right.isEmpty()) picture.bars[1] = barAt(at.right, displayedRmsR, displayedPeakR, heldPeakR);
 
     if (!at.peakRow.isEmpty()) {
-        if (extraMeters != nullptr && showTruePeak()) {
-            picture.peakLabel = Label::TruePeak;
-            picture.peakTenths = dbTenths(displayedTruePeak);
-        } else {
-            picture.peakTenths = dbTenths(stereo ? juce::jmax(displayedPeakL, displayedPeakR) : displayedPeakL);
-        }
+        auto& print = picture.readouts;
+        if (extraMeters != nullptr && showTruePeak()) print.peakLabel = Label::TruePeak;
+        print.peakTenths = dbTenths(juce::jmax(peakNow(), highestSincePrint));
         if ((loudnessSource == nullptr && programLoudness == nullptr) || readoutMode() != Readout::Lufs) {
-            picture.levelTenths = dbTenths(stereo ? juce::jmax(displayedRmsL, displayedRmsR) : displayedRmsL);
+            print.levelTenths = dbTenths(stereo ? juce::jmax(displayedRmsL, displayedRmsR) : displayedRmsL);
         } else if (programLoudness != nullptr && loudnessView == LoudnessView::Integrated) {
-            picture.levelLabel = Label::Integrated;
-            picture.levelTenths = loudnessTenths(displayedIntegrated);
+            print.levelLabel = Label::Integrated;
+            print.levelTenths = loudnessTenths(displayedIntegrated);
         } else if (programLoudness != nullptr && loudnessView == LoudnessView::Range) {
-            picture.levelLabel = Label::Range;
-            picture.levelTenths = juce::roundToInt(displayedRange * 10.0f);
+            print.levelLabel = Label::Range;
+            print.levelTenths = juce::roundToInt(displayedRange * 10.0f);
         } else {
-            picture.levelLabel = Label::Lufs;
-            picture.levelTenths = loudnessTenths(displayedLoudness);
+            print.levelLabel = Label::Lufs;
+            print.levelTenths = loudnessTenths(displayedLoudness);
         }
     }
     if (!at.gauge.isEmpty()) {
@@ -352,8 +356,8 @@ void LevelMeter::paint(juce::Graphics& g) {
         g.setColour(theme::dim());
         name.glyphs.draw(g, place(name.bounds, row.getRight()));
     };
-    drawReadout(layout.peakRow, shown.peakLabel, shown.peakTenths);
-    drawReadout(layout.levelRow, shown.levelLabel, shown.levelTenths);
+    drawReadout(layout.peakRow, shown.readouts.peakLabel, shown.readouts.peakTenths);
+    drawReadout(layout.levelRow, shown.readouts.levelLabel, shown.readouts.levelTenths);
 
     // Each side gets its own dark track in stereo; mono uses the full meter
     // width and renders only the left/source bar.
@@ -549,7 +553,14 @@ LevelMeter::Parts LevelMeter::advance() {
         shown = look(at);
         return {getLocalBounds()};
     }
-    const auto next = look(at);
+    auto next = look(at);
+    if (++beatsSincePrint < kBeatsPerPrint) {
+        next.readouts = shown.readouts;
+        highestSincePrint = juce::jmax(highestSincePrint, peakNow());
+    } else {
+        beatsSincePrint = 0;
+        highestSincePrint = 0.0f;
+    }
     if (next == shown) return {};
 
     // The bars: from the highest edge that moved to the lowest.
@@ -572,8 +583,10 @@ LevelMeter::Parts LevelMeter::advance() {
     Parts parts;
     if (top < bottom)
         parts[0] = at.left.getUnion(at.right).withTop(top).withBottom(bottom);
-    if (shown.peakLabel != next.peakLabel || shown.peakTenths != next.peakTenths) parts[1] = at.peakRow;
-    if (shown.levelLabel != next.levelLabel || shown.levelTenths != next.levelTenths) parts[2] = at.levelRow;
+    const auto& before = shown.readouts;
+    const auto& after = next.readouts;
+    if (before.peakLabel != after.peakLabel || before.peakTenths != after.peakTenths) parts[1] = at.peakRow;
+    if (before.levelLabel != after.levelLabel || before.levelTenths != after.levelTenths) parts[2] = at.levelRow;
     if (shown.correlation != next.correlation || shown.outOfPhase != next.outOfPhase) parts[3] = at.gauge;
     shown = next;
     return parts;
