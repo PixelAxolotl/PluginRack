@@ -62,3 +62,12 @@ TEST_CASE("an output that got another size than requested is not reopened for it
     CHECK(playback.suitsBufferRequest(128)); // asking again changes nothing
     CHECK_FALSE(playback.suitsBufferRequest(256));
 }
+
+TEST_CASE("an output whose buffer was made smaller can go back to the size before") {
+    OutputPlayback playback;
+    playback.setTestOpenState(48000.0, 512, 2, 0, /*requestedBuffer=*/512);
+    playback.setTestDriverStub(TestDriverStub{512, 256});
+    REQUIRE(playback.applyBufferSize(256).isEmpty());
+    CHECK(playback.suitsBufferRequest(256));
+    CHECK_FALSE(playback.suitsBufferRequest(512));
+}

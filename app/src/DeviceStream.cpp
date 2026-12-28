@@ -1756,7 +1756,10 @@ juce::String OutputPlayback::applyBufferSize(int newSize) {
         if (dev == nullptr) return "No output device is open.";
         current = dev->getCurrentBufferSizeSamples();
     }
-    if (newSize == current) return {};
+    if (newSize == current) {
+        requestedBufferSize_.store(newSize, std::memory_order_relaxed);
+        return {};
+    }
     if (newSize > current) {
         juce::Logger::writeToLog("device: in-place output buffer refused (grows "
             + juce::String(current) + " -> " + juce::String(newSize) + ")");
@@ -1797,7 +1800,9 @@ juce::String OutputPlayback::applyBufferSize(int newSize) {
                              std::memory_order_relaxed);
     }
     // audioDeviceAboutToStart already moved bufferSize/latency onto the new
-    // size, and the queue depth follows from it.
+    // size, and the queue depth follows from it. The size of the open before is
+    // no longer what this stream was asked for.
+    requestedBufferSize_.store(newSize, std::memory_order_relaxed);
     juce::Logger::writeToLog("device: in-place output buffer "
         + juce::String(current) + " -> " + juce::String(actual));
     return {};
