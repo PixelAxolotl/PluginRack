@@ -114,7 +114,7 @@ private:
         if (!oversample) {
             for (int i = 0; data != nullptr && i < frames; ++i) {
                 const float ax = std::fabs(data[i]);
-                if (ax > peak) peak = ax;
+                if (ax > peak && std::isfinite(ax)) peak = ax;
             }
             return peak;
         }
@@ -148,16 +148,15 @@ private:
         __m128 best = _mm_setzero_ps();
         for (; i + kLanes <= count; i += kLanes) {
             const __m128 x = _mm_loadu_ps(from + i);
-            const __m128 ax = magnitude(x);
-            best = _mm_max_ps(ax, best); // keeps `best` where ax is NaN
-            _mm_storeu_ps(to + i, _mm_and_ps(x, _mm_cmple_ps(ax, finite)));
+            const __m128 kept = _mm_and_ps(x, _mm_cmple_ps(magnitude(x), finite));
+            best = _mm_max_ps(magnitude(kept), best);
+            _mm_storeu_ps(to + i, kept);
         }
         peak = highest(best);
 #endif
         for (; i < count; ++i) {
-            const float ax = std::fabs(from[i]);
-            if (ax > peak) peak = ax;
             to[i] = std::isfinite(from[i]) ? from[i] : 0.0f;
+            peak = std::max(peak, std::fabs(to[i]));
         }
         return peak;
     }

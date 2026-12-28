@@ -120,6 +120,21 @@ TEST_CASE("true peak ignores non-finite samples and null sides", "[truepeak]") {
     REQUIRE(detector.process(nullptr, nullptr, 0, kRate) == 0.0f);
 }
 
+TEST_CASE("one infinite sample is not a true peak", "[truepeak]") {
+    // The reading would hold on to it for good: infinity never falls back.
+    for (const double rate : {48000.0, 96000.0}) {
+        for (const std::size_t at : {std::size_t{8}, std::size_t{256}}) { // in fours, and the rest
+            CAPTURE(rate, at);
+            pluginrack::TruePeakDetector detector;
+            std::vector<float> x(257, 0.25f);
+            x[at] = -std::numeric_limits<float>::infinity();
+            const float peak = detector.process(x.data(), x.data(), 257, rate);
+            REQUIRE(peak >= 0.25f);
+            REQUIRE(peak < 0.4f);
+        }
+    }
+}
+
 TEST_CASE("true peak skips only what cannot change the reading", "[truepeak]") {
     // Plain version of the interpolator: every point, one after the other.
     const auto reference = [](const std::vector<float>& x) {
