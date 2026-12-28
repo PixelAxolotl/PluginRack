@@ -1057,6 +1057,25 @@ TEST_CASE("starting a take creates missing parents and fails safely on a file pa
     fs::remove_all(dir);
 }
 
+#ifdef _WIN32
+TEST_CASE("a take that cannot start leaves nothing behind") {
+    // The second file name makes the path too long for Windows, the first fits.
+    const auto dir = tempDir("cleanup");
+    std::string base = dir.string();
+    while (base.size() < 215) base += "\\" + std::string(std::min<std::size_t>(40, 219 - base.size()), 'x');
+    const std::vector<RecordTrackSpec> specs = {{RecordSourceKind::Channel, 1, "a", 1},
+                                                {RecordSourceKind::Channel, 2, std::string(64, 'b'), 1}};
+    MultiTrackRecorder rec;
+    const auto res = rec.start(base, specs, 48000, 64, {}, 1700000000);
+    REQUIRE_FALSE(res.ok);
+    CHECK_FALSE(res.error.empty());
+    CHECK_FALSE(rec.isRecording());
+    REQUIRE(fs::is_directory(base));
+    CHECK(fs::is_empty(base));
+    fs::remove_all(dir);
+}
+#endif
+
 TEST_CASE("mixer engine taps channels pre/post fader and output") {
     Scene scene;
     scene.schemaVersion = 1;

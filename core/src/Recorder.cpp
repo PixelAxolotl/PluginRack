@@ -339,7 +339,15 @@ MultiTrackRecorder::StartResult MultiTrackRecorder::start(
         if (!track->writer.open(path, track->spec.numChannels, sampleRate, format.sample,
                                 partBytes)) {
             result.error = "Cannot write " + path + reasonSuffix(track->writer);
-            tracks.clear(); // writers finalize and leave empty files
+            // Take back what this call created, or every try would leave an
+            // empty take in the list. The folder only goes when it is empty.
+            std::vector<std::string> opened;
+            for (const auto& t : tracks) opened.push_back(t->currentPath);
+            tracks.clear(); // closes the files under their final names
+            std::error_code cleanupEc;
+            for (const auto& file : opened) fs::remove(utf8Path(file), cleanupEc);
+            fs::remove(folder / kTakeMarkerFile, cleanupEc);
+            fs::remove(folder, cleanupEc);
             return result;
         }
         track->currentPath = path;
