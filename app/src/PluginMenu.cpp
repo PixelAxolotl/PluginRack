@@ -155,7 +155,7 @@ public:
         }
     }
 
-    // The shown menu was dismissed without picking an item: drop the pending
+    // The shown menu was dismissed or something was picked: drop the pending
     // reopen so a finishing scan does not pop the menu back up uninvited.
     void menuClosed() { clearPending(); }
 
@@ -536,11 +536,11 @@ void showAddPluginMenu(juce::Component& anchor, std::function<void(const juce::F
     menu.showMenuAsync(juce::PopupMenu::Options()
                            .withTargetComponent(anchor)
                            .withMinimumWidth(260),
-                       [](int result) {
+                       [](int) {
                            FirstScanRefresh::onMenuClosed();
-                           // A picked item may have armed a scan-finished
-                           // reopen; only a plain dismissal disarms it.
-                           if (result == 0) ScanRefresh::getInstance().menuClosed();
+                           // JUCE runs a picked item's action after this, so
+                           // Rescan and Add folder arm the reopen again.
+                           ScanRefresh::getInstance().menuClosed();
                        });
 }
 
