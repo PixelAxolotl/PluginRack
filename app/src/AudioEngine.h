@@ -1853,6 +1853,11 @@ private:
     Channel* findChannel(std::uint32_t channelId);
     // Locked copy of a recording channel's player (null when it has none).
     std::shared_ptr<pluginrack::FilePlayer> findPlayer(std::uint32_t channelId) const;
+    // The two halves of linking a recording, without the device job: each says
+    // when a live input is left to reopen, so several changes share one job.
+    juce::String linkPlaybackFile(std::uint32_t channelId, const juce::File& file,
+                                  bool& reopenLiveInputs);
+    bool unlinkPlayback(std::uint32_t channelId, bool restoreLiveInput);
     InsertSlot* findInsert(std::uint32_t channelId, std::uint32_t insertId);
     Output* findOutput(std::uint32_t outputId);
     InsertSlot* findOutputInsert(std::uint32_t outputId, std::uint32_t insertId);

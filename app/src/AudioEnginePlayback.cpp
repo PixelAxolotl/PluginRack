@@ -71,6 +71,14 @@ juce::String AudioEngine::setChannelPlaybackFile(std::uint32_t channelId, const 
         return {};
     }
     if (isOpeningDevices()) return "Audio devices are still starting up. Try again in a moment.";
+    bool reopen = false;
+    const auto error = linkPlaybackFile(channelId, file, reopen);
+    if (reopen) reopenInputsAsync();
+    return error;
+}
+
+juce::String AudioEngine::linkPlaybackFile(std::uint32_t channelId, const juce::File& file,
+                                           bool& reopenLiveInputs) {
     double rate = 48000.0;
     {
         const juce::ScopedLock lock(stateLock);
@@ -104,7 +112,7 @@ juce::String AudioEngine::setChannelPlaybackFile(std::uint32_t channelId, const 
             if (canonicalPlaybackFile(juce::File(other.second))
                     .getFullPathName()
                     .equalsIgnoreCase(target.getFullPathName()))
-                clearChannelPlayback(other.first, true);
+                reopenLiveInputs |= unlinkPlayback(other.first, true);
         }
     }
 
@@ -147,12 +155,20 @@ juce::String AudioEngine::setChannelPlaybackFile(std::uint32_t channelId, const 
 }
 
 void AudioEngine::clearChannelPlayback(std::uint32_t channelId, bool restoreLiveInput) {
+    // Reopen the device the strip listened to before the recording was linked,
+    // through the owned/joined device job instead of a detached thread that
+    // could outlive this engine.
+    if (unlinkPlayback(channelId, restoreLiveInput)) reopenInputsAsync();
+}
+
+bool AudioEngine::unlinkPlayback(std::uint32_t channelId, bool restoreLiveInput) {
     std::shared_ptr<pluginrack::FilePlayer> retired;
     bool restoreInput = false;
     {
         const juce::ScopedLock lock(stateLock);
         auto* channel = findChannel(channelId);
-        if (channel == nullptr || channel->sourceKind != pluginrack::SourceKind::Recording) return;
+        if (channel == nullptr || channel->sourceKind != pluginrack::SourceKind::Recording)
+            return false;
         retired = std::move(channel->player);
         if (retired != nullptr) playbackGroup_.remove(*retired);
         channel->sourceKind = pluginrack::SourceKind::Hardware;
@@ -170,13 +186,8 @@ void AudioEngine::clearChannelPlayback(std::uint32_t channelId, bool restoreLive
     }
     retired.reset();
     bumpStructureRevision();
-    if (restoreInput) {
-        // Reopen the device the strip listened to before the recording was
-        // linked, through the owned/joined device job instead of a detached
-        // thread that could outlive this engine.
-        resetLatencyMeasurement();
-        reopenInputsAsync();
-    }
+    if (restoreInput) resetLatencyMeasurement();
+    return restoreInput;
 }
 
 AudioEngine::TransportState AudioEngine::getTransportState() const {
@@ -290,10 +301,15 @@ bool AudioEngine::playAllLinked() {
 AudioEngine::PlayLinkResult AudioEngine::linkPlayTracks(
     const std::vector<std::pair<std::uint32_t, juce::File>>& tracks) {
     PlayLinkResult result;
+    if (isOpeningDevices()) {
+        result.errors.add("Audio devices are still starting up. Try again in a moment.");
+        return result;
+    }
+    bool reopen = false;
     std::vector<std::pair<std::uint32_t, juce::String>> links;
     for (const auto& [id, file] : tracks) {
         const auto before = getChannelPlaybackState(id).file;
-        const auto error = setChannelPlaybackFile(id, file);
+        const auto error = linkPlaybackFile(id, file, reopen);
         if (error.isEmpty()) ++result.linked;
         else result.errors.add(error);
         const auto held = getChannelPlaybackState(id).file;
@@ -302,16 +318,16 @@ AudioEngine::PlayLinkResult AudioEngine::linkPlayTracks(
                                         std::make_pair(id, held)) != playLinks_.end();
         if (held.isNotEmpty() && (held != before || fromPlay)) links.emplace_back(id, held);
     }
-    if (result.linked == 0) return result;
-
-    // Only after linking: unlinking reopens the live input, and no track can
-    // be linked while devices are opening.
-    for (const auto& [id, file] : playLinks_) {
-        const bool asked = std::any_of(tracks.begin(), tracks.end(),
-                                       [id = id](const auto& track) { return track.first == id; });
-        if (!asked && getChannelPlaybackState(id).file == file) clearChannelPlayback(id, true);
+    if (result.linked > 0) {
+        for (const auto& [id, file] : playLinks_) {
+            const bool asked = std::any_of(tracks.begin(), tracks.end(), [id = id](const auto& track) {
+                return track.first == id;
+            });
+            if (!asked && getChannelPlaybackState(id).file == file) reopen |= unlinkPlayback(id, true);
+        }
+        playLinks_ = std::move(links);
     }
-    playLinks_ = std::move(links);
+    if (reopen) reopenInputsAsync();
     return result;
 }
 

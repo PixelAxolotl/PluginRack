@@ -199,3 +199,27 @@ TEST_CASE("playing another take unlinks the tracks the last play linked") {
     CHECK(engine.linkPlayTracks({{99, b1}}).linked == 0);
     CHECK(trackOn(engine, 1) == "a/one.wav");
 }
+
+TEST_CASE("a play links every track when it takes tracks away from live strips") {
+    const TakeFolder takes;
+    EngineHarness harness(sceneWithStrips({1, 2, 3, 4}), 64);
+    auto& engine = harness.engine();
+    engine.setRecordFolder(takes.folder.getFullPathName());
+    const auto one = recordedTrack(takes, "a", "one");
+    const auto two = recordedTrack(takes, "a", "two");
+
+    // Both tracks sit on strips that had a live input, so unlinking them has a
+    // device to reopen. No such device exists here.
+    engine.assignChannelInputDevice(1, "Test input nobody has");
+    engine.assignChannelInputDevice(2, "Test input nobody has");
+    REQUIRE(engine.setChannelPlaybackFile(1, one).isEmpty());
+    REQUIRE(engine.setChannelPlaybackFile(2, two).isEmpty());
+
+    const auto result = engine.linkPlayTracks({{3, one}, {4, two}});
+    INFO(result.errors.joinIntoString(" | "));
+    CHECK(result.linked == 2);
+    CHECK(trackOn(engine, 3) == "a/one.wav");
+    CHECK(trackOn(engine, 4) == "a/two.wav");
+    CHECK_FALSE(engine.getChannelPlaybackState(1).isRecordingSource);
+    CHECK_FALSE(engine.getChannelPlaybackState(2).isRecordingSource);
+}
