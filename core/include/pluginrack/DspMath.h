@@ -98,7 +98,17 @@ struct Quad {
     static Quad min(Quad a, Quad b) noexcept { return {_mm_min_ps(a.v, b.v)}; }
     static Quad max(Quad a, Quad b) noexcept { return {_mm_max_ps(a.v, b.v)}; }
     Quad sqrt() const noexcept { return {_mm_sqrt_ps(v)}; }
+    Quad abs() const noexcept { return {_mm_andnot_ps(_mm_set1_ps(-0.0f), v)}; }
     Quad reversed() const noexcept { return {_mm_shuffle_ps(v, v, _MM_SHUFFLE(0, 1, 2, 3))}; }
+    // Two sides twice: left, right, left, right.
+    static Quad twice(Pair p) noexcept { return {_mm_movelh_ps(p.v, p.v)}; }
+    Pair low() const noexcept { return {v}; }
+    Pair high() const noexcept { return {_mm_movehl_ps(v, v)}; }
+    // a0 b0 a1 b1 and a2 b2 a3 b3, and the way back.
+    static Quad zipLow(Quad a, Quad b) noexcept { return {_mm_unpacklo_ps(a.v, b.v)}; }
+    static Quad zipHigh(Quad a, Quad b) noexcept { return {_mm_unpackhi_ps(a.v, b.v)}; }
+    static Quad evens(Quad a, Quad b) noexcept { return {_mm_shuffle_ps(a.v, b.v, _MM_SHUFFLE(2, 0, 2, 0))}; }
+    static Quad odds(Quad a, Quad b) noexcept { return {_mm_shuffle_ps(a.v, b.v, _MM_SHUFFLE(3, 1, 3, 1))}; }
     // Zero where the magnitude is below `floor`.
     Quad orZeroBelow(float floor) const noexcept {
         const __m128 magnitude = _mm_andnot_ps(_mm_set1_ps(-0.0f), v);
@@ -131,7 +141,15 @@ struct Quad {
     static Quad min(Quad a, Quad b) noexcept { return each([&](int i) { return a.v[i] < b.v[i] ? a.v[i] : b.v[i]; }); }
     static Quad max(Quad a, Quad b) noexcept { return each([&](int i) { return a.v[i] > b.v[i] ? a.v[i] : b.v[i]; }); }
     Quad sqrt() const noexcept { return each([&](int i) { return std::sqrt(v[i]); }); }
+    Quad abs() const noexcept { return each([&](int i) { return std::fabs(v[i]); }); }
     Quad reversed() const noexcept { return {{v[3], v[2], v[1], v[0]}}; }
+    static Quad twice(Pair p) noexcept { return {{p.l, p.r, p.l, p.r}}; }
+    Pair low() const noexcept { return {v[0], v[1]}; }
+    Pair high() const noexcept { return {v[2], v[3]}; }
+    static Quad zipLow(Quad a, Quad b) noexcept { return {{a.v[0], b.v[0], a.v[1], b.v[1]}}; }
+    static Quad zipHigh(Quad a, Quad b) noexcept { return {{a.v[2], b.v[2], a.v[3], b.v[3]}}; }
+    static Quad evens(Quad a, Quad b) noexcept { return {{a.v[0], a.v[2], b.v[0], b.v[2]}}; }
+    static Quad odds(Quad a, Quad b) noexcept { return {{a.v[1], a.v[3], b.v[1], b.v[3]}}; }
     Quad orZeroBelow(float floor) const noexcept {
         return each([&](int i) { return std::fabs(v[i]) >= floor ? v[i] : 0.0f; });
     }

@@ -2,18 +2,23 @@
 
 #include <algorithm>
 #include <cmath>
+#include <utility>
 
 namespace {
 // Sized when prepare() is called without a block size (tests). process() then
 // splits any larger block into chunks of at most this many frames, so the
 // audio thread never has to allocate.
 constexpr int kDefaultScratchFrames = 4096;
-// Gains multiplied together before the meter takes one logarithm. A band gain
-// stays within the +-36 dB range, so 32 of them stay far inside a double.
-constexpr int kMeterGroupFrames = 32;
+// The meter multiplies the gains of this many frames, and takes one logarithm
+// for so many of these products.
+constexpr int kMeterStep = 8;
+constexpr int kMeterSteps = 4;
 } // namespace
 
 namespace pluginrack {
+
+using dsp::Pair;
+using dsp::Quad;
 
 MultibandEffect makeDefaultMultibandEffect(std::uint32_t id) {
     MultibandEffect effect;
@@ -89,50 +94,94 @@ void MultibandProcessor::setEffect(const MultibandEffect& effect) {
     if (waking) reset();
 }
 
+void MultibandProcessor::Group::clear(std::size_t lane) noexcept {
+    for (auto* filters : {&audio, &heard}) {
+        for (auto* state : {&filters->s1, &filters->s2}) {
+            auto& sides = (*state)[lane / 2];
+            sides[lane % 2 * 2] = sides[lane % 2 * 2 + 1] = 0.0f;
+        }
+    }
+    level[lane] = 0.0f;
+    gain[lane] = 1.0f;
+    holdRemaining[lane] = 0.0f;
+}
+
 void MultibandProcessor::reset() noexcept {
-    for (auto& st : bandStates_) st = {};
-    for (auto& st : detectStates_) st = {};
-    for (auto& env : envelopes_) env = {};
-    for (auto& hold : holdRemaining_) hold = 0;
+    for (auto& group : groups_) {
+        for (std::size_t lane = 0; lane < kLanes; ++lane) group.clear(lane);
+    }
     std::fill(delayL_.begin(), delayL_.end(), 0.0f);
     std::fill(delayR_.begin(), delayR_.end(), 0.0f);
     delayPos_ = 0;
     autoMakeupDb_ = 0.0f;
-    reductions_.assign(envelopes_.size(), 0.0f);
+    std::fill(reductions_.begin(), reductions_.end(), 0.0f);
 }
 
 void MultibandProcessor::rebuild() {
-    const int bands = static_cast<int>(effect_.bands.size());
-    if (bands <= 0) { prepared_ = false; return; }
-    activeSolo_ = -1;
-    for (int i = 0; i < bands; ++i) {
-        const auto& b = effect_.bands[static_cast<std::size_t>(i)];
-        if (b.soloed && b.enabled && !b.bypassed && activeSolo_ < 0) activeSolo_ = i;
-    }
     // Parameter edits (range, threshold, attack, release, makeup) call
-    // setEffect on every tick. Rebuild the coefficients in place but keep the
-    // filter/envelope state while the band count is unchanged, so moving a
-    // knob does not zero the filters and click the audio.
-    const std::size_t count = static_cast<std::size_t>(bands);
-    bandCoeffs_.resize(count, {});
-    for (int i = 0; i < bands; ++i) {
-        bandCoeffs_[static_cast<std::size_t>(i)] =
-            multibandBandCoefficients(effect_.bands[static_cast<std::size_t>(i)], sampleRate_);
+    // setEffect on every tick. Only the settings change here: the filters and
+    // envelopes go on, so moving a knob does not click the audio.
+    const std::size_t bands = effect_.bands.size();
+    groups_.resize((bands + kLanes - 1) / kLanes);
+    reductions_.resize(bands, 0.0f);
+    if (bands == 0) { prepared_ = false; return; }
+    activeSolo_ = -1;
+    for (std::size_t i = 0; i < bands; ++i) {
+        const auto& band = effect_.bands[i];
+        if (band.soloed && band.enabled && !band.bypassed && activeSolo_ < 0) activeSolo_ = static_cast<int>(i);
     }
-    if (bandStates_.size() != count) bandStates_.resize(count, {});
-    if (detectStates_.size() != count) detectStates_.resize(count, {});
-    if (envelopes_.size() != count) envelopes_.resize(count, {});
-    if (holdRemaining_.size() != count) holdRemaining_.assign(count, 0);
-    if (reductions_.size() != count) reductions_.assign(count, 0.0f);
-    thresholdGain_.resize(count, 0.0f);
-    attackCoef_.resize(count, 0.0f);
-    releaseCoef_.resize(count, 0.0f);
-    makeupGain_.resize(count, 0.0f);
-    rangeClamped_.resize(count, 0.0f);
-    rangeGain_.resize(count, 0.0f);
-    grSum_.resize(count, 0.0f);
-    grProduct_.resize(count, 1.0);
-    holdSamples_.resize(count, 0);
+    for (std::size_t i = 0; i < groups_.size() * kLanes; ++i) {
+        auto& group = groups_[i / kLanes];
+        const std::size_t lane = i % kLanes;
+        const auto setFilter = [&group, lane](const dsp::Biquad& c) {
+            const auto set = [lane](Sides& sides, float value) {
+                sides[lane / 2][lane % 2 * 2] = sides[lane / 2][lane % 2 * 2 + 1] = value;
+            };
+            set(group.b0, c.b0);
+            set(group.b1, c.b1);
+            set(group.b2, c.b2);
+            set(group.a1, c.a1);
+            set(group.a2, c.a2);
+        };
+        // Switched off, or not there: the level and the gain stay as they are
+        // and nothing is added.
+        group.attack[lane] = group.release[lane] = 0.0f;
+        group.scale[lane] = group.offset[lane] = 0.0f;
+        if (i >= bands) {
+            setFilter({0.0f, 0.0f, 0.0f, 0.0f, 0.0f});
+            group.clear(lane);
+            continue;
+        }
+        const auto& band = effect_.bands[i];
+        setFilter(multibandBandCoefficients(band, sampleRate_));
+        const float range = std::isfinite(band.rangeDb)
+            ? std::clamp(band.rangeDb, kMultibandMinRangeDb, kMultibandMaxRangeDb) : 0.0f;
+        // The detector works in linear gain, so the range belongs there too:
+        // threshold/level is exactly 10^(over/20) and the dB clamp is a clamp
+        // between this bound and unity.
+        const float bound = dsp::dbToGain(range);
+        group.lowest[lane] = std::min(bound, 1.0f);
+        group.highest[lane] = std::max(bound, 1.0f);
+        group.direction[lane] = range < 0.0f ? 1.0f : -1.0f;
+        group.threshold[lane] = dsp::dbToGain(band.thresholdDb);
+        group.hold[lane] = std::isfinite(band.holdMs) && range != 0.0f
+            ? std::round(std::clamp(band.holdMs, kMultibandMinHoldMs, kMultibandMaxHoldMs) * 0.001f
+                         * static_cast<float>(sampleRate_))
+            : 0.0f;
+        if (range == 0.0f) group.holdRemaining[lane] = 0.0f;
+        if (!band.enabled || band.bypassed) continue;
+        group.attack[lane] = dsp::smoothingCoeff(sampleRate_, band.attackMs);
+        group.release[lane] = dsp::smoothingCoeff(sampleRate_, std::max(band.releaseMs, 10.0f));
+        // Solo auditions the reduction: what the compressor is removing (input -
+        // output), silent while the band is neutral.
+        if (activeSolo_ < 0) {
+            group.scale[lane] = dsp::dbToGain(band.makeupDb);
+            group.offset[lane] = -1.0f;
+        } else if (activeSolo_ == static_cast<int>(i)) {
+            group.scale[lane] = -1.0f;
+            group.offset[lane] = 1.0f;
+        }
+    }
 
     const int lookahead = (std::isfinite(effect_.lookaheadMs) && effect_.lookaheadMs > 0.0f)
         ? static_cast<int>(std::lround(static_cast<double>(std::clamp(
@@ -166,178 +215,196 @@ void MultibandProcessor::process(float* left, float* right, int frames) noexcept
     }
 }
 
+// Four bands over a stretch of audio: filters each out of `audio`, follows the
+// level of what its detector hears and adds what the gain that asks for changes.
+template <bool lookahead, bool holding>
+void MultibandProcessor::run(Group& group, const Stereo& audio, const Stereo& heard, float* left, float* right,
+                             int frames) noexcept {
+    const auto load = [](const Lanes& lanes) { return Quad::load(lanes.data()); };
+    // Two bands each. All that changes per sample is in plain locals: written
+    // through a struct it would go through memory for every sample.
+    const Quad b0[2] = {load(group.b0[0]), load(group.b0[1])};
+    const Quad b1[2] = {load(group.b1[0]), load(group.b1[1])};
+    const Quad b2[2] = {load(group.b2[0]), load(group.b2[1])};
+    const Quad a1[2] = {load(group.a1[0]), load(group.a1[1])};
+    const Quad a2[2] = {load(group.a2[0]), load(group.a2[1])};
+    Quad s1a = load(group.audio.s1[0]);
+    Quad s1b = load(group.audio.s1[1]);
+    Quad s2a = load(group.audio.s2[0]);
+    Quad s2b = load(group.audio.s2[1]);
+    Quad heard1a = load(group.heard.s1[0]);
+    Quad heard1b = load(group.heard.s1[1]);
+    Quad heard2a = load(group.heard.s2[0]);
+    Quad heard2b = load(group.heard.s2[1]);
+    // From here on one value per band.
+    const Quad threshold = load(group.threshold);
+    const Quad lowest = load(group.lowest);
+    const Quad highest = load(group.highest);
+    const Quad direction = load(group.direction);
+    const Quad attack = load(group.attack);
+    const Quad release = load(group.release);
+    const Quad scale = load(group.scale);
+    const Quad offset = load(group.offset);
+    const Quad hold = load(group.hold);
+    const Quad quiet = Quad::all(dsp::kDenormalFloor);
+    Quad level = load(group.level);
+    Quad gain = load(group.gain);
+    Quad holdRemaining = load(group.holdRemaining);
+
+    // The meter averages the reduction in dB. A sum of logarithms is the
+    // logarithm of the product, so one log10 covers a whole group of frames. A
+    // band gain stays within +-36 dB, so eight of them fit into a float.
+    double products[kLanes] = {1.0, 1.0, 1.0, 1.0};
+    for (int from = 0; from < frames; from += kMeterStep) {
+        Quad product = Quad::all(1.0f);
+        for (int i = from; i < std::min(from + kMeterStep, frames); ++i) {
+            const Quad in = Quad::twice(Pair::of(audio.left[i], audio.right[i]));
+            const Quad a = b0[0] * in + s1a;
+            const Quad b = b0[1] * in + s1b;
+            s1a = b1[0] * in - a1[0] * a + s2a;
+            s1b = b1[1] * in - a1[1] * b + s2b;
+            s2a = b2[0] * in - a2[0] * a;
+            s2b = b2[1] * in - a2[1] * b;
+            Quad sizeA = a.abs();
+            Quad sizeB = b.abs();
+            if constexpr (lookahead) {
+                const Quad now = Quad::twice(Pair::of(heard.left[i], heard.right[i]));
+                const Quad c = b0[0] * now + heard1a;
+                const Quad d = b0[1] * now + heard1b;
+                heard1a = b1[0] * now - a1[0] * c + heard2a;
+                heard1b = b1[1] * now - a1[1] * d + heard2b;
+                heard2a = b2[0] * now - a2[0] * c;
+                heard2b = b2[1] * now - a2[1] * d;
+                sizeA = c.abs();
+                sizeB = d.abs();
+            }
+            const Quad peak = Quad::max(Quad::evens(sizeA, sizeB), Quad::odds(sizeA, sizeB));
+            level = level + (peak - level) * Quad::whereLess(level, peak, attack, release);
+            // threshold/level is exactly 10^((thresholdDb - levelDb)/20).
+            // Clamping that ratio to [10^(range/20), 1], or the other way round
+            // for an expanding band, draws the same curve as clamping the excess
+            // to the range in dB, without a log10 and a pow per sample. The floor
+            // stands in for gainToDb's silence clamp and keeps a silent block
+            // from dividing by zero.
+            Quad target = Quad::min(Quad::max(threshold / Quad::max(level, quiet), lowest), highest);
+            if constexpr (holding) {
+                // Hold: once the level leaves the active region, keep the gain
+                // where it is for holdMs before the release is allowed to move.
+                const Quad zero = Quad::all(0.0f);
+                const Quad limit = direction * threshold;
+                const Quad now = direction * level;
+                const Quad waiting = Quad::whereLess(zero, holdRemaining, gain, target);
+                target = Quad::whereLess(limit, now, target, waiting);
+                holdRemaining = Quad::whereLess(limit, now, hold, Quad::max(holdRemaining - Quad::all(1.0f), zero));
+            }
+            // "Attack" moves the gain away from unity (compress harder or expand
+            // more); "release" returns it toward unity. Expansion inverts the
+            // direction, so choose by movement, not by sign.
+            gain = gain + (target - gain) * Quad::whereLess(direction * gain, direction * target, release, attack);
+            product = product * gain;
+            const Quad share = gain * scale + offset;
+            const Quad addA = a * Quad::zipLow(share, share);
+            const Quad addB = b * Quad::zipHigh(share, share);
+            const Pair out = Pair::of(left[i], right[i]) + addA.low() + addA.high() + addB.low() + addB.high();
+            left[i] = out.left();
+            right[i] = out.right();
+        }
+        float step[kLanes];
+        product.store(step);
+        const bool last = from + kMeterStep >= frames;
+        const bool full = (from / kMeterStep + 1) % kMeterSteps == 0;
+        for (int lane = 0; lane < kLanes; ++lane) {
+            products[lane] *= std::max(step[lane], 1.0e-30f);
+            if (!last && !full) continue;
+            group.reductionSum[static_cast<std::size_t>(lane)] += static_cast<float>(-20.0 * std::log10(products[lane]));
+            products[lane] = 1.0;
+        }
+    }
+
+    const auto store = [](Quad value, Lanes& lanes) {
+        value.store(lanes.data());
+        for (auto& lane : lanes) dsp::flushState(lane);
+    };
+    store(s1a, group.audio.s1[0]);
+    store(s1b, group.audio.s1[1]);
+    store(s2a, group.audio.s2[0]);
+    store(s2b, group.audio.s2[1]);
+    store(heard1a, group.heard.s1[0]);
+    store(heard1b, group.heard.s1[1]);
+    store(heard2a, group.heard.s2[0]);
+    store(heard2b, group.heard.s2[1]);
+    store(level, group.level);
+    store(gain, group.gain);
+    store(holdRemaining, group.holdRemaining);
+}
+
 void MultibandProcessor::processChunk(float* left, float* right, int frames) noexcept {
-    if (left == nullptr || right == nullptr || frames <= 0 || effect_.bypassed) return;
-    const int bands = static_cast<int>(effect_.bands.size());
-    if (bands <= 0) return;
     // setEffect()/prepare() rebuild off the audio thread; a mismatch here is a
     // programming error, so fail closed rather than allocating.
-    if (!prepared_ || static_cast<int>(bandCoeffs_.size()) != bands) return;
-
-    // Sanitize at the door. The dry copy is written from the delay line inside
-    // the sample loop so lookahead delays the dry path by the same amount as
-    // the wet path (otherwise the blend comb-filters).
-    for (int i = 0; i < frames; ++i) {
-        if (!std::isfinite(left[i])) left[i] = 0.0f;
-        if (!std::isfinite(right[i])) right[i] = 0.0f;
-    }
+    if (!prepared_ || groups_.empty()) return;
 
     const float inputGain = dsp::dbToGain(effect_.inputGainDb);
     const bool useLookahead = lookaheadSamples_ > 0;
     const bool anySolo = activeSolo_ >= 0;
+    for (auto& group : groups_) group.reductionSum = {};
 
-    // Per-band constants live in members sized by rebuild(): nothing here
-    // allocates on the audio thread.
-    std::fill(grSum_.begin(), grSum_.end(), 0.0f);
-    std::fill(grProduct_.begin(), grProduct_.end(), 1.0);
-    // The meter averages the reduction in dB. A sum of logarithms is the
-    // logarithm of the product, so one log10 covers a whole group.
-    const auto flushMeter = [this, bands]() noexcept {
-        for (int b = 0; b < bands; ++b) {
-            const std::size_t ub = static_cast<std::size_t>(b);
-            grSum_[ub] += static_cast<float>(-20.0 * std::log10(grProduct_[ub]));
-            grProduct_[ub] = 1.0;
+    for (int from = 0, count = 0; from < frames; from += count) {
+        count = std::min(kRun, frames - from);
+        float* const l = left + from;
+        float* const r = right + from;
+        float* const dryL = dryL_.data() + from;
+        float* const dryR = dryR_.data() + from;
+        dsp::copyFinite(l, l, count);
+        dsp::copyFinite(r, r, count);
+
+        // The current input (post trim) drives the detectors; the wet and dry
+        // paths both come off the delay line so lookahead keeps them aligned
+        // (otherwise the blend comb-filters).
+        Stereo heard;
+        for (int i = 0; i < count; ++i) {
+            heard.left[i] = l[i] * inputGain;
+            heard.right[i] = r[i] * inputGain;
         }
-    };
-    for (int b = 0; b < bands; ++b) {
-        const auto& band = effect_.bands[static_cast<std::size_t>(b)];
-        const std::size_t ub = static_cast<std::size_t>(b);
-        const float range = std::isfinite(band.rangeDb)
-            ? std::clamp(band.rangeDb, kMultibandMinRangeDb, kMultibandMaxRangeDb) : 0.0f;
-        rangeClamped_[ub] = range;
-        // The detector works in linear gain, so the range belongs there too:
-        // threshold/level is exactly 10^(over/20) and the dB clamp below is a
-        // clamp between this bound and unity.
-        rangeGain_[ub] = dsp::dbToGain(range);
-        thresholdGain_[ub] = dsp::dbToGain(band.thresholdDb);
-        attackCoef_[ub] = dsp::smoothingCoeff(sampleRate_, band.attackMs);
-        releaseCoef_[ub] = dsp::smoothingCoeff(sampleRate_, std::max(band.releaseMs, 10.0f));
-        holdSamples_[ub] = std::isfinite(band.holdMs)
-            ? static_cast<int>(std::lround(static_cast<double>(std::clamp(
-                  band.holdMs, kMultibandMinHoldMs, kMultibandMaxHoldMs)) * 0.001 * sampleRate_))
-            : 0;
-        makeupGain_[ub] = dsp::dbToGain(band.makeupDb);
-    }
-
-    for (int i = 0; i < frames; ++i) {
-        // The current input (post trim) drives the detector; the wet and dry
-        // paths both come off the delay line so lookahead keeps them aligned.
-        const float inL = left[i] * inputGain;
-        const float inR = right[i] * inputGain;
-        float xL, xR, dryL, dryR;
+        Stereo delayed;
         if (useLookahead) {
-            const std::size_t pos = static_cast<std::size_t>(delayPos_);
-            dryL = delayL_[pos];
-            dryR = delayR_[pos];
-            delayL_[pos] = left[i];
-            delayR_[pos] = right[i];
-            xL = dryL * inputGain;
-            xR = dryR * inputGain;
-            if (++delayPos_ >= lookaheadSamples_) delayPos_ = 0;
+            for (int i = 0; i < count; ++i) {
+                const auto pos = static_cast<std::size_t>(delayPos_);
+                dryL[i] = std::exchange(delayL_[pos], l[i]);
+                dryR[i] = std::exchange(delayR_[pos], r[i]);
+                delayed.left[i] = dryL[i] * inputGain;
+                delayed.right[i] = dryR[i] * inputGain;
+                if (++delayPos_ >= lookaheadSamples_) delayPos_ = 0;
+            }
         } else {
-            xL = inL; xR = inR;
-            dryL = left[i]; dryR = right[i];
+            std::copy_n(l, count, dryL);
+            std::copy_n(r, count, dryR);
         }
-        dryL_[static_cast<std::size_t>(i)] = dryL;
-        dryR_[static_cast<std::size_t>(i)] = dryR;
-        // out = x + sum over bands of band*(gain-1). Neutral bands add exactly 0.
-        float outL = xL, outR = xR;
-        float soloL = 0.0f, soloR = 0.0f;
-        for (int b = 0; b < bands; ++b) {
-            const std::size_t ub = static_cast<std::size_t>(b);
-            const auto& band = effect_.bands[ub];
-            float outBandL, outBandR, detL, detR;
-            if (useLookahead) {
-                auto& ds = detectStates_[ub];
-                detL = dsp::applyBiquadSample(inL, bandCoeffs_[ub], ds.s1L, ds.s2L);
-                detR = dsp::applyBiquadSample(inR, bandCoeffs_[ub], ds.s1R, ds.s2R);
-                auto& bs = bandStates_[ub];
-                outBandL = dsp::applyBiquadSample(xL, bandCoeffs_[ub], bs.s1L, bs.s2L);
-                outBandR = dsp::applyBiquadSample(xR, bandCoeffs_[ub], bs.s1R, bs.s2R);
-            } else {
-                auto& bs = bandStates_[ub];
-                outBandL = dsp::applyBiquadSample(xL, bandCoeffs_[ub], bs.s1L, bs.s2L);
-                outBandR = dsp::applyBiquadSample(xR, bandCoeffs_[ub], bs.s1R, bs.s2R);
-                detL = outBandL; detR = outBandR;
-            }
-            const bool active = band.enabled && !band.bypassed;
-            float gain = 1.0f;
-            float dynGain = 1.0f; // dynamic gain alone, without makeup
-            if (active) {
-                const float level = std::max(std::fabs(detL), std::fabs(detR));
-                auto& env = envelopes_[ub];
-                env.env += (level - env.env) * (level > env.env ? attackCoef_[ub] : releaseCoef_[ub]);
-                dsp::flushState(env.env);
-                const float range = rangeClamped_[ub];
-                float target = 1.0f;
-                bool engaged = false;
-                // threshold/level is exactly 10^((thresholdDb - levelDb)/20).
-                // Clamping that ratio to [10^(range/20), 1] draws the same curve
-                // as clamping the excess to the range in dB, without a log10 and
-                // a pow per sample. The floor stands in for gainToDb's silence
-                // clamp and keeps a silent block from dividing by zero.
-                if (range < 0.0f) {
-                    engaged = env.env > thresholdGain_[ub];
-                    if (engaged) {
-                        // Track the excess, capped at the range (continuous).
-                        const float ratio = thresholdGain_[ub]
-                            / std::max(env.env, dsp::kDenormalFloor);
-                        target = std::clamp(ratio, rangeGain_[ub], 1.0f);
-                    }
-                } else if (range > 0.0f) {
-                    engaged = env.env < thresholdGain_[ub];
-                    if (engaged) {
-                        const float ratio = thresholdGain_[ub]
-                            / std::max(env.env, dsp::kDenormalFloor);
-                        target = std::clamp(ratio, 1.0f, rangeGain_[ub]);
-                    }
-                }
-                // Hold: once the level leaves the active region, keep the gain
-                // where it is for holdMs before the release is allowed to move.
-                if (engaged) {
-                    holdRemaining_[ub] = holdSamples_[ub];
-                } else if (holdRemaining_[ub] > 0) {
-                    --holdRemaining_[ub];
-                    if (range != 0.0f) target = env.gain;
-                }
-                // "Attack" moves the gain away from unity (compress harder or
-                // expand more); "release" returns it toward unity. Expansion
-                // inverts the direction, so choose by movement, not by sign.
-                const bool returning = range < 0.0f ? target > env.gain : target < env.gain;
-                const float rate = returning ? releaseCoef_[ub] : attackCoef_[ub];
-                env.gain += (target - env.gain) * rate;
-                dsp::flushState(env.gain);
-                dynGain = env.gain;
-                gain = dynGain * makeupGain_[ub];
-                // Meter: the dynamic gain alone, positive for a reduction.
-                grProduct_[ub] *= std::max(env.gain, dsp::kGainFloor);
-            }
-            if (anySolo) {
-                // Solo auditions the reduction delta: what the compressor is
-                // removing (input - output), silent while the band is neutral.
-                if (b == activeSolo_) {
-                    const float delta = 1.0f - dynGain;
-                    soloL += outBandL * delta;
-                    soloR += outBandR * delta;
-                }
-            } else if (active) {
-                outL += outBandL * (gain - 1.0f);
-                outR += outBandR * (gain - 1.0f);
-            }
+        const Stereo& audio = useLookahead ? delayed : heard;
+        // out = audio + sum over bands of band*(gain-1). Neutral bands add
+        // exactly 0. In solo only what the soloed band adds is heard.
+        if (anySolo) {
+            std::fill_n(l, count, 0.0f);
+            std::fill_n(r, count, 0.0f);
+        } else {
+            std::copy_n(audio.left, count, l);
+            std::copy_n(audio.right, count, r);
         }
-        left[i] = anySolo ? soloL : outL;
-        right[i] = anySolo ? soloR : outR;
-        if ((i + 1) % kMeterGroupFrames == 0) flushMeter();
+        for (auto& group : groups_) {
+            const auto positive = [](float value) { return value > 0.0f; };
+            const bool holding = std::any_of(group.hold.begin(), group.hold.end(), positive)
+                || std::any_of(group.holdRemaining.begin(), group.holdRemaining.end(), positive);
+            if (useLookahead) (holding ? run<true, true> : run<true, false>)(group, audio, heard, l, r, count);
+            else (holding ? run<false, true> : run<false, false>)(group, audio, heard, l, r, count);
+        }
     }
-    flushMeter();
 
     float totalGr = 0.0f;
     int activeCount = 0;
-    for (int b = 0; b < bands; ++b) {
-        const std::size_t ub = static_cast<std::size_t>(b);
-        const bool active = effect_.bands[ub].enabled && !effect_.bands[ub].bypassed;
-        reductions_[ub] = active ? grSum_[ub] / static_cast<float>(frames) : 0.0f;
-        if (active) { totalGr += reductions_[ub]; ++activeCount; }
+    for (std::size_t i = 0; i < reductions_.size(); ++i) {
+        const auto& band = effect_.bands[i];
+        const bool active = band.enabled && !band.bypassed;
+        reductions_[i] = active ? groups_[i / kLanes].reductionSum[i % kLanes] / static_cast<float>(frames) : 0.0f;
+        if (active) { totalGr += reductions_[i]; ++activeCount; }
     }
     if (effect_.autoMakeup && activeCount > 0) {
         const float avgGr = totalGr / static_cast<float>(activeCount);
