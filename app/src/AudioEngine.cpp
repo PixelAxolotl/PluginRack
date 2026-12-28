@@ -2433,6 +2433,12 @@ juce::String AudioEngine::removeChannel(std::uint32_t channelId) {
     // The startup opener holds Channel* across a device probe; refuse the
     // structural change until it is done instead of invalidating it.
     if (isOpeningDevices()) return "Audio devices are still starting up. Try again in a moment.";
+    // Only the message thread adds and removes strips, so looking needs no lock.
+    if (findChannel(channelId) == nullptr) return "The channel no longer exists.";
+    // validate() rejects a scene with no channels, so the exit autosave would
+    // silently keep the previous session. Mirror removeOutput's floor.
+    if (channels.size() <= 1) return "At least one channel is required.";
+    if (onStripRemoving) onStripRemoving(channelId, true);
     std::unique_ptr<Channel> removed;
     std::vector<std::shared_ptr<InputCapture>> retiredCaptures;
     {
@@ -2442,9 +2448,6 @@ juce::String AudioEngine::removeChannel(std::uint32_t channelId) {
                                          return channel->id == channelId;
                                      });
         if (it == channels.end()) return "The channel no longer exists.";
-        // validate() rejects a scene with no channels, so the exit autosave would
-        // silently keep the previous session. Mirror removeOutput's floor.
-        if (channels.size() <= 1) return "At least one channel is required.";
         (*it)->input.reset();
         removed = std::move(*it);
         channels.erase(it);
@@ -2654,6 +2657,7 @@ juce::String AudioEngine::removeOutput(std::uint32_t outputId) {
     if (outputs.size() <= 1) {
         return "At least one output is required.";
     }
+    if (onStripRemoving) onStripRemoving(outputId, false);
 
     const bool wasClock = (clockOutputId == outputId);
     OutputPlayback* retiredPlayback = nullptr;
@@ -3512,6 +3516,8 @@ void AudioEngine::clearSideChainRefsLocked(pluginrack::SideChainSource source,
 }
 
 void AudioEngine::removeBus(std::uint32_t busId) {
+    if (getBusById(busId) == nullptr) return;
+    if (onStripRemoving) onStripRemoving(busId, false);
     std::vector<std::unique_ptr<Bus>> removed;
     {
         const juce::ScopedLock lock(stateLock);

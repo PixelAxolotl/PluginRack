@@ -880,6 +880,12 @@ void ViewRouter::releaseSceneSwapEditors() {
     ioView.closeAllEffectWindows();
 }
 
+void ViewRouter::releaseStrip(std::uint32_t id, bool isChannel) {
+    rackView.releaseStrip(id, isChannel);
+    mixerView.dropStrip(id, isChannel);
+    ioView.dropStrip(id, isChannel);
+}
+
 void ViewRouter::setView(AppView view) {
     const AppView oldView = currentView;
     currentView = view;
@@ -1378,6 +1384,10 @@ MainComponent::MainComponent(AudioEngine* shared, bool controller)
     pluginRemovingHook() = [this] {
         router.releaseDockedEditor();
         if (peer_ != nullptr) peer_->router.releaseDockedEditor();
+    };
+    audioEngine.onStripRemoving = [this](std::uint32_t id, bool isChannel) {
+        router.releaseStrip(id, isChannel);
+        if (peer_ != nullptr) peer_->router.releaseStrip(id, isChannel);
     };
     startTimerHz(4);
     const auto nowMs = juce::Time::getMillisecondCounterHiRes();

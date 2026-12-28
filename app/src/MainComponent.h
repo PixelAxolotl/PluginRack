@@ -242,6 +242,8 @@ public:
     // from the engine's pre-commit hook: the windows hold Channel&/Output&
     // refs into the strips the swap is about to free.
     void releaseSceneSwapEditors();
+    // The same for one strip that is about to be removed.
+    void releaseStrip(std::uint32_t id, bool isChannel);
     void releaseOrphanedEditor() { rackView.releaseOrphanedDockedEditor(); }
     // Mirrors a narrow local change to the peer window. No-op until the host
     // wires onMirrorPeer in setPeer.

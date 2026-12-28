@@ -238,6 +238,9 @@ RackView::RackView(AudioEngine& engine) : audioEngine(engine), sideChainBar(engi
     editorViewport.setScrollBarsShown(true, true);
     addAndMakeVisible(editorViewport);
 
+    sideChainBar.onBusesChanged = [this] {
+        if (onStructureChanged) onStructureChanged();
+    };
     addChildComponent(sideChainBar);
 
     outputHeader.setText("Output", juce::dontSendNotification);

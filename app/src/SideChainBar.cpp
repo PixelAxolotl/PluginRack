@@ -327,6 +327,7 @@ void SideChainBar::addBus() {
     sourceIdCombo.setSelectedId(static_cast<int>(busId), juce::dontSendNotification);
     updating = false;
     apply();
+    if (onBusesChanged) onBusesChanged();
 }
 
 void SideChainBar::editBusSources() {
@@ -367,6 +368,7 @@ void SideChainBar::editBusSources() {
                 safe->audioEngine.removeBus(busId);
                 safe->sourceCombo.setSelectedId(kSourceNone, juce::dontSendNotification);
                 safe->refreshValues();
+                if (safe->onBusesChanged) safe->onBusesChanged();
                 return;
             }
             const auto channelId = static_cast<std::uint32_t>(result);

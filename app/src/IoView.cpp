@@ -125,6 +125,10 @@ void IoView::closeAllEffectWindows() {
     busesBoard.closeAllEqWindows();
 }
 
+void IoView::dropStrip(std::uint32_t id, bool isChannel) {
+    for (auto* board : { &inputsBoard, &outputsBoard, &busesBoard }) board->dropStrip(id, isChannel);
+}
+
 void IoView::rebuild() {
     inputsDirty_ = true;
     outputsDirty_ = true;

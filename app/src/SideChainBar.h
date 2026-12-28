@@ -25,6 +25,9 @@ public:
     // buses change.
     void refresh();
 
+    // The bar added or removed a bus: every other view shows buses too.
+    std::function<void()> onBusesChanged;
+
     void paint(juce::Graphics& g) override;
     void resized() override;
     void lookAndFeelChanged() override;

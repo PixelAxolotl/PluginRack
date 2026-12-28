@@ -86,6 +86,12 @@ public:
     // Closes the docked built-in panels (EQ, Dynamics and the effect windows)
     // so a strip swap cannot leave one editing the replacement strip.
     void closeBuiltInWindows();
+    // Both of the above when the rack shows this strip; it is about to go.
+    void releaseStrip(std::uint32_t id, bool isChannel) {
+        if (selectedChainId() != id || selectedIsOutput == isChannel) return;
+        releaseEditorsNow();
+        closeBuiltInWindows();
+    }
     // Releases the docked editor only when its insert is gone from the engine.
     // A structure change (adding an insert) must not tear a live editor down and
     // rebuild it: that costs a full UI re-create and some plugins hang on the

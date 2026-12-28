@@ -1162,6 +1162,10 @@ public:
     // across a device probe, and the scene validator needs at least one
     // channel, so the last strip cannot be removed.
     juce::String removeChannel(std::uint32_t channelId);
+    // Called on the message thread just before a channel, output or bus is
+    // freed, and only when it really will be. Several boards and two windows
+    // can show the same strip; whatever refers to it has to let go here.
+    std::function<void(std::uint32_t id, bool isChannel)> onStripRemoving;
     // Moves a channel to scene-order position targetIndex (clamped). The mixer's
     // drag handle calls this; the engine order is what scenes save, so the new
     // arrangement survives a save/load. Channel objects never move in memory

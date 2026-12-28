@@ -177,6 +177,37 @@ TEST_CASE("the notches of a bus can be shown like those of an output") {
     CHECK(std::abs(notches[0] - 1000.0f) < 50.0f);
 }
 
+TEST_CASE("a strip is announced while it is still there, and only if it goes") {
+    AudioEngine engine;
+    while (engine.getChannels().size() > 1)
+        REQUIRE(engine.removeChannel(engine.getChannels().back()->id).isEmpty());
+    const auto last = engine.getChannels().front()->id;
+    const auto channel = engine.addChannel();
+    const auto output = engine.addOutput();
+    const auto bus = engine.addBus({});
+
+    std::vector<std::pair<std::uint32_t, bool>> announced;
+    engine.onStripRemoving = [&](std::uint32_t id, bool isChannel) {
+        announced.emplace_back(id, isChannel);
+        const auto has = [id](const auto& strips) {
+            return std::any_of(strips.begin(), strips.end(), [id](const auto& strip) { return strip->id == id; });
+        };
+        CHECK((isChannel ? has(engine.getChannels()) : has(engine.getOutputs()) || has(engine.getBuses())));
+    };
+    CHECK(engine.removeChannel(channel).isEmpty());
+    CHECK(engine.removeOutput(output).isEmpty());
+    engine.removeBus(bus);
+    const std::vector<std::pair<std::uint32_t, bool>> expected{{channel, true}, {output, false}, {bus, false}};
+    CHECK(announced == expected);
+
+    // Refused, or gone already: the pages keep what they show.
+    CHECK(engine.removeChannel(last).isNotEmpty());
+    CHECK(engine.removeChannel(channel).isNotEmpty());
+    CHECK(engine.removeOutput(output).isNotEmpty());
+    engine.removeBus(bus);
+    CHECK(announced == expected);
+}
+
 TEST_CASE("adding or removing an effect leaves the others of its kind playing") {
     auto scene = twoChannelScene();
     auto echo = pluginrack::makeDefaultDelayEffect(5);

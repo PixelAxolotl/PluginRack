@@ -260,9 +260,16 @@ void MixerComponent::OutputStrip::lookAndFeelChanged() {
     repaint();
 }
 
-MixerComponent::OutputStrip::~OutputStrip() {
-    spectrumWindow.reset();
-    closeAllEffectWindows();
+MixerComponent::OutputStrip::~OutputStrip() { closeAllEffectWindows(); }
+
+void MixerComponent::dropStrip(std::uint32_t id, bool isChannel) {
+    if (isChannel) {
+        removeChannelStrip(id);
+    } else {
+        // Outputs and buses share one range of ids.
+        removeOutputStrip(id);
+        removeBusStrip(id);
+    }
 }
 
 void MixerComponent::OutputStrip::closeAllEffectWindows() {
