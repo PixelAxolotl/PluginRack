@@ -153,6 +153,8 @@ void SpectralDenoiserProcessor::prepare(double sampleRate) {
 }
 
 void SpectralDenoiserProcessor::setEffect(const SpectralDenoiserEffect& effect) {
+    const bool newProfile = effect.mode != effect_.mode || effect.profileSampleRate != effect_.profileSampleRate
+        || effect.noiseProfile != effect_.noiseProfile;
     effect_ = effect;
     if (!prepared_) {
         return;
@@ -164,7 +166,12 @@ void SpectralDenoiserProcessor::setEffect(const SpectralDenoiserEffect& effect) 
         prepare(sampleRate_);
         return;
     }
-    rebuildNoiseFromProfile();
+    // Any other setting leaves the noise estimate alone. Starting it over takes
+    // whatever plays at that moment for noise, a voice as well, and holds it
+    // down for seconds.
+    if (newProfile) {
+        rebuildNoiseFromProfile();
+    }
     rebuildTrimGains();
     learnTargetFrames_ = learnFrameTarget(sampleRate_, effect_.learnSeconds, hopSize_);
     updateSmoothing();

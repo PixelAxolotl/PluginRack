@@ -177,6 +177,41 @@ TEST_CASE("spectral denoiser bypass keeps the delay") {
     }
 }
 
+TEST_CASE("spectral denoiser keeps its noise estimate when a setting changes") {
+    // It used to start over with every knob movement. What played at that
+    // moment became the noise, a voice as well, and was held down for seconds.
+    auto effect = pluginrack::makeDefaultSpectralDenoiserEffect();
+    effect.reductionDb = 24.0f;
+    pluginrack::SpectralDenoiserProcessor processor;
+    processor.prepare(kSampleRate);
+    processor.setEffect(effect);
+
+    auto hiss = noise(static_cast<std::size_t>(kSampleRate) * 3);
+    for (auto& sample : hiss) sample *= 0.003f;
+    auto left = hiss;
+    auto right = hiss;
+    processInBlocks(processor, left, right);
+    REQUIRE(rms(left, 48000) < rms(hiss, 48000) * 0.5f);
+
+    auto voice = hiss;
+    voice.resize(24000);
+    for (std::size_t i = 0; i < voice.size(); ++i) {
+        voice[i] += 0.3f * static_cast<float>(std::sin(2.0 * 3.14159265358979 * 1000.0 * static_cast<double>(i) / kSampleRate));
+    }
+    left = voice;
+    right = voice;
+    processInBlocks(processor, left, right);
+    REQUIRE(rms(left, 4800) > rms(voice, 4800) * 0.8f);
+
+    effect.thresholdOffsetDb = 0.5f;
+    effect.mixPercent = 99.95f;
+    processor.setEffect(effect);
+    left = voice;
+    right = voice;
+    processInBlocks(processor, left, right);
+    REQUIRE(rms(left, 4800) > rms(voice, 4800) * 0.8f);
+}
+
 TEST_CASE("spectral denoiser reduces steady noise") {
     auto effect = pluginrack::makeDefaultSpectralDenoiserEffect();
     effect.reductionDb = 24.0f;
