@@ -39,6 +39,7 @@ public:
     std::function<void(int weighting)> applyWeighting;
     void setAnalyzerMode(int mode);
     const pluginrack::MultibandEffect& getEffect() const { return effect; }
+    void setEffect(const pluginrack::MultibandEffect& newEffect); // see effectedit::follow
     const std::vector<float>& getTapL() const { return tapL; }
     const std::vector<float>& getTapR() const { return tapR; }
 

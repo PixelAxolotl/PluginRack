@@ -1,8 +1,11 @@
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 
 #include "pluginrack/CaptureCursor.h"
+#include "pluginrack/InputDelayPlan.h"
 
 namespace {
 
@@ -50,33 +53,49 @@ TEST_CASE("a one-block read delay is the smallest survivable target") {
     }
 }
 
-TEST_CASE("a re-prime restores the delay after a starvation") {
-    // A starvation leaves the cursor at the writer position. Without a re-prime
-    // the delay the owner asked for never exists, every later block is short,
-    // and an adaptive controller reads that as a new starvation every callback.
-    constexpr int kBlock = 128;
+TEST_CASE("a capture opened while audio runs waits for its delay") {
+    // One block plus headroom, the low-latency delay. Starting at the writer
+    // position instead left every block one look-ahead sample short.
     pluginrack::CaptureReadCursor cursor;
-    cursor.prepare(kCapacity, kBlock + 32);
+    cursor.prepare(kCapacity, kFrames + 32);
 
+    std::uint64_t written = 0;
+    for (std::uint64_t epoch = 1; epoch < 100; ++epoch) {
+        const auto window = cursor.nextBlock(written, kFrames, epoch);
+        REQUIRE_FALSE(window.underrun);
+        const bool delayBuilt = epoch > 2; // 0 and 256 samples are too few
+        REQUIRE(window.available == (delayBuilt ? kFrames : 0));
+        if (delayBuilt) REQUIRE(written - window.start == kFrames + 32);
+        written += static_cast<std::uint64_t>(kFrames);
+    }
+}
+
+TEST_CASE("a stalled writer is one underrun and stays silent") {
+    // Reading on from "delay behind the writer" replays the same samples for as
+    // long as the stall lasts, and counts every second block as a new underrun.
+    pluginrack::CaptureReadCursor cursor;
+    cursor.prepare(kCapacity, kFrames + 32);
     std::uint64_t written = 1000;
-    bool sawUnderrun = false;
-    for (std::uint64_t epoch = 1; epoch <= 3; ++epoch) {
-        const auto window = cursor.nextBlock(written, kBlock, epoch);
-        sawUnderrun = sawUnderrun || window.underrun;
-    }
-    REQUIRE(sawUnderrun);
+    std::uint64_t epoch = 1;
+    REQUIRE(cursor.nextBlock(written, kFrames, epoch++).available == kFrames);
 
-    cursor.setTargetDelay(2 * kBlock);
-    cursor.requestReprime();
-    written += 2000;
-
-    int underruns = 0;
-    for (std::uint64_t epoch = 4; epoch < 300; ++epoch) {
-        const auto window = cursor.nextBlock(written, kBlock, epoch);
-        underruns += window.underrun ? 1 : 0;
-        written += static_cast<std::uint64_t>(kBlock);
+    const auto starved = cursor.nextBlock(written, kFrames, epoch++);
+    REQUIRE(starved.underrun);
+    CHECK(starved.available == 32);
+    // The owner may ask for more margin after a starvation.
+    cursor.setTargetDelay(kFrames + 96);
+    for (int block = 0; block < 20; ++block) {
+        const auto window = cursor.nextBlock(written, kFrames, epoch++);
+        REQUIRE_FALSE(window.underrun);
+        REQUIRE(window.available == 0);
     }
-    CHECK(underruns == 0);
+
+    for (int block = 0; block < 300; ++block) {
+        written += static_cast<std::uint64_t>(kFrames);
+        const auto window = cursor.nextBlock(written, kFrames, epoch++);
+        REQUIRE_FALSE(window.underrun);
+        REQUIRE(written - window.start == kFrames + 96);
+    }
 }
 
 TEST_CASE("steady writer yields contiguous full blocks") {
@@ -161,6 +180,10 @@ TEST_CASE("repeated pulls in one epoch return the same window") {
 
     const auto first = cursor.nextBlock(written, kFrames, 1);
     const auto second = cursor.nextBlock(written, kFrames, 1);
+    // The owner counts glitches on fresh windows only: once per capture, not
+    // once per strip that shares it.
+    REQUIRE(first.fresh);
+    REQUIRE_FALSE(second.fresh);
     REQUIRE(first.start == second.start);
     REQUIRE(first.fraction == second.fraction);
     REQUIRE(first.ratio == second.ratio);
@@ -251,4 +274,80 @@ TEST_CASE("drift beyond the deadband still corrects and holds the delay") {
     const auto delay = static_cast<double>(written) - last.start - last.fraction;
     REQUIRE(delay > kTarget - 8.0);
     REQUIRE(delay < kTarget + 8.0);
+}
+
+TEST_CASE("blocks of two sizes are read at a steady speed") {
+    // 512-sample packets against a 480-sample render: the level swings by
+    // hundreds of samples, and following it bent the pitch and ran dry.
+    for (const int phase : {0, 100, 300}) {
+        pluginrack::InputDelayPlan::Config config;
+        config.readDelayBlocks = 1;
+        pluginrack::InputDelayPlan plan;
+        plan.open(512, 480, config);
+        pluginrack::CaptureReadCursor cursor;
+        cursor.prepare(16384, plan.delay());
+        cursor.setLevelSwing(plan.swing());
+
+        constexpr int kBlocks = 6000; // one minute
+        int exact = 0;
+        double worst = 0.0;
+        for (int block = 0; block < kBlocks; ++block) {
+            const auto written = static_cast<std::uint64_t>((block * 480 + phase) / 512 * 512);
+            const auto window = cursor.nextBlock(written, 480, static_cast<std::uint64_t>(block) + 1);
+            REQUIRE_FALSE(window.underrun);
+            REQUIRE_FALSE(window.jumped);
+            if (block < kBlocks / 3) continue;
+            exact += window.ratio == 1.0 && window.fraction == 0.0 ? 1 : 0;
+            worst = std::max(worst, std::abs(window.ratio - 1.0));
+        }
+        CHECK(exact > kBlocks * 2 / 3 * 9 / 10);
+        CHECK(worst < 0.0015);
+    }
+}
+
+TEST_CASE("a reader that stood still skips the backlog") {
+    // The rate correction alone needed minutes to work off 300 ms, and the input
+    // was late by that much all the while.
+    constexpr int kDelay = kFrames + 32;
+    pluginrack::CaptureReadCursor cursor;
+    cursor.prepare(32768, kDelay);
+    std::uint64_t written = 0;
+    std::uint64_t epoch = 1;
+    for (int block = 0; block < 1000; ++block) {
+        written += kFrames;
+        cursor.nextBlock(written, kFrames, epoch++);
+    }
+    written += 14400;
+    int jumps = 0;
+    for (int block = 0; block < 9600 / kFrames; ++block) {
+        written += kFrames;
+        const auto window = cursor.nextBlock(written, kFrames, epoch++);
+        REQUIRE_FALSE(window.underrun);
+        REQUIRE_FALSE(window.overrun);
+        jumps += window.jumped ? 1 : 0;
+    }
+    CHECK(jumps == 1);
+    const auto last = cursor.nextBlock(written, kFrames, epoch - 1);
+    CHECK(written - static_cast<std::uint64_t>(last.start) == kDelay);
+}
+
+TEST_CASE("a reader that was only held up loses nothing") {
+    // The render thread came 40 ms late and reads the missed blocks in a row.
+    pluginrack::CaptureReadCursor cursor;
+    cursor.prepare(32768, kFrames + 32);
+    std::uint64_t written = 0;
+    std::uint64_t epoch = 1;
+    for (int block = 0; block < 1000; ++block) {
+        written += kFrames;
+        cursor.nextBlock(written, kFrames, epoch++);
+    }
+    const auto before = cursor.nextBlock(written, kFrames, epoch - 1);
+    written += 8 * kFrames;
+    for (int block = 0; block < 8; ++block) {
+        const auto window = cursor.nextBlock(written, kFrames, epoch++);
+        REQUIRE_FALSE(window.underrun);
+        REQUIRE_FALSE(window.jumped);
+        const auto expected = static_cast<double>(before.start + (block + 1) * kFrames);
+        REQUIRE(std::abs(static_cast<double>(window.start) + window.fraction - expected) < 16.0);
+    }
 }

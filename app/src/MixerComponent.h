@@ -44,6 +44,9 @@ public:
     void removeOutputStrip(std::uint32_t id);
     void appendBusStrip(std::uint32_t id);
     void removeBusStrip(std::uint32_t id);
+    // Whichever of the three it is, with its windows, while the engine still
+    // has the strip. Nothing happens when this board does not show it.
+    void dropStrip(std::uint32_t id, bool isChannel);
     // Drops all strip components without rebuilding them. Used when a hidden
     // board is marked dirty so no hidden strip can retain a dangling reference
     // to a deleted engine Channel or Output.
@@ -125,6 +128,7 @@ private:
         // accent bar paints from the live hue.
         void refreshColour();
         void openEqWindow();
+        void engageEq(); // see ChannelStrip
         void closeEqWindow();
         void closeAllEffectWindows();
         void openDynamicsWindow(pluginrack::DynamicsEffectType type);

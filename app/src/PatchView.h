@@ -10,8 +10,21 @@
 #include <functional>
 #include <vector>
 
+#include <map>
+
 #include "AudioEngine.h"
+#include "DiskScan.h"
 #include "Theme.h"
+
+// What the Playback page needs to know from a take's folder.
+struct PatchTakeContents {
+    juce::File folder;
+    bool exists = false;
+    juce::Array<juce::File> files;
+    juce::StringArray titles;                  // one per file
+    std::map<juce::String, juce::File> played; // channel's file -> its track
+    juce::String signature;                    // changes when the folder does
+};
 
 // The Record tab's patch bay. Two pages:
 //   Record     strips -> "Record into take": drag a strip onto the recorder to
@@ -27,6 +40,8 @@ public:
 
     // Opens the Playback page on a take (the host shows this view first).
     void showPlayback(const juce::File& takeFolder);
+    // Shows what has changed; the timer calls it while the view is showing.
+    void catchUp();
     // Fired when the user closes the bay with its own Close button.
     std::function<void()> onClose;
 
@@ -74,6 +89,8 @@ private:
     void updateLayout();
     void setPage(Page newPage);
     juce::String computeSignature() const;
+    void readTake();
+    juce::Array<juce::File> listTakes(const PatchTakeContents& contents) const;
     void paintCanvas(juce::Graphics& g);
     void paintCard(juce::Graphics& g, const Card& card, bool leftColumn);
     void canvasMouseDown(const juce::MouseEvent& e);
@@ -110,6 +127,8 @@ private:
     juce::String signature;
     juce::String takeSignature;
     int takePollTicks = 0;
+    bool resting = false; // ticks passed while nothing was showing
+    DiskScan<PatchTakeContents> takeScan;
 
     bool dragging = false;
     int dragIndex = -1;

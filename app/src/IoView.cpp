@@ -125,6 +125,10 @@ void IoView::closeAllEffectWindows() {
     busesBoard.closeAllEqWindows();
 }
 
+void IoView::dropStrip(std::uint32_t id, bool isChannel) {
+    for (auto* board : { &inputsBoard, &outputsBoard, &busesBoard }) board->dropStrip(id, isChannel);
+}
+
 void IoView::rebuild() {
     inputsDirty_ = true;
     outputsDirty_ = true;
@@ -154,6 +158,11 @@ void IoView::refreshDeviceStrips() {
     if (!inputsDirty_) inputsBoard.refreshStrips();
     if (!outputsDirty_) outputsBoard.refreshStrips();
     if (!busesDirty_) busesBoard.refreshStrips();
+}
+
+void IoView::refreshControlValues() {
+    // A tab that has to be rebuilt holds no strips.
+    for (auto* board : { &inputsBoard, &outputsBoard, &busesBoard }) board->refreshControlValues();
 }
 
 MixerComponent& IoView::activeBoard() {

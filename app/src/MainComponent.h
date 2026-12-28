@@ -7,8 +7,10 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <utility>
 
 #include "AudioEngine.h"
+#include "AutosavePolicy.h"
 #include <pluginrack/SceneDocument.h>
 #include "GettingStarted.h"
 #include "SafeMode.h"
@@ -154,6 +156,12 @@ public:
     // Device state changed underneath the strips (a background open finished):
     // refresh the device readouts in place so a missing device shows red.
     void refreshDeviceStrips();
+    // Everything that shows a fader or an open effect window follows the engine.
+    void refreshControlValues() {
+        mixerView.refreshControlValues();
+        rackView.refreshControlValues();
+        ioView.refreshControlValues();
+    }
     // One cached-meter/device/routing snapshot per tick shared by every view's
     // warning bar; no scene capture and no audio/mix changes.
     void refreshWarnings();
@@ -240,6 +248,8 @@ public:
     // from the engine's pre-commit hook: the windows hold Channel&/Output&
     // refs into the strips the swap is about to free.
     void releaseSceneSwapEditors();
+    // The same for one strip that is about to be removed.
+    void releaseStrip(std::uint32_t id, bool isChannel);
     void releaseOrphanedEditor() { rackView.releaseOrphanedDockedEditor(); }
     // Mirrors a narrow local change to the peer window. No-op until the host
     // wires onMirrorPeer in setPeer.
@@ -380,6 +390,14 @@ public:
     std::function<void()> onSceneListChanged;
 
 private:
+    // The live rig as one capture started reading it: what a save wrote, and
+    // the counters that tell which edits came later.
+    struct CaptureMark {
+        autosave::Fingerprint structure;
+        juce::uint64 structureRevision = 0;
+        juce::uint64 pluginRevision = 0;
+    };
+
     void saveScene();
     void saveSceneAs();
     void saveScenePrompt(const juce::String& initialName);
@@ -387,7 +405,7 @@ private:
     void finishAutosave(pluginrack::Scene scene, bool unchangedSinceCapture);
     // Snapshot: captures the live mix under a name into the active save.
     void captureSnapshot();
-    void captureSnapshotWithLive(pluginrack::Scene live);
+    void captureSnapshotWithLive(pluginrack::Scene live, const CaptureMark& mark);
     // Recalls a stored mix tree on top of the live device base.
     void recallScene(int index);
     // Shared by the toolbar selector and the Saves page. Returns the immediate
@@ -426,8 +444,8 @@ private:
     // freeze use captureLiveSceneAsync() first.
     juce::String writeActiveDocumentFromBase(pluginrack::Scene base, bool updateActiveScene);
     // Captures plugin state one insert at a time with a modal progress window.
-    void captureLiveSceneAsync(pluginrack::Scene partial,
-                               std::function<void(pluginrack::Scene)> done);
+    void captureLiveSceneAsync(
+        std::function<void(pluginrack::Scene, const CaptureMark&)> done);
     // Builds the document every write path uses: name, base and scenes with
     // references to strips the base no longer has already dropped.
     pluginrack::SceneDocument makeDocumentForWrite(pluginrack::Scene base) const;
@@ -444,6 +462,10 @@ private:
     // recent load. One level only; it covers the "I loaded the wrong save"
     // mistake without introducing a full undo stack during a live session.
     void undoLastLoad();
+    // For a load or recall that is refused after its own dialog, when there is
+    // no caller left to return the error to.
+    void reportNotStarted(const juce::String& error,
+                          const std::function<void(const juce::String&)>& onFinished);
     // True while a staged restore owns the rig: a save then would capture the
     // half-replaced strips, so the caller shows the message and stops.
     bool refuseSaveWhileRestoring();
@@ -459,9 +481,23 @@ private:
     // Slow full-scene comparison for plugins that change state without
     // notifying a parameter (preset load, program change).
     void checkFullSceneSafetyNet();
+    // Compares one look with the safety net's baseline and marks the session
+    // unsaved when it moved.
+    void noteSafetyNetLook(const autosave::Observation& now);
     // Writes last.json once the debounce expires, unless the scene already
     // matches what is on disk.
     void autosaveIfChanged();
+    // A load or recall put another rig in place: it is the new baseline of the
+    // change checks, not an edit.
+    void noteRigReplaced();
+    // The live rig is newer than last.json, the file crash recovery restores.
+    void armSessionAutosave();
+    // The active named save now holds the rig as it was at the mark.
+    void noteNamedSaveWritten(const CaptureMark& saved);
+    // Reads every plugin's state one insert per message turn, so the window
+    // keeps painting between plugins. onDone is skipped when another rig went
+    // live meanwhile: what was read then mixes the two.
+    void captureRigInTurns(std::function<void(pluginrack::Scene)> onDone);
     void loadScene(bool showMissingMessage);
     // Crash recovery: restores the newest last-scene file after an unclean
     // exit, or starts the normal startup scene when the user declines.
@@ -495,6 +531,20 @@ private:
     // Loads a muted example rig after confirmation, through the same staged
     // restore (and one-level undo) a save load uses.
     void loadExampleRig(const guide::ExampleRig& example);
+    void resetToDefaults();
+    // The live rig no longer belongs to a save: Save asks for a name.
+    void leaveSave();
+    // Runs `proceed` at once, or after a yes when the save has unsaved changes.
+    void askBeforeDiscarding(const juce::String& action, std::function<void()> proceed);
+    // Edits are noticed on the main window only; the controller asks there.
+    void mirrorUnsavedMark() {
+        if (isController_ && peer_ != nullptr) namedSaveDirty_ = peer_->namedSaveDirty_;
+    }
+    // Only the main window can undo a load, so a recall from the controller is
+    // kept there too.
+    SceneBridge::SessionUndoSlot& undoSlot() {
+        return isController_ && peer_ != nullptr ? peer_->sessionUndo_ : sessionUndo_;
+    }
     void showAudioErrors();
     void refreshViews(bool rebuildMixer = true);
     // Releases both windows' docked editors and effect windows. Must run
@@ -539,6 +589,9 @@ private:
     int activeScene_ = -1;
     int defaultScene_ = 0;
     double smoothedLatencyMs = -1.0;
+    static constexpr int kGlitchNoticeTicks = 240; // one minute
+    int glitchNoticeTicks_ = 0;
+    std::uint64_t glitchesSeen_ = 0;
     std::atomic<bool> sceneLoading_{false};
     // One manual update check at a time; cleared when the result is handled.
     std::atomic<bool> updateCheckInFlight_{false};
@@ -550,7 +603,7 @@ private:
     int availabilityTicks_ = 0;
     // Autosave is a debounce: the cheap poll notices an edit (a structural
     // change or a knob moved inside a plugin editor) and the scene is written
-    // once, kAutosaveIntervalMs after the last edit. The full-scene check is a
+    // once it has been quiet (see autosave::Schedule). The full-scene check is a
     // slow safety net for plugins that change state without notifying a
     // parameter. The saved fingerprint stops a redundant write when an edit is
     // undone back to what is already on disk.
@@ -560,17 +613,14 @@ private:
     // less often than the cheap structural pass; a hung plugin must not block
     // the message thread every 30 seconds.
     int fullSceneChecks_ = 0;
-    double lastSceneChangeMs_ = 0.0;
-    // First unsaved edit in the current streak. Caps the debounce so a live
-    // session that never goes quiet still autosaves.
-    double autosaveDueSinceMs_ = 0.0;
-    bool sceneChangedSinceSave_ = false;
-    // One staged autosave capture at a time: it spans several message turns.
-    bool autosaveCaptureInFlight_ = false;
-    // Revisions when that capture started. An edit made meanwhile must keep the
-    // scene dirty instead of being cleared by the late completion.
-    std::uint64_t autosaveCaptureStructureRevision_ = 0;
-    std::uint64_t autosaveCapturePluginRevision_ = 0;
+    autosave::Schedule autosaveSchedule_;
+    // One staged state capture at a time: it spans several message turns, and
+    // the 4 Hz timer would otherwise start a second one over the first.
+    bool stateCaptureInFlight_ = false;
+    // Counts the rigs a load or recall put in place.
+    std::uint64_t rigGeneration_ = 0;
+    // The mix as it was loaded, until the first poll once its devices are open.
+    std::optional<autosave::Fingerprint> loadedMix_;
     // Edits not yet in the active *named* save. Autosave writes the session
     // snapshot, not the named file, so it must never clear this flag.
     bool namedSaveDirty_ = false;
@@ -588,15 +638,13 @@ private:
     // used to leave the user with no save and only a log line.
     bool autosaveFailureShown_ = false;
     bool haveChangeBaseline_ = false;
-    juce::uint64 lastStructureHash_ = 0;
+    autosave::Fingerprint lastStructure_;
     juce::uint64 lastStructureRevision_ = 0;
     juce::uint64 lastPluginRevision_ = 0;
-    juce::uint64 lastSavedHash_ = 0;
-    juce::uint64 lastSavedSize_ = 0;
-    bool haveSavedBaseline_ = false;
-    juce::uint64 lastObservedHash_ = 0;
-    juce::uint64 lastObservedSize_ = 0;
-    bool haveObservedBaseline_ = false;
+    // The rig the last autosave wrote with the save it named as its source, and
+    // what the safety net saw last.
+    std::optional<std::pair<autosave::Fingerprint, juce::String>> lastSaved_;
+    autosave::SafetyNet safetyNet_;
     // Startup: the audio restore is queued from the first paint, never from
     // the constructor, so the window is on screen before any device work.
     // Starts the deferred audio start-up and plugin scan once. Called from the

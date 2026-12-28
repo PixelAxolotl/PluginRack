@@ -29,6 +29,7 @@ target_sources(pluginrack_app PRIVATE
     src/AudioEngineLatency.cpp
     src/AudioEngineRecord.cpp
     src/AudioEnginePlayback.cpp
+    src/AutosavePolicy.h
     src/ChannelStrip.cpp
     src/ChannelStrip.h
     src/ConsoleLookAndFeel.cpp
@@ -39,7 +40,9 @@ target_sources(pluginrack_app PRIVATE
     src/DeviceControl.h
     src/DeviceMenu.cpp
     src/DeviceOpenGate.h
+    src/DefaultRig.h
     src/EffectEdits.h
+    src/OpenEffectWindows.h
     src/InsertHost.h
     src/EffectGraphs.cpp
     src/EffectGraphs.h
@@ -53,6 +56,7 @@ target_sources(pluginrack_app PRIVATE
     src/PresetSelector.h
     src/PatchView.cpp
     src/PatchView.h
+    src/DiskScan.h
     src/PlaybackBar.h
     src/RealtimeThread.h
     src/DeviceMenu.h
@@ -84,12 +88,14 @@ target_sources(pluginrack_app PRIVATE
     src/ParameterMetadata.cpp
     src/ParameterMetadata.h
     src/PluginHost.cpp
+    src/ParameterEvents.h
     src/PluginHost.h
     src/PluginHostIpc.h
     src/PluginIpcLayout.h
     src/PluginProcessHost.h
     src/RestrictedHost.h
     src/PluginUiHost.h
+    src/UiParamListener.h
     src/PluginUiHostClient.h
     src/PluginLibrary.cpp
     src/WasapiLoopbackCapture.cpp
@@ -116,6 +122,7 @@ target_sources(pluginrack_app PRIVATE
     src/SafeMode.h
     src/SideChainBar.cpp
     src/SideChainBar.h
+    src/ShowingWatcher.h
     src/SettingsView.cpp
     src/SettingsView.h
     src/SliderTouch.cpp
@@ -305,8 +312,13 @@ if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
         tests/test_crash_labels.cpp
         tests/test_stream_sizing.cpp
         tests/test_device_threading.cpp
+        tests/test_device_changes.cpp
+        tests/test_input_stream.cpp
+        tests/test_output_stream.cpp
+        tests/test_recording.cpp
         tests/test_message_thread_open.cpp
         tests/test_render_stages.cpp
+        tests/test_latency_readouts.cpp
         tests/test_scene_guards.cpp
         tests/test_output_device_binding.cpp
         tests/test_scene_bridge.cpp
@@ -314,12 +326,18 @@ if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
         tests/test_level_meter.cpp
         tests/test_safety_warnings.cpp
         tests/test_parameter_metadata.cpp
+        tests/test_ui_param_listener.cpp
         tests/test_staged_commit.cpp
         tests/test_safe_mode.cpp
         tests/test_wasapi_loopback_decode.cpp
         tests/test_wasapi_loopback_names.cpp
         tests/test_theme.cpp
         tests/test_live_controls.cpp
+        tests/test_settings_page.cpp
+        tests/test_patches_view.cpp
+        tests/test_record_page.cpp
+        tests/test_default_rig.cpp
+        tests/test_page_return.cpp
         src/AudioEngine.cpp
         src/AudioEngineInternal.cpp
         src/AudioEngineScene.cpp
@@ -341,8 +359,16 @@ if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
         src/LevelMeter.cpp
         src/MeterTicker.cpp
         src/SafetyStatus.cpp
+        src/SettingsView.cpp
+        src/PatchesView.cpp
+        src/SideChainBar.cpp
+        src/TouchSlideBar.cpp
+        src/SliderTouch.cpp
+        src/ValueEditSlider.cpp
         src/ParameterMetadata.cpp
-        src/Theme.cpp)
+        src/Theme.cpp
+        src/PatchView.cpp
+        src/RecordView.cpp)
 
     target_compile_features(pluginrack_app_tests PRIVATE cxx_std_20)
     target_include_directories(pluginrack_app_tests PRIVATE src)

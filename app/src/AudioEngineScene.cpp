@@ -346,6 +346,23 @@ pluginrack::Scene AudioEngine::makeScene(bool includePluginState) const {
     return scene;
 }
 
+namespace {
+// Whether a strip already is what a scene wants. When its plugin settings were
+// captured does not matter.
+template <typename Strip>
+bool sameStrip(Strip now, Strip wanted) {
+    for (auto* strip : {&now, &wanted}) {
+        for (auto& insert : strip->inserts) {
+            insert.pluginStateStale = insert.pluginStateUnavailable = false;
+            insert.pluginStateCapturedAtMs = 0;
+        }
+    }
+    return now == wanted;
+}
+} // namespace
+
+// Leaves alone what does not change: each value set takes the lock the mixer
+// needs, and a big rig has more than a thousand.
 juce::String AudioEngine::applySceneValues(const pluginrack::Scene& scene,
                                            const pluginrack::Scene& live) {
     if (isSceneRestoreActive()) return "The scene is still loading.";
@@ -361,6 +378,7 @@ juce::String AudioEngine::applySceneValues(const pluginrack::Scene& scene,
         const auto was = std::find_if(
             live.channels.begin(), live.channels.end(),
             [&](const pluginrack::Channel& candidate) { return candidate.id == channel->id; });
+        if (was != live.channels.end() && sameStrip(*was, *wanted)) continue;
 
         setChannelGain(channel->id, wanted->gainDb);
         setRecordName(pluginrack::RecordSourceKind::Channel, channel->id,
@@ -440,6 +458,7 @@ juce::String AudioEngine::applySceneValues(const pluginrack::Scene& scene,
         const auto was = std::find_if(
             live.outputs.begin(), live.outputs.end(),
             [&](const pluginrack::Output& candidate) { return candidate.id == output->id; });
+        if (was != live.outputs.end() && sameStrip(*was, *wanted)) continue;
 
         setOutputGain(output->id, wanted->gainDb);
         setRecordName(pluginrack::RecordSourceKind::Output, output->id,
@@ -521,6 +540,7 @@ juce::String AudioEngine::applySceneValues(const pluginrack::Scene& scene,
         const auto was = std::find_if(
             live.buses.begin(), live.buses.end(),
             [&](const pluginrack::Bus& candidate) { return candidate.id == bus->id; });
+        if (was != live.buses.end() && sameStrip(*was, *wanted)) continue;
 
         setBusTrim(bus->id, wanted->trimDb);
         setRecordName(pluginrack::RecordSourceKind::Bus, bus->id,
@@ -594,25 +614,32 @@ juce::String AudioEngine::applySceneValues(const pluginrack::Scene& scene,
     // Send levels are value data: applying them keeps plugin instances and
     // editors alive, while the diff classifies a route added or removed as
     // structural.
+    const auto unchanged = [](const auto& now, const auto& wanted) {
+        return std::find(now.begin(), now.end(), wanted) != now.end();
+    };
     for (const auto& route : scene.routes) {
+        if (unchanged(live.routes, route)) continue;
         setSendGainL(route.channelId, route.outputId, route.sendGainDb);
         setSendGainR(route.channelId, route.outputId,
                      route.sendGainDbR.value_or(route.sendGainDb));
         setSendDestTap(route.channelId, route.outputId, route.destTap);
     }
     for (const auto& send : scene.busSends) {
+        if (unchanged(live.busSends, send)) continue;
         setBusSend(send.channelId, send.busId, send.sendGainDb,
                    send.sendGainDbR.value_or(send.sendGainDb));
         setBusSendTap(send.channelId, send.busId, send.tap);
         setBusSendDestTap(send.channelId, send.busId, send.destTap);
     }
     for (const auto& route : scene.busRoutes) {
+        if (unchanged(live.busRoutes, route)) continue;
         setBusRoute(route.busId, route.outputId, route.sendGainDb,
                     route.sendGainDbR.value_or(route.sendGainDb));
         setBusRouteTap(route.busId, route.outputId, route.tap);
         setBusRouteDestTap(route.busId, route.outputId, route.destTap);
     }
     for (const auto& send : scene.busBusSends) {
+        if (unchanged(live.busBusSends, send)) continue;
         setBusBusSend(send.fromBusId, send.toBusId, send.sendGainDb,
                       send.sendGainDbR.value_or(send.sendGainDb));
         setBusBusSendTap(send.fromBusId, send.toBusId, send.tap);
@@ -873,7 +900,7 @@ std::uint32_t AudioEngine::carryOverSceneDevicesLocked(
                 // The clock defined the engine block: only an identical buffer
                 // keeps the render ceiling valid without a re-prepare.
                 if (pb->getBufferSize() != liveBuffer) continue;
-            } else if (requestedOut != 0 && pb->getBufferSize() != requestedOut) {
+            } else if (!pb->suitsBufferRequest(requestedOut)) {
                 continue; // the user asked for another size: reopen
             }
             out->output = std::move(it->playback);
@@ -1049,6 +1076,17 @@ void AudioEngine::prepareRestoreStrips(SceneRestoreJob& job, int frames, double 
     }
 }
 
+void AudioEngine::applyRestoreTuningLocked(const SceneRestoreJob& job) {
+    if (!job.audio.has_value()) return;
+    applySettingsValues(*job.audio);
+    setWatchedDevices(job.audio->watchedDevices);
+}
+
+void AudioEngine::applyRestoreSoloModeLocked(const SceneRestoreJob& job) {
+    listenSolo_.store(job.listenSolo);
+    listenAfterFader_.store(job.listenAfterFader);
+}
+
 juce::String AudioEngine::commitSceneRestore() {
     if (restoreJob_ == nullptr) return {};
     // A recall (clock still running) with the same strip graph can swap strips
@@ -1128,6 +1166,8 @@ juce::String AudioEngine::commitSceneRestoreWholeRig() {
         const double restoreRate = currentSampleRate > 0.0 ? currentSampleRate : job.sampleRate;
         if (restoreFrames != preparedFrames || restoreRate != preparedRate)
             prepareRestoreStrips(job, restoreFrames, restoreRate, job.routes, job.busSends);
+        applyRestoreTuningLocked(job);
+        applyRestoreSoloModeLocked(job);
         // Fill the null placeholders with the live strips they stand for. This
         // is the per-strip swap: only strips that were actually rebuilt move
         // through oldChannels/oldOutputs and get destroyed after the lock.
@@ -1164,6 +1204,7 @@ juce::String AudioEngine::commitSceneRestoreWholeRig() {
         oldRoutes = std::move(routes);
         oldBuses = std::move(buses);
         oldBusSends = std::move(busSends);
+        droppedBusSendTaps_.clear();
         oldBusRoutes = std::move(busRoutes);
         oldBusBusSends = std::move(busBusSends);
         channels = std::move(mergedChannels);
@@ -1182,9 +1223,7 @@ juce::String AudioEngine::commitSceneRestoreWholeRig() {
         // The staged strips were built without a plan: resolve every chain and
         // side-chain source now, before the clock hook resumes and render() can
         // walk them. This also recomputes each tap point's billed latency.
-        for (auto& channel : channels) rebuildRenderPlan(*channel, restoreRate);
-        for (auto& output : outputs) rebuildRenderPlan(*output, restoreRate);
-        for (auto& bus : buses) rebuildRenderPlan(*bus, restoreRate);
+        rebuildAllRenderPlansLocked(restoreRate);
         refreshAllSideChainCachesLocked();
         meters.setTargets(job.channelIds.data(), job.channelIds.size(),
                           job.outputIds.data(), job.outputIds.size(),
@@ -1320,6 +1359,10 @@ juce::String AudioEngine::commitSceneRestorePerStrip() {
         for (auto& rebuilt : job.channels) {
             if (rebuilt) pendingSwaps.push_back(std::move(rebuilt));
         }
+        applyRestoreTuningLocked(job);
+        // Solo in place silences channels, so it waits for the last channel to
+        // bring its new solo button. Listen leaves the main mix alone.
+        if (job.listenSolo || pendingSwaps.empty()) applyRestoreSoloModeLocked(job);
         // Reused outputs and buses arrive as null placeholders. Fill them from
         // the live strips before anything rebuilds a plan, exactly as the
         // wholesale commit does: leaving nulls in the vector made
@@ -1356,6 +1399,7 @@ juce::String AudioEngine::commitSceneRestorePerStrip() {
         oldRoutes = std::move(routes);
         oldBuses = std::move(buses);
         oldBusSends = std::move(busSends);
+        droppedBusSendTaps_.clear();
         oldBusRoutes = std::move(busRoutes);
         oldBusBusSends = std::move(busBusSends);
         outputs = std::move(mergedOutputs);
@@ -1371,9 +1415,7 @@ juce::String AudioEngine::commitSceneRestorePerStrip() {
         // Every plan caches route and tap indexes into the vectors just
         // replaced, so all of them are re-resolved. Only the strip *element*
         // swap is per strip; plan resolution never is.
-        for (auto& channel : channels) rebuildRenderPlan(*channel, restoreRate);
-        for (auto& output : outputs) rebuildRenderPlan(*output, restoreRate);
-        for (auto& bus : buses) rebuildRenderPlan(*bus, restoreRate);
+        rebuildAllRenderPlansLocked(restoreRate);
         refreshAllSideChainCachesLocked();
         meters.setTargets(job.channelIds.data(), job.channelIds.size(),
                           job.outputIds.data(), job.outputIds.size(),
@@ -1410,6 +1452,7 @@ juce::String AudioEngine::commitSceneRestorePerStrip() {
         std::unique_ptr<Channel> previous;
         {
             const juce::ScopedLock lock(stateLock);
+            if (&rebuilt == &pendingSwaps.back()) applyRestoreSoloModeLocked(job);
             const auto slot = std::find_if(channels.begin(), channels.end(),
                                            [id](const auto& candidate) {
                                                return candidate != nullptr

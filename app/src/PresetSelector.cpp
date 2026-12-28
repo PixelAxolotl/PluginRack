@@ -17,6 +17,9 @@ PresetSelector::PresetSelector() : juce::TextButton("Custom") {
     theme::ui::styleButton(*this);
     setTooltip("Presets: pick a built-in or saved preset, or save the current settings");
     onClick = [this] { showMenu(); };
+    // Runs all the time: visibilityChanged() is not called when the window
+    // around the button appears, and that is how every effect window opens.
+    startTimer(kRefreshMs);
 }
 
 juce::File PresetSelector::folderFor(pluginrack::PresetKind presetKind) {
@@ -35,12 +38,7 @@ void PresetSelector::lookAndFeelChanged() {
 }
 
 void PresetSelector::visibilityChanged() {
-    if (isShowing()) {
-        refresh();
-        if (!isTimerRunning()) startTimer(kRefreshMs);
-    } else {
-        stopTimer();
-    }
+    if (isShowing()) refresh();
 }
 
 void PresetSelector::timerCallback() {

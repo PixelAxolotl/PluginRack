@@ -199,6 +199,109 @@ TEST_CASE("limiter covers a smaller peak that enters during a larger peak's hold
     }
 }
 
+TEST_CASE("limiter keeps under both ceilings while the ceiling moves") {
+    for (const float lookaheadMs : {0.0f, 1.5f, 10.0f}) {
+        for (const float from : {0.0f, -12.0f}) {
+            CAPTURE(lookaheadMs, from);
+            const float to = from == 0.0f ? -12.0f : 0.0f;
+            auto effect = pluginrack::makeDefaultLimiterEffect();
+            effect.ceilingDb = from;
+            effect.lookaheadMs = lookaheadMs;
+            effect.releaseMs = 1.0f;
+            pluginrack::LimiterProcessor p;
+            p.prepare(48000.0);
+            p.setEffect(effect);
+            std::vector<float> L(9600);
+            for (std::size_t i = 0; i < L.size(); ++i)
+                L[i] = 2.0f * static_cast<float>(std::sin(2.0 * pluginrack::dsp::kPi * 997.0 * i / 48000.0));
+            auto R = L;
+            p.process(L.data(), R.data(), 4800);
+            effect.ceilingDb = to;
+            p.setEffect(effect);
+            p.process(L.data() + 4800, R.data() + 4800, 4800);
+            const float either = pluginrack::dsp::dbToGain(std::max(from, to)) * 1.0001f;
+            const float after = pluginrack::dsp::dbToGain(to);
+            float peak = 0.0f;
+            for (std::size_t i = 4800; i < L.size(); ++i) REQUIRE(std::fabs(L[i]) <= either);
+            // The fade and the look-ahead together are 15 ms at most.
+            for (std::size_t i = 4800 + 960; i < L.size(); ++i) peak = std::max(peak, std::fabs(L[i]));
+            REQUIRE(peak <= after * 1.0001f);
+            REQUIRE(peak >= after * 0.9f);
+        }
+    }
+}
+
+// A limiter that is only there for safety is not reducing when its ceiling is
+// pulled down into the sound.
+TEST_CASE("lowering a limiter's ceiling into the sound does not click") {
+    constexpr int kEnd = 48000;
+    const double turn = 2.0 * pluginrack::dsp::kPi * 100.0 / 48000.0;
+    // After a tone over the ceiling the gain is still being let go.
+    for (const bool afterHit : {false, true}) {
+        for (const float to : {-6.0f, -12.0f}) {
+            float biggest = 0.0f;
+            for (int moment = 0; moment < 48; ++moment) {
+                auto effect = pluginrack::makeDefaultLimiterEffect();
+                effect.ceilingDb = -1.0f;
+                pluginrack::LimiterProcessor p;
+                p.prepare(48000.0);
+                p.setEffect(effect);
+                const int at = 24000 + moment * 10;
+                std::vector<float> L(kEnd);
+                for (int i = 0; i < kEnd; ++i)
+                    L[i] = static_cast<float>((afterHit && i < 12000 ? 1.6 : 0.7) * std::sin(turn * i));
+                auto R = L;
+                p.process(L.data(), R.data(), at);
+                effect.ceilingDb = to;
+                p.setEffect(effect);
+                p.process(L.data() + at, R.data() + at, kEnd - at);
+                for (int i = at; i < at + 960; ++i) biggest = std::max(biggest, std::fabs(L[i] - L[i - 1]));
+                for (int i = at + 960; i < kEnd; ++i)
+                    REQUIRE(std::fabs(L[i]) <= pluginrack::dsp::dbToGain(to) * 1.0001f);
+            }
+            CAPTURE(afterHit, to);
+            // Twice the tone's own biggest step between two samples.
+            CHECK(biggest < 0.018f);
+        }
+    }
+}
+
+// A short release lets the gain go between two crests. The crest that passes the
+// climbing ceiling must not find it there.
+TEST_CASE("raising a limiter's ceiling with a short release does not click") {
+    constexpr int kEnd = 28800;
+    const double turn = 2.0 * pluginrack::dsp::kPi * 100.0 / 48000.0;
+    for (const float releaseMs : {1.0f, 5.0f}) {
+        for (const float lookaheadMs : {0.0f, 0.5f, 1.5f}) {
+            for (const float from : {-12.0f, -6.0f}) {
+                float biggest = 0.0f;
+                for (int moment = 0; moment < 48; ++moment) {
+                    auto effect = pluginrack::makeDefaultLimiterEffect();
+                    effect.ceilingDb = from;
+                    effect.lookaheadMs = lookaheadMs;
+                    effect.releaseMs = releaseMs;
+                    pluginrack::LimiterProcessor p;
+                    p.prepare(48000.0);
+                    p.setEffect(effect);
+                    const int at = 24000 + moment * 10;
+                    std::vector<float> L(kEnd);
+                    for (int i = 0; i < kEnd; ++i)
+                        L[i] = 1.1f * static_cast<float>(std::sin(turn * i));
+                    auto R = L;
+                    p.process(L.data(), R.data(), at);
+                    effect.ceilingDb = 0.0f;
+                    p.setEffect(effect);
+                    p.process(L.data() + at, R.data() + at, kEnd - at);
+                    for (int i = at; i < kEnd; ++i) biggest = std::max(biggest, std::fabs(L[i] - L[i - 1]));
+                }
+                CAPTURE(releaseMs, lookaheadMs, from, biggest);
+                // Twice the tone's own biggest step between two samples.
+                CHECK(biggest < 0.029f);
+            }
+        }
+    }
+}
+
 TEST_CASE("limiter leaving bypass does not replay the look-ahead line") {
     auto effect = pluginrack::makeDefaultLimiterEffect();
     effect.lookaheadMs = 10.0f;

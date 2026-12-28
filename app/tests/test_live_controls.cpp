@@ -8,6 +8,7 @@
 
 #include <JuceHeader.h>
 
+#include "EffectEdits.h"
 #include "MiniButton.h"
 #include "PluginMenu.h"
 #include "support/EngineHarness.h"
@@ -102,6 +103,220 @@ TEST_CASE("turning a send on creates the route when the channel has none") {
     engine.setSendGain(1, 99, 0.0f); // no such output
     engine.setSendGain(99, 1, 0.0f); // no such channel
     CHECK(engine.makeScene(false).routes.size() == 1);
+}
+
+TEST_CASE("a bus send that is switched off and on again keeps where it taps") {
+    auto scene = twoChannelScene();
+    EngineHarness harness(scene, kFrames);
+    auto& engine = harness.engine();
+    const auto bus = engine.addBus({});
+    engine.setBusSend(1, bus, 0.0f, 0.0f);
+    const pluginrack::Tap before{pluginrack::Tap::Kind::Input};
+    const pluginrack::Tap after{pluginrack::Tap::Kind::Output};
+    engine.setBusSendTap(1, bus, before);
+    engine.setBusSendDestTap(1, bus, after);
+
+    const auto toggle = [&] {
+        engine.setBusSend(1, bus, AudioEngine::kSendOffDb, AudioEngine::kSendOffDb);
+        for (int block = 0; block < 20; ++block) harness.renderBlock({level(0.5f)}); // fades out
+        juce::MessageManager::getInstance()->runDispatchLoopUntil(600);              // is cleared away
+        REQUIRE(engine.getBusSends().empty());
+        engine.setBusSend(1, bus, 0.0f, 0.0f);
+    };
+    toggle();
+    CHECK(engine.getBusSendTap(1, bus) == before);
+    CHECK(engine.getBusSendDestTap(1, bus) == after);
+    // The strip sends before its fader, so pulling that down changes nothing.
+    engine.setChannelGain(1, -60.0f);
+    for (int block = 0; block < 60; ++block) harness.renderBlock({level(0.5f)});
+    CHECK(harness.bus(0).getMagnitude(0, kFrames) > 0.4f);
+}
+
+TEST_CASE("a new strip can key a plugin at once") {
+    using Source = pluginrack::SideChainSource;
+    EngineHarness harness(twoChannelScene(), kFrames);
+    auto& engine = harness.engine();
+    const auto tap = pluginrack::SideChainTap::PostFader;
+    const auto channel = engine.addChannel();
+    const auto output = engine.addOutput();
+    const auto bus = engine.addBus({});
+    engine.setBusSend(channel, bus, 0.0f, 0.0f);
+    engine.setSendGain(channel, output, 0.0f);
+    const auto fromChannel = harness.addSideChainProbe(1, Source::Channel, channel, tap);
+    const auto fromOutput = harness.addSideChainProbe(1, Source::Output, output, tap);
+    const auto fromBus = harness.addSideChainProbe(1, Source::Bus, bus, tap);
+    const std::vector<float> sound(kFrames, 0.5f);
+    for (int block = 0; block < 60; ++block) harness.renderBlock({level(0.0f), level(0.0f), {sound, sound}});
+    for (const auto probe : {fromChannel, fromOutput, fromBus}) {
+        const auto* key = harness.insertKey(1, probe);
+        REQUIRE(key != nullptr);
+        CHECK(key->getMagnitude(0, kFrames) > 0.3f);
+    }
+}
+
+TEST_CASE("the notches of a bus can be shown like those of an output") {
+    EngineHarness harness(twoChannelScene(), kFrames);
+    auto& engine = harness.engine();
+    const auto bus = engine.addBus({});
+    engine.setBusSend(1, bus, 0.0f, 0.0f);
+    auto suppressor = pluginrack::makeDefaultFeedbackSuppressorEffect(1);
+    suppressor.detectionDelayMs = 0.0f;
+    engine.setOutputFeedbackSuppressors(bus, {suppressor});
+    engine.setOutputChain(bus, {{pluginrack::ChainItemType::FeedbackSuppressor, 1}});
+    float notches[8] = {};
+    int shown = 0;
+    for (int block = 0; block < 200 && shown == 0; ++block) {
+        std::vector<float> ringing(kFrames);
+        for (int i = 0; i < kFrames; ++i)
+            ringing[static_cast<std::size_t>(i)] =
+                0.4f * std::sin(juce::MathConstants<float>::twoPi * 1000.0f
+                                * static_cast<float>((block * kFrames + i) % 48000) / 48000.0f);
+        harness.renderBlock({{{ringing, ringing}}});
+        shown = engine.getOutputFeedbackNotches(bus, notches, 8);
+    }
+    REQUIRE(shown > 0);
+    CHECK(std::abs(notches[0] - 1000.0f) < 50.0f);
+}
+
+TEST_CASE("a strip is announced while it is still there, and only if it goes") {
+    AudioEngine engine;
+    while (engine.getChannels().size() > 1)
+        REQUIRE(engine.removeChannel(engine.getChannels().back()->id).isEmpty());
+    const auto last = engine.getChannels().front()->id;
+    const auto channel = engine.addChannel();
+    const auto output = engine.addOutput();
+    const auto bus = engine.addBus({});
+
+    std::vector<std::pair<std::uint32_t, bool>> announced;
+    engine.onStripRemoving = [&](std::uint32_t id, bool isChannel) {
+        announced.emplace_back(id, isChannel);
+        const auto has = [id](const auto& strips) {
+            return std::any_of(strips.begin(), strips.end(), [id](const auto& strip) { return strip->id == id; });
+        };
+        CHECK((isChannel ? has(engine.getChannels()) : has(engine.getOutputs()) || has(engine.getBuses())));
+    };
+    CHECK(engine.removeChannel(channel).isEmpty());
+    CHECK(engine.removeOutput(output).isEmpty());
+    engine.removeBus(bus);
+    const std::vector<std::pair<std::uint32_t, bool>> expected{{channel, true}, {output, false}, {bus, false}};
+    CHECK(announced == expected);
+
+    // Refused, or gone already: the pages keep what they show.
+    CHECK(engine.removeChannel(last).isNotEmpty());
+    CHECK(engine.removeChannel(channel).isNotEmpty());
+    CHECK(engine.removeOutput(output).isNotEmpty());
+    engine.removeBus(bus);
+    CHECK(announced == expected);
+}
+
+TEST_CASE("the denoiser stops playing only the noise when its editor goes") {
+    AudioEngine engine;
+    const auto channel = engine.getChannels().front()->id;
+    const auto bus = engine.addBus({});
+    auto effect = pluginrack::makeDefaultSpectralDenoiserEffect(1);
+    effect.listen = true;
+    effect.reductionDb = 7.0f;
+    engine.setChannelSpectralDenoisers(channel, {effect});
+    engine.setOutputSpectralDenoisers(bus, {effect});
+    engine.endDenoiserListen(channel, false);
+    engine.endDenoiserListen(bus, true);
+    engine.endDenoiserListen(999, false); // the strip can be gone by then
+    for (const auto& now : {engine.getChannels().front()->spectralDenoiserEffects,
+                            engine.getBuses().front()->spectralDenoiserEffects}) {
+        REQUIRE(now.size() == 1);
+        CHECK_FALSE(now.front().listen);
+        CHECK(now.front().reductionDb == 7.0f);
+    }
+    // Nothing to end, nothing to rebuild.
+    const auto before = engine.getStructureRevision();
+    engine.endDenoiserListen(channel, false);
+    CHECK(engine.getStructureRevision() == before);
+}
+
+TEST_CASE("an open effect window follows what its strip holds") {
+    struct Window {
+        pluginrack::LimiterEffect effect;
+        int updates = 0;
+        const pluginrack::LimiterEffect& getEffect() const { return effect; }
+        void setEffect(const pluginrack::LimiterEffect& next) {
+            effect = next;
+            ++updates;
+        }
+    };
+    std::vector<pluginrack::LimiterEffect> strip{pluginrack::makeDefaultLimiterEffect(1),
+                                                 pluginrack::makeDefaultLimiterEffect(2)};
+    Window window{strip[1]};
+    effectedit::follow(&window, strip);
+    CHECK(window.updates == 0); // nothing changed, no knob is touched
+
+    strip[0].ceilingDb = -3.0f; // the other limiter of the strip
+    effectedit::follow(&window, strip);
+    CHECK(window.updates == 0);
+
+    // A snapshot changes it, then somebody turns one knob in the window.
+    strip[1].ceilingDb = -6.0f;
+    strip[1].bypassed = true;
+    effectedit::follow(&window, strip);
+    CHECK(window.updates == 1);
+    window.effect.releaseMs = 321.0f;
+    effectedit::applyEdit(strip, window.effect, false);
+    CHECK(strip[1].ceilingDb == -6.0f);
+    CHECK(strip[1].releaseMs == 321.0f);
+    CHECK(strip[1].bypassed);
+    CHECK(strip[0].ceilingDb == -3.0f);
+
+    strip.pop_back(); // removed, the window is about to close
+    effectedit::follow(&window, strip);
+    effectedit::follow(static_cast<Window*>(nullptr), strip);
+    CHECK(window.updates == 1);
+}
+
+TEST_CASE("a window that is still open keeps its analyzer running") {
+    // The Rack switches the analyzers of a strip off when it is left, also
+    // under a window that was opened from the mixer.
+    AudioEngine::AnalyzerTap tap;
+    std::vector<float> in(256, 0.5f), left(256), right(256);
+    tap.setMode(AudioEngine::AnalyzerTap::kOff);
+    tap.snapshotArmed(true, left.data(), right.data(), 256);
+    CHECK(tap.mode.get() == AudioEngine::AnalyzerTap::kPost);
+    tap.writeTap(true, in.data(), in.data(), 256);
+    tap.snapshotArmed(true, left.data(), right.data(), 256);
+    CHECK(left == in);
+}
+
+TEST_CASE("adding or removing an effect leaves the others of its kind playing") {
+    auto scene = twoChannelScene();
+    auto echo = pluginrack::makeDefaultDelayEffect(5);
+    echo.timeMs = 100.0f;
+    echo.feedback = 0.0f;
+    echo.mix = 1.0f;
+    auto other = pluginrack::makeDefaultDelayEffect(6);
+    other.mix = 0.0f;
+    scene.channels[0].chain = {{pluginrack::ChainItemType::Delay, 5}};
+    pluginrack::Route route;
+    route.channelId = 1;
+    route.outputId = 1;
+    scene.routes.push_back(route);
+
+    using Effects = std::vector<pluginrack::DelayEffect>;
+    for (const auto& [before, after] : {std::pair<Effects, Effects>{{echo}, {other, echo}},
+                                        std::pair<Effects, Effects>{{other, echo}, {echo}}}) {
+        scene.channels[0].delayEffects = before;
+        EngineHarness harness(scene, kFrames);
+        // The smoothers settle, then a click goes in.
+        for (int block = 0; block < 200; ++block) harness.renderBlock({});
+        auto click = level(0.0f);
+        click[0][0] = 1.0f;
+        harness.renderBlock({click});
+        harness.engine().setChannelDelays(1, after);
+        // It comes back a tenth of a second later.
+        float loudest = 0.0f;
+        for (int block = 0; block < 30; ++block) {
+            harness.renderBlock({});
+            loudest = juce::jmax(loudest, harness.output(0).getMagnitude(0, 0, kFrames));
+        }
+        REQUIRE(loudest > 0.2f);
+    }
 }
 
 TEST_CASE("disarming a track mid-take leaves the running take whole") {

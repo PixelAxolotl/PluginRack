@@ -687,6 +687,23 @@ TEST_CASE("undo restores the previous save identity and snapshots for named and 
     CHECK_FALSE(dirty);
 }
 
+TEST_CASE("only a restore that ran replaces the rig") {
+    // The Saves page gives the rig the new save's name on this answer. Taking a
+    // refused load for a finished one pointed Save at a file the rig never came
+    // from, and the next Save overwrote it.
+    CHECK(SceneBridge::rigWasReplaced({}));
+    CHECK(SceneBridge::rigWasReplaced("Some Plugin: the plugin file is missing"));
+    CHECK_FALSE(SceneBridge::rigWasReplaced(SceneBridge::kLoadCancelled));
+    CHECK_FALSE(SceneBridge::rigWasReplaced(SceneBridge::kRecallCancelled));
+
+    const juce::String refused =
+        SceneBridge::kNotStarted + juce::String("Audio is still starting up.");
+    CHECK_FALSE(SceneBridge::rigWasReplaced(refused));
+    CHECK(SceneBridge::whyNotStarted(refused) == "Audio is still starting up.");
+    CHECK(SceneBridge::whyNotStarted(SceneBridge::kLoadCancelled).isEmpty());
+    CHECK(SceneBridge::whyNotStarted({}).isEmpty());
+}
+
 TEST_CASE("a cancelled restore keeps the previous undo target") {
     SceneBridge::SessionUndoSlot slot;
     REQUIRE_FALSE(slot.available());
@@ -713,7 +730,7 @@ TEST_CASE("a cancelled restore keeps the previous undo target") {
     CHECK(slot.snapshot().saveName == "Mix A");
 
     // Cancelled recall and a restore that cannot start both leave it intact.
-    CHECK_FALSE(slot.finishRestore("Scene recall cancelled."));
+    CHECK_FALSE(slot.finishRestore(SceneBridge::kRecallCancelled));
     CHECK(slot.snapshot().saveName == "Mix A");
     slot.beginRestore(pending);
     slot.cancelRestore();

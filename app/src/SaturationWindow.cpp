@@ -143,6 +143,13 @@ void SaturationWindow::syncControls() {
                                     juce::dontSendNotification);
 }
 
+void SaturationWindow::setEffect(const pluginrack::SaturationEffect& newEffect) {
+    effect = newEffect;
+    syncControls();
+    setBypassed(effect.bypassed); // draws the graph as well
+    presetSelector.refresh();
+}
+
 void SaturationWindow::setBypassed(bool b) {
     effect.bypassed = b;
     graph.showSaturation(effect);

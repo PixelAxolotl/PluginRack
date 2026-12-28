@@ -28,6 +28,7 @@ public:
     std::function<void(bool postEq, float*, float*, int)> pullAnalyzerTap;
     void setAnalyzerMode(int m);
     const pluginrack::LimiterEffect& getEffect() const { return effect; }
+    void setEffect(const pluginrack::LimiterEffect& newEffect); // see effectedit::follow
     float getGrDb() const { return grDb; } float getPeakDb() const { return peakDb; }
 private:
     pluginrack::LimiterEffect effect;

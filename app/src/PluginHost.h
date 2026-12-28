@@ -267,10 +267,11 @@ public:
     // (AudioProcessorListener). The callback may run on any thread and only
     // touches this counter; the owner queries and rebuilds elsewhere.
     std::uint64_t getLatencyRevision() const {
-        return latencyRevision_.load(std::memory_order_relaxed);
+        return latencyRevision_.load(std::memory_order_acquire);
     }
-    // Returns false when the plugin lock is held by the audio thread (the
-    // caller keeps the previous value and retries later).
+    // Returns false when the plugin lock is held by the audio thread or a child
+    // does not answer in time (the caller keeps the previous value and retries
+    // later).
     bool refreshLatencyCache();
     // Parameter metadata for the rack's generic panel. Values are normalised
     // 0..1 (the domain AudioProcessorParameter reports); the text fields are

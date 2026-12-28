@@ -144,6 +144,96 @@ TEST_CASE("reverb bypass is bit-exact") {
     REQUIRE(pluginrack::reverbLatencySamples(effect, 48000.0) == 0);
 }
 
+TEST_CASE("reverb has no spikes where its buffers wrap") {
+    // A read position within rounding distance of the end of the pre-delay
+    // buffer was weighted with the length of the buffer: a burst far above full
+    // scale every 0.27 s, at the default pre-delay among others.
+    for (const double rate : {44100.0, 48000.0, 96000.0}) {
+        for (const float preDelayMs : {0.0f, 1.0f, 5.0f, 10.0f, 20.0f, 37.3f, 100.0f, 200.0f}) {
+            auto effect = wetReverb();
+            effect.preDelayMs = preDelayMs;
+            pluginrack::ReverbProcessor p;
+            p.prepare(rate);
+            p.setEffect(effect);
+            const int frames = static_cast<int>(rate * 0.8);
+            std::vector<float> l(static_cast<std::size_t>(frames));
+            for (int i = 0; i < frames; ++i)
+                l[static_cast<std::size_t>(i)] = static_cast<float>(0.25 * std::sin(6.283185307 * 5000.0 * i / rate));
+            auto r = l;
+            runBlocks(p, l, r, 480);
+            float peak = 0.0f;
+            for (const float v : l) peak = std::max(peak, std::fabs(v));
+            for (const float v : r) peak = std::max(peak, std::fabs(v));
+            INFO("rate " << rate << ", pre-delay " << preDelayMs);
+            REQUIRE(peak > 0.02f);
+            REQUIRE(peak < 1.5f);
+        }
+    }
+}
+
+TEST_CASE("reverb settings glide without a jump and arrive") {
+    auto effect = wetReverb();
+    effect.preDelayMs = 10.0f;
+    pluginrack::ReverbProcessor p;
+    p.prepare(48000.0);
+    p.setEffect(effect);
+    std::vector<float> l(48000), r;
+    const auto feedTone = [&] {
+        for (int i = 0; i < 48000; ++i)
+            l[static_cast<std::size_t>(i)] = static_cast<float>(0.25 * std::sin(6.283185307 * 300.0 * i / 48000.0));
+        r = l;
+        runBlocks(p, l, r, 128);
+        float step = 0.0f;
+        for (std::size_t i = 1; i < l.size(); ++i) step = std::max(step, std::fabs(l[i] - l[i - 1]));
+        return step;
+    };
+    feedTone();
+    const float steady = feedTone();
+    effect.size = 1.0f;
+    effect.damping = 0.1f;
+    effect.width = 0.3f;
+    effect.preDelayMs = 60.0f;
+    p.setEffect(effect);
+    // The pre-delay slides like tape, so the tone may rise in pitch and level.
+    REQUIRE(feedTone() < steady * 8.0f);
+    for (int second = 0; second < 8; ++second) feedTone();
+
+    // After the glide it sounds like a reverb that had these settings all along.
+    pluginrack::ReverbProcessor fresh;
+    fresh.prepare(48000.0);
+    fresh.setEffect(effect);
+    const auto levelOf = [&](pluginrack::ReverbProcessor& reverb) {
+        std::vector<float> a = fxtest::noise(96000, 0.25f, 5u);
+        std::vector<float> b = fxtest::noise(96000, 0.25f, 6u);
+        reverb.reset();
+        runBlocks(reverb, a, b, 128);
+        return energy(a, 48000, 96000);
+    };
+    REQUIRE(levelOf(p) == Catch::Approx(levelOf(fresh)).epsilon(1.0e-6));
+}
+
+TEST_CASE("reverb works at any sample rate") {
+    // The runs it works in must stay shorter than its shortest delay.
+    for (const double rate : {1000.0, 8000.0, 11025.0, 22050.0, 192000.0}) {
+        pluginrack::ReverbProcessor p;
+        p.prepare(rate);
+        p.setEffect(wetReverb());
+        auto l = fxtest::noise(20000, 0.5f, 3u);
+        auto r = fxtest::noise(20000, 0.5f, 4u);
+        auto l1 = l;
+        auto r1 = r;
+        runBlocks(p, l, r, 480);
+        p.reset();
+        runBlocks(p, l1, r1, 1);
+        INFO("rate " << rate);
+        REQUIRE(fxtest::allFinite(l));
+        REQUIRE(energy(l, 10000, 20000) > 1.0);
+        REQUIRE(energy(l, 0, 20000) < 20000.0);
+        REQUIRE(fxtest::bitEqual(l, l1));
+        REQUIRE(fxtest::bitEqual(r, r1));
+    }
+}
+
 TEST_CASE("reverb output is independent of block size") {
     auto effect = wetReverb();
     effect.mix = 0.4f;

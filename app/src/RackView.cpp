@@ -5,6 +5,7 @@
 #include <cstdlib>
 
 #include "EffectEdits.h"
+#include "OpenEffectWindows.h"
 #include "MultibandCurveComponent.h"
 #include "NativeThumbnail.h"
 #include "SafeMode.h"
@@ -238,6 +239,9 @@ RackView::RackView(AudioEngine& engine) : audioEngine(engine), sideChainBar(engi
     editorViewport.setScrollBarsShown(true, true);
     addAndMakeVisible(editorViewport);
 
+    sideChainBar.onBusesChanged = [this] {
+        if (onStructureChanged) onStructureChanged();
+    };
     addChildComponent(sideChainBar);
 
     outputHeader.setText("Output", juce::dontSendNotification);
@@ -720,14 +724,7 @@ void RackView::refreshSlots() {
     // EQ/Dynamics pair. New channels start with defaultChain() == {}.
     const std::vector<pluginrack::ChainItem> noItems;
     const auto& items = chain != nullptr ? *chain : noItems;
-    // getLatencyReport uses a try-lock and returns a zeroed report under
-    // contention, which would hide every delay line until the next rebuild.
-    // Fall back to the engine rate (and 48 kHz) like PatchesView does.
-    const double reportRateHz = audioEngine.getLatencyReport().sampleRate;
-    const double engineRateHz = audioEngine.getSampleRate();
-    const double liveRateHz = reportRateHz > 0.0
-                                  ? reportRateHz
-                                  : (engineRateHz > 0.0 ? engineRateHz : 48000.0);
+    const double liveRateHz = audioEngine.getLatencyReport().sampleRate;
 
     int row = 0;
     int y = kSlotInset;
@@ -1271,11 +1268,7 @@ void RackView::timerCallback() {
         const auto now = juce::Time::getMillisecondCounter();
         if (lastLatencyRefreshMs == 0 || now - lastLatencyRefreshMs >= 250) {
             lastLatencyRefreshMs = now;
-            const double reportRateHz = audioEngine.getLatencyReport().sampleRate;
-            const double engineRateHz = audioEngine.getSampleRate();
-            const double rateHz = reportRateHz > 0.0
-                                      ? reportRateHz
-                                      : (engineRateHz > 0.0 ? engineRateHz : 48000.0);
+            const double rateHz = audioEngine.getLatencyReport().sampleRate;
             auto* ch = currentChannel();
             auto* out = currentOutput();
             if (eqCard != nullptr) {
@@ -1378,8 +1371,7 @@ void RackView::timerCallback() {
 
     // The cards follow the engine, not just the layout: the EQ panel and the
     // dynamics knobs edit these values while the list stays on screen. The
-    // rate is an atomic read: taking the latency report's try-lock here would
-    // silently fall back whenever the audio thread was mid-callback.
+    // rate is an atomic read, so this does not wait for the audio thread.
     const double liveRateHz = audioEngine.getCurrentSampleRate();
     const bool eqBypassed = selectedIsOutput
                                 ? (currentOutput() != nullptr && currentOutput()->eqBypassed.get())
@@ -3171,6 +3163,13 @@ void RackView::focusEq() {
             safe->audioEngine.setChannelEqBypassed(channelId, false);
             safe->audioEngine.setChannelEqDelay(channelId, delayMs);
         };
+        window->setPhaseFlip(ch->eqPhaseFlip.get());
+        window->applyPhaseFlip = [safe](bool flipped) {
+            if (safe == nullptr) return;
+            const auto channelId = safe->selectedChainId();
+            safe->audioEngine.setChannelEqBypassed(channelId, false);
+            safe->audioEngine.setChannelEqPhaseFlip(channelId, flipped);
+        };
         // Whole-EQ enable: seed from the channel's bypass flag, persist
         // clicks through the engine, and keep the card badge in step.
         window->setEqEnabled(!ch->eqBypassed.get());
@@ -3225,6 +3224,12 @@ void RackView::focusEq() {
             if (safe == nullptr) return;
             safe->audioEngine.setOutputEqBypassed(outputId, false);
             safe->audioEngine.setOutputEqDelay(outputId, delayMs);
+        };
+        window->setPhaseFlip(out->eqPhaseFlip.get());
+        window->applyPhaseFlip = [safe, outputId](bool flipped) {
+            if (safe == nullptr) return;
+            safe->audioEngine.setOutputEqBypassed(outputId, false);
+            safe->audioEngine.setOutputEqPhaseFlip(outputId, flipped);
         };
         // Whole-EQ enable, same contract as the channel branch above.
         window->setEqEnabled(!out->eqBypassed.get());
@@ -4731,6 +4736,13 @@ void RackView::refreshControlValues() {
         follow(gainSlider, out->gainDb.get());
         muteButton.setToggleState(out->muted.get(), juce::dontSendNotification);
     }
+    const auto followPanels = [this](const auto& strip) {
+        effectedit::followStrip(strip, eqWindow, dynamicsWindow, multibandWindow, deEsserWindow, limiterWindow,
+                                feedbackSuppressorWindow, spectralDenoiserWindow, generatorWindow,
+                                saturationWindow, reverbWindow, delayWindow);
+    };
+    if (ch != nullptr) followPanels(*ch);
+    else followPanels(*out);
 }
 
 void RackView::setRacksOnlyMode(bool racksOnly) {

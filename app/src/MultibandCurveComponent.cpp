@@ -119,6 +119,13 @@ void MultibandCurveComponent::setSpectrumWeighting(SpectrumWeighting newWeightin
 }
 
 void MultibandCurveComponent::setGainReduction(const std::vector<float>& reductions) {
+    // Less than can be seen is not worth a repaint: a release runs on towards
+    // 0 dB for a long time.
+    constexpr float kVisibleDb = 0.05f;
+    bool changed = reductions.size() != reductionsDb.size();
+    for (std::size_t i = 0; !changed && i < reductions.size(); ++i)
+        changed = std::abs(reductions[i] - reductionsDb[i]) >= kVisibleDb;
+    if (!changed) return;
     reductionsDb = reductions;
     repaint();
 }
@@ -130,7 +137,7 @@ void MultibandCurveComponent::setSelectedBand(int index) {
 }
 
 juce::Colour MultibandCurveComponent::bandColour(std::size_t index) {
-    static const juce::Colour colours[] = {
+    const juce::Colour colours[] = {
         theme::cyan(), theme::green(), theme::amber(), theme::violet(),
         theme::blue(), theme::pink()
     };

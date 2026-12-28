@@ -11,6 +11,8 @@ constexpr float kDelaySnapSamples = 0.01f;
 // Delay glide: one-pole with a 20 ms time constant, snapped to the target
 // once within a hundredth of a sample.
 constexpr double kDelaySmoothSeconds = 0.02;
+// -100 dBFS: what a flat band may still hold when it stops running.
+constexpr float kFadedOut = 1.0e-5f;
 
 bool paramsFinite(const EqBand& band) noexcept {
     return std::isfinite(band.freqHz) && std::isfinite(band.gainDb) && std::isfinite(band.q);
@@ -163,6 +165,7 @@ void EqEngine::setBands(const std::vector<EqBand>& bands) {
 }
 
 void EqEngine::rebuild() {
+    const int maskBefore = activeMask_;
     activeMask_ = 0;
     if (sampleRate_ <= 0.0) {
         return;
@@ -182,13 +185,20 @@ void EqEngine::rebuild() {
         if (!runs) {
             continue; // band skipped entirely: process() never touches it
         }
-        computeCoeffs(band, sampleRate_, filters_[i]);
+        BandFilter& filter = filters_[i];
+        const int stagesBefore = (maskBefore & (1 << i)) != 0 ? filter.stages : 0;
+        computeCoeffs(band, sampleRate_, filter);
         // A finite setting can still compute a non-finite coefficient (see
         // the shelf radicand). Running that band would emit NaN forever, and
         // the input-side scrub never sees it.
-        if (!dsp::isFinite(filters_[i].coeffs)) {
+        if (!dsp::isFinite(filter.coeffs)) {
             continue;
         }
+        filter.flat = band.gainDb == 0.0f && band.type != EqType::HighPass
+                      && band.type != EqType::LowPass;
+        // A stage that did not run until now still holds audio from the last
+        // time it did, which would come out as a thump.
+        clearState(filter, stagesBefore);
         activeMask_ |= 1 << i;
     }
 }
@@ -214,8 +224,8 @@ void EqEngine::computeCoeffs(const EqBand& band, double sampleRate, BandFilter& 
     }
 }
 
-void EqEngine::clearState(BandFilter& filter) noexcept {
-    for (int stage = 0; stage < kMaxStages; ++stage) {
+void EqEngine::clearState(BandFilter& filter, int fromStage) noexcept {
+    for (int stage = fromStage; stage < kMaxStages; ++stage) {
         filter.s1L[stage] = 0.0f;
         filter.s2L[stage] = 0.0f;
         filter.s1R[stage] = 0.0f;
@@ -223,11 +233,28 @@ void EqEngine::clearState(BandFilter& filter) noexcept {
     }
 }
 
+// True once a flat band can stop running. After its gain went to 0 dB it still
+// rings out what it holds; cutting that short would click.
+bool EqEngine::fadeOut(BandFilter& filter) noexcept {
+    for (int stage = 0; stage < filter.stages; ++stage) {
+        for (const float state : {filter.s1L[stage], filter.s2L[stage],
+                                  filter.s1R[stage], filter.s2R[stage]}) {
+            if (std::fabs(state) > kFadedOut) return false;
+        }
+    }
+    clearState(filter);
+    return true;
+}
+
 void EqEngine::setPhaseFlip(bool flip) noexcept { phaseFlip_ = flip; }
 
 void EqEngine::process(float* L, float* R, int n) noexcept {
     if (n <= 0) {
         return;
+    }
+    if (activeMask_ != 0 || delayActive()) {
+        dsp::copySound(L, L, n);
+        dsp::copySound(R, R, n);
     }
     // The delay runs ahead of the band chain and independently of it: a
     // flat EQ still aligns time, and a delayed EQ keeps its tail.
@@ -239,12 +266,14 @@ void EqEngine::process(float* L, float* R, int n) noexcept {
             continue;
         }
         BandFilter& f = filters_[i];
+        if (f.flat && fadeOut(f)) {
+            continue;
+        }
         // Cascade: each stage is the same biquad with its own state, so the
         // 1-stage path stays bit-identical to the old single-stage filter.
         for (int stage = 0; stage < f.stages; ++stage) {
             const auto s = static_cast<std::size_t>(stage);
-            dsp::applyBiquad(L, n, f.coeffs, f.s1L[s], f.s2L[s]);
-            dsp::applyBiquad(R, n, f.coeffs, f.s1R[s], f.s2R[s]);
+            dsp::applyBiquad(L, R, n, f.coeffs, f.s1L[s], f.s2L[s], f.s1R[s], f.s2R[s]);
         }
     }
     // Polarity flip: invert phase after the chain, even on a flat EQ so the

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -70,31 +72,60 @@ public:
     void reset() noexcept;
 
 private:
-    struct Line {
-        std::vector<float> buffer;
+    // The audio is worked on in runs. No delay in the network is shorter than a
+    // run, so nothing a run reads is written by the same run and each step can
+    // take the whole run at once, four samples at a time.
+    static constexpr int kRun = 32;
+    static constexpr int kPadded = kRun + dsp::Quad::kSize; // room for a last group
+
+    struct Ring {
+        std::vector<float> data;
         int write = 0;
+
+        void resize(int samples) { data.assign(static_cast<std::size_t>(samples), 0.0f); }
+        int size() const noexcept { return static_cast<int>(data.size()); }
+        void clear() noexcept { std::fill(data.begin(), data.end(), 0.0f); }
+        void put(const float* from, int count) noexcept;
+        const float* get(int back, int count, float* scratch) const noexcept;
+    };
+    struct Line {
+        Ring ring;
         int baseLength = 0;
-        float lowpass = 0.0f;
-        float phase = 0.0f;
-        float phaseStep = 0.0f;
+        // Length on top of the shortest one, and loop gain: both move in a
+        // straight line from here to their aim over an interval.
+        float mod = 0.0f, modStep = 0.0f, modAim = 0.0f;
+        float gain = 0.0f, gainStep = 0.0f, gainAim = 0.0f;
+        double phase = 0.0;
+        double phaseStep = 0.0; // per interval
     };
-    struct Allpass {
-        std::vector<float> buffer;
-        int index = 0;
-    };
+
+    void clearAudio() noexcept;
+    void startInterval() noexcept;
+    void processRun(float* left, float* right, int count) noexcept;
+    void readInput(int behind, int count, float delay, float* feed, float* earlyL,
+                   float* earlyR) const noexcept;
+    void readLine(const Line& line, const float* ramp, int count, float* out) const noexcept;
+    static void diffuse(Ring& ring, float* x, int count, float feedback) noexcept;
 
     double sampleRate_ = 48000.0;
     ReverbEffect effect_;
     Line lines_[kLines];
-    Allpass diffusers_[kDiffusers];
-    Allpass loopAllpass_[kLines];
+    float lowpass_[kLines] = {};
+    Ring diffusers_[kDiffusers];
+    Ring loopAllpass_[kLines];
     float modDepth_ = 0.0f;
+    int modReach_ = 0; // modDepth_ in whole samples
+    float decayTime_ = 0.0f; // the gains aim for this RT60, 0 = none yet
+    int runLimit_ = 0;
+    int intervalLeft_ = 0;
     float dampScale_[kLines] = {};
     float earlyLp_[2] = {};
     float inputLp_[2] = {};
-    std::vector<float> preDelay_;
-    int preCapacity_ = 0;
-    int preWrite_ = 0;
+    Ring preDelay_;
+    int earlyWhole_[kEarlyTaps] = {}; // offset of each early tap in samples
+    float earlyPart_[kEarlyTaps] = {};
+    float earlyGainL_[kEarlyTaps] = {};
+    float earlyGainR_[kEarlyTaps] = {};
     fx::Smoother rt60_;
     fx::Smoother damping_;
     fx::Smoother width_;

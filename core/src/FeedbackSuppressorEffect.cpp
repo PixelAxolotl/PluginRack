@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <complex>
 #include <limits>
 #include <vector>
 
@@ -33,68 +32,15 @@ void buildHannWindow(std::vector<float>& window, int n) {
     }
 }
 
-// Bit reversal and twiddles for one transform size. The angles are computed
-// directly in double per entry (no incremental rotation), so the tables carry
-// no accumulated phase drift.
-void buildFftTables(FeedbackSuppressorFftTables& tables, int n) {
-    tables.size = n;
-    tables.bitReverse.assign(static_cast<std::size_t>(n), 0);
-    int j = 0;
-    for (int i = 1; i < n; ++i) {
-        int bit = n >> 1;
-        for (; (j & bit) != 0; bit >>= 1) j ^= bit;
-        j ^= bit;
-        tables.bitReverse[static_cast<std::size_t>(i)] = j;
-    }
-    tables.twiddleRe.assign(static_cast<std::size_t>(n / 2), 1.0f);
-    tables.twiddleIm.assign(static_cast<std::size_t>(n / 2), 0.0f);
-    for (int k = 0; k < n / 2; ++k) {
-        const double angle = -kTwoPi * static_cast<double>(k) / static_cast<double>(n);
-        tables.twiddleRe[static_cast<std::size_t>(k)] =
-            static_cast<float>(std::cos(angle));
-        tables.twiddleIm[static_cast<std::size_t>(k)] =
-            static_cast<float>(std::sin(angle));
-    }
-}
+// Loudest energy the gate takes at face value. A broken sample must not weigh so
+// much that the running sum cannot get rid of it again.
+constexpr float kLoudestEnergy = 1.0e4f;
 
-// In-place radix-2 FFT, unscaled exactly as before (no 1/n factor).
-void fft(std::vector<float>& re, std::vector<float>& im,
-         const FeedbackSuppressorFftTables& tables) {
-    const int n = static_cast<int>(re.size());
-    if (n <= 1 || tables.size != n) return;
-    const int* bitReverse = tables.bitReverse.data();
-    for (int i = 1; i < n; ++i) {
-        const int j = bitReverse[static_cast<std::size_t>(i)];
-        if (i < j) {
-            const auto a = static_cast<std::size_t>(i);
-            const auto b = static_cast<std::size_t>(j);
-            std::swap(re[a], re[b]);
-            std::swap(im[a], im[b]);
-        }
-    }
-    const float* twiddleRe = tables.twiddleRe.data();
-    const float* twiddleIm = tables.twiddleIm.data();
-    for (int len = 2; len <= n; len <<= 1) {
-        const int half = len / 2;
-        const int stride = n / len;
-        for (int i = 0; i < n; i += len) {
-            for (int j = 0; j < half; ++j) {
-                const auto t = static_cast<std::size_t>(j * stride);
-                const float wRe = twiddleRe[t];
-                const float wIm = twiddleIm[t];
-                const auto lo = static_cast<std::size_t>(i + j);
-                const auto hi = static_cast<std::size_t>(i + j + half);
-                const float uRe = re[lo];
-                const float uIm = im[lo];
-                const float vRe = re[hi] * wRe - im[hi] * wIm;
-                const float vIm = re[hi] * wIm + im[hi] * wRe;
-                re[lo] = uRe + vRe;
-                im[lo] = uIm + vIm;
-                re[hi] = uRe - vRe;
-                im[hi] = uIm - vIm;
-            }
-        }
-    }
+// Rounded once, from double: the detector's filters go down to 5 Hz, where the
+// last digits of the coefficients decide where the corner is.
+dsp::Biquad filterSection(double b0, double b1, double b2, double a0, double a1, double a2) noexcept {
+    return {static_cast<float>(b0 / a0), static_cast<float>(b1 / a0), static_cast<float>(b2 / a0),
+            static_cast<float>(a1 / a0), static_cast<float>(a2 / a0)};
 }
 
 // Keep at least a small cut for real feedback, but let a strong ringing tone
@@ -111,82 +57,6 @@ float dynamicDepthDb(float maxDepthDb, float peakDbfs, float gateDb,
     return std::clamp(scaled, 0.0f, depth);
 }
 } // namespace
-
-FeedbackSuppressorProcessor::FeedbackSuppressorProcessor(
-    const FeedbackSuppressorProcessor& other) {
-    *this = other;
-}
-
-FeedbackSuppressorProcessor& FeedbackSuppressorProcessor::operator=(
-    const FeedbackSuppressorProcessor& other) {
-    if (this == &other) return *this;
-    sampleRate_ = other.sampleRate_;
-    effect_ = other.effect_;
-    notches_ = other.notches_;
-    candidates_ = other.candidates_;
-    attackStep_ = other.attackStep_;
-    releaseStep_ = other.releaseStep_;
-    holdSamples_ = other.holdSamples_;
-    hpB0_ = other.hpB0_;
-    hpB1_ = other.hpB1_;
-    hpB2_ = other.hpB2_;
-    hpA1_ = other.hpA1_;
-    hpA2_ = other.hpA2_;
-    hpZ1_ = other.hpZ1_;
-    hpZ2_ = other.hpZ2_;
-    lpB0_ = other.lpB0_;
-    lpB1_ = other.lpB1_;
-    lpB2_ = other.lpB2_;
-    lpA1_ = other.lpA1_;
-    lpA2_ = other.lpA2_;
-    lpZ1_ = other.lpZ1_;
-    lpZ2_ = other.lpZ2_;
-    for (std::size_t i = 0; i < publishedFreqs_.size(); ++i)
-        publishedFreqs_[i].store(
-            other.publishedFreqs_[i].load(std::memory_order_relaxed),
-            std::memory_order_relaxed);
-    for (std::size_t i = 0; i < publishedDepths_.size(); ++i)
-        publishedDepths_[i].store(
-            other.publishedDepths_[i].load(std::memory_order_relaxed),
-            std::memory_order_relaxed);
-    publishedCount_.store(other.publishedCount_.load(std::memory_order_relaxed),
-                          std::memory_order_relaxed);
-    analysisBuffer_ = other.analysisBuffer_;
-    analysisWrite_ = other.analysisWrite_;
-    analysisCount_ = other.analysisCount_;
-    framesSinceAnalysis_ = other.framesSinceAnalysis_;
-    fftReal_ = other.fftReal_;
-    fftImag_ = other.fftImag_;
-    mags_ = other.mags_;
-    fftLowReal_ = other.fftLowReal_;
-    fftLowImag_ = other.fftLowImag_;
-    magsLow_ = other.magsLow_;
-    highWindow_ = other.highWindow_;
-    lowWindow_ = other.lowWindow_;
-    highFft_ = other.highFft_;
-    lowFft_ = other.lowFft_;
-    peaks_ = other.peaks_;
-    detections_ = other.detections_;
-    analysisPass_ = other.analysisPass_;
-    reductionDb_ = other.reductionDb_;
-    inputRmsAccum_ = other.inputRmsAccum_;
-    outputRmsAccum_ = other.outputRmsAccum_;
-    rmsCount_ = other.rmsCount_;
-    sensitivityLinear_ = other.sensitivityLinear_;
-    gateOpen_ = other.gateOpen_;
-    gateEnergy_ = other.gateEnergy_;
-    gateWrite_ = other.gateWrite_;
-    gateWindow_ = other.gateWindow_;
-    gateEnergySum_ = other.gateEnergySum_;
-    gateOpenEnergy_ = other.gateOpenEnergy_;
-    gateCloseEnergy_ = other.gateCloseEnergy_;
-    gateCloseDwell_ = other.gateCloseDwell_;
-    gateResetDwell_ = other.gateResetDwell_;
-    gateClosedSamples_ = other.gateClosedSamples_;
-    gateFilled_ = other.gateFilled_;
-    stats_ = other.stats_;
-    return *this;
-}
 
 FeedbackSuppressorEffect makeDefaultFeedbackSuppressorEffect(std::uint32_t id) {
     FeedbackSuppressorEffect effect;
@@ -217,23 +87,19 @@ void FeedbackSuppressorProcessor::prepare(double sampleRate) {
     mags_.assign(kHighAnalysisSize / 2, 0.0f);
     fftLowReal_.assign(kLowAnalysisSize, 0.0f);
     fftLowImag_.assign(kLowAnalysisSize, 0.0f);
-    magsLow_.assign(kLowAnalysisSize / 2, 0.0f);
+    magsLow_.assign(kLowAnalysisSize / 2 + dsp::Quad::kSize, 0.0f); // room for a last group
     // Fixed-size analysis tables: built here, read-only on the render path.
     buildHannWindow(highWindow_, kHighAnalysisSize);
     buildHannWindow(lowWindow_, kLowAnalysisSize);
-    buildFftTables(highFft_, kHighAnalysisSize);
-    buildFftTables(lowFft_, kLowAnalysisSize);
+    highFft_.prepare(kHighAnalysisSize);
+    lowFft_.prepare(kLowAnalysisSize);
     peaks_.clear();
     peaks_.reserve(kLowAnalysisSize / 2);
     detections_.clear();
     detections_.reserve(2 * kMaxNotches);
-    analysisWrite_ = 0;
-    analysisCount_ = 0;
+    clearAnalysisHistory();
     framesSinceAnalysis_ = 0;
-    reductionDb_ = 0.0f;
-    inputRmsAccum_ = 0.0f;
-    outputRmsAccum_ = 0.0f;
-    rmsCount_ = 0;
+    resting_ = false;
     gateOpen_ = false;
     gateWindow_ = std::clamp(
         static_cast<int>(std::lround(
@@ -244,7 +110,6 @@ void FeedbackSuppressorProcessor::prepare(double sampleRate) {
     stats_ = Stats{};
     refreshEnvelopeSteps();
     for (auto& n : notches_) n = Notch{};
-    clearCandidates();
     for (auto& f : publishedFreqs_) f.store(0.0f, std::memory_order_relaxed);
     for (auto& d : publishedDepths_) d.store(0.0f, std::memory_order_relaxed);
     publishedCount_.store(0, std::memory_order_relaxed);
@@ -304,8 +169,7 @@ void FeedbackSuppressorProcessor::setEffect(const FeedbackSuppressorEffect& effe
                                                     highPass + kFeedbackSuppressorDetectorGapHz),
                                            kFeedbackSuppressorMaxDetectorHz);
     sensitivityLinear_ = std::pow(10.0f, effect_.inputSensitivityDb / 20.0f);
-    updateAnalysisHighPass();
-    updateAnalysisLowPass();
+    updateAnalysisFilters();
     refreshEnvelopeSteps();
     refreshGateThresholds();
     // Attenuation changes the peaking-filter coefficients. Refresh any cut
@@ -375,139 +239,93 @@ void FeedbackSuppressorProcessor::reset() noexcept {
 void FeedbackSuppressorProcessor::clearAnalysisHistory() noexcept {
     analysisWrite_ = 0;
     analysisCount_ = 0;
-    framesSinceAnalysis_ = 0;
     for (auto& buffer : analysisBuffer_) std::fill(buffer.begin(), buffer.end(), 0.0f);
-    inputRmsAccum_ = 0.0f;
-    outputRmsAccum_ = 0.0f;
-    rmsCount_ = 0;
     reductionDb_ = 0.0f;
     clearCandidates();
-    resetAnalysisHighPass();
-    resetAnalysisLowPass();
+    detectorHighPass_.clear();
+    detectorLowPass_.clear();
 }
 
 void FeedbackSuppressorProcessor::clearCandidates() noexcept {
     for (auto& candidate : candidates_) candidate = Candidate{};
 }
 
-void FeedbackSuppressorProcessor::resetAnalysisHighPass() noexcept {
-    for (auto& state : hpZ1_) state.fill(0.0f);
-    for (auto& state : hpZ2_) state.fill(0.0f);
+void FeedbackSuppressorProcessor::DetectorFilter::design(const std::array<dsp::Biquad, 4>& coeffs,
+                                                         int count) noexcept {
+    // Settings that leave the filter alone leave the audio in it alone too.
+    bool same = used == count;
+    for (std::size_t i = 0; i < sections.size(); ++i) same = same && sections[i].coeffs == coeffs[i];
+    if (same) return;
+    for (std::size_t i = 0; i < sections.size(); ++i) sections[i].coeffs = coeffs[i];
+    used = count;
+    clear();
 }
 
-void FeedbackSuppressorProcessor::resetAnalysisLowPass() noexcept {
-    for (auto& state : lpZ1_) state.fill(0.0f);
-    for (auto& state : lpZ2_) state.fill(0.0f);
+void FeedbackSuppressorProcessor::DetectorFilter::clear() noexcept {
+    for (Section& section : sections) section.z1L = section.z2L = section.z1R = section.z2R = 0.0f;
 }
 
-void FeedbackSuppressorProcessor::updateAnalysisLowPass() noexcept {
-    // Four cascaded RBJ low-pass sections form an 8th-order (48 dB/oct)
-    // Butterworth filter. The FFT search already ignores bins above the LPF,
-    // but a loud out-of-band tone still leaks into in-band bins through the
-    // window; the steeper filter keeps that leakage out of the detector.
-    const double fs = std::max(1.0, sampleRate_);
-    const double nyquist = fs * 0.5;
-    const double f = std::clamp(static_cast<double>(effect_.detectorLowPassHz),
-                                40.0,
-                                std::min(20000.0, nyquist * 0.95));
-    const double w0 = 2.0 * 3.14159265358979323846 * f / fs;
-    const double cosw = std::cos(w0);
-    const double sinw = std::sin(w0);
+void FeedbackSuppressorProcessor::DetectorFilter::process(float* left, float* right, int frames) noexcept {
+    for (int i = 0; i < used; ++i) {
+        Section& section = sections[static_cast<std::size_t>(i)];
+        dsp::applyBiquad(left, right, frames, section.coeffs, section.z1L, section.z2L, section.z1R, section.z2R);
+    }
+}
+
+void FeedbackSuppressorProcessor::updateAnalysisFilters() noexcept {
+    // Four cascaded RBJ sections form an 8th-order (48 dB/oct) Butterworth
+    // filter at either end of the analysis signal. This keeps DC, sub-bass
+    // rumble and loud out-of-band content out of the detector without touching
+    // the audio output. The FFT search already ignores bins outside the band,
+    // but a loud tone there still leaks into in-band bins through the window.
     constexpr std::array<double, 4> kButterworthQ{
         0.5097955791041592, 0.6013448869350453,
         0.8999762231364156, 2.5629154477415055};
-    bool valid = true;
-    for (int stage = 0; stage < 4; ++stage) {
-        const double alpha = sinw / (2.0 * kButterworthQ[static_cast<std::size_t>(stage)]);
-        const double a0 = 1.0 + alpha;
-        if (std::fabs(a0) < 1e-12) {
-            valid = false;
-            break;
-        }
-        lpB0_[static_cast<std::size_t>(stage)] =
-            static_cast<float>(((1.0 - cosw) * 0.5) / a0);
-        lpB1_[static_cast<std::size_t>(stage)] =
-            static_cast<float>((1.0 - cosw) / a0);
-        lpB2_[static_cast<std::size_t>(stage)] =
-            lpB0_[static_cast<std::size_t>(stage)];
-        lpA1_[static_cast<std::size_t>(stage)] =
-            static_cast<float>((-2.0 * cosw) / a0);
-        lpA2_[static_cast<std::size_t>(stage)] =
-            static_cast<float>((1.0 - alpha) / a0);
-    }
-    if (!valid) {
-        lpB0_.fill(0.0f);
-        lpB1_.fill(0.0f);
-        lpB2_.fill(0.0f);
-        lpA1_.fill(0.0f);
-        lpA2_.fill(0.0f);
-        lpB0_[0] = 1.0f;
-    }
-    resetAnalysisLowPass();
-}
+    const double fs = std::max(1.0, sampleRate_);
+    std::array<dsp::Biquad, 4> sections;
 
-void FeedbackSuppressorProcessor::updateAnalysisHighPass() noexcept {
-    // Four cascaded RBJ high-pass sections form an 8th-order (48 dB/oct)
-    // Butterworth filter on the analysis signal. This keeps DC, sub-bass
-    // rumble and loud below-band content out of the detector without touching
-    // the audio output.
-    //
-    // At the minimum knob position there is no cutoff at all: an 8th-order
+    // At the minimum knob position there is no low cutoff at all: an 8th-order
     // filter tuned to 20 Hz still colours the first two octaves, and a bass
     // note or a resonance at 89 Hz must not lose level before it reaches the
     // peak picker. That position runs a single 5 Hz DC-blocking section instead.
-    const double fs = std::max(1.0, sampleRate_);
     const bool bypassed = effect_.detectorHighPassHz <= kFeedbackSuppressorHighPassBypassHz + 0.5f;
-    const double f = std::clamp(
+    const double low = std::clamp(
         bypassed ? static_cast<double>(kFeedbackSuppressorDcBlockerHz)
                  : static_cast<double>(effect_.detectorHighPassHz),
-        1.0,
-        std::min(20000.0, fs * 0.45));
-    const double w0 = 2.0 * 3.14159265358979323846 * f / fs;
-    const double cosw = std::cos(w0);
-    const double sinw = std::sin(w0);
-    constexpr std::array<double, 4> kButterworthQ{
-        0.5097955791041592, 0.6013448869350453,
-        0.8999762231364156, 2.5629154477415055};
-    const int stages = bypassed ? 1 : 4;
-    hpB0_.fill(0.0f);
-    hpB1_.fill(0.0f);
-    hpB2_.fill(0.0f);
-    hpA1_.fill(0.0f);
-    hpA2_.fill(0.0f);
-    for (int stage = stages; stage < 4; ++stage) {
-        hpB0_[static_cast<std::size_t>(stage)] = 1.0f;  // identity
+        1.0, std::min(20000.0, fs * 0.45));
+    double w0 = 2.0 * dsp::kPi * low / fs;
+    double cosw = std::cos(w0);
+    for (std::size_t i = 0; i < sections.size(); ++i) {
+        const double alpha = std::sin(w0) / (2.0 * (bypassed ? 0.7071067811865476 : kButterworthQ[i]));
+        sections[i] = filterSection((1.0 + cosw) * 0.5, -(1.0 + cosw), (1.0 + cosw) * 0.5,
+                                    1.0 + alpha, -2.0 * cosw, 1.0 - alpha);
     }
-    bool valid = true;
-    for (int stage = 0; stage < stages; ++stage) {
-        const double q = bypassed ? 0.7071067811865476
-                                  : kButterworthQ[static_cast<std::size_t>(stage)];
-        const double alpha = sinw / (2.0 * q);
-        const double a0 = 1.0 + alpha;
-        if (std::fabs(a0) < 1e-12) {
-            valid = false;
-            break;
-        }
-        hpB0_[static_cast<std::size_t>(stage)] =
-            static_cast<float>(((1.0 + cosw) * 0.5) / a0);
-        hpB1_[static_cast<std::size_t>(stage)] =
-            static_cast<float>((-(1.0 + cosw)) / a0);
-        hpB2_[static_cast<std::size_t>(stage)] =
-            hpB0_[static_cast<std::size_t>(stage)];
-        hpA1_[static_cast<std::size_t>(stage)] =
-            static_cast<float>((-2.0 * cosw) / a0);
-        hpA2_[static_cast<std::size_t>(stage)] =
-            static_cast<float>((1.0 - alpha) / a0);
+    detectorHighPass_.design(sections, bypassed ? 1 : 4);
+
+    const double high = std::clamp(static_cast<double>(effect_.detectorLowPassHz), 40.0,
+                                   std::min(20000.0, fs * 0.5 * 0.95));
+    w0 = 2.0 * dsp::kPi * high / fs;
+    cosw = std::cos(w0);
+    for (std::size_t i = 0; i < sections.size(); ++i) {
+        const double alpha = std::sin(w0) / (2.0 * kButterworthQ[i]);
+        sections[i] = filterSection((1.0 - cosw) * 0.5, 1.0 - cosw, (1.0 - cosw) * 0.5,
+                                    1.0 + alpha, -2.0 * cosw, 1.0 - alpha);
     }
-    if (!valid) {
-        hpB0_.fill(0.0f);
-        hpB1_.fill(0.0f);
-        hpB2_.fill(0.0f);
-        hpA1_.fill(0.0f);
-        hpA2_.fill(0.0f);
-        hpB0_[0] = 1.0f;
+    detectorLowPass_.design(sections, 4);
+}
+
+// Calls use(from, at, count) for the newest samples of the history, the oldest of
+// them first: `count` samples from position `from` of the ring are number `at`
+// and following. Two calls at most.
+template <class Use>
+void FeedbackSuppressorProcessor::eachNewest(int samples, Use&& use) const noexcept {
+    // The size is a power of two, so the ring wrap is a mask.
+    int from = (analysisWrite_ - samples) & (kLowAnalysisSize - 1);
+    for (int done = 0; done < samples; from = 0) {
+        const int count = std::min(samples - done, kLowAnalysisSize - from);
+        use(from, done, count);
+        done += count;
     }
-    resetAnalysisHighPass();
 }
 
 void FeedbackSuppressorProcessor::closeGate() noexcept {
@@ -519,17 +337,19 @@ void FeedbackSuppressorProcessor::closeGate() noexcept {
     for (auto& depth : publishedDepths_) depth.store(0.0f, std::memory_order_relaxed);
     publishedCount_.store(0, std::memory_order_relaxed);
     clearAnalysisHistory();
+    framesSinceAnalysis_ = 0;
     gateOpen_ = false;
     gateClosedSamples_ = 0;
 }
 
 void FeedbackSuppressorProcessor::analyze() {
+    using dsp::Quad;
     if (sampleRate_ <= 0.0) return;
     // Windows and butterflies exist only after prepare(); without them there is
     // no detector to run (a default-constructed processor is never rendered).
     if (highWindow_.size() != static_cast<std::size_t>(kHighAnalysisSize)
         || lowWindow_.size() != static_cast<std::size_t>(kLowAnalysisSize)
-        || highFft_.size != kHighAnalysisSize || lowFft_.size != kLowAnalysisSize) {
+        || highFft_.size() != kHighAnalysisSize || lowFft_.size() != kLowAnalysisSize) {
         return;
     }
     detections_.clear();
@@ -542,23 +362,21 @@ void FeedbackSuppressorProcessor::analyze() {
     // the single view is less noisy.
     if (analysisCount_ >= kHighAnalysisSize) {
         const int n = kHighAnalysisSize;
-        const int ringMask = kLowAnalysisSize - 1;
-        const float* window = highWindow_.data();
-        for (int i = 0; i < n; ++i) {
-            // kLowAnalysisSize is a power of two, so the ring wrap is a mask.
-            const int src = (analysisWrite_ - n + i + kLowAnalysisSize) & ringMask;
-            const auto index = static_cast<std::size_t>(src);
-            const float sample = 0.5f * (analysisBuffer_[0][index] + analysisBuffer_[1][index]);
-            fftReal_[static_cast<std::size_t>(i)] =
-                sample * window[static_cast<std::size_t>(i)];
-            fftImag_[static_cast<std::size_t>(i)] = 0.0f;
+        eachNewest(n, [this](int from, int at, int count) {
+            const float* const left = analysisBuffer_[0].data() + from;
+            const float* const right = analysisBuffer_[1].data() + from;
+            const float* const window = highWindow_.data() + at;
+            float* const out = fftReal_.data() + at;
+            for (int i = 0; i < count; ++i) out[i] = 0.5f * (left[i] + right[i]) * window[i];
+        });
+        std::fill(fftImag_.begin(), fftImag_.end(), 0.0f);
+        highFft_.forward(fftReal_.data(), fftImag_.data());
+        for (int i = 0; i < n / 2; i += Quad::kSize) {
+            const Quad re = Quad::load(fftReal_.data() + i);
+            const Quad im = Quad::load(fftImag_.data() + i);
+            (re * re + im * im).sqrt().store(mags_.data() + i);
         }
-        fft(fftReal_, fftImag_, highFft_);
-        for (int i = 1; i < n / 2; ++i) {
-            mags_[static_cast<std::size_t>(i)] =
-                std::sqrt(fftReal_[static_cast<std::size_t>(i)] * fftReal_[static_cast<std::size_t>(i)]
-                        + fftImag_[static_cast<std::size_t>(i)] * fftImag_[static_cast<std::size_t>(i)]);
-        }
+        mags_[0] = 0.0f; // DC is not a tone
         analyzeSpectrum(n, mags_,
                         std::max(effect_.detectorHighPassHz, kAnalysisSplitHz),
                         effect_.detectorLowPassHz, maxCuts);
@@ -582,29 +400,33 @@ void FeedbackSuppressorProcessor::analyze() {
     // polarity on L and R cannot cancel out of the detector.
     if (analysisCount_ >= kLowAnalysisSize) {
         const int n = kLowAnalysisSize;
-        const int ringMask = n - 1;
-        const float* window = lowWindow_.data();
-        for (int i = 0; i < n; ++i) {
-            const int src = (analysisWrite_ - n + i + kLowAnalysisSize) & ringMask;
-            const auto index = static_cast<std::size_t>(src);
-            const float w = window[static_cast<std::size_t>(i)];
-            fftLowReal_[static_cast<std::size_t>(i)] = analysisBuffer_[0][index] * w;
-            fftLowImag_[static_cast<std::size_t>(i)] = analysisBuffer_[1][index] * w;
-        }
-        fft(fftLowReal_, fftLowImag_, lowFft_);
-        for (int i = 1; i < n / 2; ++i) {
-            const int mirror = n - i;
-            const float xr = fftLowReal_[static_cast<std::size_t>(i)];
-            const float xi = fftLowImag_[static_cast<std::size_t>(i)];
-            const float yr = fftLowReal_[static_cast<std::size_t>(mirror)];
-            const float yi = fftLowImag_[static_cast<std::size_t>(mirror)];
-            const float leftRe = 0.5f * (xr + yr);
-            const float leftIm = 0.5f * (xi - yi);
-            const float rightRe = 0.5f * (xi + yi);
-            const float rightIm = -0.5f * (xr - yr);
-            magsLow_[static_cast<std::size_t>(i)] = std::max(
-                std::sqrt(leftRe * leftRe + leftIm * leftIm),
-                std::sqrt(rightRe * rightRe + rightIm * rightIm));
+        eachNewest(n, [this](int from, int at, int count) {
+            const float* const left = analysisBuffer_[0].data() + from;
+            const float* const right = analysisBuffer_[1].data() + from;
+            const float* const window = lowWindow_.data() + at;
+            float* const outRe = fftLowReal_.data() + at;
+            float* const outIm = fftLowImag_.data() + at;
+            for (int i = 0; i < count; ++i) outRe[i] = left[i] * window[i];
+            for (int i = 0; i < count; ++i) outIm[i] = right[i] * window[i];
+        });
+        lowFft_.forward(fftLowReal_.data(), fftLowImag_.data());
+        const float* const re = fftLowReal_.data();
+        const float* const im = fftLowImag_.data();
+        const Quad half = Quad::all(0.5f);
+        for (int i = 1; i < n / 2; i += Quad::kSize) {
+            // Bins i and following with their mirror images n - i and before.
+            const int mirror = n - i - (Quad::kSize - 1);
+            const Quad xr = Quad::load(re + i);
+            const Quad xi = Quad::load(im + i);
+            const Quad yr = Quad::load(re + mirror).reversed();
+            const Quad yi = Quad::load(im + mirror).reversed();
+            const Quad leftRe = half * (xr + yr);
+            const Quad leftIm = half * (xi - yi);
+            const Quad rightRe = half * (xi + yi);
+            const Quad rightIm = half * (yr - xr);
+            Quad::max(leftRe * leftRe + leftIm * leftIm, rightRe * rightRe + rightIm * rightIm)
+                .sqrt()
+                .store(magsLow_.data() + i);
         }
         analyzeSpectrum(n, magsLow_,
                         effect_.detectorHighPassHz,
@@ -649,26 +471,26 @@ void FeedbackSuppressorProcessor::analyzeSpectrum(
 
     float sumMag = 0.0f;
     float bandMax = 0.0f;
-    float globalMax = 0.0f;
     int bandMaxBin = lowBin;
+    for (int i = lowBin; i <= highBin; ++i) {
+        const float mag = mags[static_cast<std::size_t>(i)];
+        sumMag += mag;
+        if (mag > bandMax) {
+            bandMax = mag;
+            bandMaxBin = i;
+        }
+    }
+    // Only the high band is held against the loudest bin of all.
+    float globalMax = 0.0f;
     int globalMaxBin = 0;
-    int magCount = 0;
-    for (int i = 1; i < half; ++i) {
+    for (int i = 1; fftSize != kLowAnalysisSize && i < half; ++i) {
         const float mag = mags[static_cast<std::size_t>(i)];
         if (mag > globalMax) {
             globalMax = mag;
             globalMaxBin = i;
         }
-        if (i >= lowBin && i <= highBin) {
-            sumMag += mag;
-            ++magCount;
-            if (mag > bandMax) {
-                bandMax = mag;
-                bandMaxBin = i;
-            }
-        }
     }
-    const float avg = magCount > 0 ? sumMag / static_cast<float>(magCount) : 0.0f;
+    const float avg = sumMag / static_cast<float>(highBin - lowBin + 1);
     bandMax = std::max(bandMax, 1e-12f);
     const float referenceMax = fftSize == kLowAnalysisSize ? bandMax : globalMax;
     const float gateAmplitude = std::pow(10.0f, effect_.inputSensitivityDb / 20.0f);
@@ -809,11 +631,10 @@ void FeedbackSuppressorProcessor::analyzeSpectrum(
             bool distinctValley = false;
             if (lowResolution && sameScale && regionsOverlap
                 && std::fabs(existing.freq - f) >= binWidth * 0.9f) {
-                const int halfSize = static_cast<int>(mags.size());
                 int a = static_cast<int>(std::lround(existing.freq / binWidth));
                 int b = static_cast<int>(std::lround(f / binWidth));
-                a = std::clamp(a, 1, halfSize - 2);
-                b = std::clamp(b, 1, halfSize - 2);
+                a = std::clamp(a, 1, half - 2);
+                b = std::clamp(b, 1, half - 2);
                 if (a > b) std::swap(a, b);
                 float valley = std::numeric_limits<float>::max();
                 for (int k = a + 1; k < b; ++k) {
@@ -1190,170 +1011,164 @@ void FeedbackSuppressorProcessor::updateNotches(
     publishedCount_.store(count, std::memory_order_relaxed);
 }
 
+// Bypassed: forgets the audio it holds, the detector's and that inside the cuts,
+// so none of it comes out later. The cuts themselves are there again right away.
+void FeedbackSuppressorProcessor::rest() noexcept {
+    clearAnalysisHistory();
+    resetGate();
+    for (auto& notch : notches_) notch.z1L = notch.z2L = notch.z1R = notch.z2R = 0.0f;
+    publishedCount_.store(0, std::memory_order_relaxed);
+    resting_ = true;
+}
+
 void FeedbackSuppressorProcessor::process(float* left, float* right, int frames) noexcept {
     if (left == nullptr || right == nullptr || frames <= 0) return;
     if (effect_.bypassed) {
-        publishedCount_.store(0, std::memory_order_relaxed);
-        reductionDb_ = 0.0f;
-        resetAnalysisHighPass();
-        resetAnalysisLowPass();
-        resetGate();
+        if (!resting_) rest();
         return;
     }
+    resting_ = false;
 
-    // The detector gate is clocked per sample inside the render loop below.
-    // A block-level RMS test lets a single quiet 64-frame callback near a bass
-    // zero crossing look like silence and throw away the 8192-sample window;
-    // the rolling 50 ms energy sum cannot be fooled that way. Cuts that are
-    // already open still run Hold and Release while the gate is closed.
-    const int n = kLowAnalysisSize;
-    // Analyze inside large host blocks too. A single 16k-frame call would
-    // otherwise finish before the detector ever ran, leaving the first block
-    // untouched and delaying every cut until the next callback.
-    for (int start = 0; start < frames; start += kAnalysisInterval) {
-        const int chunk = std::min(kAnalysisInterval, frames - start);
-        for (int i = 0; i < chunk; ++i) {
-            const int index = start + i;
-            // Sanitize at the read: a single non-finite sample used to enter
-            // the notch biquads and the analysis history and never leave.
-            const float inL = std::isfinite(left[index]) ? left[index] : 0.0f;
-            const float inR = std::isfinite(right[index]) ? right[index] : 0.0f;
-
-            const double instantEnergy = static_cast<double>(inL) * inL
-                                       + static_cast<double>(inR) * inR;
-            gateEnergySum_ -= static_cast<double>(gateEnergy_[static_cast<std::size_t>(gateWrite_)]);
-            gateEnergy_[static_cast<std::size_t>(gateWrite_)] = static_cast<float>(instantEnergy);
-            gateEnergySum_ += instantEnergy;
-            if (++gateWrite_ >= gateWindow_) gateWrite_ = 0;
-            if (gateFilled_ < gateWindow_) {
-                ++gateFilled_;
-            }
-            if (gateOpen_) {
-                if (gateEnergySum_ < gateCloseEnergy_) {
-                    if (++gateClosedSamples_ >= gateCloseDwell_) {
-                        gateOpen_ = false;
-                        ++stats_.gateCloses;
-                    }
-                } else {
-                    gateClosedSamples_ = 0;
-                }
-            } else if (gateEnergySum_
-                       >= gateOpenEnergy_
-                              * static_cast<double>(gateFilled_)
-                              / static_cast<double>(gateWindow_)) {
-                gateOpen_ = true;
-                gateClosedSamples_ = 0;
-            } else if (++gateClosedSamples_ >= gateResetDwell_) {
-                // A long enough silence means the kept window no longer
-                // describes the room; start clean on the next phrase.
-                clearAnalysisHistory();
-                gateClosedSamples_ = 0;
-                ++stats_.gateResets;
-            }
-
-            float xL = inL;
-            float xR = inR;
-            for (auto& notch : notches_) {
-                if (!notch.active) continue;
-                // The peaking biquad is designed for the requested depth. The
-                // envelope blends dry into that filtered signal over Attack,
-                // then back to dry after Hold expires.
-                const float gain = notch.envelope;
-                const float dryL = xL;
-                const float dryR = xR;
-                const float yL = notch.b0 * dryL + notch.z1L;
-                notch.z1L = notch.b1 * dryL - notch.a1 * yL + notch.z2L;
-                notch.z2L = notch.b2 * dryL - notch.a2 * yL;
-                xL = dryL + gain * (yL - dryL);
-                dsp::flushState(notch.z1L);
-                dsp::flushState(notch.z2L);
-
-                const float yR = notch.b0 * dryR + notch.z1R;
-                notch.z1R = notch.b1 * dryR - notch.a1 * yR + notch.z2R;
-                notch.z2R = notch.b2 * dryR - notch.a2 * yR;
-                xR = dryR + gain * (yR - dryR);
-                dsp::flushState(notch.z1R);
-                dsp::flushState(notch.z2R);
-
-                if (notch.target > notch.envelope) {
-                    notch.envelope = std::min(notch.target, notch.envelope + attackStep_);
-                } else if (notch.target < notch.envelope) {
-                    notch.envelope = std::max(notch.target, notch.envelope - releaseStep_);
-                }
-                dsp::flushState(notch.envelope);
-            }
-            left[index] = xL;
-            right[index] = xR;
-
-            // Analysis buffer update. Each channel keeps its own filtered
-            // history: the low band compares per-channel power, so feedback
-            // that is inverted between L and R still shows up. The high band
-            // derives its mono view from the same two rings.
-            if (gateOpen_) {
-                for (int channel = 0; channel < 2; ++channel) {
-                    const auto c = static_cast<std::size_t>(channel);
-                    float hp = channel == 0 ? inL : inR;
-                    for (int stage = 0; stage < 4; ++stage) {
-                        const auto s = static_cast<std::size_t>(stage);
-                        const float y = hpB0_[s] * hp + hpZ1_[c][s];
-                        hpZ1_[c][s] = hpB1_[s] * hp - hpA1_[s] * y + hpZ2_[c][s];
-                        hpZ2_[c][s] = hpB2_[s] * hp - hpA2_[s] * y;
-                        dsp::flushState(hpZ1_[c][s]);
-                        dsp::flushState(hpZ2_[c][s]);
-                        hp = y;
-                    }
-                    float lp = hp;
-                    for (int stage = 0; stage < 4; ++stage) {
-                        const auto s = static_cast<std::size_t>(stage);
-                        const float y = lpB0_[s] * lp + lpZ1_[c][s];
-                        lpZ1_[c][s] = lpB1_[s] * lp - lpA1_[s] * y + lpZ2_[c][s];
-                        lpZ2_[c][s] = lpB2_[s] * lp - lpA2_[s] * y;
-                        dsp::flushState(lpZ1_[c][s]);
-                        dsp::flushState(lpZ2_[c][s]);
-                        lp = y;
-                    }
-                    analysisBuffer_[c][static_cast<std::size_t>(analysisWrite_)] = std::isfinite(lp) ? lp : 0.0f;
-                }
-                // n is kLowAnalysisSize, a power of two: mask instead of modulo.
-                analysisWrite_ = (analysisWrite_ + 1) & (n - 1);
-                if (analysisCount_ < n) ++analysisCount_;
-            }
-
-            // RMS tracking.
-            inputRmsAccum_ += inL * inL + inR * inR;
-            outputRmsAccum_ += xL * xL + xR * xR;
-            ++rmsCount_;
+    float inputEnergy = 0.0f;
+    float outputEnergy = 0.0f;
+    for (int done = 0; done < frames;) {
+        float inL[kRun];
+        float inR[kRun];
+        const int most = std::min(kRun, frames - done);
+        // Sanitize at the read: a single non-finite sample used to enter
+        // the notch biquads and the analysis history and never leave.
+        dsp::copySound(left + done, inL, most);
+        dsp::copySound(right + done, inR, most);
+        // Stops where the next pass is due, so the passes keep their distance
+        // whatever the block size is. Confirmation and Hold count passes.
+        const int count = runGate(inL, inR, most);
+        for (int i = 0; i < count; ++i) inputEnergy += inL[i] * inL[i] + inR[i] * inR[i];
+        for (auto& notch : notches_) {
+            if (notch.active) cut(notch, inL, inR, count);
         }
+        for (int i = 0; i < count; ++i) outputEnergy += inL[i] * inL[i] + inR[i] * inR[i];
+        std::copy_n(inL, count, left + done);
+        std::copy_n(inR, count, right + done);
+        done += count;
 
-        framesSinceAnalysis_ += chunk;
-        if (gateOpen_) {
-            if (analysisCount_ >= kHighAnalysisSize && framesSinceAnalysis_ >= kAnalysisInterval) {
-                analyze();
-                framesSinceAnalysis_ = 0;
-            }
-        } else if (framesSinceAnalysis_ >= kAnalysisInterval) {
+        if (framesSinceAnalysis_ < kAnalysisInterval) continue;
+        framesSinceAnalysis_ = 0;
+        if (!gateOpen_) {
             // No new detections: advance hold/release on the surviving cuts.
             // Candidates are frozen, not aged, because the kept history is
             // still valid and only the level dipped.
             detections_.clear();
             updateNotches(detections_, false);
-            framesSinceAnalysis_ = 0;
+        } else if (analysisCount_ >= kHighAnalysisSize) {
+            analyze();
         }
     }
 
-    if (rmsCount_ > 0) {
-        const float inRms = std::sqrt(inputRmsAccum_ / static_cast<float>(rmsCount_ * 2));
-        const float outRms = std::sqrt(outputRmsAccum_ / static_cast<float>(rmsCount_ * 2));
-        if (outRms > 1e-12f && inRms > outRms) {
-            reductionDb_ = 20.0f * std::log10(inRms / outRms);
-        } else {
-            reductionDb_ = 0.0f;
+    const float samples = static_cast<float>(frames) * 2.0f;
+    const float inRms = std::sqrt(inputEnergy / samples);
+    const float outRms = std::sqrt(outputEnergy / samples);
+    reductionDb_ = outRms > 1e-12f && inRms > outRms ? 20.0f * std::log10(inRms / outRms) : 0.0f;
+}
+
+// The detector's gate, sample by sample. A block-level RMS test lets a single
+// quiet 64-frame callback near a bass zero crossing look like silence and throw
+// away the 8192-sample window; the rolling 50 ms energy sum cannot be fooled that
+// way. What the gate lets through goes to the detector. Returns how many samples
+// it took: all of them, or those up to the next pass.
+int FeedbackSuppressorProcessor::runGate(const float* left, const float* right, int frames) noexcept {
+    float* const window = gateEnergy_.data();
+    double sum = gateEnergySum_;
+    int write = gateWrite_;
+    int openFrom = 0;
+    const int count = std::min(frames, kAnalysisInterval - framesSinceAnalysis_);
+    for (int i = 0; i < count; ++i) {
+        const float energy = std::min(left[i] * left[i] + right[i] * right[i], kLoudestEnergy);
+        sum += static_cast<double>(energy) - static_cast<double>(window[write]);
+        window[write] = energy;
+        if (++write >= gateWindow_) write = 0;
+        if (gateFilled_ < gateWindow_) ++gateFilled_;
+
+        if (gateOpen_) {
+            if (sum >= gateCloseEnergy_) {
+                gateClosedSamples_ = 0;
+            } else if (++gateClosedSamples_ >= gateCloseDwell_) {
+                gateOpen_ = false;
+                ++stats_.gateCloses;
+                record(left + openFrom, right + openFrom, i - openFrom);
+            }
+        } else if (sum >= gateOpenEnergy_ * static_cast<double>(gateFilled_)
+                              / static_cast<double>(gateWindow_)) {
+            gateOpen_ = true;
+            gateClosedSamples_ = 0;
+            openFrom = i;
+        } else if (++gateClosedSamples_ >= gateResetDwell_) {
+            // A long enough silence means the kept window no longer
+            // describes the room; start clean on the next phrase.
+            clearAnalysisHistory();
+            gateClosedSamples_ = 0;
+            ++stats_.gateResets;
         }
-        // Smooth a bit.
-        inputRmsAccum_ = 0.0f;
-        outputRmsAccum_ = 0.0f;
-        rmsCount_ = 0;
     }
+    if (gateOpen_) record(left + openFrom, right + openFrom, count - openFrom);
+    gateEnergySum_ = sum;
+    gateWrite_ = write;
+    framesSinceAnalysis_ += count;
+    return count;
+}
+
+// Adds audio to the detector's history. Each channel keeps its own: the low band
+// compares per-channel power, so feedback that is inverted between L and R still
+// shows up. The high band derives its mono view from the same two rings.
+void FeedbackSuppressorProcessor::record(const float* left, const float* right, int frames) noexcept {
+    float l[kRun];
+    float r[kRun];
+    std::copy_n(left, frames, l);
+    std::copy_n(right, frames, r);
+    detectorHighPass_.process(l, r, frames);
+    detectorLowPass_.process(l, r, frames);
+    for (int done = 0; done < frames;) {
+        const int count = std::min(frames - done, kLowAnalysisSize - analysisWrite_);
+        std::copy_n(l + done, count, analysisBuffer_[0].data() + analysisWrite_);
+        std::copy_n(r + done, count, analysisBuffer_[1].data() + analysisWrite_);
+        analysisWrite_ = (analysisWrite_ + count) & (kLowAnalysisSize - 1);
+        done += count;
+    }
+    analysisCount_ = std::min(kLowAnalysisSize, analysisCount_ + frames);
+}
+
+// The peaking biquad is designed for the requested depth. The envelope blends dry
+// into that filtered signal over Attack, then back to dry after Hold expires.
+void FeedbackSuppressorProcessor::cut(Notch& notch, float* left, float* right, int frames) const noexcept {
+    using dsp::Pair;
+    const Pair b0 = Pair::both(notch.b0);
+    const Pair b1 = Pair::both(notch.b1);
+    const Pair b2 = Pair::both(notch.b2);
+    const Pair a1 = Pair::both(notch.a1);
+    const Pair a2 = Pair::both(notch.a2);
+    Pair z1 = Pair::of(notch.z1L, notch.z1R);
+    Pair z2 = Pair::of(notch.z2L, notch.z2R);
+    const float target = notch.target;
+    const float attackStep = attackStep_;
+    const float releaseStep = releaseStep_;
+    float envelope = notch.envelope;
+    for (int i = 0; i < frames; ++i) {
+        const Pair dry = Pair::of(left[i], right[i]);
+        const Pair filtered = b0 * dry + z1;
+        z1 = b1 * dry - a1 * filtered + z2;
+        z2 = b2 * dry - a2 * filtered;
+        const Pair out = dry + Pair::both(envelope) * (filtered - dry);
+        left[i] = out.left();
+        right[i] = out.right();
+        if (envelope < target) envelope = std::min(target, envelope + attackStep);
+        else if (envelope > target) envelope = std::max(target, envelope - releaseStep);
+    }
+    notch.envelope = envelope;
+    notch.z1L = z1.left();
+    notch.z1R = z1.right();
+    notch.z2L = z2.left();
+    notch.z2R = z2.right();
+    dsp::settleBlock(left, frames, notch.z1L, notch.z2L);
+    dsp::settleBlock(right, frames, notch.z1R, notch.z2R);
 }
 
 } // namespace pluginrack

@@ -76,6 +76,7 @@ public:
     std::function<void(float offsetDb)> applySpectrumOffset;
     std::function<void(int weighting)> applyWeighting;
     const pluginrack::FeedbackSuppressorEffect& getEffect() const { return effect; }
+    void setEffect(const pluginrack::FeedbackSuppressorEffect& newEffect); // see effectedit::follow
 private:
     pluginrack::FeedbackSuppressorEffect effect;
     ApplyCallback apply;

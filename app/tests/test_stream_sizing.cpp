@@ -1,7 +1,7 @@
-// Task 6 port of the stream-sizing pins. The FIFO/ring depth formulas live
+// Task 6 port of the stream-sizing pins. The queue/ring depth formulas live
 // in DeviceStream.h as pure helpers shared with the opens; these cases run
-// them, plus the two device-free-observable stream behaviours (a closed FIFO
-// drops and counts, the fill target retargets from the message thread).
+// them, plus the two device-free-observable stream behaviours (a closed stream
+// drops and counts, the depth follows the role and the render block).
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -9,18 +9,22 @@
 
 #include "DeviceStream.h"
 
-TEST_CASE("the clock FIFO holds eight device buffers and starts primed") {
-    const auto layout = outputFifoLayout(/*bufferSize=*/480, /*targetFillBlocks=*/8,
-                                         /*primeBlocks=*/-1, /*renderBlockFrames=*/0);
-    CHECK(layout.targetFrames == 8 * 480);
-    // The ring must hold the target plus headroom; the primed start leaves
-    // room for one more rendered block so the first push is never dropped.
-    CHECK(layout.capacity >= layout.targetFrames + layout.renderHeadroom);
-    CHECK(layout.primeFrames == layout.targetFrames);
-    CHECK(layout.primeFrames <= layout.capacity - 480);
+TEST_CASE("an output queue holds a whole render block and spare device blocks") {
+    CHECK(outputQueueFrames(/*deviceBlock=*/480, /*renderBlock=*/480, /*blocks=*/4) == 4 * 480);
+    // Two equal blocks have nothing to spare while the clocks drift past each
+    // other, so a quarter block comes on top.
+    CHECK(outputQueueFrames(480, 480, 2) == 2 * 480 + 120);
+    CHECK(outputQueueFrames(480, 128, 2) == 2 * 480);
+    // A larger render block arrives all at once, so it has to fit on top.
+    CHECK(outputQueueFrames(480, 1024, 2) == 1024 + 480);
+    for (const int device : {32, 480, 4096})
+        for (const int render : {32, 480, 4096})
+            for (const int blocks : {2, 4})
+                CHECK(outputRingCapacity(device, render, blocks)
+                      >= outputQueueFrames(device, render, blocks) + device + 2);
 }
 
-TEST_CASE("a closed output FIFO drops pushes and counts them") {
+TEST_CASE("a closed output drops pushes and counts them") {
     OutputPlayback playback;
     juce::AudioBuffer<float> block(2, 64);
     playback.push(block, 64);
@@ -40,12 +44,30 @@ TEST_CASE("the input ring clamps to the same depth and reserves outside the dela
     CHECK(inputRingCapacity(256, 4096) == 32768);
 }
 
-TEST_CASE("the clock FIFO retargets to its running depth from the message thread") {
+TEST_CASE("an output keeps a queue only while another one drives the engine") {
     OutputPlayback playback;
-    playback.setTargetFillBlocks(2);
-    CHECK(playback.getTargetFillFrames() == 2 * 256);
-    playback.setTargetFillBlocks(1);
-    CHECK(playback.getTargetFillFrames() == 1 * 256);
-    playback.setTargetFillBlocks(-1);
+    playback.openForTest(48000.0, 256, 256, 2);
+    CHECK(playback.getTargetFillFrames() == 2 * 256 + 64);
+    playback.setRenderBlockFrames(1024);
+    CHECK(playback.getTargetFillFrames() == 1024 + 256);
+    playback.setRenderActive(true);
     CHECK(playback.getTargetFillFrames() == 0);
+}
+
+TEST_CASE("an output that got another size than requested is not reopened for it") {
+    OutputPlayback playback;
+    playback.setTestOpenState(48000.0, 480, 2, 0, /*requestedBuffer=*/128);
+    CHECK(playback.suitsBufferRequest(0));   // Auto takes what runs
+    CHECK(playback.suitsBufferRequest(480));
+    CHECK(playback.suitsBufferRequest(128)); // asking again changes nothing
+    CHECK_FALSE(playback.suitsBufferRequest(256));
+}
+
+TEST_CASE("an output whose buffer was made smaller can go back to the size before") {
+    OutputPlayback playback;
+    playback.setTestOpenState(48000.0, 512, 2, 0, /*requestedBuffer=*/512);
+    playback.setTestDriverStub(TestDriverStub{512, 256});
+    REQUIRE(playback.applyBufferSize(256).isEmpty());
+    CHECK(playback.suitsBufferRequest(256));
+    CHECK_FALSE(playback.suitsBufferRequest(512));
 }

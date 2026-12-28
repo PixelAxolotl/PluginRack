@@ -1,6 +1,7 @@
 #include "PluginHost.h"
 
 #include "AppPaths.h"
+#include "ParameterEvents.h"
 #include "PluginPrepare.h"
 #include "SafeMode.h"
 #include "Theme.h"
@@ -283,6 +284,7 @@ PluginHost::~PluginHost() {
 }
 
 void PluginHost::parameterValueChanged(int parameterIndex, float newValue) {
+    if (plugin != nullptr && isMeterTick(*plugin, parameterIndex)) return;
     // Called from the plugin's UI or audio thread. The counter is only read by
     // the message-thread autosave, so a relaxed increment is enough.
     parameterRevision_.fetch_add(1, std::memory_order_relaxed);
@@ -411,14 +413,14 @@ bool PluginHost::applyState(const juce::String& stateBase64, int timeoutMs,
 bool PluginHost::refreshLatencyCache() {
     // Child-backed slots ask the child (bounded, message thread); the answer is
     // written into the same lock-free cache the audio path never reads
-    // directly. A control timeout keeps the previous value.
+    // directly. A control timeout keeps the previous value: there is no local
+    // instance to ask instead, and zero would undo the delay compensation.
     auto host = childHost_.load(std::memory_order_acquire);
     if (host != nullptr && host->isAlive()) {
         const int childLatency = host->latencySamples(kChildQueryTimeoutMs);
-        if (childLatency >= 0) {
-            cachedLatencySamples_.store(childLatency, std::memory_order_relaxed);
-            return true;
-        }
+        if (childLatency < 0) return false;
+        cachedLatencySamples_.store(childLatency, std::memory_order_relaxed);
+        return true;
     }
 
     const juce::ScopedTryLock lock(pluginLock);
@@ -1005,9 +1007,11 @@ PluginHost::ChildHostStatus PluginHost::childHostStatus() const {
     auto host = childHost_.load(std::memory_order_acquire);
     if (host == nullptr) return status;
     status.enabled = true;
-    status.exitCode = host->exitCode();
     status.failed =
         childFailed_.load(std::memory_order_acquire) || host->isDead();
+    // Asking Windows for the exit code is a system call, and the audio thread
+    // comes by here for every insert in every block.
+    if (status.failed) status.exitCode = host->exitCode();
     return status;
 }
 
@@ -2098,14 +2102,14 @@ void PluginHost::noteChildLatency(const PluginProcessHost& host) {
     // report moved. The child stamps AudioProcessor::getLatencySamples() into
     // every block header, so a plugin that enables oversampling, lookahead or a
     // linear-phase mode mid-session is visible here without a reload. Nothing is
-    // rebuilt from the audio thread: bumping the revision is all this does, and
-    // AudioEngine::pollPluginLatencyChanges (250 ms) does the bounded control
-    // query and the plan rebuild on the message thread.
+    // rebuilt from the audio thread: this publishes the value and bumps the
+    // revision, and AudioEngine::pollPluginLatencyChanges (250 ms) rebuilds the
+    // plans on the message thread.
     const int reported = host.lastFetchLatencySamples();
     if (reported == childLatencySeen_.load(std::memory_order_relaxed)) return;
     childLatencySeen_.store(reported, std::memory_order_relaxed);
     cachedLatencySamples_.store(juce::jmax(0, reported), std::memory_order_relaxed);
-    latencyRevision_.fetch_add(1, std::memory_order_relaxed);
+    latencyRevision_.fetch_add(1, std::memory_order_release);
 }
 
 double PluginHost::getSampleRate() const {

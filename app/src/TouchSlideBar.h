@@ -2,6 +2,8 @@
 
 #include <JuceHeader.h>
 
+#include "ShowingWatcher.h"
+
 // Touch-friendly "TOUCH AND SLIDE" strip for the rack: it drives whichever dial
 // was touched last (see slider_touch::current()). That dial can be one of the
 // app's sliders or a knob the user turned inside a VST's own window.
@@ -19,7 +21,6 @@ public:
     ~TouchSlideBar() override;
 
     void paint(juce::Graphics& g) override;
-    void visibilityChanged() override;
     void mouseDown(const juce::MouseEvent& e) override;
     void mouseDrag(const juce::MouseEvent& e) override;
     void mouseUp(const juce::MouseEvent& e) override;
@@ -28,6 +29,7 @@ public:
 
 private:
     void timerCallback() override;
+    void updateTimerState();
     juce::Rectangle<int> trackBounds() const;
     void applyProportion(double proportion, bool snap = true);
 
@@ -38,6 +40,7 @@ private:
     double lastProportion = -1.0;
     juce::String lastDialName;
     juce::String lastDialText;
+    ShowingWatcher showingWatcher{*this, [this] { updateTimerState(); }};
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(TouchSlideBar)
 };

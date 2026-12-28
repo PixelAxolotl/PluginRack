@@ -146,11 +146,11 @@ private:
     std::vector<Cable> cables;
     Selection selection;
     // Any number of cards can be open at once, one set per column. Members
-    // are node indices; a strip add/remove rebuilds the lists, so a stale
-    // index simply matches nothing until the next toggle.
-    std::set<int> expandedInputs;
-    std::set<int> expandedBuses;
-    std::set<int> expandedOutputs;
+    // are strip ids, so a card stays with its strip when the column changes;
+    // rebuild() drops the ids that are gone.
+    std::set<std::uint32_t> expandedInputs;
+    std::set<std::uint32_t> expandedBuses;
+    std::set<std::uint32_t> expandedOutputs;
     bool dragging = false;
     bool dragFromBus = false;
     int dragIndex = -1;

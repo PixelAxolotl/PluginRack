@@ -27,6 +27,8 @@ public:
     void paint(juce::Graphics& g) override;
     void lookAndFeelChanged() override;
     void setBypassed(bool b);
+    const pluginrack::ReverbEffect& getEffect() const { return effect; }
+    void setEffect(const pluginrack::ReverbEffect& newEffect); // see effectedit::follow
     void closeButtonPressed() override;
 
     std::function<void()> onClose;

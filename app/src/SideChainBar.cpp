@@ -133,10 +133,6 @@ SideChainBar::SideChainBar(AudioEngine& engine) : audioEngine(engine) {
     addAndMakeVisible(keyLevel);
 }
 
-void SideChainBar::visibilityChanged() {
-    updateTimerState();
-}
-
 void SideChainBar::updateTimerState() {
     const bool needTimer =
         isShowing() && target != nullptr && selectedSource() != pluginrack::SideChainSource::None;
@@ -182,7 +178,7 @@ void SideChainBar::timerCallback() {
         setKeyLevelText("Key -inf");
         return;
     }
-    const float peak = audioEngine.getSideChainKeyPeak(ownerId, target->id,
+    const float peak = audioEngine.getSideChainKeyPeak(ownerId, targetId,
                                                        ownerKind != OwnerKind::Channel);
     if (peak <= 0.0f) {
         setKeyLevelText("Key -inf");
@@ -196,6 +192,7 @@ void SideChainBar::setTarget(AudioEngine::InsertSlot* insert, OwnerKind kind,
                              std::uint32_t ownerIdIn) {
     if (target == insert && ownerKind == kind && ownerId == ownerIdIn) return;
     target = insert;
+    targetId = insert != nullptr ? insert->id : 0;
     ownerKind = kind;
     ownerId = ownerIdIn;
     refreshValues();
@@ -204,6 +201,7 @@ void SideChainBar::setTarget(AudioEngine::InsertSlot* insert, OwnerKind kind,
 
 void SideChainBar::clearTarget() {
     target = nullptr;
+    targetId = 0;
     ownerId = 0;
     updateTimerState();
 }
@@ -231,6 +229,7 @@ void SideChainBar::rebuildSourceIds() {
     } else if (source == pluginrack::SideChainSource::Output) {
         for (const auto& output : audioEngine.getOutputs()) {
             if (output == nullptr || output->id == 0) continue;
+            if (ownerKind == OwnerKind::Output && output->id == ownerId) continue;
             sourceIdCombo.addItem(outputName(*output), static_cast<int>(output->id));
         }
     } else if (source == pluginrack::SideChainSource::Bus) {
@@ -326,6 +325,7 @@ void SideChainBar::addBus() {
     sourceIdCombo.setSelectedId(static_cast<int>(busId), juce::dontSendNotification);
     updating = false;
     apply();
+    if (onBusesChanged) onBusesChanged();
 }
 
 void SideChainBar::editBusSources() {
@@ -366,6 +366,7 @@ void SideChainBar::editBusSources() {
                 safe->audioEngine.removeBus(busId);
                 safe->sourceCombo.setSelectedId(kSourceNone, juce::dontSendNotification);
                 safe->refreshValues();
+                if (safe->onBusesChanged) safe->onBusesChanged();
                 return;
             }
             const auto channelId = static_cast<std::uint32_t>(result);

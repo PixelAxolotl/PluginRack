@@ -117,6 +117,20 @@ juce::String chainItemLabel(const AudioEngine::Output& strip,
 }
 
 constexpr int kNoMatch = -1;
+
+// The level a dropped cable gives a connection: what a live one already has,
+// unity for a new or switched-off one.
+template <typename Sends, typename Match>
+std::pair<float, float> dropGains(const Sends& sends, Match match) {
+    for (const auto& send : sends) {
+        if (!match(*send)) continue;
+        const float left = send->sendGainDbL.get();
+        const float right = send->sendGainDbR.get();
+        if (left > AudioEngine::kSendOffDb || right > AudioEngine::kSendOffDb)
+            return {left, right};
+    }
+    return {0.0f, 0.0f};
+}
 } // namespace
 
 PatchesView::PatchesView(AudioEngine& engine) : audioEngine(engine) {
@@ -831,7 +845,8 @@ void PatchesView::canvasMouseDown(const juce::MouseEvent& e) {
                 buses[static_cast<std::size_t>(i)].expanded
                 && pos.y <= buses[static_cast<std::size_t>(i)].box.getY() + kCardHeaderH;
             if (onHeader) {
-                if (!expandedBuses.erase(i)) expandedBuses.insert(i);
+                const auto id = buses[static_cast<std::size_t>(i)].id;
+                if (!expandedBuses.erase(id)) expandedBuses.insert(id);
                 selection = {Selection::Kind::Bus, buses[static_cast<std::size_t>(i)].id};
                 updateStatusText();
                 updateLayout();
@@ -860,7 +875,8 @@ void PatchesView::canvasMouseDown(const juce::MouseEvent& e) {
         const bool onHeader = outputs[static_cast<std::size_t>(i)].expanded
             || pos.y <= outputs[static_cast<std::size_t>(i)].box.getY() + kCardHeaderH;
         if (onHeader) {
-            if (!expandedOutputs.erase(i)) expandedOutputs.insert(i);
+            const auto id = outputs[static_cast<std::size_t>(i)].id;
+            if (!expandedOutputs.erase(id)) expandedOutputs.insert(id);
             selection = {Selection::Kind::Output, outputs[static_cast<std::size_t>(i)].id};
             updateStatusText();
             updateLayout();
@@ -877,8 +893,9 @@ void PatchesView::canvasMouseDown(const juce::MouseEvent& e) {
         // the card underneath the pointer.
         const bool onHeader = pos.y <= inputs[static_cast<std::size_t>(i)].box.getY()
                                           + kCardHeaderH;
+        const auto id = inputs[static_cast<std::size_t>(i)].id;
         if (!inputs[static_cast<std::size_t>(i)].expanded || onHeader)
-            if (!expandedInputs.erase(i)) expandedInputs.insert(i);
+            if (!expandedInputs.erase(id)) expandedInputs.insert(id);
         selection = {Selection::Kind::Input, inputs[static_cast<std::size_t>(i)].id};
         updateStatusText();
         updateLayout();
@@ -924,7 +941,7 @@ void PatchesView::canvasMouseUp(const juce::MouseEvent& e) {
         if (!dragBusMoved && movedIndex >= 0
             && movedIndex < static_cast<int>(buses.size())
             && !buses[static_cast<std::size_t>(movedIndex)].expanded) {
-            expandedBuses.insert(movedIndex);
+            expandedBuses.insert(buses[static_cast<std::size_t>(movedIndex)].id);
             updateLayout();
             canvasContent.repaint();
             return;
@@ -1012,15 +1029,23 @@ void PatchesView::canvasMouseUp(const juce::MouseEvent& e) {
         }
         if (target.valid && !target.toBus) {
             const int oi = target.index;
-            audioEngine.setBusRoute(node.id,
-                                    outputs[static_cast<std::size_t>(oi)].id, 0.0f, 0.0f);
+            const auto toId = outputs[static_cast<std::size_t>(oi)].id;
+            const auto [left, right] = dropGains(
+                audioEngine.getBusRoutes(), [&](const auto& route) {
+                    return route.busId == node.id && route.outputId == toId;
+                });
+            audioEngine.setBusRoute(node.id, toId, left, right);
             audioEngine.setBusRouteTap(node.id,
                                        outputs[static_cast<std::size_t>(oi)].id, tap);
             audioEngine.setBusRouteDestTap(
                 node.id, outputs[static_cast<std::size_t>(oi)].id, target.destTap);
         } else if (target.valid && target.toBus) {
             const auto toId = buses[static_cast<std::size_t>(target.index)].id;
-            audioEngine.setBusBusSend(node.id, toId, 0.0f, 0.0f);
+            const auto [left, right] = dropGains(
+                audioEngine.getBusBusSends(), [&](const auto& send) {
+                    return send.fromBusId == node.id && send.toBusId == toId;
+                });
+            audioEngine.setBusBusSend(node.id, toId, left, right);
             audioEngine.setBusBusSendTap(node.id, toId, tap);
             audioEngine.setBusBusSendDestTap(node.id, toId, target.destTap);
         }
@@ -1039,7 +1064,12 @@ void PatchesView::canvasMouseUp(const juce::MouseEvent& e) {
                 input.id, outputs[static_cast<std::size_t>(oi)].id, target.destTap);
         } else if (target.valid && target.toBus) {
             const int bi = target.index;
-            audioEngine.setBusSend(input.id, buses[static_cast<std::size_t>(bi)].id, 0.0f, 0.0f);
+            const auto toId = buses[static_cast<std::size_t>(bi)].id;
+            const auto [left, right] = dropGains(
+                audioEngine.getBusSends(), [&](const auto& send) {
+                    return send.channelId == input.id && send.busId == toId;
+                });
+            audioEngine.setBusSend(input.id, toId, left, right);
             audioEngine.setBusSendTap(input.id, buses[static_cast<std::size_t>(bi)].id, tap);
             audioEngine.setBusSendDestTap(
                 input.id, buses[static_cast<std::size_t>(bi)].id, target.destTap);
@@ -1124,7 +1154,7 @@ void PatchesView::updateLayout() {
     int y = 8;
     for (std::size_t i = 0; i < inputs.size(); ++i) {
         auto& node = inputs[i];
-        node.expanded = expandedInputs.count(static_cast<int>(i)) > 0;
+        node.expanded = expandedInputs.count(node.id) > 0;
         if (!node.expanded) {
             // Same width as the open card, so expanding never reflows the
             // column mid-drag.
@@ -1158,7 +1188,7 @@ void PatchesView::updateLayout() {
     const int busCardW = kLabelW + 20;
     for (std::size_t i = 0; i < buses.size(); ++i) {
         auto& bus = buses[i];
-        bus.expanded = expandedBuses.count(static_cast<int>(i)) > 0;
+        bus.expanded = expandedBuses.count(bus.id) > 0;
         const auto savedY = busY.find(bus.id);
         // Default sits in the gap between input rows, not on a row.
         int ry = juce::jmax(8, savedY != busY.end() ? savedY->second
@@ -1284,7 +1314,7 @@ void PatchesView::updateLayout() {
     int oy = 8;
     for (std::size_t i = 0; i < outputs.size(); ++i) {
         auto& node = outputs[i];
-        node.expanded = expandedOutputs.count(static_cast<int>(i)) > 0;
+        node.expanded = expandedOutputs.count(node.id) > 0;
         if (!node.expanded) {
             node.box = {w - kSidePad - kLabelW - 20, oy, kLabelW + 20, kPillH};
             node.port = {node.box.getX() - 10, oy + kPillH / 2};
@@ -1427,6 +1457,16 @@ void PatchesView::rebuild() {
         node.destSockets = node.sockets;
         outputs.push_back(std::move(node));
     }
+
+    const auto forgetGone = [](std::set<std::uint32_t>& open, const std::vector<Node>& nodes) {
+        std::erase_if(open, [&nodes](std::uint32_t id) {
+            return std::none_of(nodes.begin(), nodes.end(),
+                                [id](const Node& node) { return node.id == id; });
+        });
+    };
+    forgetGone(expandedInputs, inputs);
+    forgetGone(expandedBuses, buses);
+    forgetGone(expandedOutputs, outputs);
 
     const auto indexOfChannel = [&channels](std::uint32_t id) {
         for (int i = 0; i < static_cast<int>(channels.size()); ++i)

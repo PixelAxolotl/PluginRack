@@ -686,10 +686,13 @@ void SavesView::loadSave(const Entry& entry) {
         if (safe == nullptr) return;
         safe->loading_.store(false);
         safe->setLoading(false);
-        if (pluginErrors == "Load cancelled.") return;
-        if (pluginErrors.startsWith("Load failed.")) {
-            juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon,
-                                                   "PluginRack", pluginErrors);
+        // The old rig is still live, so it keeps its save name: taking the new
+        // one here would point Save at a file this rig did not come from.
+        if (!SceneBridge::rigWasReplaced(pluginErrors)) {
+            const auto reason = SceneBridge::whyNotStarted(pluginErrors);
+            if (reason.isNotEmpty())
+                juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon,
+                                                       "PluginRack", reason);
             return;
         }
         if (pluginErrors.isNotEmpty())
@@ -732,12 +735,14 @@ void SavesView::recallSceneFromSave(int entryIndex, int sceneIndex) {
         // whose click is still being dispatched.
         juce::MessageManager::callAsync([safe, name, pluginErrors] {
             if (safe == nullptr) return;
-            if (pluginErrors.isNotEmpty() &&
-                !pluginErrors.startsWith("Scene recall cancelled.") &&
-                !pluginErrors.startsWith("Scene recall failed."))
+            const auto message =
+                pluginErrors.isNotEmpty() && SceneBridge::rigWasReplaced(pluginErrors)
+                    ? "The scene was recalled, but some plugins could not be restored:\n"
+                          + pluginErrors
+                    : SceneBridge::whyNotStarted(pluginErrors);
+            if (message.isNotEmpty())
                 juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon,
-                    "PluginRack",
-                    "The scene was recalled, but some plugins could not be restored:\n" + pluginErrors);
+                                                       "PluginRack", message);
             safe->selectedName = name;
             safe->rebuild();
         });

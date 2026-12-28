@@ -42,13 +42,13 @@ public:
         }
         prepare(sampleRate);
 
-        double weighted = 0.0;
-        weighted += accumulate(0, left, frames);
-        weighted += accumulate(1, right, frames);
+        double weighted = accumulate(left, right, frames);
         // BS.1770 sums the channel powers, it does not average them: a stereo
         // sine at -23 dBFS per side reads -23 LUFS (EBU Tech 3341, signal 1).
         weighted /= static_cast<double>(frames);
-        if (!std::isfinite(weighted)) {
+        // Not a number, or louder than any sound: a plugin has blown up. Let in,
+        // one such block decides the integrated loudness for good.
+        if (!(weighted <= static_cast<double>(dsp::kLoudestSample) * dsp::kLoudestSample)) {
             reset();
             lastBlockPower_ = 0.0;
             return currentLufs();
@@ -122,26 +122,47 @@ private:
         prepared_ = true;
     }
 
-    double accumulate(int channel, const float* data, int frames) noexcept {
-        if (data == nullptr) {
-            return 0.0;
-        }
-        float& shelfZ1 = state_[channel][0][0];
-        float& shelfZ2 = state_[channel][0][1];
-        float& hpfZ1 = state_[channel][1][0];
-        float& hpfZ2 = state_[channel][1][1];
-        double sum = 0.0;
+    // K-weighted energy of the block, both sides together. The two filters run
+    // on left and right at once, with their state in local copies: this meter
+    // sits on every strip.
+    double accumulate(const float* left, const float* right, int frames) noexcept {
+        using dsp::Pair;
+        struct Stage {
+            Pair b0, b1, b2, a1, a2, z1, z2;
+            Pair run(Pair x) noexcept {
+                const Pair y = b0 * x + z1;
+                z1 = b1 * x - a1 * y + z2;
+                z2 = b2 * x - a2 * y;
+                return y;
+            }
+        };
+        const auto load = [this](const dsp::Biquad& c, int stage) {
+            return Stage{Pair::both(c.b0), Pair::both(c.b1), Pair::both(c.b2),
+                         Pair::both(c.a1), Pair::both(c.a2),
+                         Pair::of(state_[0][stage][0], state_[1][stage][0]),
+                         Pair::of(state_[0][stage][1], state_[1][stage][1])};
+        };
+        Stage shelf = load(shelf_, 0);
+        Stage hpf = load(hpf_, 1);
+        double sumLeft = 0.0;
+        double sumRight = 0.0;
         for (int i = 0; i < frames; ++i) {
-            const float x = data[i];
-            const float shelf = shelf_.b0 * x + shelfZ1;
-            shelfZ1 = shelf_.b1 * x - shelf_.a1 * shelf + shelfZ2;
-            shelfZ2 = shelf_.b2 * x - shelf_.a2 * shelf;
-            const float weight = hpf_.b0 * shelf + hpfZ1;
-            hpfZ1 = hpf_.b1 * shelf - hpf_.a1 * weight + hpfZ2;
-            hpfZ2 = hpf_.b2 * shelf - hpf_.a2 * weight;
-            sum += static_cast<double>(weight) * weight;
+            const Pair x = Pair::of(left != nullptr ? left[i] : 0.0f,
+                                    right != nullptr ? right[i] : 0.0f);
+            const Pair weight = hpf.run(shelf.run(x));
+            const double l = weight.left();
+            const double r = weight.right();
+            sumLeft += l * l;
+            sumRight += r * r;
         }
-        return sum;
+        const Stage* const stages[2] = {&shelf, &hpf};
+        for (int stage = 0; stage < 2; ++stage) {
+            state_[0][stage][0] = stages[stage]->z1.left();
+            state_[1][stage][0] = stages[stage]->z1.right();
+            state_[0][stage][1] = stages[stage]->z2.left();
+            state_[1][stage][1] = stages[stage]->z2.right();
+        }
+        return sumLeft + sumRight;
     }
 
     dsp::Biquad shelf_{};

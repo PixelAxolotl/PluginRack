@@ -71,6 +71,14 @@ juce::String AudioEngine::setChannelPlaybackFile(std::uint32_t channelId, const 
         return {};
     }
     if (isOpeningDevices()) return "Audio devices are still starting up. Try again in a moment.";
+    bool reopen = false;
+    const auto error = linkPlaybackFile(channelId, file, reopen);
+    if (reopen) reopenInputsAsync();
+    return error;
+}
+
+juce::String AudioEngine::linkPlaybackFile(std::uint32_t channelId, const juce::File& file,
+                                           bool& reopenLiveInputs) {
     double rate = 48000.0;
     {
         const juce::ScopedLock lock(stateLock);
@@ -104,7 +112,7 @@ juce::String AudioEngine::setChannelPlaybackFile(std::uint32_t channelId, const 
             if (canonicalPlaybackFile(juce::File(other.second))
                     .getFullPathName()
                     .equalsIgnoreCase(target.getFullPathName()))
-                clearChannelPlayback(other.first, true);
+                reopenLiveInputs |= unlinkPlayback(other.first, true);
         }
     }
 
@@ -147,12 +155,20 @@ juce::String AudioEngine::setChannelPlaybackFile(std::uint32_t channelId, const 
 }
 
 void AudioEngine::clearChannelPlayback(std::uint32_t channelId, bool restoreLiveInput) {
+    // Reopen the device the strip listened to before the recording was linked,
+    // through the owned/joined device job instead of a detached thread that
+    // could outlive this engine.
+    if (unlinkPlayback(channelId, restoreLiveInput)) reopenInputsAsync();
+}
+
+bool AudioEngine::unlinkPlayback(std::uint32_t channelId, bool restoreLiveInput) {
     std::shared_ptr<pluginrack::FilePlayer> retired;
     bool restoreInput = false;
     {
         const juce::ScopedLock lock(stateLock);
         auto* channel = findChannel(channelId);
-        if (channel == nullptr || channel->sourceKind != pluginrack::SourceKind::Recording) return;
+        if (channel == nullptr || channel->sourceKind != pluginrack::SourceKind::Recording)
+            return false;
         retired = std::move(channel->player);
         if (retired != nullptr) playbackGroup_.remove(*retired);
         channel->sourceKind = pluginrack::SourceKind::Hardware;
@@ -170,13 +186,8 @@ void AudioEngine::clearChannelPlayback(std::uint32_t channelId, bool restoreLive
     }
     retired.reset();
     bumpStructureRevision();
-    if (restoreInput) {
-        // Reopen the device the strip listened to before the recording was
-        // linked, through the owned/joined device job instead of a detached
-        // thread that could outlive this engine.
-        resetLatencyMeasurement();
-        reopenInputsAsync();
-    }
+    if (restoreInput) resetLatencyMeasurement();
+    return restoreInput;
 }
 
 AudioEngine::TransportState AudioEngine::getTransportState() const {
@@ -287,6 +298,39 @@ bool AudioEngine::playAllLinked() {
     return playbackGroup_.playAll(2.0);
 }
 
+AudioEngine::PlayLinkResult AudioEngine::linkPlayTracks(
+    const std::vector<std::pair<std::uint32_t, juce::File>>& tracks) {
+    PlayLinkResult result;
+    if (isOpeningDevices()) {
+        result.errors.add("Audio devices are still starting up. Try again in a moment.");
+        return result;
+    }
+    bool reopen = false;
+    std::vector<std::pair<std::uint32_t, juce::String>> links;
+    for (const auto& [id, file] : tracks) {
+        const auto before = getChannelPlaybackState(id).file;
+        const auto error = linkPlaybackFile(id, file, reopen);
+        if (error.isEmpty()) ++result.linked;
+        else result.errors.add(error);
+        const auto held = getChannelPlaybackState(id).file;
+        // A link that was there already, and not from a play, stays by hand.
+        const bool fromPlay = std::find(playLinks_.begin(), playLinks_.end(),
+                                        std::make_pair(id, held)) != playLinks_.end();
+        if (held.isNotEmpty() && (held != before || fromPlay)) links.emplace_back(id, held);
+    }
+    if (result.linked > 0) {
+        for (const auto& [id, file] : playLinks_) {
+            const bool asked = std::any_of(tracks.begin(), tracks.end(), [id = id](const auto& track) {
+                return track.first == id;
+            });
+            if (!asked && getChannelPlaybackState(id).file == file) reopen |= unlinkPlayback(id, true);
+        }
+        playLinks_ = std::move(links);
+    }
+    if (reopen) reopenInputsAsync();
+    return result;
+}
+
 void AudioEngine::pauseAllLinked() { playbackGroup_.pauseAll(); }
 
 void AudioEngine::stopAllLinked() { playbackGroup_.stopAll(); }
@@ -302,40 +346,65 @@ bool AudioEngine::isAnyLinkedPlaying() const {
     return false;
 }
 
-juce::Array<juce::File> AudioEngine::listRecordedTakes(int maxTakes) const {
-    const auto now = juce::Time::getMillisecondCounter();
-    if (takeCacheFolder_ != recordFolder_ || takeCacheTime_ == 0 || now - takeCacheTime_ > 2000) {
-        takeCacheFolder_ = recordFolder_;
-        takeCacheTime_ = now;
-        takeCache_.clear();
-        const juce::File root(recordFolder_);
-        if (recordFolder_.isNotEmpty() && root.isDirectory()) {
-            // Any folder holding WAV files is a take: the recorder adds "_2" to
-            // a name already used, and the Record tab lets takes be renamed.
-            for (const auto& entry : juce::RangedDirectoryIterator(root, false, "*", juce::File::findDirectories)) {
-                const auto folder = entry.getFile();
-                for (const auto& wav : juce::RangedDirectoryIterator(folder, false, "*.wav")) {
-                    juce::ignoreUnused(wav);
-                    takeCache_.add(folder);
-                    break;
-                }
-            }
-            std::sort(takeCache_.begin(), takeCache_.end(), [](const juce::File& a, const juce::File& b) {
-                const auto ta = a.getLastModificationTime();
-                const auto tb = b.getLastModificationTime();
-                return ta != tb ? ta > tb : a.getFileName() > b.getFileName();
-            });
+namespace {
+
+juce::Array<juce::File> findTakeFolders(const juce::String& recordFolder) {
+    juce::Array<juce::File> takes;
+    const juce::File root(recordFolder);
+    if (recordFolder.isEmpty() || !root.isDirectory()) return takes;
+    // Any folder holding WAV files is a take: the recorder adds "_2" to
+    // a name already used, and the Record tab lets takes be renamed.
+    // The listing brings each folder's time along; asking the disk again
+    // for every comparison took most of the time.
+    std::vector<std::pair<juce::Time, juce::File>> found;
+    for (const auto& entry : juce::RangedDirectoryIterator(root, false, "*", juce::File::findDirectories)) {
+        if (juce::Thread::currentThreadShouldExit()) break;
+        const auto folder = entry.getFile();
+        for (const auto& wav : juce::RangedDirectoryIterator(folder, false, "*.wav")) {
+            juce::ignoreUnused(wav);
+            found.emplace_back(entry.getModificationTime(), folder);
+            break;
         }
     }
-    auto takes = takeCache_;
+    std::sort(found.begin(), found.end(), [](const auto& a, const auto& b) {
+        return a.first != b.first ? a.first > b.first
+                                  : a.second.getFileName() > b.second.getFileName();
+    });
+    for (const auto& take : found) takes.add(take.second);
+    return takes;
+}
+
+} // namespace
+
+juce::Array<juce::File> AudioEngine::listRecordedTakes(int maxTakes) const {
+    const auto now = juce::Time::getMillisecondCounter();
+    const int ended = takesEnded_.load();
+    if ((takeScanFolder_ != recordFolder_ || takeScanEnded_ != ended || takeScanTime_ == 0
+         || now - takeScanTime_ > 2000)
+        && takeScan_.start([folder = recordFolder_, ended] {
+               return TakeList{folder, findTakeFolders(folder), ended};
+           })) {
+        takeScanFolder_ = recordFolder_;
+        takeScanEnded_ = ended;
+        takeScanTime_ = now;
+    }
+    const auto found = takeScan_.last();
+    auto takes = found.folder == recordFolder_ ? found.takes : juce::Array<juce::File>();
     if (takes.size() > maxTakes) takes.removeRange(maxTakes, takes.size() - maxTakes);
     return takes;
+}
+
+bool AudioEngine::recordedTakesListed() const {
+    const auto found = takeScan_.last();
+    return found.folder == recordFolder_ && found.ended == takesEnded_.load();
 }
 
 void AudioEngine::refreshPlaybackSources() {
     struct Job {
         std::uint32_t id = 0;
         juce::File file;
+        double seconds = 0.0;
+        bool playing = false;
     };
     std::vector<Job> jobs;
     double rate = 0.0;
@@ -353,9 +422,19 @@ void AudioEngine::refreshPlaybackSources() {
             const bool needs = channel->player != nullptr
                                    ? channel->player->engineRate() != want
                                    : channel->playbackError.isEmpty();
-            if (needs) jobs.push_back({channel->id, juce::File(juce::String(channel->playbackFile))});
+            if (!needs) continue;
+            Job job{channel->id, juce::File(juce::String(channel->playbackFile))};
+            if (channel->player != nullptr) {
+                // All of them stop on this block: opening the files takes a
+                // while, and the tracks of a take must go on in step.
+                job.seconds = channel->player->positionSeconds();
+                job.playing = channel->player->isPlaying();
+                channel->player->pause();
+            }
+            jobs.push_back(std::move(job));
         }
     }
+    std::vector<std::shared_ptr<pluginrack::FilePlayer>> resume;
     for (const auto& job : jobs) {
         juce::String error;
         std::shared_ptr<pluginrack::FilePlayer> fresh;
@@ -374,13 +453,9 @@ void AudioEngine::refreshPlaybackSources() {
             retired = std::move(channel->player);
             if (fresh != nullptr) {
                 fresh->setLoop(channel->playbackLoop);
-                if (retired != nullptr) {
-                    // Carry the position and play state across a rate change.
-                    const double seconds = retired->positionSeconds();
-                    const bool wasPlaying = retired->isPlaying();
-                    fresh->seek(static_cast<std::uint64_t>(seconds * fresh->engineRate()));
-                    if (wasPlaying) fresh->play();
-                }
+                // Carry the position and play state across a rate change.
+                fresh->seek(static_cast<std::uint64_t>(std::llround(job.seconds * fresh->engineRate())));
+                if (job.playing) resume.push_back(fresh);
                 playbackGroup_.add(*fresh);
             }
             if (retired != nullptr) playbackGroup_.remove(*retired);
@@ -389,4 +464,11 @@ void AudioEngine::refreshPlaybackSources() {
         }
         retired.reset();
     }
+    if (resume.empty()) return;
+    const auto ready = [](const auto& player) { return player->isReady(); };
+    for (int wait = 0; wait < 100 && !std::all_of(resume.begin(), resume.end(), ready); ++wait)
+        juce::Thread::sleep(5);
+    // render() cannot run in between, so they start on the same block.
+    const juce::ScopedLock lock(stateLock);
+    for (const auto& player : resume) player->play();
 }

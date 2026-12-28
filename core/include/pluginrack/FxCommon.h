@@ -1,6 +1,9 @@
 #pragma once
 
+#include <algorithm>
 #include <cmath>
+
+#include "pluginrack/DspMath.h"
 
 namespace pluginrack::fx {
 
@@ -15,6 +18,8 @@ inline constexpr float kDenormalFloor = 1.0e-20f;
 inline float flushDenormal(float v) noexcept {
     return (v > -kDenormalFloor && v < kDenormalFloor) ? 0.0f : v;
 }
+inline dsp::Pair flushDenormal(dsp::Pair v) noexcept { return v.orZeroBelow(kDenormalFloor); }
+inline dsp::Quad flushDenormal(dsp::Quad v) noexcept { return v.orZeroBelow(kDenormalFloor); }
 
 // A NaN or infinity must never reach a feedback ring: it would circulate
 // long after the input is clean again.
@@ -41,6 +46,17 @@ public:
         value_ += (target_ - value_) * coeff_;
         if (std::fabs(target_ - value_) < 1.0e-7f) value_ = target_;
         return value_;
+    }
+    // The next `count` values.
+    void next(float* out, int count) noexcept {
+        for (int i = 0; i < count; ++i) {
+            const float before = value_;
+            out[i] = next();
+            if (value_ == before) { // arrived: every further step does nothing
+                std::fill(out + i, out + count, value_);
+                return;
+            }
+        }
     }
     float value() const noexcept { return value_; }
     bool settled() const noexcept { return value_ == target_; }

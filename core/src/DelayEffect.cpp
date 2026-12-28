@@ -69,8 +69,8 @@ void DelayProcessor::process(float* left, float* right, int frames) noexcept {
     const bool pingPong = effect_.pingPong;
     const float maxRead = static_cast<float>(capacity_ - 2);
     for (int i = 0; i < frames; ++i) {
-        const float inL = fx::sanitize(left[i]);
-        const float inR = fx::sanitize(right[i]);
+        const float inL = dsp::soundOrSilence(left[i]);
+        const float inR = dsp::soundOrSilence(right[i]);
         const float t = std::min(time_.next(), maxRead);
         const float fb = feedback_.next();
         const float mix = mix_.next();

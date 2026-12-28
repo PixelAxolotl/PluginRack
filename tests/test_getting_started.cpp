@@ -131,11 +131,3 @@ TEST_CASE("examples always confirm and never overlap a restore", "[guide]") {
   CHECK(guide::exampleRequest(false, false, false) == ExampleRequest::Confirm);
 }
 
-TEST_CASE("a cancelled example restore keeps the session identity", "[guide]") {
-  // Only a committed restore replaces the save identity; a cancel leaves the
-  // rig, snapshots, dirty state and undo entry alone (pinned by the
-  // SessionUndoSlot tests in the app suite).
-  CHECK_FALSE(guide::exampleReplacedRig("Scene recall cancelled."));
-  CHECK(guide::exampleReplacedRig("")); // committed
-  CHECK(guide::exampleReplacedRig("a plugin could not be restored")); // committed with errors
-}

@@ -57,8 +57,49 @@ public:
     void reset() noexcept;
 
 private:
+    // Samples handled in one go.
+    static constexpr int kRun = 64;
+    // The gate's threshold with its knee.
+    struct Corner {
+        float db = 0.0f;
+        float low = 0.0f; // where the knee starts and ends, as gains
+        float high = 0.0f;
+    };
+    // What the settings come down to, see rebuild().
+    struct Law {
+        float inputGain = 1.0f;
+        float makeup = 1.0f;
+        float wet = 1.0f; // times the gain, plus this much of the input
+        float dry = 0.0f;
+        float fade = 0.0f; // per sample, see leadOver()
+        float attack = 1.0f; // of the detector
+        float release = 1.0f;
+        float rmsAveraging = 1.0f;
+        float rising = 1.0f; // of the gain
+        float falling = 1.0f;
+        // Compressor, levels in octaves: one is 6.02 dB, and the logarithm to
+        // base 2 is the cheap one.
+        float kneeStart = 0.0f;
+        float knee = 0.0f;
+        float slope = 0.0f; // octaves of gain per octave over the threshold
+        float untouchedBelow = 0.0f; // the detector's value where the knee starts
+        // Gate.
+        float opensAt = 0.0f;
+        float closedGain = 1.0f;
+        Corner closed;
+        Corner open; // lower than `closed` by the hysteresis
+        int holdSamples = 0;
+        bool depth = false; // hold or hysteresis are in use
+        bool sidechain = false;
+        dsp::Biquad sidechainFilter;
+    };
     double sampleRate_ = 48000.0;
     DynamicsEffect effect_;
+    Law law_;
+    bool changed_ = false;
+    float total_ = 1.0f;  // what the last sample was multiplied with
+    float before_ = 1.0f; // the same, at the last change of a setting
+    float offset_ = 0.0f; // what is left of the difference to it
     float envelope_ = 0.0f;
     // Detector power for the RMS mode; unused (and untouched) by the peak path.
     float envelopeSquared_ = 0.0f;
@@ -68,11 +109,17 @@ private:
     bool gateOpen_ = false;
     int gateHoldRemaining_ = 0;
     // Detector-only high-pass for sidechainHz (audio is never filtered).
-    dsp::Biquad sidechainCoeffs_;
     float sidechainL1_ = 0.0f;
     float sidechainL2_ = 0.0f;
     float sidechainR1_ = 0.0f;
     float sidechainR2_ = 0.0f;
+
+    void rebuild() noexcept;
+    void processRun(float* left, float* right, int frames) noexcept;
+    void work(const float* left, const float* right, float* gain, int frames) noexcept;
+    void leadOver(float* gain, int frames) noexcept;
+    void compressorGain(const float* level, float* gain, int frames) noexcept;
+    void gateGain(const float* level, float* gain, int frames) noexcept;
 };
 
 } // namespace pluginrack

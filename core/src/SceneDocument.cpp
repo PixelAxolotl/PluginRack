@@ -243,6 +243,28 @@ Scene captureSceneMix(const Scene& session, std::string name) {
     return mix;
 }
 
+bool sameSessionSetup(const Scene& a, const Scene& b) {
+    const auto same = [](const auto& left, const auto& right, auto equal) {
+        return left.size() == right.size()
+            && std::all_of(left.begin(), left.end(), [&](const auto& strip) {
+                   return std::any_of(right.begin(), right.end(), [&](const auto& other) {
+                       return strip.id == other.id && strip.name == other.name
+                           && strip.colourHue == other.colourHue && equal(strip, other);
+                   });
+               });
+    };
+    return a.audio == b.audio
+        && same(a.channels, b.channels, [](const Channel& x, const Channel& y) {
+               return x.sourceKind == y.sourceKind && x.sourceDeviceId == y.sourceDeviceId
+                   && x.playbackFile == y.playbackFile && x.playbackLoop == y.playbackLoop
+                   && x.inputChannels == y.inputChannels;
+           })
+        && same(a.outputs, b.outputs, [](const Output& x, const Output& y) {
+               return x.kind == y.kind && x.deviceId == y.deviceId && x.firstChannel == y.firstChannel;
+           })
+        && same(a.buses, b.buses, [](const Bus&, const Bus&) { return true; });
+}
+
 Scene pruneSceneMix(const Scene& session, Scene mix) {
     std::unordered_set<std::uint32_t> channelIds;
     channelIds.reserve(session.channels.size() * 2 + 1);

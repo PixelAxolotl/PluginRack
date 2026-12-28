@@ -125,6 +125,9 @@ public:
     // through applyEnabled, same contract as the delay knob.
     std::function<void(bool enabled)> applyEnabled;
     void setEqEnabled(bool enabled);
+    // All of the above and the bands, as the strip holds them now; see
+    // effectedit::follow.
+    void showStrip(const std::vector<pluginrack::EqBand>& bands, float delayMs, bool flipped, bool enabled);
 
     // RTA display offset wiring: each +/- step calls this with the new offset,
     // in the same units the label shows (0 == the default view). The owner

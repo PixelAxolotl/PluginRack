@@ -86,6 +86,13 @@ void ReverbWindow::syncControls() {
     mix.setValue(effect.mix * 100.0, juce::dontSendNotification);
 }
 
+void ReverbWindow::setEffect(const pluginrack::ReverbEffect& newEffect) {
+    effect = newEffect;
+    syncControls();
+    setBypassed(effect.bypassed); // draws the graph as well
+    presetSelector.refresh();
+}
+
 void ReverbWindow::setBypassed(bool b) {
     effect.bypassed = b;
     graph.showReverb(effect);

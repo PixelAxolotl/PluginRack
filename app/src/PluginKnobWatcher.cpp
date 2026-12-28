@@ -1,5 +1,6 @@
 #include "PluginKnobWatcher.h"
 
+#include "ParameterEvents.h"
 #include "SliderTouch.h"
 
 PluginKnobWatcher::~PluginKnobWatcher() {
@@ -184,7 +185,9 @@ void PluginKnobWatcher::parameterGestureChanged(int parameterIndex, bool gesture
 void PluginKnobWatcher::parameterValueChanged(int parameterIndex, float) {
     // Fallback for plugins that never report a gesture. While a knob is held
     // its gesture owns the strip, and edits made by the strip itself are
-    // suppressed so a plugin's linked parameters cannot steal the target.
+    // suppressed so a plugin's linked parameters cannot steal the target. A
+    // moving meter would steal it on every block.
+    if (instance != nullptr && isMeterTick(*instance, parameterIndex)) return;
     post([parameterIndex](PluginKnobWatcher& watcher) {
         if (watcher.gestureIndex >= 0) return;
         if (slider_touch::isDriving()) return;

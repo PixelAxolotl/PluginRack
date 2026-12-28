@@ -1,10 +1,12 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
 
 #include "pluginrack/DspMath.h"
+#include "pluginrack/FxCommon.h"
 
 namespace pluginrack {
 
@@ -93,33 +95,48 @@ public:
     float autoMakeupDb() const noexcept { return autoMakeupDb_; }
 
 private:
-    struct BiquadState { float s1L = 0.0f, s2L = 0.0f, s1R = 0.0f, s2R = 0.0f; };
-    struct Envelope { float env = 0.0f; float gain = 1.0f; };
+    // Samples handled in one go.
+    static constexpr int kRun = 256;
+    static constexpr int kLanes = dsp::Quad::kSize;
+    struct Stereo { float left[kRun]; float right[kRun]; };
+    // One value per band, or both sides of two bands: left, right, left, right.
+    using Lanes = std::array<float, kLanes>;
+    using Sides = std::array<Lanes, 2>;
+    struct Filters { Sides s1{}, s2{}; };
+    // Four bands side by side: every step is the same for all of them, so one
+    // operation does it. A lane without a band, or with one that is switched
+    // off, is all zeros and changes nothing.
+    struct Group {
+        // From the settings, see rebuild(). Levels and ranges are gains, not dB.
+        Sides b0{}, b1{}, b2{}, a1{}, a2{};
+        Lanes threshold{}, lowest{}, highest{}, attack{}, release{};
+        Lanes direction{};       // 1: it compresses, -1: it expands
+        Lanes hold{};            // in samples
+        // The gain times `scale` plus `offset` is how much of the band is added.
+        // They get to where the settings want them within a run.
+        Lanes scale{}, offset{};
+        Lanes scaleTarget{}, offsetTarget{};
+        // On the audio the bands change, and the same filters on what the
+        // detectors hear. That is not the same thing with look-ahead only.
+        Filters audio;
+        Filters heard;
+        Lanes level{};
+        Lanes gain{1.0f, 1.0f, 1.0f, 1.0f};
+        // After the level leaves the active region the gain stays put for this
+        // many samples before the release can move it.
+        Lanes holdRemaining{};
+        Lanes reductionSum{};
+
+        void clear(std::size_t lane) noexcept;
+    };
+
     double sampleRate_ = 48000.0;
     MultibandEffect effect_;
-    std::vector<dsp::Biquad> bandCoeffs_;
-    // Output bands run on the (delayed) wet input; detect bands run on the
-    // undelayed wet input and exist only when lookahead is on.
-    std::vector<BiquadState> bandStates_;
-    std::vector<BiquadState> detectStates_;
-    std::vector<Envelope> envelopes_;
-    // Per-band hold countdown in samples: after the level leaves the active
-    // region the gain stays put for holdMs before the release can move it.
-    std::vector<int> holdRemaining_;
+    fx::Smoother input_;
+    fx::Smoother output_;
+    fx::Smoother mix_;
+    std::vector<Group> groups_;
     std::vector<float> reductions_;
-    // Per-band constants hoisted out of the sample loop. Sized in rebuild() so
-    // process() never allocates on the audio thread.
-    std::vector<float> thresholdGain_;
-    std::vector<float> attackCoef_;
-    std::vector<float> releaseCoef_;
-    std::vector<float> makeupGain_;
-    std::vector<float> rangeClamped_;
-    // rangeClamped_ as a linear ratio: the clamp bounds the threshold/level
-    // ratio directly, so the sample loop never converts through dB.
-    std::vector<float> rangeGain_;
-    std::vector<float> grSum_;
-    std::vector<double> grProduct_;
-    std::vector<int> holdSamples_;
     // One shared stereo input delay for the lookahead; read-before-write gives
     // exactly lookaheadSamples_ of latency. Holds the raw (pre input-gain)
     // input so the dry/wet blend can delay the dry path by the same amount.
@@ -131,10 +148,20 @@ private:
     std::vector<float> dryR_;
     float autoMakeupDb_ = 0.0f;
     int activeSolo_ = -1;
+    // Switching a band or the solo fades over to the new settings. Where the
+    // way there stands: what is left of it, and how much of the whole signal is
+    // still in, which solo takes away.
+    int fadeLength_ = 1;
+    int fadeLeft_ = 0;
+    float whole_ = 1.0f;
+    bool played_ = false;
     bool prepared_ = false;
     void rebuild();
     void reserveScratch(int frames);
     void processChunk(float* left, float* right, int frames) noexcept;
+    template <bool lookahead, bool holding>
+    static void run(Group& group, const Stereo& audio, const Stereo& heard, float* left, float* right,
+                    int frames, float way) noexcept;
 };
 
 } // namespace pluginrack

@@ -34,6 +34,11 @@ public:
 
     // Called by MeterTicker on the message thread.
     void tick();
+    // Moves the display on by one beat and returns the parts of it that look
+    // different now. Drawing is by far the most a meter costs, and most beats
+    // move a few pixels of a bar, or nothing at all.
+    using Parts = std::array<juce::Rectangle<int>, 4>;
+    Parts advance();
 
     void paint(juce::Graphics& g) override;
     void mouseDown(const juce::MouseEvent& e) override;
@@ -73,16 +78,39 @@ public:
     enum class LoudnessView { Momentary = 0, Integrated = 1, Range = 2 };
 
 private:
-    // Readouts print one decimal place, so a meter bounces through a handful
-    // of strings: keep the last glyph run and its natural bounds, keyed by the
-    // formatted text, instead of laying the text out on every frame.
-    struct ValueGlyphs {
-        juce::String text;
-        juce::GlyphArrangement glyphs;
-        juce::Rectangle<float> bounds;
+    // Where everything goes. Parts the meter does not have are empty.
+    struct Layout {
+        juce::Rectangle<int> scale, left, right, peakRow, levelRow, gauge;
+        bool operator==(const Layout&) const = default;
     };
+    Layout measure() const;
 
-    static void refreshValueGlyphs(ValueGlyphs& cache, const juce::String& text);
+    enum class Label { Peak, TruePeak, Rms, Lufs, Integrated, Range };
+    // Everything on the meter that moves, in pixels and in the tenths the
+    // readouts print: two pictures that are equal look the same.
+    struct Picture {
+        struct Bar {
+            int rms = 0, peak = 0; // where they begin; the bar's foot when there is none
+            int hold = -1;         // the held line, -1 when there is none
+            bool operator==(const Bar&) const = default;
+        };
+        struct Readouts {
+            Label peakLabel = Label::Peak, levelLabel = Label::Rms;
+            int peakTenths = 0, levelTenths = 0;
+            bool operator==(const Readouts&) const = default;
+        };
+        std::array<Bar, 2> bars;
+        Readouts readouts;
+        int correlation = 0;
+        bool outOfPhase = false;
+        bool clipped = false;
+        bool operator==(const Picture&) const = default;
+    };
+    Picture look(const Layout& at) const;
+    // The peak the readout is about: true or sample peak, of the louder side.
+    float peakNow() const;
+    // Takes over the current values at once and draws everything again.
+    void refresh();
 
     // The vertical extent a fader's value travels through, in the fader's
     // parent coordinates. A slider maps its value across this whole region;
@@ -122,18 +150,19 @@ private:
     // How long the clip marker stays lit before clearing itself.
     static constexpr juce::uint32 kClipHoldMs = 4000;
     LoudnessView loudnessView = LoudnessView::Momentary;
-    juce::Rectangle<int> peakRowBounds;
-    juce::Rectangle<int> loudnessRowBounds;
-
-    // Paint cache for the numeric readouts (see ValueGlyphs above).
-    ValueGlyphs peakGlyphs;
-    ValueGlyphs rmsGlyphs;
-    ValueGlyphs lufsGlyphs;
-    ValueGlyphs truePeakGlyphs;
+    Layout layout;
+    Picture shown;
+    // Numbers that change with every beat cannot be read, and printing them is
+    // most of the work. So they follow every third beat, not all meters on the
+    // same one, with the highest peak since the last time.
+    static constexpr int kBeatsPerPrint = 3;
+    int beatsSincePrint = 0;
+    float highestSincePrint = 0.0f;
 
     inline static std::atomic<int> peakHoldMsValue{500};
     inline static std::atomic<int> readoutModeValue{0};
     inline static std::atomic<bool> showTruePeakValue{false};
+    inline static int madeSoFar = 0;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(LevelMeter)
 };

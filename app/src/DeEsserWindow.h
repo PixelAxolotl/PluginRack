@@ -37,6 +37,7 @@ public:
     std::function<void(int weighting)> applyWeighting;
     void setAnalyzerMode(int m);
     const pluginrack::DeEsserEffect& getEffect() const { return effect; }
+    void setEffect(const pluginrack::DeEsserEffect& newEffect); // see effectedit::follow
 private:
     void setRtaOffsetDb(float offsetDb);
     void setWeightingIndex(int index);

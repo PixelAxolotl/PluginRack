@@ -2,11 +2,14 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <utility>
 #include <vector>
+
+#include "pluginrack/CopyableAtomic.h"
+#include "pluginrack/DspMath.h"
+#include "pluginrack/Fft.h"
 
 namespace pluginrack {
 
@@ -139,31 +142,8 @@ struct FeedbackSuppressorEffect {
 FeedbackSuppressorEffect makeDefaultFeedbackSuppressorEffect(std::uint32_t id = 1);
 std::vector<FeedbackSuppressorEffect> defaultFeedbackSuppressorEffects();
 
-// Precomputed butterflies for the detector's in-place radix-2 FFT. Both
-// analysis sizes are fixed, so the bit-reversal permutation and the twiddles
-// at every stage are built once in prepare() and only read afterwards; the
-// render path must never call std::cos/std::sin per sample or per butterfly.
-struct FeedbackSuppressorFftTables {
-    int size = 0;
-    // Size entries: bitReverse[i] is the index i moves to during the
-    // reordering pass.
-    std::vector<int> bitReverse;
-    // Size/2 entries: exp(-2*pi*I*k/size). Stage len uses every size/len-th
-    // entry, which is exp(-2*pi*I*j/len) for butterfly j.
-    std::vector<float> twiddleRe;
-    std::vector<float> twiddleIm;
-    bool operator==(const FeedbackSuppressorFftTables&) const = default;
-};
-
 class FeedbackSuppressorProcessor {
 public:
-    FeedbackSuppressorProcessor() = default;
-    // The published-notch atomics make the implicit copy/move operations
-    // deleted, but MixerEngine stores these in a growing std::vector. Copy the
-    // audio state explicitly instead; this only happens when the engine
-    // rebuilds a strip, never on the render thread.
-    FeedbackSuppressorProcessor(const FeedbackSuppressorProcessor& other);
-    FeedbackSuppressorProcessor& operator=(const FeedbackSuppressorProcessor& other);
     void prepare(double sampleRate);
     void setEffect(const FeedbackSuppressorEffect& effect);
     void process(float* left, float* right, int frames) noexcept;
@@ -197,6 +177,8 @@ private:
     // (~5.9 Hz bins) for usable bass resolution while the high band keeps its
     // fast 2048-sample response.
     static constexpr int kAnalysisInterval = 512;
+    // Longest stretch of audio handled in one go.
+    static constexpr int kRun = 256;
 
     struct Notch {
         bool active = false;
@@ -252,9 +234,9 @@ private:
     float attackStep_ = 1.0f;
     float releaseStep_ = 1.0f;
     int holdSamples_ = 0;
-    std::array<std::atomic<float>, kMaxNotches> publishedFreqs_{};
-    std::array<std::atomic<float>, kMaxNotches> publishedDepths_{};
-    std::atomic<int> publishedCount_{0};
+    std::array<CopyableAtomic<float>, kMaxNotches> publishedFreqs_{};
+    std::array<CopyableAtomic<float>, kMaxNotches> publishedDepths_{};
+    CopyableAtomic<int> publishedCount_{0};
     // One ring per input channel: the low band compares per-channel power so
     // anti-phase feedback cannot cancel in a mono sum.
     std::array<std::vector<float>, 2> analysisBuffer_;
@@ -267,20 +249,18 @@ private:
     std::vector<float> fftLowReal_;
     std::vector<float> fftLowImag_;
     std::vector<float> magsLow_;
-    // Analysis windows and FFT butterflies, built in prepare(). They depend
-    // only on the two fixed analysis sizes, not on the sample rate or the
-    // effect settings, so nothing here is rebuilt when a knob moves.
+    // Analysis windows and transforms, built in prepare(). They depend only on
+    // the two fixed analysis sizes, not on the sample rate or the effect
+    // settings, so nothing here is rebuilt when a knob moves.
     std::vector<float> highWindow_;
     std::vector<float> lowWindow_;
-    FeedbackSuppressorFftTables highFft_;
-    FeedbackSuppressorFftTables lowFft_;
+    Fft highFft_;
+    Fft lowFft_;
     std::vector<Peak> peaks_;
     std::vector<Detection> detections_;
     int analysisPass_ = 0;
     float reductionDb_ = 0.0f;
-    float inputRmsAccum_ = 0.0f;
-    float outputRmsAccum_ = 0.0f;
-    int rmsCount_ = 0;
+    bool resting_ = false; // bypassed, with nothing left to clear
     float sensitivityLinear_ = 0.0031622777f;
     bool gateOpen_ = false;
     // Sample-clocked gate: a short ring of per-sample energy plus a running
@@ -300,36 +280,38 @@ private:
     int gateFilled_ = 0;
     Stats stats_{};
     // Four cascaded second-order sections give a 48 dB/oct detector filter.
-    // The Q values below form an 8th-order Butterworth response so the band
-    // edge is steep without rippling into the pass band.
-    std::array<float, 4> hpB0_{1.0f, 0.0f, 0.0f, 0.0f};
-    std::array<float, 4> hpB1_{};
-    std::array<float, 4> hpB2_{};
-    std::array<float, 4> hpA1_{};
-    std::array<float, 4> hpA2_{};
-    std::array<std::array<float, 4>, 2> hpZ1_{};
-    std::array<std::array<float, 4>, 2> hpZ2_{};
+    // Their Q values form an 8th-order Butterworth response so the band edge is
+    // steep without rippling into the pass band.
+    struct DetectorFilter {
+        struct Section {
+            dsp::Biquad coeffs;
+            float z1L = 0.0f, z2L = 0.0f, z1R = 0.0f, z2R = 0.0f;
+        };
+        std::array<Section, 4> sections{};
+        int used = 0;
+
+        void design(const std::array<dsp::Biquad, 4>& coeffs, int count) noexcept;
+        void clear() noexcept;
+        void process(float* left, float* right, int frames) noexcept;
+    };
+    DetectorFilter detectorHighPass_;
     // Mirror the HPF on the detector's upper edge. Filtering only the FFT
     // search bins still lets a loud out-of-band tone leak into in-band bins
     // through the analysis window and look like a valid resonance.
-    std::array<float, 4> lpB0_{1.0f, 0.0f, 0.0f, 0.0f};
-    std::array<float, 4> lpB1_{};
-    std::array<float, 4> lpB2_{};
-    std::array<float, 4> lpA1_{};
-    std::array<float, 4> lpA2_{};
-    std::array<std::array<float, 4>, 2> lpZ1_{};
-    std::array<std::array<float, 4>, 2> lpZ2_{};
+    DetectorFilter detectorLowPass_;
 
+    int runGate(const float* left, const float* right, int frames) noexcept;
+    void record(const float* left, const float* right, int frames) noexcept;
+    void cut(Notch& notch, float* left, float* right, int frames) const noexcept;
+    void rest() noexcept;
+    template <class Use> void eachNewest(int samples, Use&& use) const noexcept;
     void analyze();
     void analyzeSpectrum(int fftSize, const std::vector<float>& mags,
                          float bandLowHz, float bandHighHz, int budget);
     void updateNotches(const std::vector<Detection>& detections,
                        bool ageCandidates = true);
     void updateNotchCoefficients(Notch& notch) const noexcept;
-    void updateAnalysisHighPass() noexcept;
-    void resetAnalysisHighPass() noexcept;
-    void updateAnalysisLowPass() noexcept;
-    void resetAnalysisLowPass() noexcept;
+    void updateAnalysisFilters() noexcept;
     void refreshEnvelopeSteps() noexcept;
     void refreshGateThresholds() noexcept;
     void resetGate() noexcept;

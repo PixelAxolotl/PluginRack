@@ -4,6 +4,7 @@
 
 #include "DeEsserWindow.h"
 #include "EffectEdits.h"
+#include "OpenEffectWindows.h"
 #include "LimiterWindow.h"
 #include "SaturationWindow.h"
 #include "ReverbWindow.h"
@@ -70,7 +71,7 @@ MixerComponent::OutputStrip::OutputStrip(MeterTicker& ticker,
     deviceControl.setOnClick([this] {
         DeviceMenu::showDeviceMenu(false, deviceControl,
                                    audioEngine.getOutputDeviceState(output.id).deviceName,
-                                   audioEngine.getAvailableOutputDevicesForUi(),
+                                   audioEngine.getAvailableOutputDevices(),
                                    [this](juce::String chosen) {
             const std::uint32_t outputId = output.id;
             // The strip is rebuilt (and the engine Output freed) on every
@@ -260,12 +261,20 @@ void MixerComponent::OutputStrip::lookAndFeelChanged() {
     repaint();
 }
 
-MixerComponent::OutputStrip::~OutputStrip() {
-    spectrumWindow.reset();
-    closeAllEffectWindows();
+MixerComponent::OutputStrip::~OutputStrip() { closeAllEffectWindows(); }
+
+void MixerComponent::dropStrip(std::uint32_t id, bool isChannel) {
+    if (isChannel) {
+        removeChannelStrip(id);
+    } else {
+        // Outputs and buses share one range of ids.
+        removeOutputStrip(id);
+        removeBusStrip(id);
+    }
 }
 
 void MixerComponent::OutputStrip::closeAllEffectWindows() {
+    spectrumWindow.reset(); // it switches off a tap of the strip when it goes
     closeEqWindow();
     if (dynamicsWindow != nullptr) {
         auto* doomed = dynamicsWindow;
@@ -362,7 +371,7 @@ void MixerComponent::OutputStrip::openMultibandWindow() {
         }
     };
     multibandWindow->pullAnalyzerTap = [safe](bool post, float* l, float* r, int n) {
-        if (safe != nullptr) safe->output.multibandTap.snapshot(post, l, r, n);
+        if (safe != nullptr) safe->output.multibandTap.snapshotArmed(post, l, r, n);
     };
     output.multibandTap.setMode(AudioEngine::AnalyzerTap::kPost);
 }
@@ -405,7 +414,7 @@ void MixerComponent::OutputStrip::openDeEsserWindow() {
         }
     };
     deEsserWindow->pullAnalyzerTap = [safe](bool post, float* l, float* r, int n) {
-        if (safe != nullptr) safe->output.deEsserTap.snapshot(post, l, r, n);
+        if (safe != nullptr) safe->output.deEsserTap.snapshotArmed(post, l, r, n);
     };
     output.deEsserTap.setMode(AudioEngine::AnalyzerTap::kPost);
 }
@@ -440,7 +449,7 @@ void MixerComponent::OutputStrip::openLimiterWindow() {
         }
     };
     limiterWindow->pullAnalyzerTap = [safe](bool post, float* l, float* r, int n) {
-        if (safe != nullptr) safe->output.limiterTap.snapshot(post, l, r, n);
+        if (safe != nullptr) safe->output.limiterTap.snapshotArmed(post, l, r, n);
     };
     output.limiterTap.setMode(AudioEngine::AnalyzerTap::kPost);
 }
@@ -490,7 +499,7 @@ void MixerComponent::OutputStrip::openFeedbackSuppressorWindow() {
         }
     };
     feedbackSuppressorWindow->pullAnalyzerTap = [safe](bool postEq, float* l, float* r, int n) {
-        if (safe != nullptr) safe->output.feedbackTap.snapshot(postEq, l, r, n);
+        if (safe != nullptr) safe->output.feedbackTap.snapshotArmed(postEq, l, r, n);
     };
     feedbackSuppressorWindow->pullNotches = [safe](float* f, float* d, int n) {
         return safe == nullptr ? 0
@@ -596,6 +605,9 @@ void MixerComponent::OutputStrip::openSaturationWindow() {
             safe->saturationWindow = nullptr;
             delete w;
         }
+    };
+    saturationWindow->pullLevels = [safe, id = output.saturationEffects.front().id] {
+        return safe != nullptr ? effectedit::saturationLevels(safe->output, id) : pluginrack::SaturationLevels{};
     };
 }
 
@@ -724,7 +736,7 @@ void MixerComponent::OutputStrip::openEqWindow() {
         "EQ - " + output.name, output.eqBands,
         [safe, outputId](const std::vector<pluginrack::EqBand>& bands) {
             if (safe == nullptr) return;
-            safe->audioEngine.setOutputEqBypassed(outputId, false);
+            safe->engageEq();
             safe->audioEngine.setOutputEq(outputId, bands);
         },
         liveRateHz, false, output.eqRtaOffsetDb, output.eqRtaWeighting);
@@ -755,14 +767,14 @@ void MixerComponent::OutputStrip::openEqWindow() {
     window->setDelayMs(output.eqDelayMs);
     window->applyDelayMs = [safe, outputId](float delayMs) {
         if (safe == nullptr) return;
-        safe->audioEngine.setOutputEqBypassed(outputId, false);
+        safe->engageEq();
         safe->audioEngine.setOutputEqDelay(outputId, delayMs);
     };
     // Phase flip, same contract as the channel strip.
     window->setPhaseFlip(output.eqPhaseFlip.get());
     window->applyPhaseFlip = [safe, outputId](bool flipped) {
         if (safe == nullptr) return;
-        safe->audioEngine.setOutputEqBypassed(outputId, false);
+        safe->engageEq();
         safe->audioEngine.setOutputEqPhaseFlip(outputId, flipped);
     };
     // Whole-EQ enable: seed from the strip's bypass flag and persist clicks
@@ -778,6 +790,12 @@ void MixerComponent::OutputStrip::openEqWindow() {
         if (safe == nullptr) return;
         safe->closeEqWindow();
     };
+}
+
+void MixerComponent::OutputStrip::engageEq() {
+    if (!output.eqBypassed.get()) return;
+    audioEngine.setOutputEqBypassed(output.id, false);
+    refreshInserts(); // the B button of its row
 }
 
 void MixerComponent::OutputStrip::closeEqWindow() {
@@ -970,6 +988,9 @@ void MixerComponent::OutputStrip::refreshControlValues() {
     recButton.setToggleState(output.recordArmed.get(), juce::dontSendNotification);
     recButton.setButtonText(!bus && audioEngine.isInRunningTake(pluginrack::RecordSourceKind::Output, output.id)
                                 ? juce::String::fromUTF8("\xe2\x97\x8f Rec") : "Rec");
+    effectedit::followStrip(output, eqWindow, dynamicsWindow, multibandWindow, deEsserWindow, limiterWindow,
+                            feedbackSuppressorWindow, spectralDenoiserWindow, generatorWindow, saturationWindow,
+                            reverbWindow, delayWindow);
 }
 
 void MixerComponent::OutputStrip::refreshInserts() {

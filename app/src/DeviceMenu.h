@@ -12,6 +12,8 @@ struct RecordingChoices {
     // (<record folder>/<yyyymmdd_hhmmss>/<channel>.wav). Split parts in one
     // take are listed once, under their canonical track file.
     juce::Array<juce::File> takes;
+    // The list is still being read, so it may be short or empty.
+    bool stillReading = false;
     // Full path of the strip's current recording source, or empty.
     juce::String currentFile;
     std::function<void()> onBrowse;

@@ -139,7 +139,9 @@ AudioEngine::RecordStartResult AudioEngine::startRecording() {
 
 bool AudioEngine::stopRecording() {
     const juce::ScopedLock control(recordControlLock_);
-    return recorder_.stop();
+    const bool stopped = recorder_.stop();
+    ++takesEnded_;
+    return stopped;
 }
 
 double AudioEngine::getRecordElapsedSeconds() const {
@@ -159,5 +161,6 @@ void AudioEngine::interruptRecordingForReload() {
     const juce::ScopedLock control(recordControlLock_);
     if (!recorder_.isRecording()) return;
     recorder_.stop();
+    ++takesEnded_;
     recordInterrupted_.store(true);
 }

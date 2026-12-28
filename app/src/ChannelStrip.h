@@ -51,6 +51,8 @@ public:
     // user is holding or typing into is left alone.
     void refreshControlValues();
     void openEqWindow();
+    // An edit in the EQ window makes itself heard.
+    void engageEq();
     void closeEqWindow();
     void closeAllEffectWindows();
     void openDynamicsWindow(pluginrack::DynamicsEffectType type);
