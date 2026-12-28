@@ -56,10 +56,11 @@ void DynamicsProcessor::process(float* left, float* right, int frames) noexcept 
     const float gateRange = std::max(effect_.ratio, 0.0f);
     const float knee = std::max(effect_.kneeDb, 0.0f);
     const float halfKnee = knee * 0.5f;
-    const float thresholdDb = effect_.thresholdDb;
-    const float thresholdGain = dsp::dbToGain(thresholdDb);
-    const float lowKneeGain = dsp::dbToGain(thresholdDb - halfKnee);
-    const float highKneeGain = dsp::dbToGain(thresholdDb + halfKnee);
+    struct Corner { float db, gain, lowKnee, highKnee; };
+    const auto cornerAt = [halfKnee](float db) {
+        return Corner{db, dsp::dbToGain(db), dsp::dbToGain(db - halfKnee), dsp::dbToGain(db + halfKnee)};
+    };
+    const Corner threshold = cornerAt(effect_.thresholdDb);
     const float rangeGain = dsp::dbToGain(-gateRange);
     const float compSlope = 1.0f / ratio - 1.0f;
     // v14 gate depth. hold/hysteresis only engage when the user moves them
@@ -71,11 +72,11 @@ void DynamicsProcessor::process(float* left, float* right, int frames) noexcept 
                                                   kDynamicsMaxHoldMs) *
                                        0.001 * sampleRate_))
         : 0;
-    // Hysteresis is a one-sided threshold shift: the gate opens at threshold
-    // and closes only below threshold - hysteresis.
-    const float closeGain = dsp::dbToGain(
-        thresholdDb - std::clamp(effect_.hysteresisDb, kDynamicsMinHysteresisDb,
-                                 kDynamicsMaxHysteresisDb));
+    // Hysteresis is a one-sided threshold shift: the gate opens at the threshold,
+    // and from then on its whole curve lies this much lower until it has closed.
+    const Corner openThreshold = cornerAt(
+        effect_.thresholdDb - std::clamp(effect_.hysteresisDb, kDynamicsMinHysteresisDb,
+                                         kDynamicsMaxHysteresisDb));
     // A peak compressor gets its attack/release from the envelope follower. The
     // RMS detector averages over a fixed window and the gate needs both the
     // follower (no zero-crossing chatter) and a click-free gain step, so those
@@ -135,39 +136,41 @@ void DynamicsProcessor::process(float* left, float* right, int frames) noexcept 
         // the only path that still converts, and only inside the knee.
         float staticGain = 1.0f;
         if (gate) {
-            // Hold pins the open state for holdMs after the detector falls
-            // below the open threshold; hysteresis widens the band the gate
-            // has to fall through before it closes.
+            // Hold keeps the gate fully open for holdMs after the last sample
+            // over the threshold. Whether it has closed is up to the envelope: a
+            // single sample says nothing, every wave passes through zero.
+            bool held = false;
             if (gateDepth) {
-                if (level >= thresholdGain) {
+                if (level >= threshold.gain) {
                     gateOpen_ = true;
                     gateHoldRemaining_ = holdSamples;
-                } else if (gateOpen_) {
-                    if (gateHoldRemaining_ > 0) {
-                        --gateHoldRemaining_;
-                    } else if (level < closeGain) {
-                        gateOpen_ = false;
-                    }
+                    held = true;
+                } else if (gateHoldRemaining_ > 0) {
+                    --gateHoldRemaining_;
+                    held = true;
+                } else if (envelope_ <= openThreshold.lowKnee) {
+                    gateOpen_ = false;
                 }
             }
-            if (!gateDepth || (!gateOpen_ && gateHoldRemaining_ <= 0)) {
+            if (!held) {
                 // Downward expander: below the threshold the output drops by Range
                 // dB (stored in ratio), and the knee spreads that corner.
-                if (knee > 0.0f && envelope_ > lowKneeGain && envelope_ < highKneeGain) {
-                    const float distance = dsp::gainToDb(envelope_) - thresholdDb;
+                const Corner& corner = gateDepth && gateOpen_ ? openThreshold : threshold;
+                if (knee > 0.0f && envelope_ > corner.lowKnee && envelope_ < corner.highKnee) {
+                    const float distance = dsp::gainToDb(envelope_) - corner.db;
                     staticGain = dsp::dbToGain(-gateRange * (halfKnee - distance) / knee);
-                } else if (envelope_ <= lowKneeGain) {
+                } else if (envelope_ <= corner.lowKnee) {
                     staticGain = rangeGain;
                 }
             }
-        } else if (knee > 0.0f && envelope_ > lowKneeGain && envelope_ < highKneeGain) {
-            const float distance = dsp::gainToDb(envelope_) - thresholdDb;
+        } else if (knee > 0.0f && envelope_ > threshold.lowKnee && envelope_ < threshold.highKnee) {
+            const float distance = dsp::gainToDb(envelope_) - threshold.db;
             const float compressed = distance + halfKnee;
             staticGain = dsp::dbToGain(compSlope * compressed * compressed / (2.0f * knee));
-        } else if (envelope_ > thresholdGain) {
+        } else if (envelope_ > threshold.gain) {
             // Above the knee: dB gain is compSlope * distance, i.e.
             // 10^(compSlope*distance/20) = (envelope/threshold)^compSlope.
-            staticGain = std::pow(envelope_ / thresholdGain, compSlope);
+            staticGain = std::pow(envelope_ / threshold.gain, compSlope);
         }
         const float targetGain = staticGain * makeup;
         if (smoothGain) {
