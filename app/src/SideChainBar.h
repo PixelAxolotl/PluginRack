@@ -5,6 +5,7 @@
 #include <cstdint>
 
 #include "AudioEngine.h"
+#include "ShowingWatcher.h"
 
 // Compact strip above the docked plugin editor: chooses the insert's
 // side-chain source (a channel, an output or a dedicated aux bus), the point
@@ -31,7 +32,6 @@ public:
     void paint(juce::Graphics& g) override;
     void resized() override;
     void lookAndFeelChanged() override;
-    void visibilityChanged() override;
     void timerCallback() override;
 
     static constexpr int kHeight = 40;
@@ -48,6 +48,9 @@ private:
 
     AudioEngine& audioEngine;
     AudioEngine::InsertSlot* target = nullptr;
+    // The level is read by id: the timer restarts when the page returns, and
+    // must not depend on the slot still being there.
+    std::uint32_t targetId = 0;
     OwnerKind ownerKind = OwnerKind::Channel;
     std::uint32_t ownerId = 0;
     // Guards the onChange callbacks while the bar writes values back.
@@ -62,4 +65,5 @@ private:
     juce::TextButton addBusButton{"+ Bus"};
     juce::TextButton sourcesButton{"Sources"};
     juce::Label keyLevel;
+    ShowingWatcher showingWatcher{*this, [this] { updateTimerState(); }};
 };

@@ -32,7 +32,7 @@ TouchSlideBar::~TouchSlideBar() {
     slider_touch::setObserver({});
 }
 
-void TouchSlideBar::visibilityChanged() {
+void TouchSlideBar::updateTimerState() {
     if (isShowing()) {
         if (!isTimerRunning()) startTimerHz(12);
         timerCallback();

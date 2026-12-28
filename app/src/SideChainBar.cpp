@@ -133,10 +133,6 @@ SideChainBar::SideChainBar(AudioEngine& engine) : audioEngine(engine) {
     addAndMakeVisible(keyLevel);
 }
 
-void SideChainBar::visibilityChanged() {
-    updateTimerState();
-}
-
 void SideChainBar::updateTimerState() {
     const bool needTimer =
         isShowing() && target != nullptr && selectedSource() != pluginrack::SideChainSource::None;
@@ -182,7 +178,7 @@ void SideChainBar::timerCallback() {
         setKeyLevelText("Key -inf");
         return;
     }
-    const float peak = audioEngine.getSideChainKeyPeak(ownerId, target->id,
+    const float peak = audioEngine.getSideChainKeyPeak(ownerId, targetId,
                                                        ownerKind != OwnerKind::Channel);
     if (peak <= 0.0f) {
         setKeyLevelText("Key -inf");
@@ -196,6 +192,7 @@ void SideChainBar::setTarget(AudioEngine::InsertSlot* insert, OwnerKind kind,
                              std::uint32_t ownerIdIn) {
     if (target == insert && ownerKind == kind && ownerId == ownerIdIn) return;
     target = insert;
+    targetId = insert != nullptr ? insert->id : 0;
     ownerKind = kind;
     ownerId = ownerIdIn;
     refreshValues();
@@ -204,6 +201,7 @@ void SideChainBar::setTarget(AudioEngine::InsertSlot* insert, OwnerKind kind,
 
 void SideChainBar::clearTarget() {
     target = nullptr;
+    targetId = 0;
     ownerId = 0;
     updateTimerState();
 }

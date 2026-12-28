@@ -121,6 +121,7 @@ target_sources(pluginrack_app PRIVATE
     src/SafeMode.h
     src/SideChainBar.cpp
     src/SideChainBar.h
+    src/ShowingWatcher.h
     src/SettingsView.cpp
     src/SettingsView.h
     src/SliderTouch.cpp
@@ -334,6 +335,7 @@ if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
         tests/test_settings_page.cpp
         tests/test_patches_view.cpp
         tests/test_record_page.cpp
+        tests/test_page_return.cpp
         src/AudioEngine.cpp
         src/AudioEngineInternal.cpp
         src/AudioEngineScene.cpp
@@ -357,6 +359,10 @@ if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
         src/SafetyStatus.cpp
         src/SettingsView.cpp
         src/PatchesView.cpp
+        src/SideChainBar.cpp
+        src/TouchSlideBar.cpp
+        src/SliderTouch.cpp
+        src/ValueEditSlider.cpp
         src/ParameterMetadata.cpp
         src/Theme.cpp
         src/PatchView.cpp
