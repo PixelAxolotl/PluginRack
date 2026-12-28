@@ -165,3 +165,65 @@ TEST_CASE("moving a cable to or from a bus keeps its level") {
     CHECK(busSend().sendGainDbL.get() == 0.0f);
     CHECK(busSend().sendGainDbR.get() == 0.0f);
 }
+
+TEST_CASE("an input's card stays with its strip when the strips move") {
+    Patchbay bay;
+    bay.click(bay.inputHeader(1)); // ch2
+    bay.engine.moveChannel(2, 0);
+    bay.view.rebuild();
+
+    // Only an open card has an Input socket to drag from.
+    const juce::Point<int> topSocket{bay.side() + 220, Patchbay::socketY(8, 0)};
+    bay.drag(topSocket, bay.output(0));
+    CHECK(bay.engine.getSendTap(2, 1).kind == kInput);
+    CHECK(bay.engine.getSendGainL(2, 1) == 0.0f);
+
+    REQUIRE(bay.engine.removeChannel(1).isEmpty());
+    bay.view.rebuild();
+    bay.engine.removeSend(2, 1);
+    bay.view.rebuild();
+    bay.drag(topSocket, bay.output(0));
+    CHECK(bay.engine.getSendGainL(2, 1) == 0.0f);
+}
+
+TEST_CASE("a bus card stays with its bus and is forgotten with it") {
+    Patchbay bay;
+    const auto first = bay.engine.addBus("one");
+    const auto second = bay.engine.addBus("two");
+    bay.view.rebuild();
+    bay.click(bay.busBody(104)); // the second one
+    bay.engine.removeBus(first);
+    bay.view.rebuild();
+
+    // It has moved up a row, still open.
+    bay.drag(bay.busSocket(40, 0), bay.output(0));
+    CHECK(bay.engine.getBusRouteTap(second, 1).kind == kInput);
+    CHECK(bay.engine.getBusRoutes().size() == 1);
+
+    // A scene that brings the same id back does not bring the card back open.
+    auto scene = patchScene();
+    pluginrack::Bus bus;
+    bus.id = second;
+    bus.name = "two";
+    bay.engine.removeBus(second);
+    bay.view.rebuild();
+    scene.buses.push_back(bus);
+    REQUIRE(bay.engine.restoreScene(scene, false).isEmpty());
+    bay.view.rebuild();
+    bay.drag(bay.busSocket(40, 0), bay.output(0));
+    CHECK(bay.engine.getBusRoutes().empty());
+}
+
+TEST_CASE("an output's card stays with its strip when the strips move") {
+    Patchbay bay;
+    bay.click(bay.output(1)); // A2
+    bay.engine.moveOutput(2, 0);
+    bay.view.rebuild();
+
+    // Only an open card has an Output row to land on.
+    const int left = bay.canvas->getWidth() - bay.side() - 210;
+    const juce::Point<int> outputRow{left - 10, Patchbay::socketY(8, 1)};
+    bay.drag(bay.inputPort(0), outputRow);
+    CHECK(bay.engine.getSendDestTap(1, 2).kind == pluginrack::Tap::Kind::Output);
+    CHECK(bay.engine.getSendGainL(1, 2) == 0.0f);
+}
