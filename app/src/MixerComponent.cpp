@@ -273,6 +273,7 @@ void MixerComponent::dropStrip(std::uint32_t id, bool isChannel) {
 }
 
 void MixerComponent::OutputStrip::closeAllEffectWindows() {
+    spectrumWindow.reset(); // it switches off a tap of the strip when it goes
     closeEqWindow();
     if (dynamicsWindow != nullptr) {
         auto* doomed = dynamicsWindow;
