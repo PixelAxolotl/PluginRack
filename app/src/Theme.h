@@ -274,13 +274,23 @@ inline juce::Font captionFont() {
 // platform monospace face so a live value ("0.0 dB" -> "-12.5 dB") keeps every
 // digit in place instead of shifting the text around it. Text keeps the sans
 // face; only readouts, value boxes and axis labels use these.
+// Courier New is the platform monospace default on Windows and reads as a
+// typewriter next to the console's sans face, so prefer a modern fixed-width
+// face when the machine has one.
+inline const juce::String& numberTypefaceName() {
+    static const juce::String name = [] {
+        const auto installed = juce::Font::findAllTypefaceNames();
+        for (const char* candidate : { "Cascadia Mono", "Consolas", "JetBrains Mono", "Menlo" })
+            if (installed.contains(candidate)) return juce::String(candidate);
+        return juce::Font::getDefaultMonospacedFontName();
+    }();
+    return name;
+}
 inline juce::Font numberFont(float heightPx) {
-    return juce::Font(juce::FontOptions(juce::Font::getDefaultMonospacedFontName(),
-                                        heightPx, juce::Font::plain));
+    return juce::Font(juce::FontOptions(numberTypefaceName(), heightPx, juce::Font::plain));
 }
 inline juce::Font numberBoldFont(float heightPx) {
-    return juce::Font(juce::FontOptions(juce::Font::getDefaultMonospacedFontName(),
-                                        heightPx, juce::Font::bold));
+    return juce::Font(juce::FontOptions(numberTypefaceName(), heightPx, juce::Font::bold));
 }
 inline juce::Font numberFont() { return numberFont(kBodyPt); }
 inline juce::Font numberBoldFont() { return numberBoldFont(kBodyPt); }
