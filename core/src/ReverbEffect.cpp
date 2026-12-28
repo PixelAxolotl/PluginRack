@@ -170,10 +170,11 @@ void ReverbProcessor::process(float* left, float* right, int frames) noexcept {
         float readPos = static_cast<float>(preWrite_) - preSamples;
         if (readPos < 0.0f) readPos += static_cast<float>(preCapacity_);
         int i0 = static_cast<int>(readPos);
+        // Before the wrap: a position just below zero rounds up to the capacity.
+        const float frac = readPos - static_cast<float>(i0);
         if (i0 >= preCapacity_) i0 -= preCapacity_;
         int i1 = i0 + 1;
         if (i1 >= preCapacity_) i1 = 0;
-        const float frac = readPos - static_cast<float>(i0);
         float x = preDelay_[static_cast<std::size_t>(i0)] * (1.0f - frac)
                   + preDelay_[static_cast<std::size_t>(i1)] * frac;
         if (++preWrite_ >= preCapacity_) preWrite_ = 0;
@@ -187,10 +188,10 @@ void ReverbProcessor::process(float* left, float* right, int frames) noexcept {
                         - kReverbEarlyTapMs[t] * 0.001f * static_cast<float>(sampleRate_);
             while (pos < 0.0f) pos += static_cast<float>(preCapacity_);
             int a = static_cast<int>(pos);
+            const float f = pos - static_cast<float>(a);
             if (a >= preCapacity_) a -= preCapacity_;
             int b = a + 1;
             if (b >= preCapacity_) b = 0;
-            const float f = pos - static_cast<float>(a);
             const float v = preDelay_[static_cast<std::size_t>(a)] * (1.0f - f)
                             + preDelay_[static_cast<std::size_t>(b)] * f;
             const float amp = std::pow(kReverbEarlyTapDecay, static_cast<float>(t)) * ((t & 1) ? -1.0f : 1.0f);
@@ -229,10 +230,10 @@ void ReverbProcessor::process(float* left, float* right, int frames) noexcept {
             float pos = static_cast<float>(line.write) - delay;
             if (pos < 0.0f) pos += static_cast<float>(size_);
             int a = static_cast<int>(pos);
+            const float f = pos - static_cast<float>(a);
             if (a >= size_) a -= size_;
             int c = a + 1;
             if (c >= size_) c = 0;
-            const float f = pos - static_cast<float>(a);
             float y = line.buffer[static_cast<std::size_t>(a)] * (1.0f - f)
                             + line.buffer[static_cast<std::size_t>(c)] * f;
             Allpass& lap = loopAllpass_[i];
