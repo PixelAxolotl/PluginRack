@@ -13,6 +13,11 @@ constexpr int kDefaultScratchFrames = 4096;
 // for so many of these products.
 constexpr int kMeterStep = 8;
 constexpr int kMeterSteps = 4;
+// A switched band or solo fades over this long, in straight stretches this short.
+constexpr double kSwitchSeconds = 0.008;
+constexpr int kFadeRun = 8;
+
+float smoothStep(float x) noexcept { return x * x * (3.0f - 2.0f * x); }
 } // namespace
 
 namespace pluginrack {
@@ -78,6 +83,7 @@ int multibandLatencySamples(const MultibandEffect& effect, double sampleRateHz) 
 
 void MultibandProcessor::prepare(double sampleRate, int maxBlockFrames) {
     sampleRate_ = sampleRate > 0.0 ? sampleRate : 48000.0;
+    fadeLength_ = std::max(1, static_cast<int>(std::lround(sampleRate_ * kSwitchSeconds)));
     rebuild();
     // Always leave the scratch sized: process() splits larger blocks into
     // chunks it can hold rather than allocating on the audio thread.
@@ -88,11 +94,18 @@ void MultibandProcessor::prepare(double sampleRate, int maxBlockFrames) {
 
 void MultibandProcessor::setEffect(const MultibandEffect& effect) {
     const bool waking = effect_.bypassed && !effect.bypassed;
+    const auto on = [](const MultibandBand& band) { return band.enabled && !band.bypassed; };
+    bool switched = false;
+    for (std::size_t i = 0; i < std::min(effect.bands.size(), effect_.bands.size()); ++i)
+        switched = switched || on(effect.bands[i]) != on(effect_.bands[i]);
+    const int solo = activeSolo_;
     effect_ = effect;
     rebuild();
     // Bypass stops the look-ahead line and the filters. What they hold is as
     // old as the bypass, so start clean instead of playing it back.
     if (waking) reset();
+    else if (!played_) whole_ = activeSolo_ < 0 ? 1.0f : 0.0f;
+    else if (switched || activeSolo_ != solo) fadeLeft_ = fadeLength_;
 }
 
 void MultibandProcessor::Group::clear(std::size_t lane) noexcept {
@@ -117,6 +130,9 @@ void MultibandProcessor::reset() noexcept {
     std::fill(delayL_.begin(), delayL_.end(), 0.0f);
     std::fill(delayR_.begin(), delayR_.end(), 0.0f);
     delayPos_ = 0;
+    fadeLeft_ = 0;
+    whole_ = activeSolo_ < 0 ? 1.0f : 0.0f;
+    played_ = false;
     autoMakeupDb_ = 0.0f;
     std::fill(reductions_.begin(), reductions_.end(), 0.0f);
 }
@@ -223,7 +239,7 @@ void MultibandProcessor::process(float* left, float* right, int frames) noexcept
 // level of what its detector hears and adds what the gain that asks for changes.
 template <bool lookahead, bool holding>
 void MultibandProcessor::run(Group& group, const Stereo& audio, const Stereo& heard, float* left, float* right,
-                             int frames) noexcept {
+                             int frames, float way) noexcept {
     const auto load = [](const Lanes& lanes) { return Quad::load(lanes.data()); };
     // Two bands each. All that changes per sample is in plain locals: written
     // through a struct it would go through memory for every sample.
@@ -249,7 +265,8 @@ void MultibandProcessor::run(Group& group, const Stereo& audio, const Stereo& he
     const Quad release = load(group.release);
     Quad scale = load(group.scale);
     Quad offset = load(group.offset);
-    const Quad perFrame = Quad::all(1.0f / static_cast<float>(frames));
+    // `way` is how much of the way to the targets this stretch covers.
+    const Quad perFrame = Quad::all(way / static_cast<float>(frames));
     const Quad scaleStep = (load(group.scaleTarget) - scale) * perFrame;
     const Quad offsetStep = (load(group.offsetTarget) - offset) * perFrame;
     const Quad hold = load(group.hold);
@@ -345,8 +362,13 @@ void MultibandProcessor::run(Group& group, const Stereo& audio, const Stereo& he
     store(level, group.level);
     store(gain, group.gain);
     store(holdRemaining, group.holdRemaining);
-    group.scale = group.scaleTarget;
-    group.offset = group.offsetTarget;
+    if (way < 1.0f) {
+        scale.store(group.scale.data());
+        offset.store(group.offset.data());
+    } else {
+        group.scale = group.scaleTarget;
+        group.offset = group.offsetTarget;
+    }
 }
 
 void MultibandProcessor::processChunk(float* left, float* right, int frames) noexcept {
@@ -358,9 +380,19 @@ void MultibandProcessor::processChunk(float* left, float* right, int frames) noe
     const bool useLookahead = lookaheadSamples_ > 0;
     const bool anySolo = activeSolo_ >= 0;
     for (auto& group : groups_) group.reductionSum = {};
+    played_ = true;
 
     for (int from = 0, count = 0; from < frames; from += count) {
         count = std::min(kRun, frames - from);
+        float way = 1.0f;
+        if (fadeLeft_ > 0) {
+            count = std::min({count, fadeLeft_, kFadeRun});
+            const float length = static_cast<float>(fadeLength_);
+            const float before = smoothStep(static_cast<float>(fadeLength_ - fadeLeft_) / length);
+            fadeLeft_ -= count;
+            if (fadeLeft_ > 0)
+                way = (smoothStep(static_cast<float>(fadeLength_ - fadeLeft_) / length) - before) / (1.0f - before);
+        }
         float* const l = left + from;
         float* const r = right + from;
         float* const dryL = dryL_.data() + from;
@@ -395,7 +427,16 @@ void MultibandProcessor::processChunk(float* left, float* right, int frames) noe
         const Stereo& audio = useLookahead ? delayed : heard;
         // out = audio + sum over bands of band*(gain-1). Neutral bands add
         // exactly 0. In solo only what the soloed band adds is heard.
-        if (anySolo) {
+        const float aim = anySolo ? 0.0f : 1.0f;
+        if (whole_ != aim) {
+            const float step = (aim - whole_) * (way / static_cast<float>(count));
+            for (int i = 0; i < count; ++i) {
+                const float share = whole_ + step * static_cast<float>(i + 1);
+                l[i] = audio.left[i] * share;
+                r[i] = audio.right[i] * share;
+            }
+            whole_ = way < 1.0f ? whole_ + (aim - whole_) * way : aim;
+        } else if (anySolo) {
             std::fill_n(l, count, 0.0f);
             std::fill_n(r, count, 0.0f);
         } else {
@@ -406,8 +447,8 @@ void MultibandProcessor::processChunk(float* left, float* right, int frames) noe
             const auto positive = [](float value) { return value > 0.0f; };
             const bool holding = std::any_of(group.hold.begin(), group.hold.end(), positive)
                 || std::any_of(group.holdRemaining.begin(), group.holdRemaining.end(), positive);
-            if (useLookahead) (holding ? run<true, true> : run<true, false>)(group, audio, heard, l, r, count);
-            else (holding ? run<false, true> : run<false, false>)(group, audio, heard, l, r, count);
+            if (useLookahead) (holding ? run<true, true> : run<true, false>)(group, audio, heard, l, r, count, way);
+            else (holding ? run<false, true> : run<false, false>)(group, audio, heard, l, r, count, way);
         }
     }
 

@@ -165,3 +165,25 @@ TEST_CASE("turning a multiband's knobs does not crackle") {
     CHECK(crackle([](auto& e, float x) { e.mixPercent = 100.0f * x; }) < kQuiet);
     CHECK(crackle([](auto& e, float x) { e.bands[1].makeupDb = 12.0f * x; }) < kQuiet);
 }
+
+TEST_CASE("switching a multiband's band does not click") {
+    MultibandProcessor processor;
+    processor.prepare(kRate, kBlock);
+    auto effect = makeDefaultMultibandEffect(1);
+    effect.bands[0].freqHz = 200.0f;
+    for (auto& band : effect.bands) {
+        band.rangeDb = -12.0f;
+        band.thresholdDb = -30.0f;
+    }
+    effect.bands[0].makeupDb = 6.0f;
+    int turns = 0;
+    const auto crackle = [&](auto change) {
+        turns = 0;
+        return crackleDb(processor, effect, [&](auto& e, float) { change(e, ++turns % 12 < 6); });
+    };
+    CHECK(crackle([](auto&, bool) {}) < kQuiet);
+    CHECK(crackle([](auto& e, bool on) { e.bands[0].enabled = on; }) < kQuiet);
+    CHECK(crackle([](auto& e, bool on) { e.bands[0].bypassed = on; }) < kQuiet);
+    CHECK(crackle([](auto& e, bool on) { e.bands[0].soloed = on; }) < kQuiet);
+    CHECK(crackle([](auto& e, bool on) { e.bands[1].soloed = on; }) < kQuiet);
+}

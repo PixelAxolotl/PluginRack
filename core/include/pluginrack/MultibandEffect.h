@@ -148,13 +148,20 @@ private:
     std::vector<float> dryR_;
     float autoMakeupDb_ = 0.0f;
     int activeSolo_ = -1;
+    // Switching a band or the solo fades over to the new settings. Where the
+    // way there stands: what is left of it, and how much of the whole signal is
+    // still in, which solo takes away.
+    int fadeLength_ = 1;
+    int fadeLeft_ = 0;
+    float whole_ = 1.0f;
+    bool played_ = false;
     bool prepared_ = false;
     void rebuild();
     void reserveScratch(int frames);
     void processChunk(float* left, float* right, int frames) noexcept;
     template <bool lookahead, bool holding>
     static void run(Group& group, const Stereo& audio, const Stereo& heard, float* left, float* right,
-                    int frames) noexcept;
+                    int frames, float way) noexcept;
 };
 
 } // namespace pluginrack

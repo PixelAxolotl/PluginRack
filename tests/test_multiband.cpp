@@ -525,3 +525,40 @@ TEST_CASE("multiband leaving bypass does not replay the look-ahead line") {
     p.process(L.data(), R.data(), 4800);
     for (const float v : L) REQUIRE(v == 0.0f);
 }
+
+TEST_CASE("multiband solo fades in over a few ms at any block size") {
+    auto effect = pluginrack::makeDefaultMultibandEffect(1);
+    effect.bands[0].freqHz = 200.0f;
+    effect.bands[0].rangeDb = -12.0f;
+    effect.bands[0].thresholdDb = -30.0f;
+    auto solo = effect;
+    solo.bands[0].soloed = true;
+    for (const int block : {1, 16, 128, 1000}) {
+        CAPTURE(block);
+        // One is switched to solo after a while, the others are as before and
+        // soloed from the start.
+        pluginrack::MultibandProcessor switched, mixed, soloed;
+        for (auto* p : {&switched, &mixed, &soloed}) p->prepare(48000.0, 1000);
+        switched.setEffect(effect);
+        mixed.setEffect(effect);
+        soloed.setEffect(solo);
+        std::vector<float> a(19200);
+        for (std::size_t i = 0; i < a.size(); ++i)
+            a[i] = 0.25f * static_cast<float>(std::sin(2.0 * pluginrack::dsp::kPi * 200.0 * i / 48000.0));
+        auto b = a, c = a, aR = a, bR = a, cR = a;
+        constexpr int kAt = 9660; // a crest
+        const auto play = [block](pluginrack::MultibandProcessor& p, std::vector<float>& l, std::vector<float>& r,
+                                  int from, int to) {
+            for (int at = from; at < to; at += block)
+                p.process(l.data() + at, r.data() + at, std::min(block, to - at));
+        };
+        play(switched, a, aR, 0, kAt);
+        switched.setEffect(solo);
+        play(switched, a, aR, kAt, 19200);
+        play(mixed, b, bR, 0, 19200);
+        play(soloed, c, cR, 0, 19200);
+        REQUIRE(std::fabs(b[kAt] - c[kAt]) > 0.02f); // or the switch changes nothing
+        REQUIRE(std::fabs(a[kAt] - b[kAt]) < 0.05f * std::fabs(b[kAt] - c[kAt]));
+        for (int i = kAt + 480; i < 19200; ++i) REQUIRE(a[static_cast<std::size_t>(i)] == c[static_cast<std::size_t>(i)]);
+    }
+}
