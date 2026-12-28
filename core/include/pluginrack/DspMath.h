@@ -39,6 +39,17 @@ inline float smoothingCoeff(double sampleRateHz, float ms) noexcept {
     return 1.0f - std::exp(-1.0f / (static_cast<float>(sampleRateHz) * std::max(ms, 0.1f) * 0.001f));
 }
 
+// `yes` where a < b, else `no`, without a jump: a processor cannot guess whether
+// a level goes up or down next, and each wrong guess costs it a dozen steps.
+inline float whereLess(float a, float b, float yes, float no) noexcept {
+#ifdef PLUGINRACK_SSE2
+    const __m128 less = _mm_cmplt_ss(_mm_set_ss(a), _mm_set_ss(b));
+    return _mm_cvtss_f32(_mm_or_ps(_mm_and_ps(less, _mm_set_ss(yes)), _mm_andnot_ps(less, _mm_set_ss(no))));
+#else
+    return a < b ? yes : no;
+#endif
+}
+
 // The left and the right value side by side: one operation works on both. Each
 // lane computes what the same expression on a float would.
 struct Pair {
@@ -49,6 +60,11 @@ struct Pair {
         return {_mm_unpacklo_ps(_mm_set_ss(left), _mm_set_ss(right))};
     }
     float left() const noexcept { return _mm_cvtss_f32(v); }
+    // The larger of the two magnitudes.
+    float peak() const noexcept {
+        const __m128 magnitude = _mm_andnot_ps(_mm_set1_ps(-0.0f), v);
+        return _mm_cvtss_f32(_mm_max_ss(magnitude, _mm_shuffle_ps(magnitude, magnitude, 1)));
+    }
     float right() const noexcept { return _mm_cvtss_f32(_mm_shuffle_ps(v, v, 1)); }
     friend Pair operator+(Pair a, Pair b) noexcept { return {_mm_add_ps(a.v, b.v)}; }
     friend Pair operator-(Pair a, Pair b) noexcept { return {_mm_sub_ps(a.v, b.v)}; }
@@ -64,6 +80,7 @@ struct Pair {
 
     static Pair of(float left, float right) noexcept { return {left, right}; }
     float left() const noexcept { return l; }
+    float peak() const noexcept { return std::max(std::fabs(l), std::fabs(r)); }
     float right() const noexcept { return r; }
     friend Pair operator+(Pair a, Pair b) noexcept { return {a.l + b.l, a.r + b.r}; }
     friend Pair operator-(Pair a, Pair b) noexcept { return {a.l - b.l, a.r - b.r}; }
