@@ -458,7 +458,9 @@ void EQCurveComponent::mouseDrag(const juce::MouseEvent& e) {
 
     band.freqHz = static_cast<float>(xToFreq(e.position.getX()));
     if (!isGainlessBand(band)) {
-        band.gainDb = static_cast<float>(std::round(yToGain(e.position.getY()) * 10.0) / 10.0);
+        // The graph reaches further down than a band can, for the spectrum.
+        const double gain = juce::jlimit(-kMaxGainDb, kMaxGainDb, yToGain(e.position.getY()));
+        band.gainDb = static_cast<float>(std::round(gain * 10.0) / 10.0);
     }
 
     invalidateCurvePaths(); // band moved under paint's feet

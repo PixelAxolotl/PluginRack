@@ -102,6 +102,18 @@ TEST_CASE("the engine snaps illegal EQ slopes to the legal set") {
     CHECK(recalled[0].slopeDbPerOct == 48);
 }
 
+TEST_CASE("the engine keeps EQ bands within what can be saved") {
+    AudioEngine engine;
+    auto bands = pluginrack::defaultEqBands();
+    bands[1].gainDb = -40.0f; // a node dragged to the bottom of the graph
+    bands[2].gainDb = std::numeric_limits<float>::quiet_NaN();
+    bands[2].freqHz = 1.0e6f;
+    bands[2].q = 0.0f;
+    engine.setChannelEq(engine.getChannels().front()->id, bands);
+    engine.setOutputEq(engine.getOutputs().front()->id, bands);
+    CHECK(pluginrack::validate(engine.makeScene()).empty());
+}
+
 TEST_CASE("deleting a watched strip drops its watch entry so the scene saves") {
     AudioEngine engine;
     engine.addChannel();

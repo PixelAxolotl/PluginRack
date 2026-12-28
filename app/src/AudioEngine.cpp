@@ -4756,12 +4756,20 @@ int AudioEngine::getOutputDeviceChannelCount(std::uint32_t outputId) const {
 
 // The scene validator accepts only 12, 24 or 48 dB/oct. A slope of 36 once
 // slipped out of the EQ window, which made every autosave fail validation and
-// silently stopped all saving. Keep the engine state legal instead of trusting
-// every caller to spell the three values correctly.
-static void snapEqBandSlopes(std::vector<pluginrack::EqBand>& bands) {
-    for (auto& band : bands)
+// silently stopped all saving, and so did a node dragged below -15 dB. Keep the
+// engine state legal instead of trusting every caller.
+static void makeEqBandsLegal(std::vector<pluginrack::EqBand>& bands) {
+    using namespace pluginrack;
+    const auto within = [](float value, float low, float high, float otherwise) {
+        return std::isfinite(value) ? juce::jlimit(low, high, value) : otherwise;
+    };
+    for (auto& band : bands) {
         band.slopeDbPerOct =
             band.slopeDbPerOct >= 36 ? 48 : (band.slopeDbPerOct >= 18 ? 24 : 12);
+        band.freqHz = within(band.freqHz, kMinEqFreqHz, kMaxEqFreqHz, 1000.0f);
+        band.gainDb = within(band.gainDb, kMinEqGainDb, kMaxEqGainDb, 0.0f);
+        band.q = within(band.q, kMinEqQ, kMaxEqQ, 1.0f);
+    }
 }
 
 void AudioEngine::setChannelEq(std::uint32_t channelId, const std::vector<pluginrack::EqBand>& bands) {
@@ -4771,7 +4779,7 @@ void AudioEngine::setChannelEq(std::uint32_t channelId, const std::vector<plugin
     const juce::ScopedLock lock(stateLock);
     if (auto* channel = findChannel(channelId)) {
         channel->eqBands = bands;
-        snapEqBandSlopes(channel->eqBands);
+        makeEqBandsLegal(channel->eqBands);
         channel->eq.setBands(channel->eqBands);
         bumpStructureRevision();
     }
@@ -4892,7 +4900,7 @@ void AudioEngine::setOutputEq(std::uint32_t outputId,
     const juce::ScopedLock lock(stateLock);
     if (auto* output = findOutput(outputId)) {
         output->eqBands = bands;
-        snapEqBandSlopes(output->eqBands);
+        makeEqBandsLegal(output->eqBands);
         output->eq.setBands(output->eqBands);
         bumpStructureRevision();
     }
