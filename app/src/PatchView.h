@@ -110,6 +110,7 @@ private:
     juce::String signature;
     juce::String takeSignature;
     int takePollTicks = 0;
+    bool resting = false; // ticks passed while nothing was showing
 
     bool dragging = false;
     int dragIndex = -1;

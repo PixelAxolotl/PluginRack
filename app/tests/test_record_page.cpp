@@ -72,3 +72,32 @@ TEST_CASE("the record page still says after the stop that the take has gaps") {
     RecordView view(engine);
     CHECK_FALSE(showsText(view, "has gaps"));
 }
+
+namespace {
+
+// The patch bay's card area: it grows with the cards it was last built from.
+const juce::Component* canvasOf(const juce::Component& patch) {
+    for (const auto* child : patch.getChildren())
+        if (const auto* viewport = dynamic_cast<const juce::Viewport*>(child))
+            return viewport->getViewedComponent();
+    return nullptr;
+}
+
+} // namespace
+
+TEST_CASE("the patch bay rests while the page around it is not showing") {
+    const juce::ScopedJuceInitialiser_GUI gui;
+    EngineHarness harness(oneStrip(), 64);
+    auto& engine = harness.engine();
+    juce::Component page; // never on screen
+    PatchView patch(engine);
+    page.addChildComponent(patch);
+    patch.setSize(800, 600);
+    patch.setVisible(true);
+    const int before = canvasOf(patch)->getHeight();
+
+    engine.setChannelRecordArmed(1, true);
+    engine.setOutputRecordArmed(1, true);
+    juce::MessageManager::getInstance()->runDispatchLoopUntil(800);
+    CHECK(canvasOf(patch)->getHeight() == before);
+}

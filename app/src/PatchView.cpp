@@ -267,6 +267,16 @@ juce::String PatchView::computeSignature() const {
 
 void PatchView::timerCallback() {
     if (dragging) return;
+    // JUCE does not say when the page around this view is hidden.
+    if (!isShowing()) {
+        resting = true;
+        return;
+    }
+    if (resting) {
+        resting = false;
+        signature.clear();
+        takeSignature.clear();
+    }
     if (computeSignature() != signature) {
         rebuild();
         return;
