@@ -1007,9 +1007,11 @@ PluginHost::ChildHostStatus PluginHost::childHostStatus() const {
     auto host = childHost_.load(std::memory_order_acquire);
     if (host == nullptr) return status;
     status.enabled = true;
-    status.exitCode = host->exitCode();
     status.failed =
         childFailed_.load(std::memory_order_acquire) || host->isDead();
+    // Asking Windows for the exit code is a system call, and the audio thread
+    // comes by here for every insert in every block.
+    if (status.failed) status.exitCode = host->exitCode();
     return status;
 }
 
