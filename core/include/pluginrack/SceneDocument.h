@@ -50,6 +50,11 @@ struct SceneDocumentLoadResult {
 // stay in the value but are omitted when the scene is serialized.
 Scene captureSceneMix(const Scene& session, std::string name);
 
+// True when two sessions agree on what a scene leaves out and a person sets:
+// strip names and colours, devices, input mapping and audio settings. The
+// sample rate and block size follow the device, so they are not compared.
+bool sameSessionSetup(const Scene& a, const Scene& b);
+
 // Put a scene's mix onto the live session. Device fields, input mapping, strip
 // identity (name, colour), sample rate, buffer size and audio tuning come from
 // `session`; levels, layout, record file names, inserts, effects, chain, buses

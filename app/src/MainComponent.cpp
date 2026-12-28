@@ -3180,8 +3180,10 @@ void MainComponent::captureSnapshotWithLive(pluginrack::Scene liveScene, const C
             safe->scenes_ = std::move(document->scenes);
             safe->activeScene_ = index;
             safe->defaultScene_ = document->defaultScene;
-            // The new scene mirrors the live mix, so there is nothing unsaved.
+            // The new scene mirrors the live mix. Devices, names and audio
+            // settings are not part of one: changes to those still need a Save.
             safe->noteNamedSaveWritten(mark);
+            safe->namedSaveDirty_ = !pluginrack::sameSessionSetup(document->base, *live);
             safe->refreshSceneSelector();
             safe->router.refreshSavesView();
             safe->refreshViews();

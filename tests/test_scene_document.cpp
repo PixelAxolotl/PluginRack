@@ -504,6 +504,31 @@ TEST_CASE("normalizing an autosave ignores stale scenes before validation") {
     REQUIRE(pluginrack::validateDocument(document).empty());
 }
 
+TEST_CASE("what a snapshot does not store counts as unsaved") {
+    const auto saved = makeSession();
+    auto live = saved;
+    REQUIRE_FALSE(live.channels.empty());
+    REQUIRE_FALSE(live.outputs.empty());
+    // The snapshot has the mix, and the device decides these two.
+    live.channels[0].gainDb = -7.0f;
+    live.outputs[0].muted = !live.outputs[0].muted;
+    live.sampleRate = 96000.0;
+    live.bufferFrames = 64;
+    CHECK(pluginrack::sameSessionSetup(saved, live));
+
+    const auto differs = [&](auto change) {
+        auto other = saved;
+        change(other);
+        return !pluginrack::sameSessionSetup(saved, other) && !pluginrack::sameSessionSetup(other, saved);
+    };
+    CHECK(differs([](auto& s) { s.channels[0].name += " 2"; }));
+    CHECK(differs([](auto& s) { s.channels[0].sourceDeviceId = "another"; }));
+    CHECK(differs([](auto& s) { s.channels[0].inputChannels = {14, 15}; }));
+    CHECK(differs([](auto& s) { s.outputs[0].deviceId = "another"; }));
+    CHECK(differs([](auto& s) { s.outputs[0].firstChannel += 2; }));
+    CHECK(differs([](auto& s) { s.audio = pluginrack::AudioSettings{}; s.audio->inputBuffer = 32; }));
+}
+
 TEST_CASE("normalizing moves a late Default to the front and remaps indices") {
     pluginrack::SceneDocument document;
     document.base = makeSession();
