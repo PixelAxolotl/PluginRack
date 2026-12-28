@@ -94,7 +94,7 @@ private:
 
     void rebuild();
     static void computeCoeffs(const EqBand& band, double sampleRate, BandFilter& out) noexcept;
-    static void clearState(BandFilter& filter) noexcept;
+    static void clearState(BandFilter& filter, int fromStage = 0) noexcept;
 
     bool delayActive() const noexcept;
     void ensureDelayLine();

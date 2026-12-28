@@ -566,6 +566,59 @@ TEST_CASE("eq 12 dB/oct is the single-stage filter") {
     REQUIRE(R == directR);
 }
 
+TEST_CASE("eq band switched back on does not replay old audio") {
+    constexpr int kFrames = 480;
+    auto bands = defaultEqBands();
+    for (auto& band : bands) band.enabled = false;
+    bands[1].enabled = true;
+    bands[1].gainDb = 12.0f;
+    bands[0].slopeDbPerOct = 48;
+
+    EqEngine eq;
+    eq.prepare(48000.0);
+    eq.setBands(bands);
+    std::vector<float> left(kFrames);
+    std::vector<float> right(kFrames);
+    const auto feedBass = [&] {
+        for (int i = 0; i < kFrames; ++i) {
+            left[static_cast<std::size_t>(i)] = std::cos(0.0065f * static_cast<float>(i));
+            right[static_cast<std::size_t>(i)] = -left[static_cast<std::size_t>(i)];
+        }
+        eq.process(left.data(), right.data(), kFrames);
+    };
+    const auto feedSilence = [&] {
+        std::fill(left.begin(), left.end(), 0.0f);
+        std::fill(right.begin(), right.end(), 0.0f);
+        eq.process(left.data(), right.data(), kFrames);
+        float peak = 0.0f;
+        for (const float x : left) peak = std::max(peak, std::fabs(x));
+        for (const float x : right) peak = std::max(peak, std::fabs(x));
+        return peak;
+    };
+
+    SECTION("a band") {
+        feedBass();
+        bands[1].enabled = false;
+        eq.setBands(bands);
+        REQUIRE(feedSilence() == 0.0f);
+        bands[1].enabled = true;
+        eq.setBands(bands);
+        REQUIRE(feedSilence() == 0.0f);
+    }
+    SECTION("the extra stages of a steeper slope") {
+        bands[1].enabled = false;
+        bands[0].enabled = true;
+        eq.setBands(bands);
+        feedBass();
+        bands[0].slopeDbPerOct = 12;
+        eq.setBands(bands);
+        for (int i = 0; i < 100; ++i) feedSilence();
+        bands[0].slopeDbPerOct = 48;
+        eq.setBands(bands);
+        REQUIRE(feedSilence() < 1.0e-6f);
+    }
+}
+
 TEST_CASE("eq prepare resets biquad states") {
     // A sample-rate change re-prepares every strip. Stale biquad state from
     // the old rate used to leak into the first block after prepare(); the

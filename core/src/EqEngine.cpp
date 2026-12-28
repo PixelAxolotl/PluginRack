@@ -163,6 +163,7 @@ void EqEngine::setBands(const std::vector<EqBand>& bands) {
 }
 
 void EqEngine::rebuild() {
+    const int maskBefore = activeMask_;
     activeMask_ = 0;
     if (sampleRate_ <= 0.0) {
         return;
@@ -182,13 +183,18 @@ void EqEngine::rebuild() {
         if (!runs) {
             continue; // band skipped entirely: process() never touches it
         }
-        computeCoeffs(band, sampleRate_, filters_[i]);
+        BandFilter& filter = filters_[i];
+        const int stagesBefore = (maskBefore & (1 << i)) != 0 ? filter.stages : 0;
+        computeCoeffs(band, sampleRate_, filter);
         // A finite setting can still compute a non-finite coefficient (see
         // the shelf radicand). Running that band would emit NaN forever, and
         // the input-side scrub never sees it.
-        if (!dsp::isFinite(filters_[i].coeffs)) {
+        if (!dsp::isFinite(filter.coeffs)) {
             continue;
         }
+        // A stage that did not run until now still holds audio from the last
+        // time it did, which would come out as a thump.
+        clearState(filter, stagesBefore);
         activeMask_ |= 1 << i;
     }
 }
@@ -214,8 +220,8 @@ void EqEngine::computeCoeffs(const EqBand& band, double sampleRate, BandFilter& 
     }
 }
 
-void EqEngine::clearState(BandFilter& filter) noexcept {
-    for (int stage = 0; stage < kMaxStages; ++stage) {
+void EqEngine::clearState(BandFilter& filter, int fromStage) noexcept {
+    for (int stage = fromStage; stage < kMaxStages; ++stage) {
         filter.s1L[stage] = 0.0f;
         filter.s2L[stage] = 0.0f;
         filter.s1R[stage] = 0.0f;
