@@ -1029,6 +1029,15 @@ public:
     void seekAllLinked(double seconds);
     void setAllLinkedLoop(bool loop);
     bool playAllLinked();
+    // What one press of a Play button on the Record tab links: each recorded
+    // track with the channel it goes to. Tracks the last press linked and this
+    // one did not are unlinked, or they would play along; links made by hand
+    // stay. playAllLinked() is left to the caller.
+    struct PlayLinkResult {
+        int linked = 0;
+        juce::StringArray errors;
+    };
+    PlayLinkResult linkPlayTracks(const std::vector<std::pair<std::uint32_t, juce::File>>& tracks);
     void pauseAllLinked();
     void stopAllLinked();
     int getLinkedPlaybackCount() const;
@@ -2306,6 +2315,8 @@ private:
     // Starts every recording channel on one render block; beginBlock() runs at
     // the top of each render pass. Members are the Channel::player objects.
     pluginrack::PlaybackGroup playbackGroup_;
+    // Channel id and file of each link a Play button made. Session only.
+    std::vector<std::pair<std::uint32_t, juce::String>> playLinks_;
     pluginrack::RecordFormat recordFormat_;
     juce::String recordFolder_;
     std::atomic<bool> recordInterrupted_{false};

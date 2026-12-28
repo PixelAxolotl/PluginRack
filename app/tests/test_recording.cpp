@@ -11,6 +11,7 @@
 #include "support/EngineHarness.h"
 
 #include <pluginrack/WavReader.h>
+#include <pluginrack/WavWriter.h>
 
 namespace {
 
@@ -141,4 +142,60 @@ TEST_CASE("a take starts on the same block for strips and outputs") {
     audio.join();
     CHECK(heard == 12);
     CHECK(apart == 0);
+}
+
+namespace {
+
+juce::File recordedTrack(const TakeFolder& takes, const juce::String& take, const juce::String& name) {
+    const auto file = takes.folder.getChildFile(take).getChildFile(name + ".wav");
+    REQUIRE(file.getParentDirectory().createDirectory().wasOk());
+    const std::vector<float> samples(4800, 0.25f);
+    REQUIRE(pluginrack::writeWav(file.getFullPathName().toStdString(), samples, 1, 48000));
+    return file;
+}
+
+juce::String trackOn(AudioEngine& engine, std::uint32_t channelId) {
+    return juce::File(engine.getChannelPlaybackState(channelId).file).getRelativePathFrom(
+        engine.getRecordFolder()).replaceCharacter('\\', '/');
+}
+
+} // namespace
+
+TEST_CASE("playing another take unlinks the tracks the last play linked") {
+    const TakeFolder takes;
+    EngineHarness harness(sceneWithStrips({1, 2, 3}), 64);
+    auto& engine = harness.engine();
+    engine.setRecordFolder(takes.folder.getFullPathName());
+    const auto a1 = recordedTrack(takes, "a", "one");
+    const auto a2 = recordedTrack(takes, "a", "two");
+    const auto a3 = recordedTrack(takes, "a", "three");
+    const auto b1 = recordedTrack(takes, "b", "one");
+    const auto b2 = recordedTrack(takes, "b", "two");
+
+    // Strip 3's track is chosen by hand.
+    REQUIRE(engine.setChannelPlaybackFile(3, a3).isEmpty());
+
+    CHECK(engine.linkPlayTracks({{1, a1}, {2, a2}}).linked == 2);
+    CHECK(engine.getLinkedPlaybackCount() == 3);
+
+    CHECK(engine.linkPlayTracks({{1, b1}}).linked == 1);
+    CHECK(trackOn(engine, 1) == "b/one.wav");
+    CHECK_FALSE(engine.getChannelPlaybackState(2).isRecordingSource);
+    CHECK(trackOn(engine, 3) == "a/three.wav");
+    CHECK(engine.getLinkedPlaybackCount() == 2);
+
+    // A track changed by hand after a play is no longer the play's to unlink.
+    CHECK(engine.linkPlayTracks({{1, a1}, {2, a2}}).linked == 2);
+    REQUIRE(engine.setChannelPlaybackFile(2, b2).isEmpty());
+    CHECK(engine.linkPlayTracks({{1, b1}}).linked == 1);
+    CHECK(trackOn(engine, 2) == "b/two.wav");
+
+    // Nor is one that was already there when a play asked for it.
+    CHECK(engine.linkPlayTracks({{3, a3}}).linked == 1);
+    CHECK(engine.linkPlayTracks({{1, a1}}).linked == 1);
+    CHECK(trackOn(engine, 3) == "a/three.wav");
+
+    // A play that links nothing leaves the last one as it is.
+    CHECK(engine.linkPlayTracks({{99, b1}}).linked == 0);
+    CHECK(trackOn(engine, 1) == "a/one.wav");
 }

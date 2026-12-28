@@ -1218,7 +1218,8 @@ MainComponent::MainComponent(AudioEngine* shared, bool controller)
     // _3 suffix added to duplicates), then start every linked channel together.
     // Linking replaces that channel's input source until it is changed in the
     // channel's device menu.
-    const auto linkTrack = [this](const juce::File& wav) {
+    using Track = std::pair<std::uint32_t, juce::File>;
+    const auto findTrack = [this](const juce::File& wav) -> std::optional<Track> {
         const juce::File trackFile = canonicalTrackFile(wav);
         const auto stem = trackFile.getFileNameWithoutExtension().toLowerCase();
         // A channel matches by the file name it records under (its patch name,
@@ -1231,17 +1232,12 @@ MainComponent::MainComponent(AudioEngine* shared, bool controller)
         };
         // Exact names first. A "_2" suffix means the second strip recording
         // under that name, so two strips called alike each get their own file.
-        const auto link = [this, trackFile](std::uint32_t id) {
-            const auto error = audioEngine.setChannelPlaybackFile(id, trackFile);
-            if (error.isNotEmpty()) showError(error);
-            return error.isEmpty();
-        };
         const auto baseOf = [](const juce::String& text) {
             return juce::String(pluginrack::sanitizeTrackName(text.toStdString())).toLowerCase();
         };
         for (const auto& channel : audioEngine.getChannels()) {
             const auto& own = channel->recordName.isNotEmpty() ? channel->recordName : channel->name;
-            if (baseOf(own) == stem) return link(channel->id);
+            if (baseOf(own) == stem) return Track{channel->id, trackFile};
         }
         const auto suffix = stem.fromLastOccurrenceOf("_", false, false);
         if (stem.containsChar('_') && suffix.isNotEmpty() && suffix.containsOnly("0123456789")) {
@@ -1254,29 +1250,35 @@ MainComponent::MainComponent(AudioEngine* shared, bool controller)
             if (!named.empty()) {
                 const auto index = juce::jlimit(0, static_cast<int>(named.size()) - 1,
                                                 suffix.getIntValue() - 1);
-                return link(named[static_cast<std::size_t>(index)]);
+                return Track{named[static_cast<std::size_t>(index)], trackFile};
             }
         }
         // Takes made before a patch name was set carry the strip name.
         for (const auto& channel : audioEngine.getChannels())
-            if (matches(channel->name)) return link(channel->id);
-        return false;
+            if (matches(channel->name)) return Track{channel->id, trackFile};
+        return std::nullopt;
     };
-    router.getRecordView().onPlayTake = [this, linkTrack](const juce::File& folder) {
-        int linked = 0;
+    const auto playTracks = [this](const std::vector<Track>& tracks, const char* noMatch) {
+        const auto result = audioEngine.linkPlayTracks(tracks);
+        for (const auto& error : result.errors) showError(error);
+        if (result.linked == 0) showError(noMatch);
+        else audioEngine.playAllLinked();
+    };
+    router.getRecordView().onPlayTake = [findTrack, playTracks](const juce::File& folder) {
+        std::vector<Track> tracks;
         juce::StringArray seen;
         for (const auto& wav : folder.findChildFiles(juce::File::findFiles, false, "*.wav")) {
             const auto trackFile = canonicalTrackFile(wav);
             if (seen.contains(trackFile.getFullPathName())) continue;
             seen.add(trackFile.getFullPathName());
-            if (linkTrack(trackFile)) ++linked;
+            if (const auto track = findTrack(trackFile)) tracks.push_back(*track);
         }
-        if (linked == 0) showError("No channel in this scene matches the tracks in that take.");
-        else audioEngine.playAllLinked();
+        playTracks(tracks, "No channel in this scene matches the tracks in that take.");
     };
-    router.getRecordView().onPlayTrack = [this, linkTrack](const juce::File& wav) {
-        if (linkTrack(wav)) audioEngine.playAllLinked();
-        else showError("No channel in this scene matches that track.");
+    router.getRecordView().onPlayTrack = [findTrack, playTracks](const juce::File& wav) {
+        std::vector<Track> tracks;
+        if (const auto track = findTrack(wav)) tracks.push_back(*track);
+        playTracks(tracks, "No channel in this scene matches that track.");
     };
     toolbar.onSnapshot = [this] { captureSnapshot(); };
     toolbar.onControllerWindow = [this] {

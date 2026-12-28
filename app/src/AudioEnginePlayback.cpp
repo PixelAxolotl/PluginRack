@@ -287,6 +287,34 @@ bool AudioEngine::playAllLinked() {
     return playbackGroup_.playAll(2.0);
 }
 
+AudioEngine::PlayLinkResult AudioEngine::linkPlayTracks(
+    const std::vector<std::pair<std::uint32_t, juce::File>>& tracks) {
+    PlayLinkResult result;
+    std::vector<std::pair<std::uint32_t, juce::String>> links;
+    for (const auto& [id, file] : tracks) {
+        const auto before = getChannelPlaybackState(id).file;
+        const auto error = setChannelPlaybackFile(id, file);
+        if (error.isEmpty()) ++result.linked;
+        else result.errors.add(error);
+        const auto held = getChannelPlaybackState(id).file;
+        // A link that was there already, and not from a play, stays by hand.
+        const bool fromPlay = std::find(playLinks_.begin(), playLinks_.end(),
+                                        std::make_pair(id, held)) != playLinks_.end();
+        if (held.isNotEmpty() && (held != before || fromPlay)) links.emplace_back(id, held);
+    }
+    if (result.linked == 0) return result;
+
+    // Only after linking: unlinking reopens the live input, and no track can
+    // be linked while devices are opening.
+    for (const auto& [id, file] : playLinks_) {
+        const bool asked = std::any_of(tracks.begin(), tracks.end(),
+                                       [id = id](const auto& track) { return track.first == id; });
+        if (!asked && getChannelPlaybackState(id).file == file) clearChannelPlayback(id, true);
+    }
+    playLinks_ = std::move(links);
+    return result;
+}
+
 void AudioEngine::pauseAllLinked() { playbackGroup_.pauseAll(); }
 
 void AudioEngine::stopAllLinked() { playbackGroup_.stopAll(); }
