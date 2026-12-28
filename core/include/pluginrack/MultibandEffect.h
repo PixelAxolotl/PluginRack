@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "pluginrack/DspMath.h"
+#include "pluginrack/FxCommon.h"
 
 namespace pluginrack {
 
@@ -111,7 +112,10 @@ private:
         Lanes threshold{}, lowest{}, highest{}, attack{}, release{};
         Lanes direction{};       // 1: it compresses, -1: it expands
         Lanes hold{};            // in samples
-        Lanes scale{}, offset{}; // the gain times this plus this is how much of the band is added
+        // The gain times `scale` plus `offset` is how much of the band is added.
+        // They get to where the settings want them within a run.
+        Lanes scale{}, offset{};
+        Lanes scaleTarget{}, offsetTarget{};
         // On the audio the bands change, and the same filters on what the
         // detectors hear. That is not the same thing with look-ahead only.
         Filters audio;
@@ -128,6 +132,9 @@ private:
 
     double sampleRate_ = 48000.0;
     MultibandEffect effect_;
+    fx::Smoother input_;
+    fx::Smoother output_;
+    fx::Smoother mix_;
     std::vector<Group> groups_;
     std::vector<float> reductions_;
     // One shared stereo input delay for the lookahead; read-before-write gives

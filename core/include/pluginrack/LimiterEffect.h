@@ -3,6 +3,8 @@
 #include <cstdint>
 #include <vector>
 
+#include "pluginrack/FxCommon.h"
+
 namespace pluginrack {
 
 struct LimiterEffect {
@@ -39,6 +41,7 @@ public:
 private:
     double sampleRate_ = 48000.0;
     LimiterEffect effect_;
+    fx::Smoother input_;
     std::vector<float> delayL_;
     std::vector<float> delayR_;
     int delayCapacity_ = 0;

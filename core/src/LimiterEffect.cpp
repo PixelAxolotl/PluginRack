@@ -35,6 +35,7 @@ void LimiterProcessor::prepare(double sampleRate) {
     sampleRate_ = sampleRate > 0.0 ? sampleRate : 48000.0;
     ensureDelay();
     designTruePeakKernel();
+    input_.setTime(sampleRate_, 10.0f);
     reset();
 }
 
@@ -48,6 +49,7 @@ void LimiterProcessor::setEffect(const LimiterEffect& effect) {
 }
 
 void LimiterProcessor::reset() noexcept {
+    input_.reset();
     gain_ = 1.0f; reductionDb_ = 0.0f;
     windowHead_ = 0;
     windowCount_ = 0;
@@ -145,7 +147,7 @@ void LimiterProcessor::process(float* left, float* right, int frames) noexcept {
     if (left == nullptr || right == nullptr || frames <= 0 || effect_.bypassed) return;
     if (delayCapacity_ <= 0) ensureDelay();
     if (truePeakReach_ <= 0.0f) designTruePeakKernel();
-    const float inputGain = dsp::dbToGain(std::clamp(effect_.inputGainDb, -48.0f, 48.0f));
+    input_.setTarget(dsp::dbToGain(std::clamp(fx::sanitize(effect_.inputGainDb), -48.0f, 48.0f)));
     const float ceilingGain = dsp::dbToGain(std::clamp(effect_.ceilingDb, -12.0f, 0.0f));
     const float release = dsp::smoothingCoeff(sampleRate_, std::clamp(effect_.releaseMs, 1.0f, 2000.0f));
     const int la = lookaheadSamples();
@@ -155,8 +157,10 @@ void LimiterProcessor::process(float* left, float* right, int frames) noexcept {
         // through the look-ahead line long after the input is clean again.
         dsp::copySound(left, left, count);
         dsp::copySound(right, right, count);
-        for (int i = 0; i < count; ++i) left[i] *= inputGain;
-        for (int i = 0; i < count; ++i) right[i] *= inputGain;
+        float inputGain[kRun];
+        input_.next(inputGain, count);
+        for (int i = 0; i < count; ++i) left[i] *= inputGain[i];
+        for (int i = 0; i < count; ++i) right[i] *= inputGain[i];
         processRun(left, right, count, ceilingGain, release, la);
     }
     // The reduction meter is UI only: one log10 per block, not per sample.

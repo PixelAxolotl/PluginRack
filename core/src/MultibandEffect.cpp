@@ -82,6 +82,7 @@ void MultibandProcessor::prepare(double sampleRate, int maxBlockFrames) {
     // Always leave the scratch sized: process() splits larger blocks into
     // chunks it can hold rather than allocating on the audio thread.
     reserveScratch(maxBlockFrames > 0 ? maxBlockFrames : kDefaultScratchFrames);
+    for (auto* smoother : {&input_, &output_, &mix_}) smoother->setTime(sampleRate_, 10.0f);
     reset();
 }
 
@@ -104,9 +105,12 @@ void MultibandProcessor::Group::clear(std::size_t lane) noexcept {
     level[lane] = 0.0f;
     gain[lane] = 1.0f;
     holdRemaining[lane] = 0.0f;
+    scale[lane] = scaleTarget[lane];
+    offset[lane] = offsetTarget[lane];
 }
 
 void MultibandProcessor::reset() noexcept {
+    for (auto* smoother : {&input_, &output_, &mix_}) smoother->reset();
     for (auto& group : groups_) {
         for (std::size_t lane = 0; lane < kLanes; ++lane) group.clear(lane);
     }
@@ -146,7 +150,7 @@ void MultibandProcessor::rebuild() {
         // Switched off, or not there: the level and the gain stay as they are
         // and nothing is added.
         group.attack[lane] = group.release[lane] = 0.0f;
-        group.scale[lane] = group.offset[lane] = 0.0f;
+        group.scaleTarget[lane] = group.offsetTarget[lane] = 0.0f;
         if (i >= bands) {
             setFilter({0.0f, 0.0f, 0.0f, 0.0f, 0.0f});
             group.clear(lane);
@@ -175,11 +179,11 @@ void MultibandProcessor::rebuild() {
         // Solo auditions the reduction: what the compressor is removing (input -
         // output), silent while the band is neutral.
         if (activeSolo_ < 0) {
-            group.scale[lane] = dsp::dbToGain(band.makeupDb);
-            group.offset[lane] = -1.0f;
+            group.scaleTarget[lane] = dsp::dbToGain(band.makeupDb);
+            group.offsetTarget[lane] = -1.0f;
         } else if (activeSolo_ == static_cast<int>(i)) {
-            group.scale[lane] = -1.0f;
-            group.offset[lane] = 1.0f;
+            group.scaleTarget[lane] = -1.0f;
+            group.offsetTarget[lane] = 1.0f;
         }
     }
 
@@ -243,8 +247,11 @@ void MultibandProcessor::run(Group& group, const Stereo& audio, const Stereo& he
     const Quad direction = load(group.direction);
     const Quad attack = load(group.attack);
     const Quad release = load(group.release);
-    const Quad scale = load(group.scale);
-    const Quad offset = load(group.offset);
+    Quad scale = load(group.scale);
+    Quad offset = load(group.offset);
+    const Quad perFrame = Quad::all(1.0f / static_cast<float>(frames));
+    const Quad scaleStep = (load(group.scaleTarget) - scale) * perFrame;
+    const Quad offsetStep = (load(group.offsetTarget) - offset) * perFrame;
     const Quad hold = load(group.hold);
     const Quad quiet = Quad::all(dsp::kDenormalFloor);
     Quad level = load(group.level);
@@ -302,6 +309,8 @@ void MultibandProcessor::run(Group& group, const Stereo& audio, const Stereo& he
             // direction, so choose by movement, not by sign.
             gain = gain + (target - gain) * Quad::whereLess(direction * gain, direction * target, release, attack);
             product = product * gain;
+            scale = scale + scaleStep;
+            offset = offset + offsetStep;
             const Quad share = gain * scale + offset;
             const Quad addA = a * Quad::zipLow(share, share);
             const Quad addB = b * Quad::zipHigh(share, share);
@@ -336,6 +345,8 @@ void MultibandProcessor::run(Group& group, const Stereo& audio, const Stereo& he
     store(level, group.level);
     store(gain, group.gain);
     store(holdRemaining, group.holdRemaining);
+    group.scale = group.scaleTarget;
+    group.offset = group.offsetTarget;
 }
 
 void MultibandProcessor::processChunk(float* left, float* right, int frames) noexcept {
@@ -343,7 +354,7 @@ void MultibandProcessor::processChunk(float* left, float* right, int frames) noe
     // programming error, so fail closed rather than allocating.
     if (!prepared_ || groups_.empty()) return;
 
-    const float inputGain = dsp::dbToGain(effect_.inputGainDb);
+    input_.setTarget(dsp::dbToGain(effect_.inputGainDb));
     const bool useLookahead = lookaheadSamples_ > 0;
     const bool anySolo = activeSolo_ >= 0;
     for (auto& group : groups_) group.reductionSum = {};
@@ -360,10 +371,12 @@ void MultibandProcessor::processChunk(float* left, float* right, int frames) noe
         // The current input (post trim) drives the detectors; the wet and dry
         // paths both come off the delay line so lookahead keeps them aligned
         // (otherwise the blend comb-filters).
+        float inputGain[kRun];
+        input_.next(inputGain, count);
         Stereo heard;
         for (int i = 0; i < count; ++i) {
-            heard.left[i] = l[i] * inputGain;
-            heard.right[i] = r[i] * inputGain;
+            heard.left[i] = l[i] * inputGain[i];
+            heard.right[i] = r[i] * inputGain[i];
         }
         Stereo delayed;
         if (useLookahead) {
@@ -371,8 +384,8 @@ void MultibandProcessor::processChunk(float* left, float* right, int frames) noe
                 const auto pos = static_cast<std::size_t>(delayPos_);
                 dryL[i] = std::exchange(delayL_[pos], l[i]);
                 dryR[i] = std::exchange(delayR_[pos], r[i]);
-                delayed.left[i] = dryL[i] * inputGain;
-                delayed.right[i] = dryR[i] * inputGain;
+                delayed.left[i] = dryL[i] * inputGain[i];
+                delayed.right[i] = dryR[i] * inputGain[i];
                 if (++delayPos_ >= lookaheadSamples_) delayPos_ = 0;
             }
         } else {
@@ -418,26 +431,21 @@ void MultibandProcessor::processChunk(float* left, float* right, int frames) noe
     }
 
     // Output trim + auto-makeup, then dry/wet blend against the untouched input.
-    const float outputGain = dsp::dbToGain(effect_.outputGainDb)
-        * (effect_.autoMakeup ? dsp::dbToGain(autoMakeupDb_) : 1.0f);
-    const float mix = anySolo ? 1.0f
-        : (std::isfinite(effect_.mixPercent)
-               ? std::clamp(effect_.mixPercent, 0.0f, 100.0f) * 0.01f
-               : 1.0f);
-    for (int i = 0; i < frames; ++i) {
-        const std::size_t idx = static_cast<std::size_t>(i);
-        const float wetL = left[i] * outputGain;
-        const float wetR = right[i] * outputGain;
-        if (mix >= 1.0f) {
-            left[i] = wetL;
-            right[i] = wetR;
-        } else if (mix > 0.0f) {
-            left[i] = dryL_[idx] + (wetL - dryL_[idx]) * mix;
-            right[i] = dryR_[idx] + (wetR - dryR_[idx]) * mix;
-        } else {
-            left[i] = dryL_[idx];
-            right[i] = dryR_[idx];
-        }
+    output_.setTarget(dsp::dbToGain(effect_.outputGainDb)
+                      * (effect_.autoMakeup ? dsp::dbToGain(autoMakeupDb_) : 1.0f));
+    mix_.setTarget(anySolo || !std::isfinite(effect_.mixPercent)
+                       ? 1.0f : std::clamp(effect_.mixPercent, 0.0f, 100.0f) * 0.01f);
+    for (int from = 0, count = 0; from < frames; from += count) {
+        count = std::min(kRun, frames - from);
+        float gain[kRun];
+        float mix[kRun];
+        output_.next(gain, count);
+        mix_.next(mix, count);
+        const auto blend = [&](float* wet, const float* dry) {
+            for (int i = 0; i < count; ++i) wet[i] = wet[i] * gain[i] * mix[i] + dry[i] * (1.0f - mix[i]);
+        };
+        blend(left + from, dryL_.data() + from);
+        blend(right + from, dryR_.data() + from);
     }
 }
 

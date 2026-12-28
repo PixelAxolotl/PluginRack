@@ -69,7 +69,9 @@ private:
     struct Law {
         float inputGain = 1.0f;
         float makeup = 1.0f;
-        float mix = 1.0f;
+        float wet = 1.0f; // times the gain, plus this much of the input
+        float dry = 0.0f;
+        float fade = 0.0f; // per sample, see leadOver()
         float attack = 1.0f; // of the detector
         float release = 1.0f;
         float rmsAveraging = 1.0f;
@@ -94,6 +96,9 @@ private:
     double sampleRate_ = 48000.0;
     DynamicsEffect effect_;
     Law law_;
+    bool changed_ = false;
+    float total_ = 1.0f;  // what the last sample was multiplied with
+    float offset_ = 0.0f; // what is left of the gain before the last change
     float envelope_ = 0.0f;
     // Detector power for the RMS mode; unused (and untouched) by the peak path.
     float envelopeSquared_ = 0.0f;
@@ -110,6 +115,8 @@ private:
 
     void rebuild() noexcept;
     void processRun(float* left, float* right, int frames) noexcept;
+    void work(const float* left, const float* right, float* gain, int frames) noexcept;
+    void leadOver(float* gain, int frames) noexcept;
     void compressorGain(const float* level, float* gain, int frames) noexcept;
     void gateGain(const float* level, float* gain, int frames) noexcept;
 };

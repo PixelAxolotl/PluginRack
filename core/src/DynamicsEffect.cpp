@@ -33,6 +33,7 @@ void DynamicsProcessor::prepare(double sampleRate) {
 }
 
 void DynamicsProcessor::setEffect(const DynamicsEffect& effect) {
+    changed_ = changed_ || !(effect == effect_);
     effect_ = effect;
     rebuild();
 }
@@ -43,9 +44,12 @@ void DynamicsProcessor::rebuild() noexcept {
     law_.makeup = dsp::dbToGain(effect_.makeupDb);
     // A non-finite setting falls back to fully processed so it cannot leak an
     // unsanitised dry sample past the input scrub.
-    law_.mix = std::isfinite(effect_.mixPercent)
+    const float mix = std::isfinite(effect_.mixPercent)
         ? std::clamp(effect_.mixPercent, kDynamicsMinMixPercent, kDynamicsMaxMixPercent) * 0.01f
         : 1.0f;
+    law_.wet = mix * law_.inputGain;
+    law_.dry = 1.0f - mix;
+    law_.fade = 1.0f - dsp::smoothingCoeff(sampleRate_, 5.0f);
     law_.attack = dsp::smoothingCoeff(sampleRate_, effect_.attackMs);
     // Anything faster than 10 ms release zippers on musical material.
     law_.release = dsp::smoothingCoeff(sampleRate_, std::max(effect_.releaseMs, 10.0f));
@@ -98,6 +102,9 @@ void DynamicsProcessor::reset() noexcept {
     envelope_ = 0.0f;
     envelopeSquared_ = 0.0f;
     gain_ = 1.0f;
+    changed_ = false;
+    total_ = 1.0f;
+    offset_ = 0.0f;
     gateOpen_ = false;
     gateHoldRemaining_ = 0;
     sidechainL1_ = 0.0f;
@@ -107,7 +114,8 @@ void DynamicsProcessor::reset() noexcept {
 }
 
 void DynamicsProcessor::process(float* left, float* right, int frames) noexcept {
-    if (left == nullptr || right == nullptr || frames <= 0 || effect_.bypassed) return;
+    if (left == nullptr || right == nullptr || frames <= 0) return;
+    if (effect_.bypassed && total_ == 1.0f) return;
     for (int from = 0; from < frames; from += kRun)
         processRun(left + from, right + from, std::min(kRun, frames - from));
 }
@@ -117,17 +125,38 @@ void DynamicsProcessor::processRun(float* left, float* right, int frames) noexce
     // session: silence it at the door.
     dsp::copySound(left, left, frames);
     dsp::copySound(right, right, frames);
-    float inL[kRun];
-    float inR[kRun];
-    for (int i = 0; i < frames; ++i) inL[i] = left[i] * law_.inputGain;
-    for (int i = 0; i < frames; ++i) inR[i] = right[i] * law_.inputGain;
+    float gain[kRun];
+    if (effect_.bypassed) std::fill_n(gain, frames, 1.0f);
+    else work(left, right, gain, frames);
+    leadOver(gain, frames);
+    for (int i = 0; i < frames; ++i) left[i] *= gain[i];
+    for (int i = 0; i < frames; ++i) right[i] *= gain[i];
+}
 
+// The gain changes at once when the settings do, which clicks: a knob that is
+// turned would crackle. So the difference to the gain before fades out over the
+// new one. In and out of bypass goes the same way, as a gain of 1.
+void DynamicsProcessor::leadOver(float* gain, int frames) noexcept {
+    if (changed_) offset_ = total_ - gain[0];
+    changed_ = false;
+    if (offset_ != 0.0f) {
+        for (int i = 0; i < frames; ++i) {
+            gain[i] += offset_;
+            offset_ *= law_.fade;
+        }
+        if (std::fabs(offset_) < 1.0e-6f) offset_ = 0.0f;
+    }
+    total_ = gain[frames - 1];
+}
+
+// What to multiply each sample with: the trims, the curve and the mix.
+void DynamicsProcessor::work(const float* left, const float* right, float* gain, int frames) noexcept {
     // The detector hears the louder side. The high-pass shapes what it hears
     // only: the audio path is untouched.
     float heardL[kRun] = {};
     float heardR[kRun] = {};
-    std::copy_n(inL, frames, heardL);
-    std::copy_n(inR, frames, heardR);
+    for (int i = 0; i < frames; ++i) heardL[i] = left[i] * law_.inputGain;
+    for (int i = 0; i < frames; ++i) heardR[i] = right[i] * law_.inputGain;
     if (law_.sidechain)
         dsp::applyBiquad(heardL, heardR, frames, law_.sidechainFilter, sidechainL1_, sidechainL2_, sidechainR1_,
                          sidechainR2_);
@@ -136,18 +165,9 @@ void DynamicsProcessor::processRun(float* left, float* right, int frames) noexce
         Quad::max(Quad::load(heardL + i).abs(), Quad::load(heardR + i).abs()).store(level + i);
     }
 
-    float gain[kRun];
     if (effect_.type == DynamicsEffectType::Gate) gateGain(level, gain, frames);
     else compressorGain(level, gain, frames);
-
-    const float mix = law_.mix;
-    if (mix >= 1.0f) {
-        for (int i = 0; i < frames; ++i) left[i] = inL[i] * gain[i];
-        for (int i = 0; i < frames; ++i) right[i] = inR[i] * gain[i];
-    } else if (mix > 0.0f) {
-        for (int i = 0; i < frames; ++i) left[i] += (inL[i] * gain[i] - left[i]) * mix;
-        for (int i = 0; i < frames; ++i) right[i] += (inR[i] * gain[i] - right[i]) * mix;
-    }
+    for (int i = 0; i < frames; ++i) gain[i] = gain[i] * law_.wet + law_.dry;
 }
 
 void DynamicsProcessor::compressorGain(const float* level, float* gain, int frames) noexcept {
