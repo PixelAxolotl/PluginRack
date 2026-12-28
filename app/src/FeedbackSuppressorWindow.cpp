@@ -145,15 +145,20 @@ double detectorFilterDbAt(double freq, float highPassHz, float lowPassHz,
 void FeedbackSuppressorGraph::setNotches(const float* freqs, const float* depthsDb, int count) {
     // No frequencies means nothing to plot: clear rather than read nullptr.
     // depthsDb falling back to 0 dB is harmless, so only it stays optional.
+    const int before = notchCount;
     notchCount = freqs == nullptr
                      ? 0
                      : juce::jlimit(0, static_cast<int>(notchFreqs.size()), count);
+    // Asked thirty times a second, and most of the time nothing rings.
+    bool changed = notchCount != before;
     for (int i = 0; i < notchCount; ++i) {
         const auto index = static_cast<std::size_t>(i);
+        const float depthDb = depthsDb != nullptr ? depthsDb[i] : 0.0f;
+        changed = changed || notchFreqs[index] != freqs[i] || notchDepthsDb[index] != depthDb;
         notchFreqs[index] = freqs[i];
-        notchDepthsDb[index] = depthsDb != nullptr ? depthsDb[i] : 0.0f;
+        notchDepthsDb[index] = depthDb;
     }
-    repaint();
+    if (changed) repaint();
 }
 
 void FeedbackSuppressorGraph::setSpectrum(const std::vector<float>& values) {

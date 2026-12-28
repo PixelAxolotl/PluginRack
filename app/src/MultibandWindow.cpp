@@ -418,11 +418,15 @@ void MultibandWindow::timerCallback() {
     double dt = lastTimerSeconds > 0.0 ? nowSeconds - lastTimerSeconds : 0.016;
     dt = juce::jlimit(0.001, 0.25, dt);
     lastTimerSeconds = nowSeconds;
+    float inputPeak = 0.0f;
+    for (std::size_t i = 0; i < static_cast<std::size_t>(kAnalyzerFftSize); ++i)
+        inputPeak = std::max(inputPeak, std::max(std::abs(tapL[i]), std::abs(tapR[i])));
     for (std::size_t b = 0; b < bandCount; ++b) {
         const auto coeffs = pluginrack::multibandBandCoefficients(effect.bands[b], sampleRateHz);
         float s1L = 0.0f, s2L = 0.0f, s1R = 0.0f, s2R = 0.0f;
         float peak = 0.0f;
-        for (int i = 0; i < kAnalyzerFftSize; ++i) {
+        // Silence stays silent in every band.
+        for (int i = 0; inputPeak >= kSilentTapPeak && i < kAnalyzerFftSize; ++i) {
             const std::size_t idx = static_cast<std::size_t>(i);
             const float bl = pluginrack::dsp::applyBiquadSample(tapL[idx], coeffs, s1L, s2L);
             const float br = pluginrack::dsp::applyBiquadSample(tapR[idx], coeffs, s1R, s2R);
