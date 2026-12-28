@@ -12,6 +12,7 @@
 
 #include "AudioEngine.h"
 #include "DeviceStream.h"
+#include "support/EngineHarness.h"
 
 namespace {
 
@@ -284,4 +285,74 @@ TEST_CASE("staged restore runs its pre-commit hook before the rig swaps") {
     CHECK(finished.isEmpty());
     CHECK(findChannelIn(engine, channelId) != nullptr);
     CHECK(channelGainIn(engine.makeScene(false), channelId) == -6.0f);
+}
+
+TEST_CASE("a loading scene leaves the listening and audio settings of the old rig alone") {
+    // Listen mode with channel 1 soloed: the main mix still carries both.
+    pluginrack::Scene old;
+    for (std::uint32_t id : {1u, 2u}) {
+        pluginrack::Channel channel;
+        channel.id = id;
+        channel.name = "ch";
+        channel.layout = pluginrack::ChannelLayout::Stereo;
+        channel.soloed = id == 1;
+        old.channels.push_back(channel);
+        pluginrack::Route route;
+        route.channelId = id;
+        route.outputId = 3;
+        old.routes.push_back(route);
+    }
+    for (std::uint32_t id : {3u, 4u}) {
+        pluginrack::Output output;
+        output.id = id;
+        output.name = "out";
+        output.monitor = id == 4;
+        old.outputs.push_back(output);
+    }
+    old.soloMode = pluginrack::SoloMode::Listen;
+
+    EngineHarness harness(old);
+    auto& engine = harness.engine();
+    const std::vector<float> tone(256, 0.25f);
+    const auto mainLevel = [&] {
+        harness.renderBlock({{tone, tone}, {tone, tone}});
+        return harness.output(0).getMagnitude(0, 0, 256);
+    };
+    const float both = mainLevel();
+    REQUIRE(both > 0.3f);  // two centre-panned channels
+    const auto settingsBefore = engine.getDeviceSettings();
+
+    auto next = old;
+    next.soloMode = pluginrack::SoloMode::SoloInPlace;
+    next.listenAfterFader = true;
+    next.audio = settingsBefore;
+    next.audio->inputBuffer = 128;
+    next.audio->outputBuffer = 128;
+    next.audio->slicedRender = !settingsBefore.slicedRender;
+    next.audio->latencyCompensation = !*settingsBefore.latencyCompensation;
+
+    const auto unchanged = [&] {
+        CHECK(engine.isListenSolo());
+        CHECK_FALSE(engine.isListenAfterFader());
+        CHECK(engine.getDeviceSettings() == settingsBefore);
+        CHECK(mainLevel() == both);
+    };
+    for (const bool staged : {false, true}) {
+        engine.setStagedRecall(staged);
+        REQUIRE(engine.beginSceneRestore(next, false, {}, true).isEmpty());
+        {
+            INFO("while the scene loads");
+            unchanged();
+        }
+        REQUIRE(engine.cancelSceneRestore("cancelled"));
+        {
+            INFO("after cancelling");
+            unchanged();
+        }
+    }
+
+    CHECK(runStagedRestore(engine, next).isEmpty());
+    CHECK_FALSE(engine.isListenSolo());
+    CHECK(engine.isListenAfterFader());
+    CHECK(engine.getDeviceSettings() == *next.audio);
 }

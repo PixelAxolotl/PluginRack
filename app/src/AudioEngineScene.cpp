@@ -1076,6 +1076,17 @@ void AudioEngine::prepareRestoreStrips(SceneRestoreJob& job, int frames, double 
     }
 }
 
+void AudioEngine::applyRestoreTuningLocked(const SceneRestoreJob& job) {
+    if (!job.audio.has_value()) return;
+    applySettingsValues(*job.audio);
+    setWatchedDevices(job.audio->watchedDevices);
+}
+
+void AudioEngine::applyRestoreSoloModeLocked(const SceneRestoreJob& job) {
+    listenSolo_.store(job.listenSolo);
+    listenAfterFader_.store(job.listenAfterFader);
+}
+
 juce::String AudioEngine::commitSceneRestore() {
     if (restoreJob_ == nullptr) return {};
     // A recall (clock still running) with the same strip graph can swap strips
@@ -1155,6 +1166,8 @@ juce::String AudioEngine::commitSceneRestoreWholeRig() {
         const double restoreRate = currentSampleRate > 0.0 ? currentSampleRate : job.sampleRate;
         if (restoreFrames != preparedFrames || restoreRate != preparedRate)
             prepareRestoreStrips(job, restoreFrames, restoreRate, job.routes, job.busSends);
+        applyRestoreTuningLocked(job);
+        applyRestoreSoloModeLocked(job);
         // Fill the null placeholders with the live strips they stand for. This
         // is the per-strip swap: only strips that were actually rebuilt move
         // through oldChannels/oldOutputs and get destroyed after the lock.
@@ -1346,6 +1359,10 @@ juce::String AudioEngine::commitSceneRestorePerStrip() {
         for (auto& rebuilt : job.channels) {
             if (rebuilt) pendingSwaps.push_back(std::move(rebuilt));
         }
+        applyRestoreTuningLocked(job);
+        // Solo in place silences channels, so it waits for the last channel to
+        // bring its new solo button. Listen leaves the main mix alone.
+        if (job.listenSolo || pendingSwaps.empty()) applyRestoreSoloModeLocked(job);
         // Reused outputs and buses arrive as null placeholders. Fill them from
         // the live strips before anything rebuilds a plan, exactly as the
         // wholesale commit does: leaving nulls in the vector made
@@ -1435,6 +1452,7 @@ juce::String AudioEngine::commitSceneRestorePerStrip() {
         std::unique_ptr<Channel> previous;
         {
             const juce::ScopedLock lock(stateLock);
+            if (&rebuilt == &pendingSwaps.back()) applyRestoreSoloModeLocked(job);
             const auto slot = std::find_if(channels.begin(), channels.end(),
                                            [id](const auto& candidate) {
                                                return candidate != nullptr

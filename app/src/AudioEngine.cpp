@@ -5526,13 +5526,11 @@ juce::String AudioEngine::prepareSceneRestore(const pluginrack::Scene& scene, bo
     const auto sameForReuse = [](const auto& saved, const auto& live) { return saved == live; };
     auto& job = *restoreJob_;
     job.openDevicesNow = openDevicesNow;
-    // Tuning first: the stream open below must already use the saved buffer
-    // sizes and modes. Scenes written before schema 4 carry no tuning block,
-    // and loading one leaves the live settings alone.
-    if (scene.audio.has_value()) {
-        applySettingsValues(*scene.audio);
-        setWatchedDevices(scene.audio->watchedDevices);
-    }
+    // The old rig keeps playing until the commit, so tuning and solo mode wait
+    // in the job. Nothing below reads them.
+    job.audio = scene.audio;
+    job.listenSolo = scene.soloMode == pluginrack::SoloMode::Listen;
+    job.listenAfterFader = scene.listenAfterFader;
     double sampleRate;
     int bufferSize;
     std::map<std::uint32_t, juce::String> savedInputDevices;
@@ -5568,8 +5566,6 @@ juce::String AudioEngine::prepareSceneRestore(const pluginrack::Scene& scene, bo
     auto& maxOutputId = job.maxOutputId;
     job.sampleRate = sampleRate;
     job.bufferSize = bufferSize;
-    listenSolo_.store(scene.soloMode == pluginrack::SoloMode::Listen);
-    listenAfterFader_.store(scene.listenAfterFader);
 
     for (const auto& savedChannel : scene.channels) {
         if (reuseUnchangedStrips) {

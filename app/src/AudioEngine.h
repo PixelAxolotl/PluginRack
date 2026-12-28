@@ -1769,6 +1769,11 @@ private:
         std::uint32_t maxChannelId = 0;
         std::uint32_t maxOutputId = 0;
         bool openDevicesNow = false;
+        // Scenes written before schema 4 carry no tuning block, and loading
+        // one leaves the live settings alone.
+        std::optional<pluginrack::AudioSettings> audio;
+        bool listenSolo = false;
+        bool listenAfterFader = false;
         // A scene recall keeps the device streams and their render hook alive;
         // only a full load that may reopen devices parks the clock.
         bool keepClockRunning = false;
@@ -1819,6 +1824,11 @@ private:
     // The two commit shapes. The dispatcher above picks one per job.
     juce::String commitSceneRestoreWholeRig();
     juce::String commitSceneRestorePerStrip();
+    // Both need stateLock. The tuning goes in while the old strips are still in
+    // place, so their streams are the ones told to reopen; the solo mode goes
+    // in with the strips whose solo buttons it reads.
+    void applyRestoreTuningLocked(const SceneRestoreJob& job);
+    void applyRestoreSoloModeLocked(const SceneRestoreJob& job);
     // True when the job keeps every strip the live rig already has, in the
     // same order, so a per-strip swap can publish the target order once and
     // then replace one channel at a time.
