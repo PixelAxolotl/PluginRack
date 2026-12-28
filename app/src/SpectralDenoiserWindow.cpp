@@ -585,13 +585,13 @@ void SpectralDenoiserWindow::refreshStatus() {
     }
 }
 
+SpectralDenoiserWindow::~SpectralDenoiserWindow() {
+    // Here and not on the close button: in the Rack another card or strip
+    // replaces the panel without closing it first.
+    if (effect.listen) audioEngine.endDenoiserListen(targetId, outputStrip);
+}
+
 void SpectralDenoiserWindow::closeButtonPressed() {
-    // Listen is a monitoring state, not a scene setting; leave the effect in
-    // its normal mode if the editor is closed while it is engaged.
-    if (effect.listen) {
-        effect.listen = false;
-        if (apply) apply(effect, false);
-    }
     if (onClose) onClose();
 }
 

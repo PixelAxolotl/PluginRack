@@ -208,6 +208,30 @@ TEST_CASE("a strip is announced while it is still there, and only if it goes") {
     CHECK(announced == expected);
 }
 
+TEST_CASE("the denoiser stops playing only the noise when its editor goes") {
+    AudioEngine engine;
+    const auto channel = engine.getChannels().front()->id;
+    const auto bus = engine.addBus({});
+    auto effect = pluginrack::makeDefaultSpectralDenoiserEffect(1);
+    effect.listen = true;
+    effect.reductionDb = 7.0f;
+    engine.setChannelSpectralDenoisers(channel, {effect});
+    engine.setOutputSpectralDenoisers(bus, {effect});
+    engine.endDenoiserListen(channel, false);
+    engine.endDenoiserListen(bus, true);
+    engine.endDenoiserListen(999, false); // the strip can be gone by then
+    for (const auto& now : {engine.getChannels().front()->spectralDenoiserEffects,
+                            engine.getBuses().front()->spectralDenoiserEffects}) {
+        REQUIRE(now.size() == 1);
+        CHECK_FALSE(now.front().listen);
+        CHECK(now.front().reductionDb == 7.0f);
+    }
+    // Nothing to end, nothing to rebuild.
+    const auto before = engine.getStructureRevision();
+    engine.endDenoiserListen(channel, false);
+    CHECK(engine.getStructureRevision() == before);
+}
+
 TEST_CASE("adding or removing an effect leaves the others of its kind playing") {
     auto scene = twoChannelScene();
     auto echo = pluginrack::makeDefaultDelayEffect(5);

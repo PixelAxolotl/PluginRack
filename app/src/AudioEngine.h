@@ -1441,6 +1441,9 @@ public:
                                      const std::vector<pluginrack::FeedbackSuppressorEffect>& effects);
     void setChannelSpectralDenoisers(std::uint32_t channelId,
                                      const std::vector<pluginrack::SpectralDenoiserEffect>& effects);
+    // Listen plays only what the denoiser takes out. It belongs to the open
+    // editor: left on, a strip sends nothing but noise and nothing shows why.
+    void endDenoiserListen(std::uint32_t stripId, bool isOutput);
     void setOutputSpectralDenoisers(std::uint32_t outputId,
                                     const std::vector<pluginrack::SpectralDenoiserEffect>& effects);
     // Test-tone generator chain items.

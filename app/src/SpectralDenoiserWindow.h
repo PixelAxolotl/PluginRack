@@ -62,7 +62,7 @@ public:
                            const pluginrack::SpectralDenoiserEffect& initialEffect,
                            AudioEngine& engine, bool isOutput, std::uint32_t stripId,
                            ApplyCallback apply);
-    ~SpectralDenoiserWindow() override = default;
+    ~SpectralDenoiserWindow() override;
 
     void resized() override;
     void paint(juce::Graphics& g) override;

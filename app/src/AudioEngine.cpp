@@ -5156,6 +5156,17 @@ void AudioEngine::setOutputSpectralDenoisers(std::uint32_t outputId, const std::
     setStripEffects(&AudioEngine::findOutput, outputId, &Output::spectralDenoiserEffects,
                     &Output::spectralDenoiserProcessors, effects);
 }
+void AudioEngine::endDenoiserListen(std::uint32_t stripId, bool isOutput) {
+    const auto end = [&](auto* strip, auto setEffects) {
+        if (strip == nullptr) return;
+        auto effects = strip->spectralDenoiserEffects;
+        bool listening = false;
+        for (auto& effect : effects) listening |= std::exchange(effect.listen, false);
+        if (listening) (this->*setEffects)(stripId, effects);
+    };
+    if (isOutput) end(findOutput(stripId), &AudioEngine::setOutputSpectralDenoisers);
+    else end(findChannel(stripId), &AudioEngine::setChannelSpectralDenoisers);
+}
 void AudioEngine::setChannelGenerators(std::uint32_t channelId, const std::vector<pluginrack::GeneratorEffect>& effects) {
     setStripEffects(&AudioEngine::findChannel, channelId, &Channel::generatorEffects,
                     &Channel::generatorProcessors, effects);
