@@ -430,6 +430,14 @@ void FilePlayer::pull(float* left, float* right, int frames) noexcept {
             underran = true;
             continue;
         }
+        if (slot.wraps && playTime_ == slot.t0 && !loop_.load(std::memory_order_acquire)) {
+            // Loop was switched off after the reader had started over: the file
+            // ends here instead of playing once more from the top.
+            int expected = static_cast<int>(State::Playing);
+            state_.compare_exchange_strong(expected, static_cast<int>(State::Ended));
+            pos = length_;
+            break;
+        }
         const std::uint64_t slotEnd = slot.t0 + static_cast<std::uint64_t>(slot.frames);
         if (slotEnd <= playTime_) {
             // Arrived after its time: skipped to keep the track aligned.
@@ -499,14 +507,14 @@ void FilePlayer::readerLoop() {
         float* left = slotLeft(index);
         float* right = left + kSlotFrames;
         const bool looping = loop_.load(std::memory_order_acquire);
-        if (stream_->position() >= stream_->lengthFrames() && looping &&
-            stream_->lengthFrames() > 0) {
-            stream_->seek(0);
-        }
+        const bool wraps = stream_->position() >= stream_->lengthFrames() && looping &&
+                           stream_->lengthFrames() > 0;
+        if (wraps) stream_->seek(0);
         const std::uint64_t filePos = stream_->position();
         const int n = stream_->read(left, right, kSlotFrames);
         Slot& slot = meta_[index];
         slot.gen = myGen;
+        slot.wraps = wraps;
         slot.t0 = timeline;
         if (n <= 0) {
             slot.eos = true;

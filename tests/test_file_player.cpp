@@ -901,6 +901,45 @@ TEST_CASE("resuming a group follows the longest track, not the first") {
     CHECK(longTrack.positionFrames() == 30000);
 }
 
+TEST_CASE("turning loop off ends the file at the end of the current pass") {
+    // The file is shorter than the ring, so the reader has long started over
+    // when loop is switched off.
+    TempDir dir;
+    const std::string path = dir.file("short.wav");
+    const int frames = 20000;
+    REQUIRE(writeStreaming(path, makeSignal(frames, 1, rampSample), 1, 48000,
+                           WavSampleFormat::Float32));
+    FilePlayer player;
+    REQUIRE(player.open(path, 48000, 512));
+    player.setLoop(true);
+    for (int wait = 0; wait < 400 && player.queuedSlots() < 60; ++wait)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    REQUIRE(player.queuedSlots() >= 60); // three passes ahead
+    player.play();
+    std::vector<float> left(500);
+    std::vector<float> right(500);
+    std::vector<float> heard;
+    const auto pull = [&] {
+        player.pull(left.data(), right.data(), 500);
+        heard.insert(heard.end(), left.begin(), left.end());
+    };
+    // Into the second pass, which goes on to its end.
+    while (heard.size() < 25000) pull();
+    player.setLoop(false);
+    for (int i = 0; i < 100 && player.isPlaying(); ++i) pull();
+    CHECK(player.state() == FilePlayer::State::Ended);
+    CHECK(player.positionFrames() == static_cast<std::uint64_t>(frames));
+    REQUIRE(heard.size() >= 2u * static_cast<std::size_t>(frames));
+    REQUIRE(heard.size() <= 2u * static_cast<std::size_t>(frames) + 500u);
+    int wrong = 0;
+    for (std::size_t i = 0; i < heard.size(); ++i) {
+        const int at = static_cast<int>(i);
+        const float expected = at < 2 * frames ? rampSample(at % frames, 0) : 0.0f;
+        if (heard[i] != expected) ++wrong;
+    }
+    CHECK(wrong == 0);
+}
+
 TEST_CASE("turning loop on after the reader reached the end still loops") {
     TempDir dir;
     REQUIRE(writeStreaming(dir.file("a.wav"), makeSignal(512, 1, rampSample), 1, 48000,

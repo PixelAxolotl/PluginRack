@@ -179,6 +179,7 @@ private:
     struct Slot {
         std::uint32_t gen = 0;
         bool eos = false;
+        bool wraps = false; // a looping file starts over with this slot
         int frames = 0;
         std::uint64_t t0 = 0;      // play-time frame of the slot's first sample
         std::uint64_t filePos = 0; // file position of its first sample
