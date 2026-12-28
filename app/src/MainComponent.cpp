@@ -1428,6 +1428,13 @@ void MainComponent::updateRecordReadout() {
                                                   : juce::String("The last take had a recording error."));
         return;
     }
+    // The count lasts until the next take starts.
+    if (audioEngine.getRecordDroppedFrames() > 0) {
+        toolbar.setRecordState(false, "LAST TAKE HAS GAPS", true,
+                               "The disk could not keep up. What it could not take in time is "
+                               "silent in the files.");
+        return;
+    }
     // Disk estimate shown before arming/starting.
     const auto armed = audioEngine.getArmedTrackSpecs();
     if (armed.empty()) {

@@ -332,6 +332,7 @@ if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
         tests/test_live_controls.cpp
         tests/test_settings_page.cpp
         tests/test_patches_view.cpp
+        tests/test_record_page.cpp
         src/AudioEngine.cpp
         src/AudioEngineInternal.cpp
         src/AudioEngineScene.cpp
@@ -356,7 +357,9 @@ if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
         src/SettingsView.cpp
         src/PatchesView.cpp
         src/ParameterMetadata.cpp
-        src/Theme.cpp)
+        src/Theme.cpp
+        src/PatchView.cpp
+        src/RecordView.cpp)
 
     target_compile_features(pluginrack_app_tests PRIVATE cxx_std_20)
     target_include_directories(pluginrack_app_tests PRIVATE src)

@@ -672,6 +672,12 @@ void RecordView::updateStatus() {
                          theme::amber(), error);
         return;
     }
+    // The count lasts until the next take starts.
+    if (audioEngine.getRecordDroppedFrames() > 0) {
+        header.setStatus("Last take has gaps - the disk could not keep up", theme::amber(),
+                         "What the disk could not take in time is silent in the files.");
+        return;
+    }
     const auto armed = audioEngine.getArmedTrackSpecs();
     if (armed.empty()) {
         header.setStatus("No tracks armed");
