@@ -346,6 +346,23 @@ pluginrack::Scene AudioEngine::makeScene(bool includePluginState) const {
     return scene;
 }
 
+namespace {
+// Whether a strip already is what a scene wants. When its plugin settings were
+// captured does not matter.
+template <typename Strip>
+bool sameStrip(Strip now, Strip wanted) {
+    for (auto* strip : {&now, &wanted}) {
+        for (auto& insert : strip->inserts) {
+            insert.pluginStateStale = insert.pluginStateUnavailable = false;
+            insert.pluginStateCapturedAtMs = 0;
+        }
+    }
+    return now == wanted;
+}
+} // namespace
+
+// Leaves alone what does not change: each value set takes the lock the mixer
+// needs, and a big rig has more than a thousand.
 juce::String AudioEngine::applySceneValues(const pluginrack::Scene& scene,
                                            const pluginrack::Scene& live) {
     if (isSceneRestoreActive()) return "The scene is still loading.";
@@ -361,6 +378,7 @@ juce::String AudioEngine::applySceneValues(const pluginrack::Scene& scene,
         const auto was = std::find_if(
             live.channels.begin(), live.channels.end(),
             [&](const pluginrack::Channel& candidate) { return candidate.id == channel->id; });
+        if (was != live.channels.end() && sameStrip(*was, *wanted)) continue;
 
         setChannelGain(channel->id, wanted->gainDb);
         setRecordName(pluginrack::RecordSourceKind::Channel, channel->id,
@@ -440,6 +458,7 @@ juce::String AudioEngine::applySceneValues(const pluginrack::Scene& scene,
         const auto was = std::find_if(
             live.outputs.begin(), live.outputs.end(),
             [&](const pluginrack::Output& candidate) { return candidate.id == output->id; });
+        if (was != live.outputs.end() && sameStrip(*was, *wanted)) continue;
 
         setOutputGain(output->id, wanted->gainDb);
         setRecordName(pluginrack::RecordSourceKind::Output, output->id,
@@ -521,6 +540,7 @@ juce::String AudioEngine::applySceneValues(const pluginrack::Scene& scene,
         const auto was = std::find_if(
             live.buses.begin(), live.buses.end(),
             [&](const pluginrack::Bus& candidate) { return candidate.id == bus->id; });
+        if (was != live.buses.end() && sameStrip(*was, *wanted)) continue;
 
         setBusTrim(bus->id, wanted->trimDb);
         setRecordName(pluginrack::RecordSourceKind::Bus, bus->id,
@@ -594,25 +614,32 @@ juce::String AudioEngine::applySceneValues(const pluginrack::Scene& scene,
     // Send levels are value data: applying them keeps plugin instances and
     // editors alive, while the diff classifies a route added or removed as
     // structural.
+    const auto unchanged = [](const auto& now, const auto& wanted) {
+        return std::find(now.begin(), now.end(), wanted) != now.end();
+    };
     for (const auto& route : scene.routes) {
+        if (unchanged(live.routes, route)) continue;
         setSendGainL(route.channelId, route.outputId, route.sendGainDb);
         setSendGainR(route.channelId, route.outputId,
                      route.sendGainDbR.value_or(route.sendGainDb));
         setSendDestTap(route.channelId, route.outputId, route.destTap);
     }
     for (const auto& send : scene.busSends) {
+        if (unchanged(live.busSends, send)) continue;
         setBusSend(send.channelId, send.busId, send.sendGainDb,
                    send.sendGainDbR.value_or(send.sendGainDb));
         setBusSendTap(send.channelId, send.busId, send.tap);
         setBusSendDestTap(send.channelId, send.busId, send.destTap);
     }
     for (const auto& route : scene.busRoutes) {
+        if (unchanged(live.busRoutes, route)) continue;
         setBusRoute(route.busId, route.outputId, route.sendGainDb,
                     route.sendGainDbR.value_or(route.sendGainDb));
         setBusRouteTap(route.busId, route.outputId, route.tap);
         setBusRouteDestTap(route.busId, route.outputId, route.destTap);
     }
     for (const auto& send : scene.busBusSends) {
+        if (unchanged(live.busBusSends, send)) continue;
         setBusBusSend(send.fromBusId, send.toBusId, send.sendGainDb,
                       send.sendGainDbR.value_or(send.sendGainDb));
         setBusBusSendTap(send.fromBusId, send.toBusId, send.tap);

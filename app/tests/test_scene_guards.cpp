@@ -54,6 +54,25 @@ TEST_CASE("value recall carries strip record names") {
     REQUIRE(recalled.buses[0].recordName == "Plate");
 }
 
+TEST_CASE("value recall leaves alone what does not change") {
+    AudioEngine engine;
+    engine.addChannel();
+    engine.addBus("Bus");
+    const auto live = engine.makeScene();
+    const auto before = engine.getStructureRevision();
+    REQUIRE(engine.applySceneValues(live, live).isEmpty());
+    CHECK(engine.getStructureRevision() == before);
+
+    auto target = live;
+    target.channels[1].gainDb = -6.0f;
+    target.buses[0].trimDb = 3.0f;
+    REQUIRE(engine.applySceneValues(target, live).isEmpty());
+    const auto recalled = engine.makeScene();
+    CHECK(recalled.channels[0] == live.channels[0]);
+    CHECK(recalled.channels[1] == target.channels[1]);
+    CHECK(recalled.buses[0] == target.buses[0]);
+}
+
 TEST_CASE("record names are sanitized and drop a wav suffix") {
     AudioEngine engine;
     const auto channelId = engine.getChannels().front()->id;
