@@ -281,6 +281,7 @@ private:
     float inputRmsAccum_ = 0.0f;
     float outputRmsAccum_ = 0.0f;
     int rmsCount_ = 0;
+    bool resting_ = false; // bypassed, with nothing left to clear
     float sensitivityLinear_ = 0.0031622777f;
     bool gateOpen_ = false;
     // Sample-clocked gate: a short ring of per-sample energy plus a running
@@ -336,6 +337,7 @@ private:
     void clearAnalysisHistory() noexcept;
     void clearCandidates() noexcept;
     void closeGate() noexcept;
+    void rest() noexcept;
 };
 
 } // namespace pluginrack

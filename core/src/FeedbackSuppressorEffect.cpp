@@ -172,6 +172,7 @@ FeedbackSuppressorProcessor& FeedbackSuppressorProcessor::operator=(
     inputRmsAccum_ = other.inputRmsAccum_;
     outputRmsAccum_ = other.outputRmsAccum_;
     rmsCount_ = other.rmsCount_;
+    resting_ = other.resting_;
     sensitivityLinear_ = other.sensitivityLinear_;
     gateOpen_ = other.gateOpen_;
     gateEnergy_ = other.gateEnergy_;
@@ -375,7 +376,6 @@ void FeedbackSuppressorProcessor::reset() noexcept {
 void FeedbackSuppressorProcessor::clearAnalysisHistory() noexcept {
     analysisWrite_ = 0;
     analysisCount_ = 0;
-    framesSinceAnalysis_ = 0;
     for (auto& buffer : analysisBuffer_) std::fill(buffer.begin(), buffer.end(), 0.0f);
     inputRmsAccum_ = 0.0f;
     outputRmsAccum_ = 0.0f;
@@ -519,6 +519,7 @@ void FeedbackSuppressorProcessor::closeGate() noexcept {
     for (auto& depth : publishedDepths_) depth.store(0.0f, std::memory_order_relaxed);
     publishedCount_.store(0, std::memory_order_relaxed);
     clearAnalysisHistory();
+    framesSinceAnalysis_ = 0;
     gateOpen_ = false;
     gateClosedSamples_ = 0;
 }
@@ -1190,16 +1191,23 @@ void FeedbackSuppressorProcessor::updateNotches(
     publishedCount_.store(count, std::memory_order_relaxed);
 }
 
+// Bypassed: forgets the audio it holds, the detector's and that inside the cuts,
+// so none of it comes out later. The cuts themselves are there again right away.
+void FeedbackSuppressorProcessor::rest() noexcept {
+    clearAnalysisHistory();
+    resetGate();
+    for (auto& notch : notches_) notch.z1L = notch.z2L = notch.z1R = notch.z2R = 0.0f;
+    publishedCount_.store(0, std::memory_order_relaxed);
+    resting_ = true;
+}
+
 void FeedbackSuppressorProcessor::process(float* left, float* right, int frames) noexcept {
     if (left == nullptr || right == nullptr || frames <= 0) return;
     if (effect_.bypassed) {
-        publishedCount_.store(0, std::memory_order_relaxed);
-        reductionDb_ = 0.0f;
-        resetAnalysisHighPass();
-        resetAnalysisLowPass();
-        resetGate();
+        if (!resting_) rest();
         return;
     }
+    resting_ = false;
 
     // The detector gate is clocked per sample inside the render loop below.
     // A block-level RMS test lets a single quiet 64-frame callback near a bass
@@ -1207,11 +1215,11 @@ void FeedbackSuppressorProcessor::process(float* left, float* right, int frames)
     // the rolling 50 ms energy sum cannot be fooled that way. Cuts that are
     // already open still run Hold and Release while the gate is closed.
     const int n = kLowAnalysisSize;
-    // Analyze inside large host blocks too. A single 16k-frame call would
-    // otherwise finish before the detector ever ran, leaving the first block
-    // untouched and delaying every cut until the next callback.
-    for (int start = 0; start < frames; start += kAnalysisInterval) {
-        const int chunk = std::min(kAnalysisInterval, frames - start);
+    // Stop wherever the next pass is due, so the passes keep their distance
+    // whatever the block size is. Confirmation and Hold count passes: waiting
+    // for the end of a 480-frame block made both take twice as long.
+    for (int start = 0, chunk = 0; start < frames; start += chunk) {
+        chunk = std::min(kAnalysisInterval - framesSinceAnalysis_, frames - start);
         for (int i = 0; i < chunk; ++i) {
             const int index = start + i;
             // Sanitize at the read: a single non-finite sample used to enter
@@ -1326,18 +1334,16 @@ void FeedbackSuppressorProcessor::process(float* left, float* right, int frames)
         }
 
         framesSinceAnalysis_ += chunk;
+        if (framesSinceAnalysis_ < kAnalysisInterval) continue;
+        framesSinceAnalysis_ = 0;
         if (gateOpen_) {
-            if (analysisCount_ >= kHighAnalysisSize && framesSinceAnalysis_ >= kAnalysisInterval) {
-                analyze();
-                framesSinceAnalysis_ = 0;
-            }
-        } else if (framesSinceAnalysis_ >= kAnalysisInterval) {
+            if (analysisCount_ >= kHighAnalysisSize) analyze();
+        } else {
             // No new detections: advance hold/release on the surviving cuts.
             // Candidates are frozen, not aged, because the kept history is
             // still valid and only the level dipped.
             detections_.clear();
             updateNotches(detections_, false);
-            framesSinceAnalysis_ = 0;
         }
     }
 
