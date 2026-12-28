@@ -4,8 +4,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 
 namespace pluginrack {
+
+using dsp::Quad;
 
 LimiterEffect makeDefaultLimiterEffect(std::uint32_t id) {
     LimiterEffect effect;
@@ -52,7 +55,6 @@ void LimiterProcessor::reset() noexcept {
     delayWrite_ = 0;
     for (auto& v : delayL_) v = 0.0f;
     for (auto& v : delayR_) v = 0.0f;
-    historyWrite_ = 0;
     for (auto& v : historyL_) v = 0.0f;
     for (auto& v : historyR_) v = 0.0f;
 }
@@ -68,6 +70,7 @@ int LimiterProcessor::lookaheadSamples() const noexcept {
 // look-ahead line still gives it that much notice before the peak leaves, so
 // the audio path, its delay and the reported latency are untouched.
 void LimiterProcessor::designTruePeakKernel() {
+    truePeakReach_ = 1.0f;
     constexpr double taps = static_cast<double>(kTruePeakTaps);
     constexpr double centre = (kTruePeakTaps - 1) * 0.5;
     constexpr double twoPi = 2.0 * dsp::kPi;
@@ -89,11 +92,13 @@ void LimiterProcessor::designTruePeakKernel() {
         }
         // Unity DC gain: a steady level must read as itself.
         const float scale = static_cast<float>(1.0 / sum);
+        float reach = 0.0f;
         for (int tap = 0; tap < kTruePeakTaps; ++tap) {
             truePeakKernel_[phase][tap] *= scale;
+            reach += std::fabs(truePeakKernel_[phase][tap]);
         }
+        truePeakReach_ = std::max(truePeakReach_, reach * 1.0001f); // with room for rounding
     }
-    truePeakKernelReady_ = true;
 }
 
 void LimiterProcessor::ensureDelay() {
@@ -139,66 +144,105 @@ float LimiterProcessor::pushNeededGain(float needed, int lookahead) noexcept {
 void LimiterProcessor::process(float* left, float* right, int frames) noexcept {
     if (left == nullptr || right == nullptr || frames <= 0 || effect_.bypassed) return;
     if (delayCapacity_ <= 0) ensureDelay();
-    if (!truePeakKernelReady_) designTruePeakKernel();
+    if (truePeakReach_ <= 0.0f) designTruePeakKernel();
     const float inputGain = dsp::dbToGain(std::clamp(effect_.inputGainDb, -48.0f, 48.0f));
     const float ceilingGain = dsp::dbToGain(std::clamp(effect_.ceilingDb, -12.0f, 0.0f));
     const float release = dsp::smoothingCoeff(sampleRate_, std::clamp(effect_.releaseMs, 1.0f, 2000.0f));
     const int la = lookaheadSamples();
-    const int cap = delayCapacity_;
-    // The detector reads the newest sample while the output leaves through
-    // the delay line, so a gain change lands exactly la samples early. It
-    // reads the 4x interpolated peak, not just the sample peak, so a peak
-    // that only exists between two samples still opens the gain.
-    for (int i = 0; i < frames; ++i) {
-        float inL = left[i] * inputGain;
-        float inR = right[i] * inputGain;
-        // Sanitize before the delay ring: one NaN would otherwise circulate
-        // through the look-ahead line long after the input is clean again.
-        if (!std::isfinite(inL)) inL = 0.0f;
-        if (!std::isfinite(inR)) inR = 0.0f;
-        delayL_[static_cast<std::size_t>(delayWrite_)] = inL;
-        delayR_[static_cast<std::size_t>(delayWrite_)] = inR;
-        int read = delayWrite_ - la;
-        if (read < 0) read += cap;
-        if (++delayWrite_ >= cap) delayWrite_ = 0;
-        const float delayedL = la > 0 ? delayL_[static_cast<std::size_t>(read)] : inL;
-        const float delayedR = la > 0 ? delayR_[static_cast<std::size_t>(read)] : inR;
-        historyL_[historyWrite_] = inL;
-        historyR_[historyWrite_] = inR;
-        float level = std::max(std::fabs(inL), std::fabs(inR));
-        for (int phase = 0; phase < kTruePeakPhases; ++phase) {
-            float accL = 0.0f;
-            float accR = 0.0f;
-            int index = historyWrite_;
-            for (int tap = 0; tap < kTruePeakTaps; ++tap) {
-                const float k = truePeakKernel_[phase][tap];
-                accL += k * historyL_[index];
-                accR += k * historyR_[index];
-                if (--index < 0) index = kTruePeakTaps - 1;
-            }
-            level = std::max(level, std::max(std::fabs(accL), std::fabs(accR)));
-        }
-        historyWrite_ = (historyWrite_ + 1) % kTruePeakTaps;
-        const float needed = level > ceilingGain && level > 1.0e-8f ? ceilingGain / level : 1.0f;
-        // Attack instantly (lookahead gives the warning). A peak seen now
-        // leaves the delay line `la` samples later, so the gain may only rise
-        // as far as every peak still in the line allows. That holds it down
-        // for one peak and for a smaller one following it.
-        const float targetGain = pushNeededGain(std::min(1.0f, needed), la);
-        if (targetGain <= gain_) {
-            gain_ = targetGain;
-        } else {
-            gain_ += (targetGain - gain_) * release;
-        }
-        dsp::flushState(gain_);
-        const float finalL = delayedL * gain_;
-        const float finalR = delayedR * gain_;
-        left[i] = finalL; right[i] = finalR;
+    for (int count = 0; frames > 0; frames -= count, left += count, right += count) {
+        count = std::min(frames, kRun);
+        for (int i = 0; i < count; ++i) left[i] *= inputGain;
+        for (int i = 0; i < count; ++i) right[i] *= inputGain;
+        processRun(left, right, count, ceilingGain, release, la);
     }
     // The reduction meter is UI only: one log10 per block, not per sample.
     // gain_ after the loop is the gain the last emitted frame used, which is
     // exactly what the old per-sample write left in the meter.
     reductionDb_ = -dsp::gainToDb(gain_);
+}
+
+void LimiterProcessor::processRun(float* left, float* right, int frames, float ceiling, float release,
+                                  int lookahead) noexcept {
+    // The stretch with the samples before it in front, and zeros behind it: the
+    // detector takes four samples at a time.
+    struct Line {
+        float samples[kTruePeakTaps + kRun + Quad::kSize];
+        float* now() noexcept { return samples + kTruePeakTaps; }
+        Line(const float* before, const float* in, int count) noexcept {
+            std::copy_n(before, kTruePeakTaps, samples);
+            // Sanitize before the delay ring: one NaN would otherwise circulate
+            // through the look-ahead line long after the input is clean again.
+            dsp::copyFinite(in, now(), count);
+            std::fill_n(now() + count, Quad::kSize, 0.0f);
+        }
+    };
+    Line inL(historyL_, left, frames);
+    Line inR(historyR_, right, frames);
+    std::copy_n(inL.samples + frames, kTruePeakTaps, historyL_);
+    std::copy_n(inR.samples + frames, kTruePeakTaps, historyR_);
+
+    Quad highest = Quad::all(0.0f);
+    for (int i = 0; i < kTruePeakTaps + frames; i += Quad::kSize)
+        highest = Quad::max(highest, Quad::max(Quad::load(inL.samples + i).abs(), Quad::load(inR.samples + i).abs()));
+    float lanes[Quad::kSize];
+    highest.store(lanes);
+    const float loudest = *std::max_element(std::begin(lanes), std::end(lanes));
+
+    // Most of the time nothing comes near the ceiling, not even between two
+    // samples, and nothing in the line needs reduction any more.
+    const bool harmless = loudest * truePeakReach_ <= ceiling;
+    float level[kRun + Quad::kSize];
+    if (!harmless) {
+        // The detector reads the 4x interpolated peak, not just the sample peak,
+        // so a peak that only exists between two samples still opens the gain.
+        for (int i = 0; i < frames; i += Quad::kSize) {
+            const float* const l = inL.now() + i;
+            const float* const r = inR.now() + i;
+            Quad peak = Quad::max(Quad::load(l).abs(), Quad::load(r).abs());
+            for (const auto& kernel : truePeakKernel_) {
+                Quad sumL = Quad::all(kernel[0]) * Quad::load(l);
+                Quad sumR = Quad::all(kernel[0]) * Quad::load(r);
+                for (int tap = 1; tap < kTruePeakTaps; ++tap) {
+                    sumL = sumL + Quad::all(kernel[tap]) * Quad::load(l - tap);
+                    sumR = sumR + Quad::all(kernel[tap]) * Quad::load(r - tap);
+                }
+                peak = Quad::max(peak, Quad::max(sumL.abs(), sumR.abs()));
+            }
+            peak.store(level + i);
+        }
+    }
+
+    // The detector reads the newest sample while the output leaves through the
+    // delay line, so a gain change lands exactly `lookahead` samples early.
+    const int cap = delayCapacity_;
+    float* const ringL = delayL_.data();
+    float* const ringR = delayR_.data();
+    int write = delayWrite_;
+    float gain = gain_;
+    const bool idle = harmless && windowCount_ == 0;
+    if (idle) frameCounter_ += static_cast<std::uint32_t>(frames);
+    for (int i = 0; i < frames; ++i) {
+        ringL[write] = inL.now()[i];
+        ringR[write] = inR.now()[i];
+        int read = write - lookahead;
+        if (read < 0) read += cap;
+        if (++write >= cap) write = 0;
+        // Attack instantly (lookahead gives the warning). A peak seen now
+        // leaves the delay line `lookahead` samples later, so the gain may only
+        // rise as far as every peak still in the line allows. That holds it down
+        // for one peak and for a smaller one following it.
+        float targetGain = 1.0f;
+        if (!idle) {
+            const bool over = !harmless && level[i] > ceiling && level[i] > 1.0e-8f;
+            targetGain = pushNeededGain(over ? std::min(1.0f, ceiling / level[i]) : 1.0f, lookahead);
+        }
+        gain = targetGain <= gain ? targetGain : gain + (targetGain - gain) * release;
+        left[i] = ringL[read] * gain;
+        right[i] = ringR[read] * gain;
+    }
+    dsp::flushState(gain);
+    gain_ = gain;
+    delayWrite_ = write;
 }
 
 } // namespace pluginrack

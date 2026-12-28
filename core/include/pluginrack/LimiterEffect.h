@@ -52,12 +52,17 @@ private:
     int windowCount_ = 0;
     std::uint32_t frameCounter_ = 0;
     float reductionDb_ = 0.0f;
-    // Windowed-sinc interpolation kernels the true-peak detector reads.
+    // Samples handled in one go.
+    static constexpr int kRun = 64;
+    // The last inputs, oldest first, and the windowed-sinc interpolation kernels
+    // the true-peak detector reads them with.
     float historyL_[kTruePeakTaps] = {};
     float historyR_[kTruePeakTaps] = {};
-    int historyWrite_ = 0;
     float truePeakKernel_[kTruePeakPhases][kTruePeakTaps] = {};
-    bool truePeakKernelReady_ = false;
+    // No interpolated value is further above the samples it is made of.
+    float truePeakReach_ = 0.0f;
+    void processRun(float* left, float* right, int frames, float ceiling, float release,
+                    int lookahead) noexcept;
     void ensureDelay();
     void designTruePeakKernel();
     float pushNeededGain(float needed, int lookahead) noexcept;
