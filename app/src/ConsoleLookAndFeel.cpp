@@ -63,6 +63,8 @@ void ConsoleLookAndFeel::refreshColours() {
     setColour(juce::Slider::trackColourId, green());
     setColour(juce::Slider::backgroundColourId, control());
     setColour(juce::Slider::thumbColourId, text());
+    setColour(juce::ProgressBar::backgroundColourId, control());
+    setColour(juce::ProgressBar::foregroundColourId, green());
     setColour(juce::CaretComponent::caretColourId, text());
     setColour(juce::ResizableWindow::backgroundColourId, bg());
 }
@@ -227,6 +229,7 @@ void ConsoleLookAndFeel::drawComboBox(juce::Graphics& g, int width, int height, 
                     ? theme::cyan() : box.findColour(juce::ComboBox::outlineColourId));
     g.drawRoundedRectangle(bounds, 3.0f, 1.0f);
 
+    if (box.getProperties().getWithDefault("noArrow", false)) return;
     const juce::Point<float> centre((float)width - 11.0f, (float)height * 0.5f);
     juce::Path chevron;
     chevron.startNewSubPath(centre.x - 3.5f, centre.y - 2.0f);
@@ -254,4 +257,138 @@ void ConsoleLookAndFeel::drawTickBox(juce::Graphics& g, juce::Component& compone
                         .withMultipliedAlpha(alpha));
         g.fillRoundedRectangle(socket.reduced(3.0f), 2.0f);
     }
+}
+
+juce::Font ConsoleLookAndFeel::getComboBoxFont(juce::ComboBox& box) {
+    const auto& props = box.getProperties();
+    if (props.contains("fontPx"))
+        return juce::Font(juce::FontOptions(
+            static_cast<float>(props["fontPx"]),
+            props.getWithDefault("fontBold", false) ? juce::Font::bold : juce::Font::plain));
+    return LookAndFeel_V4::getComboBoxFont(box);
+}
+
+void ConsoleLookAndFeel::positionComboBoxText(juce::ComboBox& box, juce::Label& label) {
+    if (box.getProperties().getWithDefault("noArrow", false)) {
+        label.setBounds(1, 1, box.getWidth() - 2, box.getHeight() - 2);
+        label.setFont(getComboBoxFont(box));
+        label.setJustificationType(juce::Justification::centred);
+        return;
+    }
+    LookAndFeel_V4::positionComboBoxText(box, label);
+}
+
+juce::Font ConsoleLookAndFeel::getPopupMenuFont() {
+    return juce::Font(juce::FontOptions(13.0f));
+}
+
+void ConsoleLookAndFeel::drawPopupMenuBackground(juce::Graphics& g, int width, int height) {
+    g.fillAll(theme::panel());
+    g.setColour(theme::isLight() ? theme::line() : theme::border().brighter(0.2f));
+    g.drawRect(0, 0, width, height, 1);
+}
+
+void ConsoleLookAndFeel::drawPopupMenuItem(juce::Graphics& g, const juce::Rectangle<int>& area,
+                                           bool isSeparator, bool isActive, bool isHighlighted,
+                                           bool isTicked, bool hasSubMenu,
+                                           const juce::String& text,
+                                           const juce::String& shortcutKeyText,
+                                           const juce::Drawable* icon,
+                                           const juce::Colour* textColourToUse) {
+    if (isSeparator) {
+        g.setColour(theme::border());
+        g.fillRect(area.reduced(8, 0).withSizeKeepingCentre(area.getWidth() - 16, 1));
+        return;
+    }
+
+    const bool lit = isHighlighted && isActive;
+    auto ink = lit ? theme::onAccent(theme::green())
+                   : (textColourToUse != nullptr ? *textColourToUse : theme::text());
+    if (!isActive) ink = ink.withMultipliedAlpha(0.5f);
+
+    auto row = area.reduced(3, 1);
+    if (lit) {
+        g.setColour(theme::green());
+        g.fillRoundedRectangle(row.toFloat(), 3.0f);
+    }
+
+    auto r = row.reduced(7, 0);
+    auto font = getPopupMenuFont();
+    const float maxFontHeight = (float)r.getHeight() / 1.3f;
+    if (font.getHeight() > maxFontHeight) font.setHeight(maxFontHeight);
+    g.setFont(font);
+    g.setColour(ink);
+
+    auto iconArea = r.removeFromLeft(juce::roundToInt(maxFontHeight)).toFloat();
+    if (icon != nullptr) {
+        icon->drawWithin(g, iconArea, juce::RectanglePlacement::centred
+                                          | juce::RectanglePlacement::onlyReduceInSize, 1.0f);
+        r.removeFromLeft(juce::roundToInt(maxFontHeight * 0.5f));
+    } else if (isTicked) {
+        // A lit dot, the same lamp the toggles use.
+        const auto dot = juce::Rectangle<float>(6.0f, 6.0f).withCentre(iconArea.getCentre());
+        g.fillEllipse(dot);
+    }
+
+    if (hasSubMenu) {
+        const float arrowH = 0.6f * font.getAscent();
+        const float x = static_cast<float>(r.removeFromRight((int)arrowH).getX());
+        const float halfH = static_cast<float>(r.getCentreY());
+        juce::Path chevron;
+        chevron.startNewSubPath(x, halfH - arrowH * 0.5f);
+        chevron.lineTo(x + arrowH * 0.6f, halfH);
+        chevron.lineTo(x, halfH + arrowH * 0.5f);
+        g.strokePath(chevron, juce::PathStrokeType(1.6f));
+    }
+
+    r.removeFromRight(3);
+    g.drawFittedText(text, r, juce::Justification::centredLeft, 1);
+
+    if (shortcutKeyText.isNotEmpty()) {
+        auto small = font;
+        small.setHeight(small.getHeight() * 0.85f);
+        g.setFont(small);
+        g.setColour(lit ? ink : theme::dim().withMultipliedAlpha(isActive ? 1.0f : 0.5f));
+        g.drawText(shortcutKeyText, r, juce::Justification::centredRight, true);
+    }
+}
+
+void ConsoleLookAndFeel::drawPopupMenuSectionHeader(juce::Graphics& g,
+                                                    const juce::Rectangle<int>& area,
+                                                    const juce::String& sectionName) {
+    g.setFont(theme::ui::sectionFont());
+    g.setColour(theme::dim());
+    g.drawText(sectionName.toUpperCase(), area.reduced(10, 0), juce::Justification::bottomLeft,
+               true);
+}
+
+void ConsoleLookAndFeel::drawScrollbar(juce::Graphics& g, juce::ScrollBar&, int x, int y,
+                                       int width, int height, bool isScrollbarVertical,
+                                       int thumbStartPosition, int thumbSize, bool isMouseOver,
+                                       bool isMouseDown) {
+    juce::Rectangle<float> thumb = isScrollbarVertical
+        ? juce::Rectangle<float>((float)x, (float)thumbStartPosition, (float)width, (float)thumbSize)
+        : juce::Rectangle<float>((float)thumbStartPosition, (float)y, (float)thumbSize, (float)height);
+    thumb = thumb.reduced(2.0f);
+    auto colour = theme::line();
+    if (isMouseDown) colour = theme::dim();
+    else if (isMouseOver) colour = theme::hover(colour, 0.2f);
+    g.setColour(colour);
+    g.fillRoundedRectangle(thumb, juce::jmin(thumb.getWidth(), thumb.getHeight()) * 0.5f);
+}
+
+void ConsoleLookAndFeel::fillTextEditorBackground(juce::Graphics& g, int width, int height,
+                                                  juce::TextEditor& editor) {
+    g.setColour(theme::recessed(editor.findColour(juce::TextEditor::backgroundColourId), 0.25f));
+    g.fillRoundedRectangle(juce::Rectangle<int>(width, height).toFloat(), 3.0f);
+}
+
+void ConsoleLookAndFeel::drawTextEditorOutline(juce::Graphics& g, int width, int height,
+                                               juce::TextEditor& editor) {
+    if (!editor.isEnabled()) return;
+    const auto bounds = juce::Rectangle<int>(width, height).toFloat().reduced(0.5f);
+    g.setColour(editor.hasKeyboardFocus(true)
+                    ? editor.findColour(juce::TextEditor::focusedOutlineColourId)
+                    : editor.findColour(juce::TextEditor::outlineColourId));
+    g.drawRoundedRectangle(bounds, 3.0f, 1.0f);
 }

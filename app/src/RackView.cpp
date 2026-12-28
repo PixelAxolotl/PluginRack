@@ -161,7 +161,8 @@ RackView::RackView(AudioEngine& engine) : audioEngine(engine), sideChainBar(engi
         inputEditing = false;
         rebuild();
     };
-    channelCombo.setLookAndFeel(&selectorLookAndFeel);
+    channelCombo.getProperties().set("fontPx", 15.0f);
+    channelCombo.getProperties().set("fontBold", true);
     addAndMakeVisible(channelCombo);
     channelCombo.setColour(juce::ComboBox::backgroundColourId, theme::control());
     channelCombo.setColour(juce::ComboBox::textColourId, theme::text());
