@@ -86,6 +86,7 @@ ChannelStrip::ChannelStrip(MeterTicker& ticker, AudioEngine::Channel& channelSta
         // Recorded-track source entries (a file chooser or a recorded take).
         DeviceMenu::RecordingChoices recording;
         recording.takes = audioEngine.listRecordedTakes();
+        recording.stillReading = !audioEngine.recordedTakesListed();
         recording.currentFile = juce::String(audioEngine.getChannelPlaybackState(channelId).file);
         recording.onBrowse = [safe] { if (safe != nullptr) safe->browseForRecording(); };
         recording.onChooseFile = [safe](juce::File file) {

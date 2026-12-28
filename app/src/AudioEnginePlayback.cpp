@@ -346,38 +346,57 @@ bool AudioEngine::isAnyLinkedPlaying() const {
     return false;
 }
 
-juce::Array<juce::File> AudioEngine::listRecordedTakes(int maxTakes) const {
-    const auto now = juce::Time::getMillisecondCounter();
-    if (takeCacheFolder_ != recordFolder_ || takeCacheTime_ == 0 || now - takeCacheTime_ > 2000) {
-        takeCacheFolder_ = recordFolder_;
-        takeCacheTime_ = now;
-        takeCache_.clear();
-        const juce::File root(recordFolder_);
-        if (recordFolder_.isNotEmpty() && root.isDirectory()) {
-            // Any folder holding WAV files is a take: the recorder adds "_2" to
-            // a name already used, and the Record tab lets takes be renamed.
-            // The listing brings each folder's time along; the patch bay comes
-            // here every two seconds, and asking the disk again for every
-            // comparison took most of that.
-            std::vector<std::pair<juce::Time, juce::File>> found;
-            for (const auto& entry : juce::RangedDirectoryIterator(root, false, "*", juce::File::findDirectories)) {
-                const auto folder = entry.getFile();
-                for (const auto& wav : juce::RangedDirectoryIterator(folder, false, "*.wav")) {
-                    juce::ignoreUnused(wav);
-                    found.emplace_back(entry.getModificationTime(), folder);
-                    break;
-                }
-            }
-            std::sort(found.begin(), found.end(), [](const auto& a, const auto& b) {
-                return a.first != b.first ? a.first > b.first
-                                          : a.second.getFileName() > b.second.getFileName();
-            });
-            for (const auto& take : found) takeCache_.add(take.second);
+namespace {
+
+juce::Array<juce::File> findTakeFolders(const juce::String& recordFolder) {
+    juce::Array<juce::File> takes;
+    const juce::File root(recordFolder);
+    if (recordFolder.isEmpty() || !root.isDirectory()) return takes;
+    // Any folder holding WAV files is a take: the recorder adds "_2" to
+    // a name already used, and the Record tab lets takes be renamed.
+    // The listing brings each folder's time along; asking the disk again
+    // for every comparison took most of the time.
+    std::vector<std::pair<juce::Time, juce::File>> found;
+    for (const auto& entry : juce::RangedDirectoryIterator(root, false, "*", juce::File::findDirectories)) {
+        if (juce::Thread::currentThreadShouldExit()) break;
+        const auto folder = entry.getFile();
+        for (const auto& wav : juce::RangedDirectoryIterator(folder, false, "*.wav")) {
+            juce::ignoreUnused(wav);
+            found.emplace_back(entry.getModificationTime(), folder);
+            break;
         }
     }
-    auto takes = takeCache_;
+    std::sort(found.begin(), found.end(), [](const auto& a, const auto& b) {
+        return a.first != b.first ? a.first > b.first
+                                  : a.second.getFileName() > b.second.getFileName();
+    });
+    for (const auto& take : found) takes.add(take.second);
+    return takes;
+}
+
+} // namespace
+
+juce::Array<juce::File> AudioEngine::listRecordedTakes(int maxTakes) const {
+    const auto now = juce::Time::getMillisecondCounter();
+    const int ended = takesEnded_.load();
+    if ((takeScanFolder_ != recordFolder_ || takeScanEnded_ != ended || takeScanTime_ == 0
+         || now - takeScanTime_ > 2000)
+        && takeScan_.start([folder = recordFolder_, ended] {
+               return TakeList{folder, findTakeFolders(folder), ended};
+           })) {
+        takeScanFolder_ = recordFolder_;
+        takeScanEnded_ = ended;
+        takeScanTime_ = now;
+    }
+    const auto found = takeScan_.last();
+    auto takes = found.folder == recordFolder_ ? found.takes : juce::Array<juce::File>();
     if (takes.size() > maxTakes) takes.removeRange(maxTakes, takes.size() - maxTakes);
     return takes;
+}
+
+bool AudioEngine::recordedTakesListed() const {
+    const auto found = takeScan_.last();
+    return found.folder == recordFolder_ && found.ended == takesEnded_.load();
 }
 
 void AudioEngine::refreshPlaybackSources() {

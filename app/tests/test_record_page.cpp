@@ -4,6 +4,9 @@
 
 #include <JuceHeader.h>
 
+#include <memory>
+#include <optional>
+
 #include "support/EngineHarness.h"
 
 #include "RecordView.h"
@@ -83,6 +86,24 @@ const juce::Component* canvasOf(const juce::Component& patch) {
     return nullptr;
 }
 
+double millisecondsSince(double start) {
+    return juce::Time::getMillisecondCounterHiRes() - start;
+}
+
+void fillTakes(const juce::File& folder, int count) {
+    for (int i = 0; i < count; ++i) {
+        const auto take = folder.getChildFile("take " + juce::String(i));
+        REQUIRE(take.createDirectory().wasOk());
+        REQUIRE(take.getChildFile("a.wav").create().wasOk());
+    }
+}
+
+const juce::ComboBox* takeComboOf(const juce::Component& patch) {
+    for (const auto* child : patch.getChildren())
+        if (const auto* combo = dynamic_cast<const juce::ComboBox*>(child)) return combo;
+    return nullptr;
+}
+
 } // namespace
 
 TEST_CASE("the patch bay rests while the page around it is not showing") {
@@ -100,4 +121,136 @@ TEST_CASE("the patch bay rests while the page around it is not showing") {
     engine.setOutputRecordArmed(1, true);
     juce::MessageManager::getInstance()->runDispatchLoopUntil(800);
     CHECK(canvasOf(patch)->getHeight() == before);
+}
+
+TEST_CASE("listing takes does not hold up the window on a slow folder") {
+    const juce::ScopedJuceInitialiser_GUI gui;
+    const Takes takes;
+    fillTakes(takes.folder, 3000);
+    EngineHarness harness(oneStrip(), 64);
+    auto& engine = harness.engine();
+
+    const auto start = juce::Time::getMillisecondCounterHiRes();
+    engine.setRecordFolder(takes.folder.getFullPathName());
+    engine.listRecordedTakes(1000);
+    const double first = millisecondsSince(start);
+    CAPTURE(first);
+    CHECK(first < 150.0);
+
+    int listed = 0;
+    for (int i = 0; i < 600 && listed != 1000; ++i) {
+        juce::Thread::sleep(50);
+        listed = engine.listRecordedTakes(1000).size();
+    }
+    CHECK(listed == 1000);
+}
+
+TEST_CASE("opening a take with many files does not hold up the window") {
+    const juce::ScopedJuceInitialiser_GUI gui;
+    const Takes takes;
+    const auto take = takes.folder.getChildFile("take");
+    REQUIRE(take.createDirectory().wasOk());
+    for (int i = 0; i < 600; ++i)
+        REQUIRE(take.getChildFile("track " + juce::String(i) + ".wav").create().wasOk());
+    EngineHarness harness(oneStrip(), 64);
+    auto& engine = harness.engine();
+    engine.setRecordFolder(takes.folder.getFullPathName());
+    PatchView patch(engine);
+    patch.setSize(800, 600);
+
+    const auto start = juce::Time::getMillisecondCounterHiRes();
+    patch.showPlayback(take);
+    const double opening = millisecondsSince(start);
+    CAPTURE(opening);
+    CHECK(opening < 200.0);
+}
+
+TEST_CASE("the patch bay drops a take that turned out to be gone") {
+    const juce::ScopedJuceInitialiser_GUI gui;
+    const Takes takes;
+    fillTakes(takes.folder, 3);
+    EngineHarness harness(oneStrip(), 64);
+    auto& engine = harness.engine();
+    engine.setRecordFolder(takes.folder.getFullPathName());
+    PatchView patch(engine);
+    patch.setSize(800, 600);
+
+    patch.showPlayback(takes.folder.getChildFile("deleted take"));
+    patch.catchUp();
+    REQUIRE(takeComboOf(patch) != nullptr);
+    CHECK(takeComboOf(patch)->getNumItems() == 3);
+}
+
+TEST_CASE("takes are listed when the strip menu is first opened") {
+    const juce::ScopedJuceInitialiser_GUI gui;
+    const Takes takes;
+    fillTakes(takes.folder, 3000);
+    EngineHarness harness(oneStrip(), 64);
+    auto& engine = harness.engine();
+    engine.setRecordFolder(takes.folder.getFullPathName());
+    juce::Thread::sleep(4000);
+    CHECK(engine.listRecordedTakes(1000).size() == 1000);
+}
+
+TEST_CASE("the list of takes says when it is not complete yet") {
+    const juce::ScopedJuceInitialiser_GUI gui;
+    const Takes takes;
+    fillTakes(takes.folder, 3000);
+    EngineHarness harness(oneStrip(), 64);
+    auto& engine = harness.engine();
+    const auto waitForList = [&engine] {
+        for (int i = 0; i < 600 && !engine.recordedTakesListed(); ++i) {
+            juce::Thread::sleep(50);
+            engine.listRecordedTakes();
+        }
+        return engine.recordedTakesListed();
+    };
+    engine.setRecordFolder(takes.folder.getFullPathName());
+    CHECK_FALSE(engine.recordedTakesListed());
+    REQUIRE(waitForList());
+
+    // A take that has just ended is not in the old list.
+    engine.setChannelRecordArmed(1, true);
+    REQUIRE(engine.startRecording().ok);
+    harness.renderBlock({});
+    REQUIRE(engine.stopRecording());
+    CHECK_FALSE(engine.recordedTakesListed());
+    CHECK(waitForList());
+}
+
+TEST_CASE("closing does not wait for a long listing of takes") {
+    const juce::ScopedJuceInitialiser_GUI gui;
+    const Takes takes;
+    fillTakes(takes.folder, 6000);
+    std::optional<EngineHarness> harness;
+    harness.emplace(oneStrip(), 64);
+    harness->engine().setRecordFolder(takes.folder.getFullPathName());
+    harness->engine().listRecordedTakes();
+
+    const auto start = juce::Time::getMillisecondCounterHiRes();
+    harness.reset();
+    const double closing = millisecondsSince(start);
+    CAPTURE(closing);
+    CHECK(closing < 250.0);
+}
+
+TEST_CASE("closing does not wait for a long read of a take") {
+    const juce::ScopedJuceInitialiser_GUI gui;
+    const Takes takes;
+    const auto take = takes.folder.getChildFile("take");
+    REQUIRE(take.createDirectory().wasOk());
+    for (int i = 0; i < 3000; ++i)
+        REQUIRE(take.getChildFile("track " + juce::String(i) + ".wav").create().wasOk());
+    EngineHarness harness(oneStrip(), 64);
+    auto& engine = harness.engine();
+    engine.setRecordFolder(takes.folder.getFullPathName());
+    auto patch = std::make_unique<PatchView>(engine);
+    patch->setSize(800, 600);
+    patch->showPlayback(take);
+
+    const auto start = juce::Time::getMillisecondCounterHiRes();
+    patch.reset();
+    const double closing = millisecondsSince(start);
+    CAPTURE(closing);
+    CHECK(closing < 250.0);
 }

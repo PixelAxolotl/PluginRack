@@ -1,6 +1,7 @@
 #pragma once
 
 #include "AnalyzerConfig.h"
+#include "DiskScan.h"
 
 #include <JuceHeader.h>
 
@@ -935,7 +936,10 @@ public:
     // Armed strips for the disk-usage estimate shown before recording.
     std::vector<pluginrack::RecordTrackSpec> getArmedTrackSpecs() const;
     // Persisted by Main.cpp through the user settings, not by scenes.
-    void setRecordFolder(const juce::String& folder) { recordFolder_ = folder; }
+    void setRecordFolder(const juce::String& folder) {
+        recordFolder_ = folder;
+        listRecordedTakes(0); // read ahead, so the first menu has the list
+    }
     juce::String getRecordFolder() const { return recordFolder_; }
     void setRecordFormat(const pluginrack::RecordFormat& format) { recordFormat_ = format; }
     pluginrack::RecordFormat getRecordFormat() const { return recordFormat_; }
@@ -1044,6 +1048,8 @@ public:
     bool isAnyLinkedPlaying() const;
     // Take folders under the record folder (<yyyymmdd_hhmmss>), newest first.
     juce::Array<juce::File> listRecordedTakes(int maxTakes = 20) const;
+    // False while the list lacks the folder's first read or the last take.
+    bool recordedTakesListed() const;
     // Message thread, ~250 ms: opens players that a scene restore or an engine
     // rate change left missing. Cheap when nothing needs doing.
     void refreshPlaybackSources();
@@ -2315,9 +2321,16 @@ private:
     // Serialises start and stop: the device worker can end a take too.
     juce::CriticalSection recordControlLock_;
     // listRecordedTakes() is polled by views; rescan at most every 2 s.
-    mutable juce::Array<juce::File> takeCache_;
-    mutable juce::String takeCacheFolder_;
-    mutable juce::uint32 takeCacheTime_ = 0;
+    struct TakeList {
+        juce::String folder;
+        juce::Array<juce::File> takes;
+        int ended = 0; // takesEnded_ when the read began
+    };
+    std::atomic<int> takesEnded_{0}; // the device worker ends takes too
+    mutable int takeScanEnded_ = 0;
+    mutable DiskScan<TakeList> takeScan_;
+    mutable juce::String takeScanFolder_;
+    mutable juce::uint32 takeScanTime_ = 0;
     // Starts every recording channel on one render block; beginBlock() runs at
     // the top of each render pass. Members are the Channel::player objects.
     pluginrack::PlaybackGroup playbackGroup_;
