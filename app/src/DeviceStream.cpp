@@ -891,6 +891,7 @@ std::atomic<bool> refreshQueued{false};
 // milliseconds of processor time, far too much for a list that is refreshed every
 // few seconds.
 std::uint64_t asioRegistryStamp() {
+#if JUCE_WINDOWS
     HKEY key = nullptr;
     if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"software\\asio", 0, KEY_READ, &key) != ERROR_SUCCESS)
         return 0;
@@ -900,6 +901,9 @@ std::uint64_t asioRegistryStamp() {
     RegCloseKey(key);
     if (result != ERROR_SUCCESS) return 0;
     return (static_cast<std::uint64_t>(changed.dwHighDateTime) << 32) | changed.dwLowDateTime;
+#else
+    return 0; // Linux builds define JUCE_ASIO as well, without a driver to find
+#endif
 }
 #endif
 
