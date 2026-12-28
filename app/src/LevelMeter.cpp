@@ -1,6 +1,7 @@
 #include "LevelMeter.h"
 
 #include <cmath>
+#include <limits>
 
 #include "MeterTicker.h"
 #include "Theme.h"
@@ -15,11 +16,14 @@ float proportionOf(float level) {
     return juce::jlimit(0.0f, 1.0f, (db - LevelMeter::kMinDb) / kDbSpan);
 }
 
-juce::String dbText(float level) {
-    if (level <= 0.0f) return "-Inf";
+// Printed as "-Inf": the readouts count in tenths, this is one of them.
+constexpr int kSilentTenths = std::numeric_limits<int>::min();
+
+int dbTenths(float level) {
+    if (level <= 0.0f) return kSilentTenths;
     const float db = 20.0f * std::log10(level);
-    if (db <= LevelMeter::kMinDb) return juce::String("-Inf");
-    return juce::String(juce::jmin(db, LevelMeter::kMaxDb), 1);
+    if (db <= LevelMeter::kMinDb) return kSilentTenths;
+    return juce::roundToInt(juce::jmin(db, LevelMeter::kMaxDb) * 10.0f);
 }
 
 juce::String intervalText(int ms) {
@@ -28,61 +32,20 @@ juce::String intervalText(int ms) {
 
 // Loudness arrives in LUFS already (dB relative to full scale), so unlike the
 // peak/RMS rows there is no linear-to-dB step.
-juce::String loudnessText(float lufs) {
-    if (lufs <= -69.5f) return juce::String("-inf");
-    return juce::String(lufs, 1);
+int loudnessTenths(float lufs) {
+    return lufs <= -69.5f ? kSilentTenths : juce::roundToInt(lufs * 10.0f);
 }
 
 // Below this the meter is silent: a decayed bar approaches zero but never
 // reaches it, and a value this small is far under one pixel and under the
-// 0.1 dB step of the readouts. Snapping it to 0 lets a quiet meter stop
-// repainting, and the same number is the "did anything move" threshold.
-constexpr float kRepaintEpsilon = 1.0e-5f;
+// 0.1 dB step of the readouts.
+constexpr float kSilentLevel = 1.0e-5f;
 
 // A laid-out label plus the natural bounds it was measured at.
 struct TextArrangement {
     juce::GlyphArrangement glyphs;
     juce::Rectangle<float> bounds;
 };
-
-TextArrangement makeLabel(const juce::String& text) {
-    TextArrangement made;
-    made.glyphs.addLineOfText(juce::Font(juce::FontOptions(7.0f)), text, 0.0f, 0.0f);
-    made.bounds = made.glyphs.getBoundingBox(0, -1, true);
-    return made;
-}
-
-// "Peak" and "RMS" are constant text in one constant font, so their glyph runs
-// are laid out once for the process rather than on every frame of every meter.
-const TextArrangement& peakNameLabel() {
-    static const TextArrangement label = makeLabel("Peak");
-    return label;
-}
-
-const TextArrangement& rmsNameLabel() {
-    static const TextArrangement label = makeLabel("RMS");
-    return label;
-}
-
-const TextArrangement& truePeakNameLabel() {
-    static const TextArrangement label = makeLabel("TP");
-    return label;
-}
-
-const TextArrangement& integratedNameLabel() {
-    static const TextArrangement label = makeLabel("INT");
-    return label;
-}
-
-const TextArrangement& rangeNameLabel() {
-    static const TextArrangement label = makeLabel("LRA");
-    return label;
-}
-
-const TextArrangement& lufsNameLabel() {
-    static const TextArrangement label = makeLabel("LUFS");
-    return label;
-}
 
 TextArrangement makeFontLabel(const juce::Font& font, const juce::String& text) {
     TextArrangement made;
@@ -91,41 +54,64 @@ TextArrangement makeFontLabel(const juce::Font& font, const juce::String& text) 
     return made;
 }
 
-const std::array<TextArrangement, std::size(theme::metrics::kDbMarks)>& dbMarkLabels() {
-    static const auto labels = [] {
-        std::array<TextArrangement, std::size(theme::metrics::kDbMarks)> arr;
-        const auto font = theme::ui::numberFont(8.0f);
-        for (std::size_t i = 0; i < arr.size(); ++i)
-            arr[i] = makeFontLabel(font, juce::String(theme::metrics::kDbMarks[i]));
-        return arr;
-    }();
-    return labels;
-}
-
-const TextArrangement& leftChannelLabel() {
-    static const TextArrangement label = makeFontLabel(juce::Font(juce::FontOptions(8.0f)), "L");
-    return label;
-}
-
-const TextArrangement& rightChannelLabel() {
-    static const TextArrangement label = makeFontLabel(juce::Font(juce::FontOptions(8.0f)), "R");
-    return label;
-}
-
 constexpr int kReadoutGap = 2; // between a value and its name
 
-// The digits of the readouts, narrow enough for the longest value to fit beside
-// the longest name. At its natural width "-23.4" does not: its sign is cut off,
-// and a level reads as positive.
-juce::Font readoutFont() {
-    static const juce::Font font = [] {
+// All text is laid out once for the process: the labels never change, and a
+// readout is put together from the digits below. Laying out a number takes
+// thirty times as long, and the readouts change with nearly every beat.
+struct Texts {
+    std::array<TextArrangement, std::size(theme::metrics::kDbMarks)> marks;
+    std::array<TextArrangement, 6> names; // in the order of LevelMeter::Label
+    TextArrangement left, right, silentDb, silentLufs;
+    juce::GlyphArrangement digits; // "0123456789.-"
+
+    Texts() {
+        const auto markFont = theme::ui::numberFont(8.0f);
+        for (std::size_t i = 0; i < marks.size(); ++i)
+            marks[i] = makeFontLabel(markFont, juce::String(theme::metrics::kDbMarks[i]));
+        const juce::Font nameFont{juce::FontOptions(7.0f)};
+        const char* const words[] = {"Peak", "TP", "RMS", "LUFS", "INT", "LRA"};
+        for (std::size_t i = 0; i < names.size(); ++i) names[i] = makeFontLabel(nameFont, words[i]);
+        const juce::Font channelFont{juce::FontOptions(8.0f)};
+        left = makeFontLabel(channelFont, "L");
+        right = makeFontLabel(channelFont, "R");
+        // The digits of the readouts, narrow enough for the longest value to fit
+        // beside the longest name. At its natural width "-23.4" does not: its
+        // sign is cut off, and a level reads as positive.
         const auto natural = theme::ui::numberFont(9.0f);
         const float needed = makeFontLabel(natural, "-23.4").bounds.getWidth();
-        const float room = static_cast<float>(LevelMeter::kPreferredWidth - 6 - kReadoutGap)
-                           - lufsNameLabel().bounds.getWidth();
-        return natural.withHorizontalScale(juce::jlimit(0.5f, 1.0f, room / needed));
-    }();
-    return font;
+        float room = 0.0f;
+        for (const auto& name : names) room = juce::jmax(room, name.bounds.getWidth());
+        room = static_cast<float>(LevelMeter::kPreferredWidth - 6 - kReadoutGap) - room;
+        const auto valueFont = natural.withHorizontalScale(juce::jlimit(0.5f, 1.0f, room / needed));
+        silentDb = makeFontLabel(valueFont, "-Inf");
+        silentLufs = makeFontLabel(valueFont, "-inf");
+        digits.addLineOfText(valueFont, "0123456789.-", 0.0f, 0.0f);
+    }
+
+    // "-12.3" for -123.
+    TextArrangement number(int tenths) const {
+        TextArrangement made;
+        const auto add = [&](int digit) {
+            auto glyph = digits.getGlyph(digit);
+            glyph.moveBy(made.bounds.getRight() - glyph.getLeft(), 0.0f);
+            made.glyphs.addGlyph(glyph);
+            made.bounds = made.glyphs.getBoundingBox(0, -1, true);
+        };
+        const int size = std::abs(tenths);
+        if (tenths < 0) add(11);
+        if (size >= 1000) add(size / 1000 % 10);
+        if (size >= 100) add(size / 100 % 10);
+        add(size / 10 % 10);
+        add(10);
+        add(size % 10);
+        return made;
+    }
+};
+
+const Texts& texts() {
+    static const Texts made;
+    return made;
 }
 
 int yForLevel(juce::Rectangle<int> bar, float proportion) {
@@ -140,6 +126,8 @@ float smoothedRms(float current, float target) {
     const float weight = target > current ? 0.5f : 0.12f;
     return current + (target - current) * weight;
 }
+
+constexpr int kClipMarkHeight = 4;
 
 } // namespace
 
@@ -207,37 +195,22 @@ void LevelMeter::visibilityChanged() {
 void LevelMeter::setStereo(bool shouldBeStereo) {
     if (stereo == shouldBeStereo) return;
     stereo = shouldBeStereo;
-    // Which reading the row shows changed (max of both sides vs left), so the
-    // cached numeric glyph runs are no longer valid.
-    peakGlyphs.text.clear();
-    rmsGlyphs.text.clear();
+    refresh();
+}
+
+void LevelMeter::refresh() {
+    layout = measure();
+    shown = look(layout);
     repaint();
 }
 
-void LevelMeter::refreshValueGlyphs(ValueGlyphs& cache, const juce::String& text) {
-    if (cache.text == text) return;
-    cache.text = text;
-    cache.glyphs.clear();
-    cache.glyphs.addLineOfText(readoutFont(), text, 0.0f, 0.0f);
-    cache.bounds = cache.glyphs.getBoundingBox(0, -1, true);
-}
-
-void LevelMeter::paint(juce::Graphics& g) {
-    g.fillAll(theme::recessed(theme::bg(), 0.2f));
-
+LevelMeter::Layout LevelMeter::measure() const {
+    Layout at;
     const auto well = getLocalBounds().reduced(1);
-    if (well.isEmpty()) return;
-    g.setColour(theme::panel());
-    g.fillRoundedRectangle(well.toFloat(), 2.0f);
-
     auto content = well.reduced(1);
-    if (content.getWidth() < 12 || content.getHeight() < 12) {
-        g.setColour(theme::line().withAlpha(0.65f));
-        g.drawRoundedRectangle(getLocalBounds().toFloat().reduced(0.5f), 2.0f, 1.0f);
-        return;
-    }
+    if (content.getWidth() < 12 || content.getHeight() < 12) return at;
 
-    auto scaleArea = content.removeFromRight(juce::jmin(16, content.getWidth() / 2));
+    at.scale = content.removeFromRight(juce::jmin(16, content.getWidth() / 2));
     content.removeFromRight(2);
 
     // Bars live on the fader's travel so a level lines up with the same dB on
@@ -249,183 +222,220 @@ void LevelMeter::paint(juce::Graphics& g) {
         barTop = juce::jlimit(content.getY(), content.getBottom() - 1, travel.getY());
         barBottom = juce::jlimit(barTop + 1, content.getBottom(), travel.getBottom());
     }
-    const int barHeight = barBottom - barTop;
+    at.scale = at.scale.withTop(barTop).withBottom(barBottom);
+    constexpr int gap = 2;
+    const auto bars = content.withTop(barTop).withBottom(barBottom);
+    const int barWidth = stereo ? juce::jmax(1, (bars.getWidth() - gap) / 2) : bars.getWidth();
+    at.left = bars.withWidth(barWidth);
+    if (stereo) at.right = bars.withLeft(bars.getRight() - barWidth);
 
-    peakRowBounds = {};
-    loudnessRowBounds = {};
     const int readoutHeight = juce::jmin(33, barTop - well.getY() - 1);
     if (readoutHeight >= 16) {
         auto readouts = juce::Rectangle<int>(well.getX() + 2, barTop - readoutHeight - 1,
                                              well.getWidth() - 4, readoutHeight);
         // Phase correlation gauge: a thin strip under the two text rows, only
-        // on stereo strips that carry the extra feeds and have the height.
-        if (extraMeters != nullptr && stereo && readoutHeight >= 24) {
-            const auto gauge = readouts.removeFromBottom(3);
-            // Span exactly the bars' own width (not the scale column) so the
-            // centre tick sits between the left and right bar.
-            const auto track = juce::Rectangle<float>((float)content.getX(), (float)gauge.getY(),
-                                                      (float)content.getWidth(),
-                                                      (float)gauge.getHeight());
-            g.setColour(theme::bg());
-            g.fillRect(track);
-            const float centreX = track.getCentreX();
-            const float halfWidth = track.getWidth() * 0.5f;
-            const float x = centreX + displayedCorrelation * halfWidth;
-            g.setColour(displayedCorrelation < 0.0f ? theme::red() : theme::green());
-            g.fillRect(juce::Rectangle<float>(juce::jmin(centreX, x), track.getY(),
-                                              juce::jmax(1.0f, std::abs(x - centreX)),
-                                              track.getHeight()));
-            g.setColour(theme::dim());
-            g.fillRect(centreX - 0.5f, track.getY(), 1.0f, track.getHeight());
-        }
-        const bool loudnessMode = (loudnessSource != nullptr || programLoudness != nullptr)
-                                  && readoutMode() == Readout::Lufs;
-        // Two rows in both modes: peak on top, then RMS or momentary loudness.
-        // Allocating three rows left a blank gap in LUFS mode.
+        // on stereo strips that carry the extra feeds and have the height. It
+        // spans exactly the bars' own width (not the scale column) so the
+        // centre tick sits between the left and right bar.
+        if (extraMeters != nullptr && stereo && readoutHeight >= 24)
+            at.gauge = readouts.removeFromBottom(3).withX(content.getX()).withWidth(content.getWidth());
+        // Two rows in both modes: peak on top, then RMS or loudness. Allocating
+        // three rows left a blank gap in LUFS mode.
         const int rowHeight = readoutHeight / 2;
-        auto peakRow = readouts.removeFromTop(rowHeight);
-        // Glyphs are drawn at their natural size and placed by their own
-        // bounds: a fixed rect either squeezes a wide value or clips its last
-        // digit on this narrow meter. Both arrangements are cached — the label
-        // is constant, the value only changes with its 0.1 dB text.
-        const auto drawReadout = [&g](juce::Rectangle<int> row, const ValueGlyphs& value,
-                                      const TextArrangement& name) {
-            const int nameRight = row.getRight();
-            const int valueRight = nameRight - juce::roundToInt(name.bounds.getWidth()) - kReadoutGap;
-            const auto place = [&row](const juce::Rectangle<float>& bounds, int right) {
-                return juce::AffineTransform::translation(
-                    (float)right - bounds.getRight(),
-                    (float)row.getY()
-                        + ((float)row.getHeight() - bounds.getHeight()) * 0.5f - bounds.getY());
-            };
+        at.peakRow = readouts.removeFromTop(rowHeight);
+        at.levelRow = readouts.removeFromTop(rowHeight);
+    }
+    return at;
+}
 
-            g.setColour(theme::text());
-            value.glyphs.draw(g, place(value.bounds, valueRight));
-            g.setColour(theme::dim());
-            name.glyphs.draw(g, place(name.bounds, nameRight));
-        };
-        const float loudestPeak = stereo ? juce::jmax(displayedPeakL, displayedPeakR) : displayedPeakL;
-        const float loudestRms = stereo ? juce::jmax(displayedRmsL, displayedRmsR) : displayedRmsL;
-        refreshValueGlyphs(peakGlyphs, dbText(loudestPeak));
-        refreshValueGlyphs(rmsGlyphs, dbText(loudestRms));
-        peakRowBounds = peakRow;
+LevelMeter::Picture LevelMeter::look(const Layout& at) const {
+    Picture picture;
+    const auto barAt = [](juce::Rectangle<int> bar, float rms, float peak, float held) {
+        const float rmsProportion = proportionOf(rms);
+        const float holdProportion = proportionOf(held);
+        Picture::Bar look;
+        look.rms = yForLevel(bar, rmsProportion);
+        // RMS can crest over a peak that is already releasing; keep the peak
+        // block on top of the RMS bar instead of inverting them.
+        look.peak = yForLevel(bar, juce::jmax(proportionOf(peak), rmsProportion));
+        if (holdProportion > 0.0f)
+            look.hold = juce::jlimit(bar.getY(), juce::jmax(bar.getY(), bar.getBottom() - 2),
+                                     yForLevel(bar, holdProportion));
+        return look;
+    };
+    if (!at.left.isEmpty()) picture.bars[0] = barAt(at.left, displayedRmsL, displayedPeakL, heldPeakL);
+    if (!at.right.isEmpty()) picture.bars[1] = barAt(at.right, displayedRmsR, displayedPeakR, heldPeakR);
+
+    if (!at.peakRow.isEmpty()) {
         if (extraMeters != nullptr && showTruePeak()) {
-            refreshValueGlyphs(truePeakGlyphs, dbText(displayedTruePeak));
-            drawReadout(peakRow, truePeakGlyphs, truePeakNameLabel());
+            picture.peakLabel = Label::TruePeak;
+            picture.peakTenths = dbTenths(displayedTruePeak);
         } else {
-            drawReadout(peakRow, peakGlyphs, peakNameLabel());
+            picture.peakTenths = dbTenths(stereo ? juce::jmax(displayedPeakL, displayedPeakR) : displayedPeakL);
         }
-        auto rmsRow = readouts.removeFromTop(rowHeight);
-        loudnessRowBounds = rmsRow;
-        if (loudnessMode) {
-            if (programLoudness != nullptr && loudnessView == LoudnessView::Integrated) {
-                refreshValueGlyphs(lufsGlyphs, loudnessText(displayedIntegrated));
-                drawReadout(rmsRow, lufsGlyphs, integratedNameLabel());
-            } else if (programLoudness != nullptr && loudnessView == LoudnessView::Range) {
-                refreshValueGlyphs(lufsGlyphs, juce::String(displayedRange, 1));
-                drawReadout(rmsRow, lufsGlyphs, rangeNameLabel());
-            } else {
-                refreshValueGlyphs(lufsGlyphs, loudnessText(displayedLoudness));
-                drawReadout(rmsRow, lufsGlyphs, lufsNameLabel());
-            }
+        if ((loudnessSource == nullptr && programLoudness == nullptr) || readoutMode() != Readout::Lufs) {
+            picture.levelTenths = dbTenths(stereo ? juce::jmax(displayedRmsL, displayedRmsR) : displayedRmsL);
+        } else if (programLoudness != nullptr && loudnessView == LoudnessView::Integrated) {
+            picture.levelLabel = Label::Integrated;
+            picture.levelTenths = loudnessTenths(displayedIntegrated);
+        } else if (programLoudness != nullptr && loudnessView == LoudnessView::Range) {
+            picture.levelLabel = Label::Range;
+            picture.levelTenths = juce::roundToInt(displayedRange * 10.0f);
         } else {
-            drawReadout(rmsRow, rmsGlyphs, rmsNameLabel());
+            picture.levelLabel = Label::Lufs;
+            picture.levelTenths = loudnessTenths(displayedLoudness);
         }
     }
+    if (!at.gauge.isEmpty()) {
+        const auto track = at.gauge.toFloat();
+        picture.correlation = juce::roundToInt(track.getCentreX() + displayedCorrelation * track.getWidth() * 0.5f);
+        picture.outOfPhase = displayedCorrelation < 0.0f;
+    }
+    picture.clipped = clipShown;
+    return picture;
+}
 
-    constexpr int gap = 2;
-    const int barWidth = stereo ? juce::jmax(1, (content.getWidth() - gap) / 2)
-                                : content.getWidth();
-    const juce::Rectangle<int> leftBar{content.getX(), barTop, barWidth, barHeight};
-    const juce::Rectangle<int> rightBar{content.getRight() - barWidth, barTop, barWidth,
-                                        barHeight};
+void LevelMeter::paint(juce::Graphics& g) {
+    // The fader beside the meter may have moved since the last beat.
+    if (const auto at = measure(); !(at == layout)) {
+        layout = at;
+        shown = look(at);
+        if (!g.getClipBounds().contains(getLocalBounds())) repaint();
+    }
+    const auto clip = g.getClipBounds();
+    const auto touched = [&g](const juce::Rectangle<int>& area) {
+        return !area.isEmpty() && g.clipRegionIntersects(area);
+    };
+
+    // The frame never changes, so most redraws stay inside of it and its
+    // rounded corners.
+    const bool framed = !getLocalBounds().reduced(1, 3).contains(clip);
+    if (framed) {
+        g.fillAll(theme::recessed(theme::bg(), 0.2f));
+        g.setColour(theme::panel());
+        g.fillRoundedRectangle(getLocalBounds().reduced(1).toFloat(), 2.0f);
+    } else {
+        g.setColour(theme::panel());
+        g.fillRect(clip);
+    }
+
+    if (touched(layout.gauge)) {
+        const auto& track = layout.gauge;
+        g.setColour(theme::bg());
+        g.fillRect(track);
+        const float centreX = track.toFloat().getCentreX();
+        const auto x = static_cast<float>(shown.correlation);
+        g.setColour(shown.outOfPhase ? theme::red() : theme::green());
+        g.fillRect(juce::Rectangle<float>(juce::jmin(centreX, x), (float)track.getY(),
+                                          juce::jmax(1.0f, std::abs(x - centreX)), (float)track.getHeight()));
+        g.setColour(theme::dim());
+        g.fillRect(centreX - 0.5f, (float)track.getY(), 1.0f, (float)track.getHeight());
+    }
+
+    // Glyphs are drawn at their natural size and placed by their own bounds: a
+    // fixed rect either squeezes a wide value or clips its last digit on this
+    // narrow meter.
+    const auto drawReadout = [&](const juce::Rectangle<int>& row, Label label, int tenths) {
+        if (!touched(row)) return;
+        const auto& name = texts().names[static_cast<std::size_t>(label)];
+        const auto place = [&row](const juce::Rectangle<float>& bounds, int right) {
+            return juce::AffineTransform::translation(
+                (float)right - bounds.getRight(),
+                (float)row.getY() + ((float)row.getHeight() - bounds.getHeight()) * 0.5f - bounds.getY());
+        };
+        const bool loudness = label == Label::Lufs || label == Label::Integrated;
+        const auto value = tenths != kSilentTenths ? texts().number(tenths)
+                           : loudness              ? texts().silentLufs
+                                                   : texts().silentDb;
+        g.setColour(theme::text());
+        value.glyphs.draw(g, place(value.bounds, row.getRight() - juce::roundToInt(name.bounds.getWidth()) - kReadoutGap));
+        g.setColour(theme::dim());
+        name.glyphs.draw(g, place(name.bounds, row.getRight()));
+    };
+    drawReadout(layout.peakRow, shown.peakLabel, shown.peakTenths);
+    drawReadout(layout.levelRow, shown.levelLabel, shown.levelTenths);
 
     // Each side gets its own dark track in stereo; mono uses the full meter
     // width and renders only the left/source bar.
-    g.setColour(theme::bg());
-    g.fillRoundedRectangle(leftBar.toFloat(), 1.5f);
-    if (stereo) g.fillRoundedRectangle(rightBar.toFloat(), 1.5f);
+    for (std::size_t side = 0; side < 2; ++side) {
+        const auto& bar = side == 0 ? layout.left : layout.right;
+        const auto& level = shown.bars[side];
+        if (!touched(bar)) continue;
+        g.setColour(theme::bg());
+        // The rounding is at the ends only, and costs ten times a plain area.
+        if (clip.getY() >= bar.getY() + 2 && clip.getBottom() <= bar.getBottom() - 2) g.fillRect(bar.toFloat());
+        else g.fillRoundedRectangle(bar.toFloat(), 1.5f);
 
-    const auto drawSide = [&g](juce::Rectangle<int> bar, float rmsProportion,
-                               float peakProportion, float holdProportion) {
-        const int rmsTop = yForLevel(bar, rmsProportion);
-        // RMS can crest over a peak that is already releasing; keep the peak
-        // block on top of the RMS bar instead of inverting them.
-        const int peakTop = yForLevel(bar, juce::jmax(peakProportion, rmsProportion));
-        if (peakTop < rmsTop) {
+        const auto peakBlock = bar.withTop(level.peak).withBottom(level.rms);
+        if (touched(peakBlock)) {
             g.setColour(theme::line().withAlpha(0.75f));
-            g.fillRect(bar.getX(), peakTop, bar.getWidth(), rmsTop - peakTop);
+            g.fillRect(peakBlock);
         }
-        if (rmsTop < bar.getBottom()) {
-            juce::ColourGradient grad(theme::green(), (float)bar.getX(), (float)bar.getBottom(),
-                                     theme::amber(), (float)bar.getX(), (float)bar.getY(), false);
-            g.setGradientFill(grad);
-            g.fillRect(bar.getX(), rmsTop, bar.getWidth(), bar.getBottom() - rmsTop);
+        const auto rmsBlock = bar.withTop(level.rms);
+        if (touched(rmsBlock)) {
+            g.setGradientFill(juce::ColourGradient(theme::green(), (float)bar.getX(), (float)bar.getBottom(),
+                                                   theme::amber(), (float)bar.getX(), (float)bar.getY(), false));
+            g.fillRect(rmsBlock);
         }
-        if (holdProportion > 0.0f) {
-            const int holdY = juce::jlimit(bar.getY(), bar.getBottom() - 2,
-                                           yForLevel(bar, holdProportion));
+        if (level.hold >= 0) {
             g.setColour(theme::text());
-            g.fillRect(bar.getX(), holdY, bar.getWidth(), 2);
+            g.fillRect(bar.getX(), level.hold, bar.getWidth(), 2);
         }
-    };
-
-    drawSide(leftBar, proportionOf(displayedRmsL), proportionOf(displayedPeakL),
-             proportionOf(heldPeakL));
-    if (stereo)
-        drawSide(rightBar, proportionOf(displayedRmsR), proportionOf(displayedPeakR),
-                 proportionOf(heldPeakR));
+    }
 
     // Latched clip marker: a red cap across the top of the bars. It stays lit
     // until the user clicks the meter, even after the peak line has fallen.
-    if (clipShown) {
-        const auto cap = juce::Rectangle<int>(content.getX(), barTop, content.getWidth(),
-                                              juce::jmin(4, barHeight));
+    if (shown.clipped && touched(layout.left)) {
+        const auto bars = layout.left.getUnion(layout.right);
         g.setColour(theme::red());
-        g.fillRect(cap);
+        g.fillRect(bars.withHeight(juce::jmin(kClipMarkHeight, bars.getHeight())));
     }
 
     // dB scale, thinned so the marks never collide on a short meter. The
     // topmost mark is pushed below the bar's top edge so it cannot run into the
-    // readouts above. Glyphs are cached once for the process.
-    const auto& markGlyphs = dbMarkLabels();
-    g.setColour(theme::dim());
-    int lastLabelBottom = -10000;
-    for (std::size_t i = 0; i < markGlyphs.size(); ++i) {
-        const int db = theme::metrics::kDbMarks[i];
-        const float proportion = (static_cast<float>(db) - kMinDb) / kDbSpan;
-        const int y = yForLevel(leftBar, proportion);
-        const int labelTop = juce::jlimit(barTop, juce::jmax(barTop, barBottom - 10), y - 5);
-        if (labelTop < lastLabelBottom + 2) continue;
-        const auto& mark = markGlyphs[i];
-        mark.glyphs.draw(
-            g, juce::AffineTransform::translation(
-                   (float)scaleArea.getX() - mark.bounds.getX(),
-                   (float)labelTop + (10.0f - mark.bounds.getHeight()) * 0.5f - mark.bounds.getY()));
-        lastLabelBottom = labelTop + 10;
+    // readouts above.
+    if (touched(layout.scale)) {
+        g.setColour(theme::dim());
+        int lastLabelBottom = -10000;
+        for (std::size_t i = 0; i < texts().marks.size(); ++i) {
+            const int db = theme::metrics::kDbMarks[i];
+            const float proportion = (static_cast<float>(db) - kMinDb) / kDbSpan;
+            const int top = layout.scale.getY();
+            const int labelTop = juce::jlimit(top, juce::jmax(top, layout.scale.getBottom() - 10),
+                                              yForLevel(layout.left, proportion) - 5);
+            if (labelTop < lastLabelBottom + 2) continue;
+            const auto& mark = texts().marks[i];
+            mark.glyphs.draw(
+                g, juce::AffineTransform::translation(
+                       (float)layout.scale.getX() - mark.bounds.getX(),
+                       (float)labelTop + (10.0f - mark.bounds.getHeight()) * 0.5f - mark.bounds.getY()));
+            lastLabelBottom = labelTop + 10;
+        }
     }
 
     // Each bar is named at its foot, straight over the bar and with no plate
     // behind it: any backing turns the letters into a small level display of
     // their own, and any band or frame there reads as one.
-    const int labelHeight = juce::jmin(10, barHeight);
+    const int labelHeight = juce::jmin(10, layout.left.getHeight());
     if (stereo && labelHeight >= 8) {
         g.setColour(theme::text());
-        for (int side = 0; side < 2; ++side) {
-            const auto bar = side == 0 ? leftBar : rightBar;
-            const auto& lbl = side == 1 ? rightChannelLabel() : leftChannelLabel();
-            const auto row = bar.withY(bar.getBottom() - labelHeight).withHeight(labelHeight);
-            lbl.glyphs.draw(
+        for (const bool right : {false, true}) {
+            const auto row = (right ? layout.right : layout.left).withTrimmedTop(layout.left.getHeight() - labelHeight);
+            if (!touched(row)) continue;
+            const auto& label = right ? texts().right : texts().left;
+            label.glyphs.draw(
                 g, juce::AffineTransform::translation(
-                       (float)row.getX() + ((float)row.getWidth() - lbl.bounds.getWidth()) * 0.5f
-                           - lbl.bounds.getX(),
-                       (float)row.getY() + ((float)row.getHeight() - lbl.bounds.getHeight()) * 0.5f
-                           - lbl.bounds.getY()));
+                       (float)row.getX() + ((float)row.getWidth() - label.bounds.getWidth()) * 0.5f
+                           - label.bounds.getX(),
+                       (float)row.getY() + ((float)row.getHeight() - label.bounds.getHeight()) * 0.5f
+                           - label.bounds.getY()));
         }
     }
 
-    g.setColour(theme::line().withAlpha(0.65f));
-    g.drawRoundedRectangle(getLocalBounds().toFloat().reduced(0.5f), 2.0f, 1.0f);
+    if (framed) {
+        g.setColour(theme::line().withAlpha(0.65f));
+        g.drawRoundedRectangle(getLocalBounds().toFloat().reduced(0.5f), 2.0f, 1.0f);
+    }
 }
 
 void LevelMeter::mouseDown(const juce::MouseEvent& e) {
@@ -445,19 +455,18 @@ void LevelMeter::mouseDown(const juce::MouseEvent& e) {
                                    safe->programLoudness->requestReset();
                                } else if (result == 3) {
                                    setShowTruePeak(!showTruePeak());
-                                   safe->repaint();
+                                   safe->refresh();
                                }
                            });
         return;
     }
-    if (extraMeters != nullptr && peakRowBounds.contains(pos)) {
+    if (extraMeters != nullptr && layout.peakRow.contains(pos)) {
         setShowTruePeak(!showTruePeak());
-        repaint();
-    } else if (programLoudness != nullptr && loudnessRowBounds.contains(pos)
+        refresh();
+    } else if (programLoudness != nullptr && layout.levelRow.contains(pos)
                && readoutMode() == Readout::Lufs) {
         loudnessView = static_cast<LoudnessView>((static_cast<int>(loudnessView) + 1) % 3);
-        lufsGlyphs.text.clear();
-        repaint();
+        refresh();
     } else if (extraMeters != nullptr) {
         // Anywhere else, including the red marker itself, clears the latch.
         extraMeters->clearClip();
@@ -466,21 +475,21 @@ void LevelMeter::mouseDown(const juce::MouseEvent& e) {
 }
 
 void LevelMeter::tick() {
+    const auto changed = advance();
+    if (!isShowing()) return;
+    for (const auto& part : changed) {
+        if (!part.isEmpty()) repaint(part);
+    }
+}
+
+LevelMeter::Parts LevelMeter::advance() {
     const auto now = juce::Time::getMillisecondCounter();
     const int holdMs = peakHoldMs();
-
-    const float previousPeakL = displayedPeakL;
-    const float previousPeakR = displayedPeakR;
-    const float previousRmsL = displayedRmsL;
-    const float previousRmsR = displayedRmsR;
-    const float previousHeldL = heldPeakL;
-    const float previousHeldR = heldPeakR;
-    const float previousLoudness = displayedLoudness;
 
     // A decayed bar approaches zero asymptotically; snap it to true silence so
     // a meter with no signal stops repainting instead of redrawing forever.
     const auto snapSilent = [](float value) {
-        return value < kRepaintEpsilon ? 0.0f : value;
+        return value < kSilentLevel ? 0.0f : value;
     };
 
     // Keep the full amplitude range (up to kMaxDb) so hot signals are not
@@ -499,11 +508,6 @@ void LevelMeter::tick() {
     else if (programLoudness != nullptr)
         displayedLoudness = juce::jlimit(-70.0f, 6.0f, programLoudness->momentaryLufs());
 
-    float previousTruePeak = displayedTruePeak;
-    float previousCorrelation = displayedCorrelation;
-    float previousIntegrated = displayedIntegrated;
-    float previousRange = displayedRange;
-    const bool previousClip = clipShown;
     if (extraMeters != nullptr) {
         displayedTruePeak = snapSilent(juce::jmax(juce::jmax(0.0f, extraMeters->truePeak()),
                                                   displayedTruePeak * 0.85f));
@@ -539,21 +543,38 @@ void LevelMeter::tick() {
     updateHold(heldPeakL, holdStartL, displayedPeakL);
     updateHold(heldPeakR, holdStartR, displayedPeakR);
 
-    // A hidden meter needs no redraw, and a still one neither: compare in
-    // linear amplitude, where kRepaintEpsilon is far below one drawn pixel and
-    // below the 0.1 dB step of the readouts.
-    if (!isShowing()) return;
-    const auto moved = [](float after, float before) {
-        return !(std::abs(after - before) < kRepaintEpsilon);
+    const auto at = measure();
+    if (!(at == layout)) {
+        layout = at;
+        shown = look(at);
+        return {getLocalBounds()};
+    }
+    const auto next = look(at);
+    if (next == shown) return {};
+
+    // The bars: from the highest edge that moved to the lowest.
+    int top = std::numeric_limits<int>::max();
+    int bottom = std::numeric_limits<int>::min();
+    const auto moved = [&](int before, int after, int height) {
+        if (before == after) return;
+        for (const int y : {before, after}) {
+            if (y < 0) continue; // it was not there, or is gone
+            top = juce::jmin(top, y);
+            bottom = juce::jmax(bottom, y + height);
+        }
     };
-    if (moved(displayedPeakL, previousPeakL) || moved(displayedPeakR, previousPeakR)
-        || moved(displayedRmsL, previousRmsL) || moved(displayedRmsR, previousRmsR)
-        || moved(heldPeakL, previousHeldL) || moved(heldPeakR, previousHeldR)
-        || std::abs(displayedLoudness - previousLoudness) >= 0.05f
-        || moved(displayedTruePeak, previousTruePeak)
-        || std::abs(displayedCorrelation - previousCorrelation) >= 0.01f
-        || std::abs(displayedIntegrated - previousIntegrated) >= 0.05f
-        || std::abs(displayedRange - previousRange) >= 0.05f
-        || clipShown != previousClip)
-        repaint();
+    for (std::size_t side = 0; side < 2; ++side) {
+        moved(shown.bars[side].rms, next.bars[side].rms, 0);
+        moved(shown.bars[side].peak, next.bars[side].peak, 0);
+        moved(shown.bars[side].hold, next.bars[side].hold, 2);
+    }
+    if (shown.clipped != next.clipped) moved(at.left.getY(), at.left.getY() + kClipMarkHeight, 0);
+    Parts parts;
+    if (top < bottom)
+        parts[0] = at.left.getUnion(at.right).withTop(top).withBottom(bottom);
+    if (shown.peakLabel != next.peakLabel || shown.peakTenths != next.peakTenths) parts[1] = at.peakRow;
+    if (shown.levelLabel != next.levelLabel || shown.levelTenths != next.levelTenths) parts[2] = at.levelRow;
+    if (shown.correlation != next.correlation || shown.outOfPhase != next.outOfPhase) parts[3] = at.gauge;
+    shown = next;
+    return parts;
 }

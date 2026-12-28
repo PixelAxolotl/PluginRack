@@ -8,6 +8,10 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
+#include <cmath>
+#include <vector>
+
 #include <JuceHeader.h>
 
 #include "LevelMeter.h"
@@ -22,7 +26,8 @@ juce::Image paint(LevelMeter& meter) {
     return image;
 }
 
-int differingPixels(const juce::Image& left, const juce::Image& right) {
+// Pixels with a colour that is more than `shades` of 255 apart.
+int differingPixels(const juce::Image& left, const juce::Image& right, int shades = 0) {
     if (left.getWidth() != right.getWidth() || left.getHeight() != right.getHeight()) {
         return -1;
     }
@@ -31,7 +36,10 @@ int differingPixels(const juce::Image& left, const juce::Image& right) {
     int differing = 0;
     for (int y = 0; y < left.getHeight(); ++y) {
         for (int x = 0; x < left.getWidth(); ++x) {
-            if (a.getPixelColour(x, y) != b.getPixelColour(x, y)) {
+            const auto p = a.getPixelColour(x, y);
+            const auto q = b.getPixelColour(x, y);
+            if (std::max({std::abs(p.getRed() - q.getRed()), std::abs(p.getGreen() - q.getGreen()),
+                          std::abs(p.getBlue() - q.getBlue()), std::abs(p.getAlpha() - q.getAlpha())}) > shades) {
                 ++differing;
             }
         }
@@ -139,6 +147,88 @@ TEST_CASE("the sign of a level is not cut off") {
         CHECK(differingPixels(edgeOf(0.0676f, -23.4f), edgeOf(0.0f, -70.0f)) == 0);
         CHECK(differingPixels(edgeOf(0.0022f, -58.8f), edgeOf(0.0f, -70.0f)) == 0);
     }
+    LevelMeter::setReadoutMode(previousReadout);
+}
+
+TEST_CASE("drawing only what a beat changed gives the same picture as drawing everything") {
+    juce::ScopedJuceInitialiser_GUI gui;
+    const int previousHoldMs = LevelMeter::peakHoldMs();
+    const auto previousReadout = LevelMeter::readoutMode();
+    LevelMeter::setPeakHoldMs(100);
+    juce::Slider fader;
+    fader.setSliderStyle(juce::Slider::LinearVertical);
+    fader.setTextBoxStyle(juce::Slider::TextBoxAbove, false, 64, 40); // room for the readouts
+    fader.setBounds(50, 0, 60, 400);
+    MeterTicker ticker;
+    juce::Atomic<float> peakL{0.0f}, peakR{0.0f}, rmsL{0.0f}, rmsR{0.0f}, loudness{-70.0f};
+    juce::Random random(7);
+    int beats = 0;
+    double drawn = 0.0;
+    // Display scales with whole and with broken pixels, in both renderers.
+    struct Case { LevelMeter::Readout readout; bool stereo; float scale; bool native; };
+    for (const auto& [readout, stereo, scale, native] : {
+             Case{LevelMeter::Readout::Rms, true, 1.0f, true}, Case{LevelMeter::Readout::Lufs, true, 1.25f, true},
+             Case{LevelMeter::Readout::Rms, false, 1.5f, true}, Case{LevelMeter::Readout::Lufs, true, 1.75f, true},
+             Case{LevelMeter::Readout::Lufs, true, 1.0f, false}, Case{LevelMeter::Readout::Rms, true, 1.25f, false},
+             Case{LevelMeter::Readout::Lufs, false, 1.5f, false}}) {
+        LevelMeter::setReadoutMode(readout);
+        // As a window does it: the parts grow to whole pixels of the display.
+        const auto drawOn = [scale = scale](juce::Image& image, LevelMeter& meter, const juce::RectangleList<int>& parts) {
+            juce::RectangleList<int> pixels;
+            for (const auto& part : parts) pixels.add((part.toFloat() * scale).getSmallestIntegerContainer());
+            juce::Graphics graphics(image);
+            if (!graphics.reduceClipRegion(pixels)) return;
+            graphics.addTransform(juce::AffineTransform::scale(scale));
+            meter.paint(graphics);
+        };
+        const auto blank = [scale = scale, native = native] {
+            const int width = juce::roundToInt(std::ceil(LevelMeter::kPreferredWidth * scale));
+            const int height = juce::roundToInt(std::ceil(400.0f * scale));
+            if (native) return juce::Image(juce::Image::ARGB, width, height, true, juce::NativeImageType());
+            return juce::Image(juce::Image::ARGB, width, height, true, juce::SoftwareImageType());
+        };
+        pluginrack::StripMetering extras;
+        LevelMeter meter(ticker, fader, peakL, peakR, rmsL, rmsR, &loudness, &extras);
+        meter.setBounds(0, 0, LevelMeter::kPreferredWidth, 400);
+        meter.setStereo(stereo);
+        juce::Image picture = blank();
+        drawOn(picture, meter, meter.getLocalBounds());
+        for (int beat = 0; beat < 100; ++beat) {
+            // Noise of an idle input, music, clipping, a fade and silence.
+            const bool idle = beat < 20;
+            const float level = idle ? 0.0003f : beat < 50 ? 0.3f : beat < 60 ? 1.4f : beat < 75 ? 0.05f : 0.0f;
+            const auto next = [&] { return level * (0.7f + 0.3f * random.nextFloat()); };
+            rmsL = next() * 0.4f;
+            rmsR = next() * 0.3f;
+            peakL = next();
+            peakR = next();
+            loudness = level > 0.0f ? 20.0f * std::log10(level) - 6.0f + random.nextFloat() : -70.0f;
+            std::vector<float> left(256), right(256);
+            for (std::size_t i = 0; i < left.size(); ++i) {
+                left[i] = level * std::sin(0.13f * static_cast<float>(i));
+                right[i] = left[i] * (idle ? 0.7f : beat % 3 == 0 ? -1.0f : random.nextFloat());
+            }
+            extras.process(left.data(), right.data(), 256, 48000.0);
+            if (beat % 25 == 0) juce::Thread::sleep(110); // lets the held line go
+
+            juce::RectangleList<int> parts;
+            for (const auto& part : meter.advance()) parts.add(part);
+            CAPTURE(beat, stereo, scale, native, static_cast<int>(readout), parts.getBounds().toString().toStdString());
+            // Noise below the scale changes nothing one could see.
+            if (idle && beat > 0) REQUIRE(parts.isEmpty());
+            ++beats;
+            for (const auto& part : parts) drawn += part.getWidth() * part.getHeight();
+            if (!parts.isEmpty()) drawOn(picture, meter, parts);
+            juce::Image whole = blank();
+            drawOn(whole, meter, meter.getLocalBounds());
+            // Broken pixels at a bar's sides may be a shade off (2 of 255).
+            const bool wholePixels = juce::approximatelyEqual(scale, 1.0f);
+            REQUIRE(differingPixels(picture, whole, wholePixels ? 0 : 2) == 0);
+        }
+    }
+    // And that is the point of it: only a small part is drawn.
+    CHECK(drawn / beats < 0.35 * LevelMeter::kPreferredWidth * 400);
+    LevelMeter::setPeakHoldMs(previousHoldMs);
     LevelMeter::setReadoutMode(previousReadout);
 }
 
