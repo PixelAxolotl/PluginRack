@@ -2941,13 +2941,13 @@ void AudioEngine::addPluginAsync(std::uint32_t channelId, const juce::File& file
                     juce::Logger::writeToLog("plugin: loaded " + chosen.name);
                     done(error);
                 } else if (installed) {
-                    // Installed but dry: the slot is in place (Reload can pick
-                    // it up), only its audio engine failed to start. Say so,
-                    // so the warning is not read as "the add failed".
+                    // Installed but dry: the slot is in place, only its audio
+                    // engine failed to start. Say so, so the warning is not
+                    // read as "the add failed".
                     juce::Logger::writeToLog("plugin: installed dry - " + error);
                     done("Added " + chosen.name
                          + " but its audio engine could not start (" + error
-                         + "). The slot is installed and stays silent; use Reload to try again.");
+                         + "). The sound passes through unchanged. Remove the plugin and add it again to retry.");
                 } else {
                     juce::Logger::writeToLog("plugin: install failed - " + error);
                     done(error);
@@ -4254,13 +4254,13 @@ void AudioEngine::addOutputPluginAsync(std::uint32_t outputId, const juce::File&
                     juce::Logger::writeToLog("plugin: loaded " + chosen.name);
                     done(error);
                 } else if (installed) {
-                    // Installed but dry: the slot is in place (Reload can pick
-                    // it up), only its audio engine failed to start. Say so,
-                    // so the warning is not read as "the add failed".
+                    // Installed but dry: the slot is in place, only its audio
+                    // engine failed to start. Say so, so the warning is not
+                    // read as "the add failed".
                     juce::Logger::writeToLog("plugin: installed dry - " + error);
                     done("Added " + chosen.name
                          + " but its audio engine could not start (" + error
-                         + "). The slot is installed and stays silent; use Reload to try again.");
+                         + "). The sound passes through unchanged. Remove the plugin and add it again to retry.");
                 } else {
                     juce::Logger::writeToLog("plugin: install failed - " + error);
                     done(error);
