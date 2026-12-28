@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <utility>
 
 #if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
 #include <emmintrin.h>
@@ -63,6 +64,50 @@ struct Pair {
     friend Pair operator*(Pair a, Pair b) noexcept { return {a.l * b.l, a.r * b.r}; }
 #endif
     static Pair both(float value) noexcept { return of(value, value); }
+};
+
+// Four values side by side: four samples of a run, or one sample of four delay
+// lines. Each lane computes what the same expression on a float would.
+struct Quad {
+    static constexpr int kSize = 4;
+#ifdef PLUGINRACK_SSE2
+    __m128 v;
+
+    static Quad load(const float* from) noexcept { return {_mm_loadu_ps(from)}; }
+    static Quad all(float value) noexcept { return {_mm_set1_ps(value)}; }
+    void store(float* to) const noexcept { _mm_storeu_ps(to, v); }
+    friend Quad operator+(Quad a, Quad b) noexcept { return {_mm_add_ps(a.v, b.v)}; }
+    friend Quad operator-(Quad a, Quad b) noexcept { return {_mm_sub_ps(a.v, b.v)}; }
+    friend Quad operator*(Quad a, Quad b) noexcept { return {_mm_mul_ps(a.v, b.v)}; }
+    // Zero where the magnitude is below `floor`.
+    Quad orZeroBelow(float floor) const noexcept {
+        const __m128 magnitude = _mm_andnot_ps(_mm_set1_ps(-0.0f), v);
+        return {_mm_and_ps(v, _mm_cmpge_ps(magnitude, _mm_set1_ps(floor)))};
+    }
+    // Swaps rows and columns.
+    static void transpose(Quad (&rows)[4]) noexcept {
+        _MM_TRANSPOSE4_PS(rows[0].v, rows[1].v, rows[2].v, rows[3].v);
+    }
+#else
+    float v[4];
+
+    template <class Lane> static Quad each(Lane&& lane) noexcept {
+        return {{lane(0), lane(1), lane(2), lane(3)}};
+    }
+    static Quad load(const float* from) noexcept { return each([&](int i) { return from[i]; }); }
+    static Quad all(float value) noexcept { return {{value, value, value, value}}; }
+    void store(float* to) const noexcept { std::copy_n(v, kSize, to); }
+    friend Quad operator+(Quad a, Quad b) noexcept { return each([&](int i) { return a.v[i] + b.v[i]; }); }
+    friend Quad operator-(Quad a, Quad b) noexcept { return each([&](int i) { return a.v[i] - b.v[i]; }); }
+    friend Quad operator*(Quad a, Quad b) noexcept { return each([&](int i) { return a.v[i] * b.v[i]; }); }
+    Quad orZeroBelow(float floor) const noexcept {
+        return each([&](int i) { return std::fabs(v[i]) >= floor ? v[i] : 0.0f; });
+    }
+    static void transpose(Quad (&rows)[4]) noexcept {
+        for (int a = 0; a < kSize; ++a)
+            for (int b = a + 1; b < kSize; ++b) std::swap(rows[a].v[b], rows[b].v[a]);
+    }
+#endif
 };
 
 // Transposed direct form II coefficients (a0 normalised to 1).
