@@ -107,6 +107,32 @@ TEST_CASE("an input reopen asked for while an output changes still runs") {
     CHECK(rig.engine.getDeviceErrors().size() == 1);
 }
 
+TEST_CASE("a changed way of opening devices reaches the outputs that run") {
+    TwoOutputs rig;
+    const auto playback = addRunningOutput(rig.engine, 1, kSecond, kFirstBlock);
+    // Nothing that concerns the stream changed: it stays.
+    rig.engine.setLatencyOption(AudioEngine::LatencyOption::LowLatencyInput, true);
+    for (int i = 0; i < 1000 && rig.engine.isOpeningDevices(); ++i) juce::Thread::sleep(10);
+    CHECK_FALSE(playback->needsReopen());
+
+    SECTION("prefer exclusive") {
+        rig.engine.setLatencyOption(AudioEngine::LatencyOption::PreferExclusive, true);
+    }
+    SECTION("low latency outputs") {
+        rig.engine.setLatencyOption(AudioEngine::LatencyOption::LowLatencyOutputs,
+                                    !rig.engine.getDeviceSettings().lowLatencyOutputs);
+    }
+    SECTION("full duplex") {
+        rig.engine.setLatencyOption(AudioEngine::LatencyOption::FullDuplexInput, true);
+    }
+    SECTION("reload all") { rig.engine.reloadAllDevicesAsync(); }
+    CHECK(playback->needsReopen());
+    CHECK_FALSE(playback->suitsBufferRequest(kFirstBlock));
+    for (int i = 0; i < 1000 && rig.engine.isOpeningDevices(); ++i) juce::Thread::sleep(10);
+    // There is no such device, so the open fails: the stream was not just kept.
+    CHECK(rig.engine.getOutputDeviceState(rig.second).error.isNotEmpty());
+}
+
 TEST_CASE("a strip stays in place while its input is being opened") {
     AudioEngine engine;
     const auto channelId = engine.addChannel();

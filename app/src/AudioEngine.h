@@ -1040,6 +1040,8 @@ public:
     // a stream, so it is set straight from Settings instead of being staged.
     void setRackThumbnailFps(int fps);
     int getRackThumbnailFps() const { return rackThumbnailFps_.load(); }
+    // Running outputs only take over what an open decides when they are opened again.
+    void markOutputsForReopen();
     void setWatchedDevices(const std::vector<pluginrack::WatchedDevice>& devices);
     std::vector<pluginrack::WatchedDevice> getWatchedDevices() const;
     // Drops watched entries whose channel or output strip no longer exists, so

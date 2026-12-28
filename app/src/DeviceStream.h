@@ -375,9 +375,14 @@ public:
     // Whether this stream is what an open with this request would get. A device
     // may run another size than it was asked for, and asking again changes nothing.
     bool suitsBufferRequest(int requested) const {
+        if (needsReopen()) return false;
         return requested == 0 || requested == getBufferSize()
                || requested == requestedBufferSize_.load(std::memory_order_relaxed);
     }
+    // The way devices are opened was changed, or a reload was asked for: this
+    // stream may not be kept although it still runs. Any thread.
+    void markForReopen() { needsReopen_.store(true, std::memory_order_relaxed); }
+    bool needsReopen() const { return needsReopen_.load(std::memory_order_relaxed); }
     int getFillFrames() const { return fillFrames.load(std::memory_order_relaxed); }
     // The queue depth this stream holds, 0 while it drives the engine itself.
     int getTargetFillFrames() const {
@@ -524,6 +529,7 @@ private:
     BlockTail ringTail_;
     std::atomic<int> bufferSize{256};
     std::atomic<int> requestedBufferSize_{0};
+    std::atomic<bool> needsReopen_{false};
     std::atomic<int> renderBlock_{0};
     std::atomic<int> queueBlocks_{4};
     std::atomic<double> sampleRate{0.0};

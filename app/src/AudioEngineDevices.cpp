@@ -901,6 +901,7 @@ juce::String AudioEngine::setOutputDeviceImpl(std::uint32_t outputId, const juce
             && out->outputDeviceName == deviceName
             && out->output->getSampleRate() > 0.0
             && out->output->getSampleRate() == (engineRate > 0.0 ? engineRate : currentSampleRate)
+            && !out->output->needsReopen()
             && requestedOutputBufferSize_ > 0
             && out->output->getBufferSize() > 0
             && out->output->getBufferSize() != requestedOutputBufferSize_
@@ -2323,7 +2324,17 @@ std::vector<juce::String> AudioEngine::getAssignedInputDeviceNames() const {
     return names;
 }
 
+void AudioEngine::markOutputsForReopen() {
+    const juce::ScopedLock lock(stateLock);
+    for (const auto& output : outputs)
+        if (output->output != nullptr) output->output->markForReopen();
+}
+
 void AudioEngine::applySettingsValues(const DeviceSettings& settings) {
+    const auto openedLike = [this] {
+        return std::array{preferExclusive_.load(), lowLatencyOutputs_.load(), fullDuplexInput_.load()};
+    };
+    const auto before = openedLike();
     requestedInputBufferSize_.store(settings.inputBuffer);
     requestedOutputBufferSize_ = settings.outputBuffer;
     latencyTuningOptIn_.store(settings.latencyTuningOptIn);
@@ -2332,6 +2343,7 @@ void AudioEngine::applySettingsValues(const DeviceSettings& settings) {
     lowLatencyOutputs_.store(settings.latencyTuningOptIn && settings.lowLatencyOutputs);
     minimalClockFifo_.store(settings.latencyTuningOptIn && settings.minimalClockFifo);
     fullDuplexInput_.store(settings.latencyTuningOptIn && settings.fullDuplexInput);
+    if (openedLike() != before) markOutputsForReopen();
     wasapiProbeCapEnabled_.store(settings.wasapiProbeCapEnabled);
     wasapiProbeCapChannels_.store(settings.wasapiProbeCapChannels);
     audioengine_detail::setWasapiProbeCapEnvironment(settings.wasapiProbeCapEnabled,
@@ -2385,6 +2397,8 @@ void AudioEngine::setLatencyOption(LatencyOption option, bool enabled) {
 }
 
 void AudioEngine::reloadAllDevicesAsync() {
+    if (isOpeningDevices()) return;
+    markOutputsForReopen();
     applyDeviceSettings(getDeviceSettings());
 }
 
