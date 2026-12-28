@@ -1256,6 +1256,7 @@ void MixerEngine::render(std::span<const AudioBlock> channelInputs,
         }
     }
     meters_.advance(blockFrames, sampleRate_);
+    if (recorder_ != nullptr) recorder_->beginBlock(blockFrames);
 
     auto pushTapKind = [&](std::vector<TapState>& taps, Tap::Kind kind,
                            std::uint32_t itemId, float* left, float* right, int frames) {

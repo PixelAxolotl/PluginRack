@@ -144,6 +144,11 @@ std::uint64_t estimateBytesPerHour(int sampleRate, WavSampleFormat format,
 
 // Frames per ring slot of a take.
 constexpr int kRingSlotFrames = 128;
+// A missing strip's silence is handed to the writer in steps of this size.
+constexpr std::uint64_t kGapStepFrames = 48000;
+constexpr std::size_t kSilenceFrames = 4096;
+// Silence the writer adds to one track before the other tracks get their turn.
+constexpr std::uint64_t kSilencePerRound = 16 * kSilenceFrames;
 
 void BlockRing::allocate(int slotCount, int maxFrames, int numChannels) {
     slots_ = std::max(2, slotCount);
@@ -188,6 +193,20 @@ bool BlockRing::push(const float* interleaved, int frames) noexcept {
               dst);
     meta_[index].frames = frames;
     meta_[index].gapBefore = pendingGap_;
+    pendingGap_ = 0;
+    head_.store(head + 1, std::memory_order_release);
+    return true;
+}
+
+bool BlockRing::pushGap() noexcept {
+    if (pendingGap_ == 0 || slots_ == 0) return true;
+    const std::uint64_t head = head_.load(std::memory_order_relaxed);
+    if (head - tail_.load(std::memory_order_acquire) >= static_cast<std::uint64_t>(slots_)) {
+        return false;
+    }
+    Slot& slot = meta_[static_cast<std::size_t>(head % static_cast<std::uint64_t>(slots_))];
+    slot.frames = 0;
+    slot.gapBefore = pendingGap_;
     pendingGap_ = 0;
     head_.store(head + 1, std::memory_order_release);
     return true;
@@ -340,7 +359,9 @@ MultiTrackRecorder::StartResult MultiTrackRecorder::start(
     sampleRate_ = sampleRate;
     maxFrames_ = maxBlockFrames;
     diskError_.store(false);
-    elapsed_.store(0);
+    clock_.store(0);
+    ++takeNumber_; // a pass that is under way belongs to no take
+    silence_.assign(kSilenceFrames * 2, 0.0f);
     tap_.store(format.tap);
     sampleFormat_ = format.sample;
     state_.store(State::Recording, std::memory_order_release);
@@ -359,22 +380,15 @@ bool MultiTrackRecorder::stop() {
         std::this_thread::yield();
     }
     if (thread_.joinable()) thread_.join();
-    drainOnce(); // blocks accepted before the state flip
+    drainOnce(true); // blocks accepted before the state flip
+    const std::uint64_t length = clock_.load(std::memory_order_relaxed);
     for (auto& tp : tracks_) {
         Track& t = *tp;
-        // Frames dropped after the last accepted block still count toward the
-        // take length, so every file ends at the same sample.
-        if (!t.failed.load(std::memory_order_relaxed)) {
-            const std::size_t chunkFrames = 4096;
-            const std::size_t channels = static_cast<std::size_t>(t.spec.numChannels);
-            std::uint64_t gap = t.ring.takePendingGap();
-            if (gap > 0) t.drain.assign(chunkFrames * channels, 0.0f);
-            while (gap > 0 && !t.failed.load(std::memory_order_relaxed)) {
-                const auto n = static_cast<std::size_t>(std::min<std::uint64_t>(gap, chunkFrames));
-                writeFrames(t, t.drain.data(), n);
-                gap -= n;
-            }
-        }
+        // Frames dropped after the last accepted block, a missing strip and a
+        // pass that was cut short still count toward the take length, so every
+        // file ends at the same sample.
+        catchUp(t, length);
+        writeSilence(t, t.ring.takePendingGap());
         if (!t.writer.finalize()) {
             const std::string message =
                 "Cannot finalize " + t.currentPath + reasonSuffix(t.writer);
@@ -388,16 +402,51 @@ bool MultiTrackRecorder::stop() {
     return ok;
 }
 
+bool MultiTrackRecorder::enterAudio() noexcept {
+    if (state_.load(std::memory_order_acquire) != State::Recording) return false;
+    inPush_.fetch_add(1, std::memory_order_acq_rel);
+    if (state_.load(std::memory_order_acquire) == State::Recording) return true;
+    leaveAudio();
+    return false;
+}
+
+void MultiTrackRecorder::catchUp(Track& track, std::uint64_t takeTime) noexcept {
+    if (track.position >= takeTime) return;
+    track.ring.addGap(takeTime - track.position);
+    track.position = takeTime;
+}
+
+void MultiTrackRecorder::beginBlock(int frames) noexcept {
+    passTake_ = 0;
+    if (frames <= 0 || !enterAudio()) return;
+    passTake_ = takeNumber_;
+    passStart_ = clock_.fetch_add(static_cast<std::uint64_t>(frames), std::memory_order_relaxed);
+    for (auto& t : tracks_) {
+        // Hand the silence over as it grows: nobody waits for hours of it at the
+        // end of the take or when the strip comes back.
+        if (passStart_ - t->position < kGapStepFrames) continue;
+        catchUp(*t, passStart_);
+        t->ring.pushGap();
+    }
+    leaveAudio();
+}
+
+void MultiTrackRecorder::skipBlock(int frames) noexcept {
+    if (frames <= 0 || !enterAudio()) return;
+    clock_.fetch_add(static_cast<std::uint64_t>(frames), std::memory_order_relaxed);
+    leaveAudio();
+}
+
 void MultiTrackRecorder::pushBlock(RecordSourceKind kind, std::uint32_t id, const float* left,
                                    const float* right, int frames) noexcept {
-    if (state_.load(std::memory_order_acquire) != State::Recording) return;
-    inPush_.fetch_add(1, std::memory_order_acq_rel);
-    if (state_.load(std::memory_order_acquire) == State::Recording && left != nullptr &&
-        frames > 0) {
-        const int index = trackIndexFor(kind, id);
-        if (index >= 0) {
-            Track& t = *tracks_[static_cast<std::size_t>(index)];
+    if (left == nullptr || frames <= 0 || !enterAudio()) return;
+    const int index = passTake_ == takeNumber_ ? trackIndexFor(kind, id) : -1;
+    if (index >= 0) {
+        Track& t = *tracks_[static_cast<std::size_t>(index)];
+        if (t.position <= passStart_) { // else the pass is in the file already
+            catchUp(t, passStart_);
             const int n = std::min(frames, maxFrames_);
+            t.position += static_cast<std::uint64_t>(n);
             const float* r = right != nullptr ? right : left;
             if (t.spec.numChannels == 2) {
                 for (int i = 0; i < n; ++i) {
@@ -415,12 +464,9 @@ void MultiTrackRecorder::pushBlock(RecordSourceKind kind, std::uint32_t id, cons
             }
             t.peak.store(peak, std::memory_order_relaxed);
             t.ring.push(t.scratch.data(), n);
-            if (index == 0) {
-                elapsed_.fetch_add(static_cast<std::uint64_t>(frames), std::memory_order_relaxed);
-            }
         }
     }
-    inPush_.fetch_sub(1, std::memory_order_acq_rel);
+    leaveAudio();
 }
 
 int MultiTrackRecorder::trackIndexFor(RecordSourceKind kind, std::uint32_t id) const noexcept {
@@ -543,31 +589,35 @@ bool MultiTrackRecorder::writeFrames(Track& track, const float* interleaved,
     return true;
 }
 
-bool MultiTrackRecorder::drainOnce() {
+bool MultiTrackRecorder::writeSilence(Track& track, std::uint64_t frames) {
+    while (frames > 0) {
+        const auto n = std::min<std::uint64_t>(frames, kSilenceFrames);
+        if (!writeFrames(track, silence_.data(), n)) return false;
+        frames -= n;
+    }
+    return true;
+}
+
+bool MultiTrackRecorder::drainOnce(bool everything) {
     bool any = false;
     for (auto& tp : tracks_) {
         Track& t = *tp;
+        std::uint64_t allowance =
+            everything ? std::numeric_limits<std::uint64_t>::max() : kSilencePerRound;
         BlockRing::Block block;
         while (t.ring.peek(block)) {
             any = true;
+            // A failed track only drains its ring; writeFrames recorded why.
             if (!t.failed.load(std::memory_order_relaxed)) {
-                bool ok = true;
-                if (block.gapBefore > 0) {
-                    // Silence for the dropped span, in bounded chunks.
-                    const std::size_t chunkFrames = 4096;
-                    t.drain.assign(chunkFrames * static_cast<std::size_t>(t.spec.numChannels),
-                                   0.0f);
-                    std::uint64_t left = block.gapBefore;
-                    while (left > 0 && ok) {
-                        const auto n = static_cast<std::size_t>(
-                            std::min<std::uint64_t>(left, chunkFrames));
-                        ok = writeFrames(t, t.drain.data(), n);
-                        left -= n;
-                    }
+                const std::uint64_t n = std::min(block.gapBefore - t.gapWritten, allowance);
+                if (writeSilence(t, n)) {
+                    t.gapWritten += n;
+                    allowance -= n;
+                    if (t.gapWritten < block.gapBefore) break; // the rest next round
+                    writeFrames(t, block.samples, static_cast<std::uint64_t>(block.frames));
                 }
-                if (ok) ok = writeFrames(t, block.samples, static_cast<std::uint64_t>(block.frames));
-                (void)ok; // writeFrames recorded any failure
             }
+            t.gapWritten = 0;
             t.ring.release();
         }
     }
@@ -576,7 +626,7 @@ bool MultiTrackRecorder::drainOnce() {
 
 void MultiTrackRecorder::writerLoop() {
     while (state_.load(std::memory_order_acquire) == State::Recording) {
-        if (!drainOnce()) {
+        if (!drainOnce(false)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
     }

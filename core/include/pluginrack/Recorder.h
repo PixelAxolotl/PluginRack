@@ -48,13 +48,18 @@ std::uint64_t estimateBytesPerHour(int sampleRate, WavSampleFormat format,
 // The audio thread is the producer, the writer thread the consumer. A block
 // that finds no free slot is dropped and its frame count rides on the next
 // accepted slot as `gapBefore`, so the writer fills the hole with silence and
-// every track of a take stays sample-aligned.
+// every track of a take stays sample-aligned. addGap() leaves such a hole on
+// purpose, for a strip that has nothing to record.
 class BlockRing {
 public:
     void allocate(int slotCount, int maxFrames, int numChannels);
     // Producer. `interleaved` holds frames * numChannels samples.
     // Returns false when the block was dropped.
     bool push(const float* interleaved, int frames) noexcept;
+    void addGap(std::uint64_t frames) noexcept { pendingGap_ += frames; }
+    // Hands the pending gap over in a slot of its own; it stays pending when
+    // there is no free slot.
+    bool pushGap() noexcept;
     struct Block {
         const float* samples = nullptr;
         int frames = 0;
@@ -114,6 +119,15 @@ public:
     bool isRecording() const noexcept {
         return state_.load(std::memory_order_acquire) == State::Recording;
     }
+    // Audio thread, once at the top of a render pass, before its pushBlock()
+    // calls. This is the clock of the take: it decides for all tracks at once
+    // whether the block belongs to the take, and a track whose strip is missing
+    // (a scene without it) gets silence for that time, so its later audio is
+    // not pulled forward against the other tracks.
+    void beginBlock(int frames) noexcept;
+    // Any audio thread. Stands in for a render pass that could not run: the
+    // block is silence on every track.
+    void skipBlock(int frames) noexcept;
     // Audio thread. Wait-free, allocation-free. Routes one stereo block to the
     // track for (kind, id); ignores strips that are not armed. `right` may be
     // null for a mono source.
@@ -130,7 +144,7 @@ public:
     // First write/finalize error of the current (or last) take, or empty.
     std::string lastError() const;
     std::uint64_t elapsedFrames() const noexcept {
-        return elapsed_.load(std::memory_order_relaxed);
+        return clock_.load(std::memory_order_relaxed);
     }
     int sampleRate() const noexcept { return sampleRate_; }
     std::string takeFolder() const { return takeFolder_; }
@@ -156,7 +170,8 @@ private:
         BlockRing ring;
         StreamingWavWriter writer;
         std::vector<float> scratch; // audio-thread interleave buffer
-        std::vector<float> drain;   // writer-thread gap buffer
+        std::uint64_t position = 0; // audio thread: take time covered so far
+        std::uint64_t gapWritten = 0; // writer thread: part of the front slot's gap
         std::string baseName;
         std::string currentPath;
         int partNumber = 1;
@@ -165,8 +180,15 @@ private:
         std::atomic<float> peak{0.0f};              // audio thread max, UI reset
         std::atomic<std::uint64_t> framesWritten{0}; // cumulative, writer thread -> UI
     };
+    // Keeps stop() out while an audio thread works on the rings. False when no
+    // take is recording; every true is matched by leaveAudio().
+    bool enterAudio() noexcept;
+    void leaveAudio() noexcept { inPush_.fetch_sub(1, std::memory_order_acq_rel); }
+    // Moves a track that is behind up to `takeTime` with silence.
+    static void catchUp(Track& track, std::uint64_t takeTime) noexcept;
     void writerLoop();
-    bool drainOnce();
+    bool drainOnce(bool everything);
+    bool writeSilence(Track& track, std::uint64_t frames);
     bool writeFrames(Track& track, const float* interleaved, std::uint64_t frames);
     bool rollPart(Track& track);
     void failTrack(Track& track, const std::string& message);
@@ -178,7 +200,11 @@ private:
     std::atomic<int> inPush_{0};
     std::atomic<RecordTapPoint> tap_{RecordTapPoint::PreFader};
     std::atomic<bool> diskError_{false};
-    std::atomic<std::uint64_t> elapsed_{0};
+    std::atomic<std::uint64_t> clock_{0}; // frames of the take so far
+    std::uint64_t takeNumber_ = 0;        // written while no take is recording
+    std::uint64_t passTake_ = 0;          // audio thread: take of the current pass
+    std::uint64_t passStart_ = 0;         // audio thread: take time of the pass
+    std::vector<float> silence_;          // writer thread
     std::vector<std::unique_ptr<Track>> tracks_;
     std::vector<std::string> fileNames_;
     std::thread thread_;

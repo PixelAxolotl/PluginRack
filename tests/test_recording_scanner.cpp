@@ -224,6 +224,7 @@ TEST_CASE("a rolled-over take scans back with ordered equal-length parts") {
     std::vector<float> mono(150, 0.25f);
     std::vector<float> left(150, 0.5f);
     std::vector<float> right(150, -0.5f);
+    rec.beginBlock(150);
     rec.pushBlock(RecordSourceKind::Channel, 1, mono.data(), nullptr, 150);
     rec.pushBlock(RecordSourceKind::Channel, 2, left.data(), right.data(), 150);
     REQUIRE(rec.stop());
@@ -353,6 +354,7 @@ TEST_CASE("a take written by the recorder scans back with matching tracks") {
     REQUIRE(res.ok);
     std::vector<float> block(100, 0.5f);
     for (int k = 0; k < 10; ++k) {
+        rec.beginBlock(100);
         rec.pushBlock(RecordSourceKind::Channel, 1, block.data(), nullptr, 100);
         rec.pushBlock(RecordSourceKind::Channel, 2, block.data(), block.data(), 100);
     }

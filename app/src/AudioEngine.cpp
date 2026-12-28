@@ -1024,6 +1024,7 @@ void AudioEngine::render(int frames) {
         // clean faded dropout is the correct fallback; the next real block fades
         // back in.
         pushSilenceToOutputs(frames);
+        recorder_.skipBlock(frames);
         recordRenderTelemetry(frames, elapsedNanos(),
                               pluginrack::AudioTelemetry::flagRenderMiss, 0);
         return;
@@ -1034,6 +1035,7 @@ void AudioEngine::render(int frames) {
     // the new device block.
     if (renderBlockFrames_ > 0 && frames > renderBlockFrames_) {
         pushSilenceToOutputsLocked(frames);
+        recorder_.skipBlock(frames);
         recordRenderTelemetry(frames, elapsedNanos(),
                               pluginrack::AudioTelemetry::flagOversized, 0);
         return;
@@ -1084,8 +1086,10 @@ void AudioEngine::render(int frames) {
     };
 
     // One latch per render pass: every recorded-track player applies the same
-    // group command (start, pause, stop) on this block, never one apart.
+    // group command (start, pause, stop) on this block, never one apart. A take
+    // starts for all of its tracks here as well.
     playbackGroup_.beginBlock();
+    recorder_.beginBlock(frames);
     // buffers are preallocated in prepareToPlay; clear used range only.
     for (auto& channel : channels) {
         channel->buffer.clear(0, frames);

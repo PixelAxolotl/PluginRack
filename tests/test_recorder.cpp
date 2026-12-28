@@ -417,6 +417,7 @@ TEST_CASE("recorder writes aligned tracks and keeps its track list fixed") {
     std::vector<float> b = ramp(blocks * frames, -0.25f);
     for (int k = 0; k < blocks; ++k) {
         const std::size_t o = static_cast<std::size_t>(k * frames);
+        rec.beginBlock(frames);
         rec.pushBlock(RecordSourceKind::Channel, 1, a.data() + o, nullptr, frames);
         rec.pushBlock(RecordSourceKind::Channel, 2, a.data() + o, b.data() + o, frames);
         rec.pushBlock(RecordSourceKind::Output, 9, b.data() + o, b.data() + o, frames);
@@ -450,6 +451,128 @@ TEST_CASE("recorder writes aligned tracks and keeps its track list fixed") {
     fs::remove_all(dir);
 }
 
+TEST_CASE("a strip that is missing for a while keeps its place in the take") {
+    // Two scenes switched during a take: strip 2 exists in only one of them.
+    const auto dir = tempDir("absent");
+    MultiTrackRecorder rec;
+    const std::vector<RecordTrackSpec> specs = {{RecordSourceKind::Channel, 1, "a", 1},
+                                                {RecordSourceKind::Channel, 2, "b", 1}};
+    const int frames = 100;
+    const int blocks = 2000;
+    const auto res = rec.start(dir.string(), specs, 48000, 128,
+                               {WavSampleFormat::Float32, RecordTapPoint::PreFader}, 1700000000);
+    REQUIRE(res.ok);
+    const auto present = [](int k) { return k < 20 || k >= 1500; };
+    for (int k = 0; k < blocks; ++k) {
+        const std::vector<float> block(static_cast<std::size_t>(frames), static_cast<float>(k + 1) / 4096.0f);
+        rec.beginBlock(frames);
+        rec.pushBlock(RecordSourceKind::Channel, 1, block.data(), nullptr, frames);
+        if (present(k)) rec.pushBlock(RecordSourceKind::Channel, 2, block.data(), nullptr, frames);
+        if (k % 50 == 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if (k == 1400) {
+            // The silence reaches the file while the strip is away, not in one
+            // go when it returns or when the take ends.
+            for (int wait = 0; wait < 400 && rec.trackBytesWritten(1) < 48000 * 4; ++wait)
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            CHECK(rec.trackBytesWritten(1) >= 48000 * 4);
+        }
+    }
+    CHECK(rec.elapsedFrames() == static_cast<std::uint64_t>(blocks * frames));
+    CHECK(rec.droppedFrames() == 0);
+    REQUIRE(rec.stop());
+    const WavData a = readWav(fs::path(res.folder) / "a.wav");
+    const WavData b = readWav(fs::path(res.folder) / "b.wav");
+    REQUIRE(a.samples.size() == static_cast<std::size_t>(blocks * frames));
+    REQUIRE(b.samples.size() == a.samples.size());
+    int wrong = 0;
+    for (std::size_t i = 0; i < b.samples.size(); ++i) {
+        const float expected = present(static_cast<int>(i) / frames) ? a.samples[i] : 0.0f;
+        if (b.samples[i] != expected) ++wrong;
+    }
+    CHECK(wrong == 0);
+    fs::remove_all(dir);
+}
+
+TEST_CASE("a strip that is gone at the end of a take still gets a file of full length") {
+    const auto dir = tempDir("gone");
+    MultiTrackRecorder rec;
+    const std::vector<RecordTrackSpec> specs = {{RecordSourceKind::Channel, 1, "a", 1},
+                                                {RecordSourceKind::Channel, 2, "b", 2}};
+    const auto res = rec.start(dir.string(), specs, 48000, 128, {}, 1700000000);
+    REQUIRE(res.ok);
+    const std::vector<float> one(100, 0.5f);
+    for (int k = 0; k < 700; ++k) {
+        rec.beginBlock(100);
+        rec.pushBlock(RecordSourceKind::Channel, 1, one.data(), nullptr, 100);
+        if (k < 3) rec.pushBlock(RecordSourceKind::Channel, 2, one.data(), nullptr, 100);
+    }
+    REQUIRE(rec.stop());
+    CHECK(readWav(fs::path(res.folder) / "a.wav").samples.size() == 70000);
+    CHECK(readWav(fs::path(res.folder) / "b.wav").samples.size() == 140000);
+    fs::remove_all(dir);
+}
+
+TEST_CASE("a take starts on the same block for every track") {
+    // Record is pressed while the engine is in the middle of a block: strip 1 is
+    // already done, strip 2 is not.
+    const auto dir = tempDir("start");
+    MultiTrackRecorder rec;
+    const std::vector<RecordTrackSpec> specs = {{RecordSourceKind::Channel, 1, "a", 1},
+                                                {RecordSourceKind::Channel, 2, "b", 1}};
+    for (int take = 0; take < 2; ++take) { // the second take must not inherit a block either
+        rec.beginBlock(100);
+        const auto res = rec.start(dir.string(), specs, 48000, 128,
+                                   {WavSampleFormat::Float32, RecordTapPoint::PreFader}, 1700000000);
+        REQUIRE(res.ok);
+        const std::vector<float> early(100, 0.9f);
+        rec.pushBlock(RecordSourceKind::Channel, 2, early.data(), nullptr, 100);
+        for (int k = 0; k < 5; ++k) {
+            const std::vector<float> block(100, static_cast<float>(k + 1) / 16.0f);
+            rec.beginBlock(100);
+            rec.pushBlock(RecordSourceKind::Channel, 1, block.data(), nullptr, 100);
+            rec.pushBlock(RecordSourceKind::Channel, 2, block.data(), nullptr, 100);
+        }
+        rec.beginBlock(100); // stopped in the middle of the next one
+        rec.pushBlock(RecordSourceKind::Channel, 1, early.data(), nullptr, 100);
+        REQUIRE(rec.stop());
+        const WavData a = readWav(fs::path(res.folder) / "a.wav");
+        const WavData b = readWav(fs::path(res.folder) / "b.wav");
+        REQUIRE(a.samples.size() == b.samples.size());
+        REQUIRE(a.samples.size() == 600);
+        CHECK(std::equal(a.samples.begin(), a.samples.begin() + 500, b.samples.begin()));
+        CHECK(a.samples[0] == 1.0f / 16.0f);
+    }
+    fs::remove_all(dir);
+}
+
+TEST_CASE("a block that could not be rendered is silence on every track") {
+    const auto dir = tempDir("missed");
+    MultiTrackRecorder rec;
+    const std::vector<RecordTrackSpec> specs = {{RecordSourceKind::Channel, 1, "a", 1},
+                                                {RecordSourceKind::Output, 2, "b", 1}};
+    const auto res = rec.start(dir.string(), specs, 48000, 128,
+                               {WavSampleFormat::Float32, RecordTapPoint::PreFader}, 1700000000);
+    REQUIRE(res.ok);
+    const std::vector<float> one(100, 0.5f);
+    for (int k = 0; k < 10; ++k) {
+        if (k == 4) {
+            rec.skipBlock(100);
+            continue;
+        }
+        rec.beginBlock(100);
+        rec.pushBlock(RecordSourceKind::Channel, 1, one.data(), nullptr, 100);
+        rec.pushBlock(RecordSourceKind::Output, 2, one.data(), one.data(), 100);
+    }
+    REQUIRE(rec.stop());
+    for (const char* name : {"a.wav", "b.wav"}) {
+        const WavData w = readWav(fs::path(res.folder) / name);
+        REQUIRE(w.samples.size() == 1000);
+        for (std::size_t i = 0; i < w.samples.size(); ++i)
+            if (w.samples[i] != (i / 100 == 4 ? 0.0f : 0.5f)) FAIL("wrong sample at " << i);
+    }
+    fs::remove_all(dir);
+}
+
 TEST_CASE("the ring holds its seconds of audio whatever the block size") {
     // The engine passes 8192 as the largest block but renders far smaller ones.
     // Three seconds pushed at once stand in for a disk that stalls that long.
@@ -462,9 +585,11 @@ TEST_CASE("the ring holds its seconds of audio whatever the block size") {
         REQUIRE(res.ok);
         const std::vector<float> one(static_cast<std::size_t>(blockFrames), 0.5f);
         const int blocks = 3 * 48000 / blockFrames;
-        for (int k = 0; k < blocks; ++k)
+        for (int k = 0; k < blocks; ++k) {
+            rec.beginBlock(blockFrames);
             rec.pushBlock(RecordSourceKind::Channel, 1, one.data(), one.data(), blockFrames);
         CHECK(rec.droppedFrames() == 0);
+        }
         REQUIRE(rec.stop());
         const WavData a = readWav(fs::path(res.folder) / "a.wav");
         REQUIRE(a.samples.size() == static_cast<std::size_t>(blocks * blockFrames));
@@ -485,6 +610,7 @@ TEST_CASE("overflowing rings keep tracks aligned with silence and report drops")
     const int blocks = 5000;
     std::vector<float> one(64, 0.5f);
     for (int k = 0; k < blocks; ++k) {
+        rec.beginBlock(64);
         rec.pushBlock(RecordSourceKind::Channel, 1, one.data(), one.data(), 64);
         rec.pushBlock(RecordSourceKind::Channel, 2, one.data(), one.data(), 64);
     }
@@ -526,6 +652,7 @@ TEST_CASE("recorder rolls all tracks over on a common frame boundary") {
         right[static_cast<std::size_t>(i)] = 0.0005f * static_cast<float>(i + 1);
     }
     for (int offset = 0; offset < total; offset += 60) {
+        rec.beginBlock(60);
         rec.pushBlock(RecordSourceKind::Channel, 1, mono.data() + offset, nullptr, 60);
         rec.pushBlock(RecordSourceKind::Channel, 2, left.data() + offset, right.data() + offset, 60);
     }
@@ -581,6 +708,7 @@ TEST_CASE("rollover part names do not collide with another track's name") {
     REQUIRE(names[0] == "Kick");
     REQUIRE(names[1] != "Kick_part2");
     std::vector<float> block(15, 0.25f);
+    rec.beginBlock(15);
     rec.pushBlock(RecordSourceKind::Channel, 1, block.data(), nullptr, 15);
     rec.pushBlock(RecordSourceKind::Channel, 2, block.data(), nullptr, 15);
     REQUIRE(rec.stop());
@@ -637,6 +765,7 @@ TEST_CASE("ordinary part-like names are disambiguated case-insensitively and nes
     REQUIRE(manifest[2] == names[2] + ".wav");
 
     std::vector<float> block(15, 0.25f);
+    rec.beginBlock(15);
     rec.pushBlock(RecordSourceKind::Channel, 1, block.data(), nullptr, 15);
     REQUIRE(rec.stop());
     REQUIRE_FALSE(rec.hadDiskError());
@@ -649,7 +778,8 @@ TEST_CASE("ordinary part-like names are disambiguated case-insensitively and nes
     REQUIRE(takes.size() == 1);
     REQUIRE(takes[0].verified);
     REQUIRE(takes[0].trackCount == 3);
-    REQUIRE(takes[0].tracks.size() == 4);
+    // Every track is as long as the take, so all three have a second part.
+    REQUIRE(takes[0].tracks.size() == 6);
     bool sawRollover = false;
     for (const auto& track : takes[0].tracks) {
         if (track.name == "Kick_part2") {
@@ -673,6 +803,7 @@ TEST_CASE("rollover keeps audio when the take marker cannot be updated") {
     const fs::path folder = res.folder;
     REQUIRE(fs::create_directories(folder / (std::string(kTakeMarkerFile) + ".tmp")));
     std::vector<float> block(15, 0.25f);
+    rec.beginBlock(15);
     rec.pushBlock(RecordSourceKind::Channel, 1, block.data(), nullptr, 15);
     REQUIRE_FALSE(rec.stop());
     REQUIRE(rec.hadDiskError());
@@ -710,12 +841,14 @@ TEST_CASE("rollover through dropped-frame gaps keeps every part aligned") {
     std::vector<float> right(blockFrames, 0.25f);
     int blocks = 0;
     while (rec.droppedFrames() == 0 && blocks < 5000) {
+        rec.beginBlock(blockFrames);
         rec.pushBlock(RecordSourceKind::Channel, 1, mono.data(), nullptr, blockFrames);
         rec.pushBlock(RecordSourceKind::Channel, 2, left.data(), right.data(), blockFrames);
         ++blocks;
     }
     REQUIRE(rec.droppedFrames() > 0);
     while (blocks < 300) {
+        rec.beginBlock(blockFrames);
         rec.pushBlock(RecordSourceKind::Channel, 1, mono.data(), nullptr, blockFrames);
         rec.pushBlock(RecordSourceKind::Channel, 2, left.data(), right.data(), blockFrames);
         ++blocks;
@@ -761,8 +894,10 @@ TEST_CASE("rollover failures are reported and leave readable earlier parts") {
     REQUIRE(res.ok);
     REQUIRE(fs::create_directories(fs::path(res.folder) / "A_part2.wav.part"));
     std::vector<float> block(10, 0.25f);
+    rec.beginBlock(10);
     rec.pushBlock(RecordSourceKind::Channel, 1, block.data(), nullptr, 10);
     rec.pushBlock(RecordSourceKind::Channel, 2, block.data(), nullptr, 10);
+    rec.beginBlock(5);
     rec.pushBlock(RecordSourceKind::Channel, 1, block.data(), nullptr, 5);
     rec.pushBlock(RecordSourceKind::Channel, 2, block.data(), nullptr, 5);
     REQUIRE_FALSE(rec.stop());
@@ -793,6 +928,7 @@ TEST_CASE("rollover leaves an existing .part file untouched and fails the track"
         out << "keep this part";
     }
     std::vector<float> block(15, 0.25f);
+    rec.beginBlock(15);
     rec.pushBlock(RecordSourceKind::Channel, 1, block.data(), nullptr, 15);
     REQUIRE_FALSE(rec.stop());
     REQUIRE(rec.hadDiskError());
@@ -821,6 +957,7 @@ TEST_CASE("rollover leaves an existing WAV destination untouched and fails the t
         out << "original wav";
     }
     std::vector<float> block(15, 0.25f);
+    rec.beginBlock(15);
     rec.pushBlock(RecordSourceKind::Channel, 1, block.data(), nullptr, 15);
     REQUIRE_FALSE(rec.stop());
     REQUIRE(rec.hadDiskError());
@@ -844,6 +981,7 @@ TEST_CASE("a failed finalize keeps the unfinished file and reports the real erro
                                48000, 128, {}, 1700000000);
     REQUIRE(res.ok);
     std::vector<float> block(4, 0.25f);
+    rec.beginBlock(4);
     rec.pushBlock(RecordSourceKind::Channel, 1, block.data(), nullptr, 4);
     REQUIRE(fs::create_directories(fs::path(res.folder) / "A.wav"));
     REQUIRE_FALSE(rec.stop());
@@ -983,6 +1121,7 @@ TEST_CASE("a take written by the recorder is listed by the recordings scanner") 
     std::vector<float> a = ramp(4800, 0.5f);
     for (int k = 0; k < 48; ++k) {
         const std::size_t o = static_cast<std::size_t>(k * 100);
+        rec.beginBlock(100);
         rec.pushBlock(RecordSourceKind::Channel, 1, a.data() + o, nullptr, 100);
         rec.pushBlock(RecordSourceKind::Bus, 2, a.data() + o, a.data() + o, 100);
     }

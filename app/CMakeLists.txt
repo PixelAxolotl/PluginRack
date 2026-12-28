@@ -311,6 +311,7 @@ if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
         tests/test_device_changes.cpp
         tests/test_input_stream.cpp
         tests/test_output_stream.cpp
+        tests/test_recording.cpp
         tests/test_message_thread_open.cpp
         tests/test_render_stages.cpp
         tests/test_latency_readouts.cpp

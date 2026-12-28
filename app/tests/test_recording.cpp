@@ -1,0 +1,137 @@
+// Live recording through the engine: the tracks of a take stay in step.
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <atomic>
+#include <cmath>
+#include <thread>
+
+#include <JuceHeader.h>
+
+#include "support/EngineHarness.h"
+
+#include <pluginrack/WavReader.h>
+
+namespace {
+
+pluginrack::Scene sceneWithStrips(std::initializer_list<std::uint32_t> ids) {
+    pluginrack::Scene scene;
+    scene.schemaVersion = 1;
+    scene.sampleRate = 48000;
+    scene.bufferFrames = 64;
+    for (const auto id : ids) {
+        pluginrack::Channel channel;
+        channel.id = id;
+        channel.name = "Strip " + std::to_string(id);
+        channel.layout = pluginrack::ChannelLayout::Mono;
+        scene.channels.push_back(channel);
+    }
+    pluginrack::Output output;
+    output.id = 1;
+    output.name = "Main";
+    scene.outputs.push_back(output);
+    pluginrack::Route route;
+    route.channelId = 1;
+    route.outputId = 1;
+    scene.routes.push_back(route);
+    return scene;
+}
+
+std::vector<float> leftOf(const juce::File& file) {
+    pluginrack::WavReader reader;
+    REQUIRE(reader.open(file.getFullPathName().toStdString()));
+    const auto frames = static_cast<std::size_t>(reader.info().numFrames);
+    const auto channels = static_cast<std::size_t>(reader.info().numChannels);
+    std::vector<float> interleaved(frames * channels);
+    REQUIRE(reader.read(interleaved.data(), frames) == frames);
+    std::vector<float> left(frames);
+    for (std::size_t i = 0; i < frames; ++i) left[i] = interleaved[i * channels];
+    return left;
+}
+
+struct TakeFolder {
+    juce::File folder = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                            .getChildFile("pluginrack_take_" + juce::Uuid().toString());
+    TakeFolder() { REQUIRE(folder.createDirectory().wasOk()); }
+    ~TakeFolder() { folder.deleteRecursively(); }
+};
+
+} // namespace
+
+TEST_CASE("switching scenes during a take keeps every track in step") {
+    const TakeFolder takes;
+    EngineHarness harness(sceneWithStrips({1, 2}), 64);
+    auto& engine = harness.engine();
+    engine.setRecordFolder(takes.folder.getFullPathName());
+    engine.setRecordFormat({pluginrack::WavSampleFormat::Float32, pluginrack::RecordTapPoint::PreFader});
+    engine.setChannelRecordArmed(1, true);
+    engine.setChannelRecordArmed(2, true);
+    REQUIRE(engine.startRecording().ok);
+
+    int block = 0;
+    const auto render = [&](int count) {
+        for (int i = 0; i < count; ++i) {
+            const std::vector<float> x(64, static_cast<float>(++block) / 1024.0f);
+            harness.renderBlock({{{x, x}}, {{x, x}}});
+        }
+    };
+    render(10);
+    REQUIRE(engine.restoreScene(sceneWithStrips({1}), false).isEmpty());
+    render(10);
+    REQUIRE(engine.restoreScene(sceneWithStrips({1, 2}), false).isEmpty());
+    render(10);
+    REQUIRE(engine.isRecording());
+    REQUIRE(engine.stopRecording());
+
+    const auto one = leftOf(engine.getLastTakeFolder().getChildFile("Strip 1.wav"));
+    const auto two = leftOf(engine.getLastTakeFolder().getChildFile("Strip 2.wav"));
+    REQUIRE(one.size() == 30u * 64u);
+    REQUIRE(two.size() == one.size());
+    for (std::size_t i = 0; i < one.size(); i += 64) {
+        CAPTURE(i / 64);
+        CHECK(one[i] > 0.0f);
+        CHECK(two[i] == (i / 64 >= 10 && i / 64 < 20 ? 0.0f : one[i]));
+    }
+}
+
+TEST_CASE("a take starts on the same block for strips and outputs") {
+    // Record can be pressed at any moment, also between the strips of a block
+    // and its outputs. The engine renders without a pause here, so most of the
+    // takes begin in the middle of one.
+    const TakeFolder takes;
+    EngineHarness harness(sceneWithStrips({1}), 64);
+    auto& engine = harness.engine();
+    engine.setRecordFolder(takes.folder.getFullPathName());
+    engine.setRecordFormat({pluginrack::WavSampleFormat::Float32, pluginrack::RecordTapPoint::PostFader});
+    engine.setChannelRecordArmed(1, true);
+    engine.setOutputRecordArmed(1, true);
+
+    std::atomic<bool> quit{false};
+    std::thread audio([&] {
+        int block = 0;
+        while (!quit.load()) {
+            const std::vector<float> x(64, static_cast<float>(block++ % 64 + 1) / 64.0f);
+            harness.renderBlock({{{x, x}}});
+        }
+    });
+    int apart = 0;
+    for (int take = 0; take < 12; ++take) {
+        const bool started = engine.startRecording().ok;
+        std::this_thread::sleep_for(std::chrono::milliseconds(3));
+        const bool stopped = engine.stopRecording();
+        if (!started || !stopped) {
+            ++apart;
+            continue;
+        }
+        const auto strip = leftOf(engine.getLastTakeFolder().getChildFile("Strip 1.wav"));
+        const auto output = leftOf(engine.getLastTakeFolder().getChildFile("Main.wav"));
+        bool same = !strip.empty() && strip.size() == output.size();
+        // The last block may be cut short for one of the two.
+        for (std::size_t i = 0; same && i + 64 < strip.size(); ++i)
+            same = std::abs(strip[i] - output[i]) < 1.0e-3f;
+        if (!same) ++apart;
+    }
+    quit.store(true);
+    audio.join();
+    CHECK(apart == 0);
+}
