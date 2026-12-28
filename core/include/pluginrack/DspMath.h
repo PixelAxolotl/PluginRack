@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <utility>
 
 #if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
@@ -79,10 +80,17 @@ struct Quad {
     friend Quad operator+(Quad a, Quad b) noexcept { return {_mm_add_ps(a.v, b.v)}; }
     friend Quad operator-(Quad a, Quad b) noexcept { return {_mm_sub_ps(a.v, b.v)}; }
     friend Quad operator*(Quad a, Quad b) noexcept { return {_mm_mul_ps(a.v, b.v)}; }
+    static Quad max(Quad a, Quad b) noexcept { return {_mm_max_ps(a.v, b.v)}; }
+    Quad sqrt() const noexcept { return {_mm_sqrt_ps(v)}; }
+    Quad reversed() const noexcept { return {_mm_shuffle_ps(v, v, _MM_SHUFFLE(0, 1, 2, 3))}; }
     // Zero where the magnitude is below `floor`.
     Quad orZeroBelow(float floor) const noexcept {
         const __m128 magnitude = _mm_andnot_ps(_mm_set1_ps(-0.0f), v);
         return {_mm_and_ps(v, _mm_cmpge_ps(magnitude, _mm_set1_ps(floor)))};
+    }
+    Quad finiteOrZero() const noexcept {
+        const __m128 magnitude = _mm_andnot_ps(_mm_set1_ps(-0.0f), v);
+        return {_mm_and_ps(v, _mm_cmple_ps(magnitude, _mm_set1_ps(std::numeric_limits<float>::max())))};
     }
     // Swaps rows and columns.
     static void transpose(Quad (&rows)[4]) noexcept {
@@ -100,8 +108,14 @@ struct Quad {
     friend Quad operator+(Quad a, Quad b) noexcept { return each([&](int i) { return a.v[i] + b.v[i]; }); }
     friend Quad operator-(Quad a, Quad b) noexcept { return each([&](int i) { return a.v[i] - b.v[i]; }); }
     friend Quad operator*(Quad a, Quad b) noexcept { return each([&](int i) { return a.v[i] * b.v[i]; }); }
+    static Quad max(Quad a, Quad b) noexcept { return each([&](int i) { return a.v[i] > b.v[i] ? a.v[i] : b.v[i]; }); }
+    Quad sqrt() const noexcept { return each([&](int i) { return std::sqrt(v[i]); }); }
+    Quad reversed() const noexcept { return {{v[3], v[2], v[1], v[0]}}; }
     Quad orZeroBelow(float floor) const noexcept {
         return each([&](int i) { return std::fabs(v[i]) >= floor ? v[i] : 0.0f; });
+    }
+    Quad finiteOrZero() const noexcept {
+        return each([&](int i) { return std::isfinite(v[i]) ? v[i] : 0.0f; });
     }
     static void transpose(Quad (&rows)[4]) noexcept {
         for (int a = 0; a < kSize; ++a)
@@ -110,6 +124,13 @@ struct Quad {
 #endif
 };
 
+// Copies `count` samples, with zero in place of those that are not finite.
+inline void copyFinite(const float* from, float* to, int count) noexcept {
+    int n = 0;
+    for (; n + Quad::kSize <= count; n += Quad::kSize) Quad::load(from + n).finiteOrZero().store(to + n);
+    for (; n < count; ++n) to[n] = std::isfinite(from[n]) ? from[n] : 0.0f;
+}
+
 // Transposed direct form II coefficients (a0 normalised to 1).
 struct Biquad {
     float b0 = 1.0f;
@@ -117,6 +138,7 @@ struct Biquad {
     float b2 = 0.0f;
     float a1 = 0.0f;
     float a2 = 0.0f;
+    bool operator==(const Biquad&) const = default;
 };
 
 // Complex value of the biquad's frequency response at `freqHz`. Reads

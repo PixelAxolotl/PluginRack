@@ -432,6 +432,28 @@ TEST_CASE("feedback suppressor holds no old audio over a bypass") {
     REQUIRE(silence() == 0.0f);
 }
 
+TEST_CASE("feedback suppressor still works after an absurd sample") {
+    // Its square does not fit into a float. The gate's running sum took it in and
+    // never got rid of it, so nothing was detected any more.
+    pluginrack::FeedbackSuppressorProcessor processor;
+    processor.prepare(48000.0);
+    processor.setEffect(pluginrack::makeDefaultFeedbackSuppressorEffect(1));
+    std::vector<float> broken(480, 0.0f);
+    broken[100] = 1.0e25f;
+    auto right = broken;
+    processor.process(broken.data(), right.data(), 480);
+    std::vector<float> quiet(48000 * 3, 0.0f);
+    right = quiet;
+    processor.process(quiet.data(), right.data(), static_cast<int>(quiet.size()));
+
+    auto tone = sine(1000.0f, 0.4f, 48000);
+    right = tone;
+    processor.process(tone.data(), right.data(), 48000);
+    std::array<float, 8> notches{};
+    REQUIRE(processor.copyActiveNotches(notches.data(), 8) == 1);
+    REQUIRE(std::fabs(notches[0] - 1000.0f) < 5.0f);
+}
+
 TEST_CASE("feedback suppressor analyzes inside a large host block") {
     pluginrack::FeedbackSuppressorEffect effect;
     effect.detectionDelayMs = 0.0f;
