@@ -1504,13 +1504,19 @@ void MainComponent::timerCallback() {
     }
 
     const auto report = audioEngine.getLatencyReport();
+    // The counters are totals for the session. A warning is about now, so it
+    // goes away a minute after the last dropout, like the colour of a strip.
+    const auto glitches = report.underruns + report.overruns;
+    if (glitches > glitchesSeen_) glitchNoticeTicks_ = kGlitchNoticeTicks;
+    glitchesSeen_ = glitches;
+    const bool glitch = glitchNoticeTicks_ > 0;
+    if (glitch) --glitchNoticeTicks_;
     if (!report.valid) {
         smoothedLatencyMs = -1.0;
         toolbar.setLatencyText({}, theme::dim(), {});
     } else {
         // A live glitch counter overrides smoothing: snap to the raw total so
         // the EMA never hides an active underrun/overrun.
-        const bool glitch = (report.underruns + report.overruns) > 0;
         if (glitch || smoothedLatencyMs < 0.0) smoothedLatencyMs = report.totalMs;
         else smoothedLatencyMs += 0.25 * (report.totalMs - smoothedLatencyMs);
         const juce::String estimateTip = "Estimated (approx.) input to output: input " +
@@ -1539,8 +1545,7 @@ void MainComponent::timerCallback() {
         toolbar.setLatencyText(latText, colour, tip);
     }
 
-    bool hasError = !report.valid;
-    if (!hasError && (report.underruns + report.overruns) > 0) hasError = true;
+    bool hasError = !report.valid || glitch;
     if (!hasError) hasError = !audioEngine.getDeviceErrors().empty();
     toolbar.setHasError(hasError);
     // The autosave always owns one Default scene, even in a fresh session with

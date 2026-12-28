@@ -567,6 +567,9 @@ private:
     int activeScene_ = -1;
     int defaultScene_ = 0;
     double smoothedLatencyMs = -1.0;
+    static constexpr int kGlitchNoticeTicks = 240; // one minute
+    int glitchNoticeTicks_ = 0;
+    std::uint64_t glitchesSeen_ = 0;
     std::atomic<bool> sceneLoading_{false};
     // One manual update check at a time; cleared when the result is handled.
     std::atomic<bool> updateCheckInFlight_{false};
