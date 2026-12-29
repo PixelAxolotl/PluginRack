@@ -142,6 +142,7 @@ DynamicsWindow::DynamicsWindow(
     for (auto* label : {&thresholdLabel, &ratioLabel, &attackLabel, &releaseLabel, &makeupLabel,
                         &inputGainLabel, &kneeLabel, &mixLabel}) {
         label->setJustificationType(juce::Justification::centred);
+        label->setFont(juce::Font(juce::FontOptions(11.0f)));
         label->setColour(juce::Label::textColourId, theme::dim());
         content.addAndMakeVisible(*label);
     }
@@ -182,6 +183,7 @@ DynamicsWindow::DynamicsWindow(
                             &gateReleaseLabel, &gateHoldLabel, &gateHysteresisLabel,
                             &gateSidechainLabel}) {
             label->setJustificationType(juce::Justification::centred);
+            label->setFont(juce::Font(juce::FontOptions(11.0f)));
             label->setColour(juce::Label::textColourId, theme::dim());
             content.addAndMakeVisible(*label);
         }
