@@ -8,10 +8,35 @@
 #include "LevelMeter.h"
 #include "DeviceNames.h"
 
+#include <pluginrack/LatencyTuningPolicy.h>
 #include <pluginrack/OutputBufferPolicy.h>
 
 namespace {
 constexpr int kAutoBufferItemId = 1; // ComboBox ids must be non-zero.
+
+#if JUCE_WINDOWS
+constexpr bool kWindowsDeviceModes = true;
+#else
+constexpr bool kWindowsDeviceModes = false;
+#endif
+
+bool latencyToggleShown(AudioEngine::LatencyOption option) {
+    using pluginrack::LatencyTuningOption;
+    LatencyTuningOption mapped = LatencyTuningOption::LowLatencyInput;
+    switch (option) {
+        case AudioEngine::LatencyOption::LowLatencyInput:
+            mapped = LatencyTuningOption::LowLatencyInput; break;
+        case AudioEngine::LatencyOption::PreferExclusive:
+            mapped = LatencyTuningOption::PreferExclusive; break;
+        case AudioEngine::LatencyOption::LowLatencyOutputs:
+            mapped = LatencyTuningOption::LowLatencyOutputs; break;
+        case AudioEngine::LatencyOption::MinimalClockFifo:
+            mapped = LatencyTuningOption::MinimalClockFifo; break;
+        case AudioEngine::LatencyOption::FullDuplexInput:
+            mapped = LatencyTuningOption::FullDuplexInput; break;
+    }
+    return pluginrack::latencyTuningOptionApplies(mapped, kWindowsDeviceModes);
+}
 
 // Shared-mode default-format disclosure shown under the device reload
 // controls. A free function (not a member) because the view's header is
@@ -214,7 +239,10 @@ SettingsView::SettingsView(AudioEngine& engine)
                                       || staged_.fullDuplexInput;
             updatePendingState();
         };
-        add(*toggle);
+        if (latencyToggleShown(option)) {
+            add(*toggle);
+            shownTuningToggles_.push_back(toggle);
+        }
     }
     lowLatencyInputToggle.setTooltip(
         "Input capture keeps one render block of read delay instead of two. "
@@ -1398,11 +1426,14 @@ int SettingsView::layoutBody(int width) {
         // longest label ("Low-latency outputs... reopens outputs") on one line.
         constexpr int kToggleW = 420;
         constexpr int kToggleColGap = theme::ui::kSectionGap;
-        // Nine opt-in switches read as one list in a narrow window and as rows
+        // The opt-in switches read as one list in a narrow window and as rows
         // of two when the panel is wide enough to hold them side by side.
         const bool twoColumns = innerW >= 2 * kToggleW + kToggleColGap;
-        constexpr int kToggleCount = 9;
-        const int toggleRows = twoColumns ? (kToggleCount + 1) / 2 : kToggleCount;
+        std::vector<juce::ToggleButton*> toggles = shownTuningToggles_;
+        toggles.insert(toggles.end(), { &slicedRenderToggle, &scrubToggle, &healthReloadToggle,
+                                        &probeCapToggle });
+        const int toggleCount = static_cast<int>(toggles.size());
+        const int toggleRows = twoColumns ? (toggleCount + 1) / 2 : toggleCount;
         const int togglesH = toggleRows * kToggleH + (toggleRows - 1) * kToggleGap;
         const int panelH = pad + togglesH + theme::ui::kSpace3 + theme::ui::kControlH
                          + kRowGap + theme::ui::kControlH + theme::ui::kSpace3
@@ -1410,22 +1441,18 @@ int SettingsView::layoutBody(int width) {
         const auto panel = juce::Rectangle<int>(0, panelTop, width, panelH);
         auto inner = panel.reduced(pad);
 
-        const std::array<juce::ToggleButton*, kToggleCount> toggles{{
-            &lowLatencyInputToggle, &exclusiveToggle, &lowLatencyOutputsToggle,
-            &minimalClockFifoToggle, &fullDuplexToggle,
-            &slicedRenderToggle, &scrubToggle, &healthReloadToggle,
-            &probeCapToggle,
-        }};
         const int columnW = twoColumns ? kToggleW : innerW;
-        for (int i = 0; i < (int) toggles.size(); ++i) {
-            const int column = twoColumns ? i % 2 : 0;
-            const int line = twoColumns ? i / 2 : i;
+        int toggleIndex = 0;
+        for (auto* toggle : toggles) {
+            const int column = twoColumns ? toggleIndex % 2 : 0;
+            const int line = twoColumns ? toggleIndex / 2 : toggleIndex;
             // Start from the panel's inner edge, not the body origin: the
             // tick boxes were previously flush against the panel border while
             // every other control sat one panel pad inside it.
-            toggles[i]->setBounds(inner.getX() + column * (columnW + kToggleColGap),
-                                  inner.getY() + line * (kToggleH + kToggleGap),
-                                  columnW, kToggleH);
+            toggle->setBounds(inner.getX() + column * (columnW + kToggleColGap),
+                              inner.getY() + line * (kToggleH + kToggleGap),
+                              columnW, kToggleH);
+            ++toggleIndex;
         }
         inner.removeFromTop(togglesH);
 

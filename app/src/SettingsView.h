@@ -118,6 +118,9 @@ private:
     juce::ToggleButton lowLatencyOutputsToggle { "Low-latency outputs (2-block FIFO) - reopens outputs" };
     juce::ToggleButton minimalClockFifoToggle { "Minimal clock FIFO - reopens devices" };
     juce::ToggleButton fullDuplexToggle { "Same-device input (one-block start)" };
+    // Only the tuning switches shown on this platform; hidden ones still keep
+    // their saved value in the scene.
+    std::vector<juce::ToggleButton*> shownTuningToggles_;
     juce::ToggleButton probeCapToggle { "Cap WASAPI channel probe" };
     juce::Label probeCapLabel { "", "Max channels" };
     juce::Slider probeCapChannels;

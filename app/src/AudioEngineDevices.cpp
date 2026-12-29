@@ -18,6 +18,7 @@
 #include <pluginrack/DspMath.h>
 #include <pluginrack/InputBufferPolicy.h>
 #include <pluginrack/InputFollowPolicy.h>
+#include <pluginrack/LatencyTuningPolicy.h>
 #include <pluginrack/OutputBufferPolicy.h>
 #include <pluginrack/RenderSlicer.h>
 #include <pluginrack/SampleScrub.h>
@@ -54,6 +55,12 @@
 using audioengine_detail::kProbeRenderBlockFrames;
 
 namespace {
+
+#if JUCE_WINDOWS
+constexpr bool kWindowsDeviceModes = true;
+#else
+constexpr bool kWindowsDeviceModes = false;
+#endif
 
 // A single-client ASIO driver (M-Audio M-Track) refuses a second client for a
 // moment after the previous stream is closed, reporting the bare "No such
@@ -2340,7 +2347,13 @@ void AudioEngine::markOutputsForReopen() {
 
 void AudioEngine::applySettingsValues(const DeviceSettings& settings) {
     const auto openedLike = [this] {
-        return std::array{preferExclusive_.load(), lowLatencyOutputs_.load(), fullDuplexInput_.load()};
+        const auto reopens = [](pluginrack::LatencyTuningOption option) {
+            return pluginrack::latencyTuningOptionReopensOutputs(option, kWindowsDeviceModes);
+        };
+        return std::array{
+            reopens(pluginrack::LatencyTuningOption::PreferExclusive) && preferExclusive_.load(),
+            reopens(pluginrack::LatencyTuningOption::LowLatencyOutputs) && lowLatencyOutputs_.load(),
+            reopens(pluginrack::LatencyTuningOption::FullDuplexInput) && fullDuplexInput_.load()};
     };
     const auto before = openedLike();
     requestedInputBufferSize_.store(settings.inputBuffer);
