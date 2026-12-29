@@ -115,9 +115,12 @@ TEST_CASE("a changed way of opening devices reaches the outputs that run") {
     for (int i = 0; i < 1000 && rig.engine.isOpeningDevices(); ++i) juce::Thread::sleep(10);
     CHECK_FALSE(playback->needsReopen());
 
+#if JUCE_WINDOWS
+    // Exclusive mode exists only in WASAPI; elsewhere the option changes nothing.
     SECTION("prefer exclusive") {
         rig.engine.setLatencyOption(AudioEngine::LatencyOption::PreferExclusive, true);
     }
+#endif
     SECTION("low latency outputs") {
         rig.engine.setLatencyOption(AudioEngine::LatencyOption::LowLatencyOutputs,
                                     !rig.engine.getDeviceSettings().lowLatencyOutputs);
