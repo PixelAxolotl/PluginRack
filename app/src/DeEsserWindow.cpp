@@ -286,7 +286,7 @@ void DeEsserWindow::resized() {
     modeLabel.setBounds(header.title.reduced(12, 0));
     presetSelector.setBounds(header.preset);
     enableButton.setBounds(header.enable);
-    area.removeFromTop(6);
+    area.removeFromTop(theme::ui::kEffectGap);
     auto analyzerRow = area.removeFromTop(28);
     analyzerLabel.setBounds(analyzerRow.removeFromLeft(60));
     analyzerRow.removeFromLeft(4);
@@ -302,7 +302,7 @@ void DeEsserWindow::resized() {
         analyzerRow.removeFromRight(2);
     }
     area.removeFromTop(8);
-    auto controls = area.removeFromBottom(132);
+    auto controls = area.removeFromBottom(theme::ui::kEffectDeckH);
     area.removeFromBottom(8);
     graph.setBounds(area);
     modeButton.setBounds(controls.removeFromLeft(110));

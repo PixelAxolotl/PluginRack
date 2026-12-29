@@ -343,15 +343,29 @@ inline void styleTitleLabel(juce::Label& label) {
 
 // Raised deck behind a window's controls: wraps whatever the given components
 // cover, so the panel follows the layout instead of repeating its numbers.
+// Shared rhythm for every floating effect editor: one gap between stacked
+// sections and one height for a row of knobs, so the windows read as a set.
+inline constexpr int kEffectInset = 8;
+inline constexpr int kEffectGap = 8;
+inline constexpr int kEffectDeckH = 132;
+
 inline void drawDeck(juce::Graphics& g, const juce::Component& window,
-                     std::initializer_list<const juce::Component*> controls) {
+                     std::initializer_list<const juce::Component*> controls,
+                     juce::Rectangle<int> limit = {}) {
     juce::Rectangle<int> deck;
     for (const auto* control : controls)
         if (control->isVisible() && !control->getBounds().isEmpty())
             deck = deck.getUnion(window.getLocalArea(control, control->getLocalBounds()));
     if (deck.isEmpty()) return;
-    // The extra height takes in the captions that sit above the knobs.
-    deck = deck.expanded(8, 4).withTop(deck.getY() - 18).getIntersection(window.getLocalBounds().reduced(2));
+    // Height follows the knobs and the captions above them; width is always
+    // the full content width, so every deck lines up with the graph and the
+    // header whatever the knob count, and never touches the window border.
+    auto inner = window.getLocalBounds().reduced(kEffectInset);
+    // A window whose knobs share the width with another element (meters,
+    // a graph above) passes the room the deck may use.
+    if (!limit.isEmpty()) inner = inner.getIntersection(limit);
+    deck = juce::Rectangle<int>(inner.getX(), deck.getY() - 18, inner.getWidth(), deck.getHeight() + 22)
+               .getIntersection(inner);
     drawPanel(g, deck);
 }
 
@@ -384,6 +398,17 @@ inline void placeWindowKnob(juce::Rectangle<int> slot, juce::Label& label, juce:
     const int knobWidth = juce::jmin(knobArea.getWidth(),
                                      juce::jmax(66, juce::roundToInt(knobArea.getWidth() * 0.8f)));
     knob.setBounds(knobArea.withSizeKeepingCentre(knobWidth, knobArea.getHeight()));
+}
+
+// Places knobs in equal slots across a row, each with the caption above it.
+// The row is the deck's width, so a window with four knobs and one with ten
+// share the same left and right edges.
+inline void placeKnobRow(juce::Rectangle<int> row,
+                         std::initializer_list<std::pair<juce::Label*, juce::Slider*>> knobs) {
+    if (knobs.size() == 0) return;
+    const int slotWidth = row.getWidth() / static_cast<int>(knobs.size());
+    for (const auto& knob : knobs)
+        placeWindowKnob(row.removeFromLeft(slotWidth), *knob.first, *knob.second);
 }
 
 // Uppercase caption that names a panel section (INPUTS, INSERTS, ROUND-TRIP).

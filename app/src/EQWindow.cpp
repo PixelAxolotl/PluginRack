@@ -632,10 +632,10 @@ void EQWindow::resized() {
     titleLabel.setBounds(header.title.reduced(12, 0));
     presetSelector.setBounds(header.preset);
     enableButton.setBounds(header.enable);
-    area.removeFromTop(6);
+    area.removeFromTop(theme::ui::kEffectGap);
     // Tall enough for a label, the dial and its value box without clipping the
     // box against the window edge.
-    auto controlsRow = area.removeFromBottom(132);
+    auto controlsRow = area.removeFromBottom(theme::ui::kEffectDeckH);
     auto analyzerRow = area.removeFromTop(28);
     analyzerLabel.setBounds(analyzerRow.removeFromLeft(60));
     analyzerRow.removeFromLeft(4);

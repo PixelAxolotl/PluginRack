@@ -150,44 +150,14 @@ void DelayWindow::resized() {
     presetSelector.setBounds(header.preset);
     enableButton.setBounds(header.enable);
 
-    area.removeFromTop(10);
+    area.removeFromTop(theme::ui::kEffectGap);
     auto topRow = area.removeFromTop(28);
     pingPongButton.setBounds(topRow.removeFromLeft(110));
     topRow.removeFromLeft(8);
 
-    area.removeFromTop(10);
-    graph.setBounds(area.removeFromTop(kGraphHeight));
-    area.removeFromTop(8);
-    const int knobCount = 5;
-    const int cellWidth = area.getWidth() / knobCount;
-    {
-        auto cell = area.removeFromLeft(cellWidth);
-        theme::ui::placeWindowKnob(
-            cell.withSizeKeepingCentre(juce::jmin(150, cell.getWidth()), juce::jmin(150, cell.getHeight())),
-            timeLabel, time);
-    }
-    {
-        auto cell = area.removeFromLeft(cellWidth);
-        theme::ui::placeWindowKnob(
-            cell.withSizeKeepingCentre(juce::jmin(150, cell.getWidth()), juce::jmin(150, cell.getHeight())),
-            feedbackLabel, feedback);
-    }
-    {
-        auto cell = area.removeFromLeft(cellWidth);
-        theme::ui::placeWindowKnob(
-            cell.withSizeKeepingCentre(juce::jmin(150, cell.getWidth()), juce::jmin(150, cell.getHeight())),
-            lowCutLabel, lowCut);
-    }
-    {
-        auto cell = area.removeFromLeft(cellWidth);
-        theme::ui::placeWindowKnob(
-            cell.withSizeKeepingCentre(juce::jmin(150, cell.getWidth()), juce::jmin(150, cell.getHeight())),
-            highCutLabel, highCut);
-    }
-    {
-        auto cell = area.removeFromLeft(cellWidth);
-        theme::ui::placeWindowKnob(
-            cell.withSizeKeepingCentre(juce::jmin(150, cell.getWidth()), juce::jmin(150, cell.getHeight())),
-            mixLabel, mix);
-    }
+    area.removeFromTop(theme::ui::kEffectGap);
+    const auto deck = area.removeFromBottom(theme::ui::kEffectDeckH);
+    area.removeFromBottom(theme::ui::kEffectGap);
+    graph.setBounds(area);
+    theme::ui::placeKnobRow(deck, { {&timeLabel, &time}, {&feedbackLabel, &feedback}, {&lowCutLabel, &lowCut}, {&highCutLabel, &highCut}, {&mixLabel, &mix} });
 }

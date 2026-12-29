@@ -328,7 +328,7 @@ void DynamicsWindow::resized() {
         rmsButton.setBounds(header.preset.withWidth(64).translated(
             -(64 + theme::ui::kEffectHeaderGap), 0));
     }
-    area.removeFromTop(6);
+    area.removeFromTop(theme::ui::kEffectGap);
 
     std::vector<std::pair<juce::Label*, juce::Slider*>> mainKnobs{
         { &inputGainLabel, &inputGain },
@@ -358,7 +358,7 @@ void DynamicsWindow::resized() {
             // The gate row needs its own breathing room: a labelled header
             // separated from both the compressor knobs above and its own
             // knobs below, instead of a caption wedged against the combo.
-            auto gateRow = area.removeFromBottom(132);
+            auto gateRow = area.removeFromBottom(theme::ui::kEffectDeckH);
             {
                 const int gateSlots = static_cast<int>(gateKnobs.size());
                 const int gateSlotW = juce::jmax(1, gateRow.getWidth() / gateSlots);
@@ -380,7 +380,7 @@ void DynamicsWindow::resized() {
             gateEnableButton.setBounds(gateHeader.removeFromLeft(72).withSizeKeepingCentre(72, 22));
             area.removeFromBottom(8);
         }
-        auto knobsRow = area.removeFromBottom(132);
+        auto knobsRow = area.removeFromBottom(theme::ui::kEffectDeckH);
         area.removeFromBottom(8);
 
         gauge.setBounds(area.removeFromRight(juce::jmin(260, area.getWidth() / 2)));
@@ -398,7 +398,7 @@ void DynamicsWindow::resized() {
             }
         }
     } else {
-        auto knobsRow = area.removeFromTop(132);
+        auto knobsRow = area.removeFromTop(theme::ui::kEffectDeckH);
         area.removeFromTop(8);
         gauge.setBounds(area.removeFromRight(180));
         area.removeFromRight(8);

@@ -776,7 +776,9 @@ void FeedbackSuppressorWindow::paint(juce::Graphics& g) {
     theme::ui::drawWindowHeader(
         g, getLocalBounds().reduced(theme::ui::kEffectPad)
                .removeFromTop(theme::ui::kEffectHeaderH));
-    theme::ui::drawDeck(g, *this, { &strength, &attenuation, &gainReductionMultiplier, &sensitivity, &highPass, &lowPass, &attack, &hold, &release, &detectionDelay });
+    theme::ui::drawDeck(g, *this, { &strength, &attenuation, &gainReductionMultiplier, &sensitivity, &highPass, &lowPass, &attack, &hold, &release, &detectionDelay },
+                      getLocalBounds().withTop(graph.getBottom() + theme::ui::kEffectGap)
+                          .withRight(inputMeter.getX() - theme::ui::kEffectGap));
 }
 
 void FeedbackSuppressorWindow::lookAndFeelChanged() {
@@ -814,14 +816,14 @@ void FeedbackSuppressorWindow::lookAndFeelChanged() {
 
 void FeedbackSuppressorWindow::resized() {
     content.setBounds(getLocalBounds());
-    auto area = content.getLocalBounds().reduced(10);
+    auto area = content.getLocalBounds().reduced(theme::ui::kEffectPad);
 
     // Title and Enable share the header bar, like the denoiser and EQ windows.
     const auto header = theme::ui::layoutEffectHeader(area.removeFromTop(theme::ui::kEffectHeaderH));
     modeLabel.setBounds(header.title.reduced(12, 0));
     presetSelector.setBounds(header.preset);
     enableButton.setBounds(header.enable);
-    area.removeFromTop(6);
+    area.removeFromTop(theme::ui::kEffectGap);
 
     // The meters sit in a tall right-hand column and keep the channel-strip
     // proportion (roughly 1:16, width to height), so gain reads the same way

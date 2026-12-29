@@ -713,7 +713,7 @@ void SpectralDenoiserWindow::resized() {
     presetSelector.setBounds(header.preset);
     enableButton.setBounds(header.enable);
 
-    area.removeFromTop(10);
+    area.removeFromTop(theme::ui::kEffectGap);
     auto topRow = area.removeFromTop(28);
     modeCombo.setBounds(topRow.removeFromLeft(110));
     topRow.removeFromLeft(8);

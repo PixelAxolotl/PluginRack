@@ -197,7 +197,7 @@ void SaturationWindow::resized() {
     presetSelector.setBounds(header.preset);
     enableButton.setBounds(header.enable);
 
-    area.removeFromTop(10);
+    area.removeFromTop(theme::ui::kEffectGap);
     auto topRow = area.removeFromTop(28);
     curveLabel.setBounds(topRow.removeFromLeft(96));
     topRow.removeFromLeft(4);
@@ -208,33 +208,9 @@ void SaturationWindow::resized() {
     oversamplingCombo.setBounds(topRow.removeFromLeft(110));
     topRow.removeFromLeft(12);
 
-    area.removeFromTop(10);
-    graph.setBounds(area.removeFromTop(kGraphHeight));
-    area.removeFromTop(8);
-    const int knobCount = 4;
-    const int cellWidth = area.getWidth() / knobCount;
-    {
-        auto cell = area.removeFromLeft(cellWidth);
-        theme::ui::placeWindowKnob(
-            cell.withSizeKeepingCentre(juce::jmin(150, cell.getWidth()), juce::jmin(150, cell.getHeight())),
-            driveLabel, drive);
-    }
-    {
-        auto cell = area.removeFromLeft(cellWidth);
-        theme::ui::placeWindowKnob(
-            cell.withSizeKeepingCentre(juce::jmin(150, cell.getWidth()), juce::jmin(150, cell.getHeight())),
-            toneLabel, tone);
-    }
-    {
-        auto cell = area.removeFromLeft(cellWidth);
-        theme::ui::placeWindowKnob(
-            cell.withSizeKeepingCentre(juce::jmin(150, cell.getWidth()), juce::jmin(150, cell.getHeight())),
-            mixLabel, mix);
-    }
-    {
-        auto cell = area.removeFromLeft(cellWidth);
-        theme::ui::placeWindowKnob(
-            cell.withSizeKeepingCentre(juce::jmin(150, cell.getWidth()), juce::jmin(150, cell.getHeight())),
-            outputLabel, output);
-    }
+    area.removeFromTop(theme::ui::kEffectGap);
+    const auto deck = area.removeFromBottom(theme::ui::kEffectDeckH);
+    area.removeFromBottom(theme::ui::kEffectGap);
+    graph.setBounds(area);
+    theme::ui::placeKnobRow(deck, { {&driveLabel, &drive}, {&toneLabel, &tone}, {&mixLabel, &mix}, {&outputLabel, &output} });
 }

@@ -194,7 +194,7 @@ void GeneratorWindow::resized() {
     modeLabel.setBounds(header.title.reduced(12, 0));
     presetSelector.setBounds(header.preset);
     enableButton.setBounds(header.enable);
-    area.removeFromTop(8);
+    area.removeFromTop(theme::ui::kEffectGap);
     auto toggles = area.removeFromTop(28);
     muteButton.setBounds(toggles.removeFromLeft(100));
     toggles.removeFromLeft(8);

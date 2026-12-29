@@ -552,12 +552,13 @@ void MultibandWindow::resized() {
     modeLabel.setBounds(header.title.reduced(12, 0));
     presetSelector.setBounds(header.preset);
     enableButton.setBounds(header.enable);
+    area.removeFromTop(theme::ui::kEffectGap);
 
     // One knob size for the whole window: the global strip and the band row
     // share the same slot width and height, so Input/Output/Dry-Wet/Lookahead
     // read at the same size as Freq/Gain/Q/...
     const int bandSlotWidth = juce::jmax(64, (area.getWidth() - 158) / 7);
-    auto globalStrip = area.removeFromTop(120);
+    auto globalStrip = area.removeFromTop(theme::ui::kEffectDeckH);
     {
         auto knobs = globalStrip;
         auto placeGlobal = [&](ValueEditSlider& slider, juce::Label& label) {
@@ -572,7 +573,7 @@ void MultibandWindow::resized() {
         autoMakeupButton.setBounds(knobs.removeFromLeft(120).withSizeKeepingCentre(120, 26));
     }
 
-    auto controls = area.removeFromBottom(120);
+    auto controls = area.removeFromBottom(theme::ui::kEffectDeckH);
     area.removeFromBottom(8);
     auto analyzerRow = area.removeFromTop(28);
     analyzerRow.removeFromBottom(3);

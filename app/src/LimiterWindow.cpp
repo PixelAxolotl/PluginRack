@@ -160,8 +160,8 @@ void LimiterWindow::resized() {
     modeLabel.setBounds(header.title.reduced(12, 0));
     presetSelector.setBounds(header.preset);
     enableButton.setBounds(header.enable);
-    area.removeFromTop(6);
-    auto controls = area.removeFromBottom(132);
+    area.removeFromTop(theme::ui::kEffectGap);
+    auto controls = area.removeFromBottom(theme::ui::kEffectDeckH);
     area.removeFromBottom(8);
     graph.setBounds(area);
     const int knobWidth = juce::jmax(70, controls.getWidth() / 4);

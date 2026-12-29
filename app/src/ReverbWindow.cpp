@@ -138,39 +138,9 @@ void ReverbWindow::resized() {
     presetSelector.setBounds(header.preset);
     enableButton.setBounds(header.enable);
 
-    area.removeFromTop(10);
-    graph.setBounds(area.removeFromTop(kGraphHeight));
-    area.removeFromTop(8);
-    const int knobCount = 5;
-    const int cellWidth = area.getWidth() / knobCount;
-    {
-        auto cell = area.removeFromLeft(cellWidth);
-        theme::ui::placeWindowKnob(
-            cell.withSizeKeepingCentre(juce::jmin(150, cell.getWidth()), juce::jmin(150, cell.getHeight())),
-            sizeLabel, size);
-    }
-    {
-        auto cell = area.removeFromLeft(cellWidth);
-        theme::ui::placeWindowKnob(
-            cell.withSizeKeepingCentre(juce::jmin(150, cell.getWidth()), juce::jmin(150, cell.getHeight())),
-            dampingLabel, damping);
-    }
-    {
-        auto cell = area.removeFromLeft(cellWidth);
-        theme::ui::placeWindowKnob(
-            cell.withSizeKeepingCentre(juce::jmin(150, cell.getWidth()), juce::jmin(150, cell.getHeight())),
-            preDelayLabel, preDelay);
-    }
-    {
-        auto cell = area.removeFromLeft(cellWidth);
-        theme::ui::placeWindowKnob(
-            cell.withSizeKeepingCentre(juce::jmin(150, cell.getWidth()), juce::jmin(150, cell.getHeight())),
-            widthLabel, width);
-    }
-    {
-        auto cell = area.removeFromLeft(cellWidth);
-        theme::ui::placeWindowKnob(
-            cell.withSizeKeepingCentre(juce::jmin(150, cell.getWidth()), juce::jmin(150, cell.getHeight())),
-            mixLabel, mix);
-    }
+    area.removeFromTop(theme::ui::kEffectGap);
+    const auto deck = area.removeFromBottom(theme::ui::kEffectDeckH);
+    area.removeFromBottom(theme::ui::kEffectGap);
+    graph.setBounds(area);
+    theme::ui::placeKnobRow(deck, { {&sizeLabel, &size}, {&dampingLabel, &damping}, {&preDelayLabel, &preDelay}, {&widthLabel, &width}, {&mixLabel, &mix} });
 }
