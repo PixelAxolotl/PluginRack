@@ -203,7 +203,9 @@ void GeneratorWindow::resized() {
     waveformCombo.setBounds(toggles.removeFromLeft(140));
     area.removeFromTop(8);
     hintLabel.setBounds(area.removeFromBottom(22));
-    auto controls = area;
+    area.removeFromBottom(theme::ui::kEffectGap);
+    // The knobs sit in one deck row, the same height as every other window.
+    auto controls = area.removeFromTop(theme::ui::kEffectDeckH);
     const int knobWidth = juce::jmax(90, controls.getWidth() / 5);
     auto place = [&](ValueEditSlider& slider, juce::Label& label) {
         auto slot = controls.removeFromLeft(knobWidth);

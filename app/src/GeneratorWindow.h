@@ -12,7 +12,7 @@ class GeneratorWindow final : public juce::DocumentWindow {
 public:
     using ApplyCallback = std::function<void(const pluginrack::GeneratorEffect&, bool bypassChanged)>;
     static constexpr int kWidth = theme::ui::kEffectWindowW;
-    static constexpr int kHeight = 340;
+    static constexpr int kHeight = 264;
 
     GeneratorWindow(const juce::String& title, const pluginrack::GeneratorEffect& initialEffect,
                     ApplyCallback apply);
