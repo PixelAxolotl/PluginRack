@@ -161,7 +161,7 @@ void SaturationWindow::paint(juce::Graphics& g) {
     theme::ui::drawWindowHeader(
         g, getLocalBounds().reduced(theme::ui::kEffectPad)
                .removeFromTop(theme::ui::kEffectHeaderH));
-    theme::ui::drawDeck(g, *this, { &drive, &tone, &mix, &output });
+    theme::ui::drawDeck(g, *this, { &drive, &tone, &mix, &output }, &graph);
 }
 
 void SaturationWindow::lookAndFeelChanged() {

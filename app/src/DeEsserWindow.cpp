@@ -246,7 +246,7 @@ void DeEsserWindow::paint(juce::Graphics& g) {
     theme::ui::drawWindowHeader(
         g, getLocalBounds().reduced(theme::ui::kEffectPad)
                .removeFromTop(theme::ui::kEffectHeaderH));
-    theme::ui::drawDeck(g, *this, { &freq, &q, &threshold, &range, &attack, &release });
+    theme::ui::drawDeck(g, *this, { &freq, &q, &threshold, &range, &attack, &release }, &graph);
 }
 
 void DeEsserWindow::lookAndFeelChanged() {

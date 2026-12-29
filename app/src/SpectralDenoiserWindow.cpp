@@ -671,7 +671,7 @@ void SpectralDenoiserWindow::paint(juce::Graphics& g) {
     theme::ui::drawWindowHeader(
         g, getLocalBounds().reduced(theme::ui::kEffectPad)
                .removeFromTop(theme::ui::kEffectHeaderH));
-    theme::ui::drawDeck(g, *this, { &reduction, &thresholdOffset, &mix, &speed, &stereoLink, &learnLength });
+    theme::ui::drawDeck(g, *this, { &reduction, &thresholdOffset, &mix, &speed, &stereoLink, &learnLength }, &profileView);
 }
 
 void SpectralDenoiserWindow::lookAndFeelChanged() {

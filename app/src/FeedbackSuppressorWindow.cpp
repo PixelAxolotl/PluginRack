@@ -776,7 +776,7 @@ void FeedbackSuppressorWindow::paint(juce::Graphics& g) {
     theme::ui::drawWindowHeader(
         g, getLocalBounds().reduced(theme::ui::kEffectPad)
                .removeFromTop(theme::ui::kEffectHeaderH));
-    theme::ui::drawDeck(g, *this, { &strength, &attenuation, &gainReductionMultiplier, &sensitivity, &highPass, &lowPass, &attack, &hold, &release, &detectionDelay });
+    theme::ui::drawDeck(g, *this, { &strength, &attenuation, &gainReductionMultiplier, &sensitivity, &highPass, &lowPass, &attack, &hold, &release, &detectionDelay }, &graph);
 }
 
 void FeedbackSuppressorWindow::lookAndFeelChanged() {
@@ -856,6 +856,7 @@ void FeedbackSuppressorWindow::resized() {
                                              (area.getHeight() - (wide ? 140 : 110) - 12) / 4);
     const int rowsHeight = juce::jmin(area.getHeight(), targetRowHeight * 4 + 12);
     auto knobRows = area.removeFromBottom(rowsHeight);
+    area.removeFromBottom(8); // the deck behind the knobs stays clear of the graph
     const int rowHeight = juce::jmax(0, (knobRows.getHeight() - 12) / 4);
     const int rowGap = 4;
     graph.setBounds(area);

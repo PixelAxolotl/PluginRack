@@ -500,8 +500,8 @@ void MultibandWindow::paint(juce::Graphics& g) {
     theme::ui::drawWindowHeader(
         g, getLocalBounds().reduced(theme::ui::kEffectPad)
                .removeFromTop(theme::ui::kEffectHeaderH));
-    theme::ui::drawDeck(g, *this, { &freq, &q, &threshold, &range, &attack, &release, &hold });
-    theme::ui::drawDeck(g, *this, { &inputGain, &outputGain, &mix, &lookahead });
+    theme::ui::drawDeck(g, *this, { &freq, &q, &threshold, &range, &attack, &release, &hold }, &curve);
+    theme::ui::drawDeck(g, *this, { &inputGain, &outputGain, &mix, &lookahead }, &presetSelector);
 }
 
 void MultibandWindow::lookAndFeelChanged() {
@@ -557,6 +557,7 @@ void MultibandWindow::resized() {
     // share the same slot width and height, so Input/Output/Dry-Wet/Lookahead
     // read at the same size as Freq/Gain/Q/...
     const int bandSlotWidth = juce::jmax(64, (area.getWidth() - 158) / 7);
+    area.removeFromTop(8); // the top deck stays clear of the header
     auto globalStrip = area.removeFromTop(120);
     {
         auto knobs = globalStrip;

@@ -343,15 +343,22 @@ inline void styleTitleLabel(juce::Label& label) {
 
 // Raised deck behind a window's controls: wraps whatever the given components
 // cover, so the panel follows the layout instead of repeating its numbers.
+// `above` is the graph or header sitting over the deck: the deck never climbs
+// into it, and it always stays 10 px inside the window so no edge is cut.
 inline void drawDeck(juce::Graphics& g, const juce::Component& window,
-                     std::initializer_list<const juce::Component*> controls) {
+                     std::initializer_list<const juce::Component*> controls,
+                     const juce::Component* above = nullptr) {
     juce::Rectangle<int> deck;
     for (const auto* control : controls)
         if (control->isVisible() && !control->getBounds().isEmpty())
             deck = deck.getUnion(window.getLocalArea(control, control->getLocalBounds()));
     if (deck.isEmpty()) return;
     // The extra height takes in the captions that sit above the knobs.
-    deck = deck.expanded(8, 4).withTop(deck.getY() - 18).getIntersection(window.getLocalBounds().reduced(2));
+    deck = deck.expanded(8, 4).withTop(deck.getY() - 18);
+    if (above != nullptr && above->isVisible())
+        deck.setTop(juce::jmax(deck.getY(), window.getLocalArea(above, above->getLocalBounds()).getBottom() + 4));
+    deck = deck.getIntersection(window.getLocalBounds().reduced(10));
+    if (deck.isEmpty()) return;
     drawPanel(g, deck);
 }
 

@@ -597,7 +597,7 @@ void EQWindow::closeButtonPressed() {
 void EQWindow::paint(juce::Graphics& g) {
     g.fillAll(theme::bg());
     theme::ui::drawWindowHeader(g, getLocalBounds().reduced(theme::ui::kEffectPad).removeFromTop(36));
-    theme::ui::drawDeck(g, *this, { &freqKnob, &gainKnob, &qKnob, &delayKnob });
+    theme::ui::drawDeck(g, *this, { &freqKnob, &gainKnob, &qKnob, &delayKnob }, &curve);
 }
 
 void EQWindow::lookAndFeelChanged() {
@@ -636,6 +636,7 @@ void EQWindow::resized() {
     // Tall enough for a label, the dial and its value box without clipping the
     // box against the window edge.
     auto controlsRow = area.removeFromBottom(132);
+    area.removeFromBottom(8); // the deck behind the knobs stays clear of the graph
     auto analyzerRow = area.removeFromTop(28);
     analyzerLabel.setBounds(analyzerRow.removeFromLeft(60));
     analyzerRow.removeFromLeft(4);
