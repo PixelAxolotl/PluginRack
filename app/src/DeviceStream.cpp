@@ -23,6 +23,12 @@
 #include <propidl.h>
 #endif
 
+#if JUCE_LINUX && JUCE_JACK
+#include "BackendLogGate.h"
+#include <cstdio>
+#include <dlfcn.h>
+#endif
+
 namespace {
 // Every declick ramp the streams apply is this length, so the fade in, the
 // fade out and the resume ramp stay in step.
@@ -172,6 +178,72 @@ std::unique_ptr<juce::AudioIODeviceType> createTypeInstance(const juce::String& 
     return {};
 }
 
+#if JUCE_LINUX && JUCE_JACK
+namespace linux_jack {
+struct Api {
+    using SetCallback = void (*)(void (*)(const char*));
+    SetCallback setError = nullptr;
+    SetCallback setInfo = nullptr;
+};
+
+const Api& api() {
+    static const Api loaded = [] {
+        Api found;
+        void* library = dlopen("libjack.so.0", RTLD_LAZY);
+        if (library == nullptr) library = dlopen("libjack.so", RTLD_LAZY);
+        if (library == nullptr) return found;
+        found.setError =
+            reinterpret_cast<Api::SetCallback>(dlsym(library, "jack_set_error_function"));
+        found.setInfo =
+            reinterpret_cast<Api::SetCallback>(dlsym(library, "jack_set_info_function"));
+        return found;
+    }();
+    return loaded;
+}
+
+pluginrack::BackendLogGate& gate() {
+    static pluginrack::BackendLogGate logGate;
+    return logGate;
+}
+
+bool& scanSawError() {
+    thread_local bool saw = false;
+    return saw;
+}
+
+void reportMessage(const char* message) {
+    if (message == nullptr) return;
+    if (gate().shouldLog(message)) std::fprintf(stderr, "%s\n", message);
+}
+
+void errorCallback(const char* message) {
+    scanSawError() = true;
+    reportMessage(message);
+}
+
+void infoCallback(const char* message) { reportMessage(message); }
+
+bool installCallbacks() {
+    const auto& jack = api();
+    if (jack.setError == nullptr) return false;
+    jack.setError(errorCallback);
+    if (jack.setInfo != nullptr) jack.setInfo(infoCallback);
+    return true;
+}
+
+void scanForDevices(juce::AudioIODeviceType& type) {
+    if (!installCallbacks()) {
+        type.scanForDevices();
+        return;
+    }
+    gate().setAvailable(false);
+    scanSawError() = false;
+    type.scanForDevices();
+    gate().setAvailable(!scanSawError());
+}
+} // namespace linux_jack
+#endif
+
 // The backend order for a stream role on this platform: the Windows list of
 // WASAPI modes and ASIO there, JACK then ALSA elsewhere.
 std::vector<std::string_view> platformTypeOrder(pluginrack::StreamRole role,
@@ -197,7 +269,12 @@ juce::AudioIODeviceType* ensureTypeRegistered(juce::AudioDeviceManager& manager,
         return nullptr;
     auto* raw = fresh.get();
     manager.addAudioDeviceType(std::move(fresh));
-    raw->scanForDevices(); // the manager only scanned the types it had before
+#if JUCE_LINUX && JUCE_JACK
+    if (typeName == deviceTypeName(pluginrack::DeviceTypeNames::jack))
+        linux_jack::scanForDevices(*raw);
+    else
+#endif
+        raw->scanForDevices(); // the manager only scanned the types it had before
     return raw;
 }
 
@@ -918,9 +995,17 @@ const EnumerationSnapshot& ensureSnapshotLocked() {
     }
 
     EnumerationSnapshot next;
-    juce::AudioDeviceManager manager;
     juce::OwnedArray<juce::AudioIODeviceType> types;
+#if JUCE_LINUX
+    // A temporary AudioDeviceManager attaches its MIDI list connection off
+    // the message thread and asserts on every scan; Linux only needs its types.
+    if (auto* asio = juce::AudioIODeviceType::createAudioIODeviceType_ASIO()) types.add(asio);
+    if (auto* alsa = juce::AudioIODeviceType::createAudioIODeviceType_ALSA()) types.add(alsa);
+    if (auto* jack = juce::AudioIODeviceType::createAudioIODeviceType_JACK()) types.add(jack);
+#else
+    juce::AudioDeviceManager manager;
     manager.createAudioDeviceTypes(types);
+#endif
 
 #if JUCE_ASIO
     bool sawAsio = false;
@@ -948,7 +1033,12 @@ const EnumerationSnapshot& ensureSnapshotLocked() {
         }
 #endif
         if (!found.valid) {
-            type->scanForDevices();
+#if JUCE_LINUX && JUCE_JACK
+            if (typeName == deviceTypeName(pluginrack::DeviceTypeNames::jack))
+                linux_jack::scanForDevices(*type);
+            else
+#endif
+                type->scanForDevices();
             found.inputs = type->getDeviceNames(true);
             found.outputs = type->getDeviceNames(false);
             // WASAPI lists the Windows default render endpoint first.
