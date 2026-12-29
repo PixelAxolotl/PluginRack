@@ -1711,11 +1711,13 @@ void MainComponent::feedDiagnosticsSignal(int /*numBins*/, double sampleRateHz) 
     };
     for (auto* tap : {&channel->analyzerTap, &channel->eqTap, &channel->dynamicsTap,
                       &channel->multibandTap, &channel->deEsserTap, &channel->limiterTap}) {
+        // setMode allocates the rings on first use, so it has to come before
+        // the writes; without a running audio engine nothing else sizes them.
+        tap->setMode(AudioEngine::AnalyzerTap::kPost);
         fillRing(tap->pre);
         fillRing(tap->post);
         tap->preWrite.set(0);
         tap->postWrite.set(0);
-        tap->setMode(AudioEngine::AnalyzerTap::kPost);
     }
 }
 
