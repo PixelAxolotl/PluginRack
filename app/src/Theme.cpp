@@ -1,6 +1,7 @@
 #include "Theme.h"
 
 #include "AppPaths.h"
+#include "PlatformUi.h"
 
 #include <algorithm>
 #include <cmath>
@@ -212,7 +213,7 @@ std::vector<ThemeInfo> discoverThemes(const juce::File& dir) {
     std::vector<ThemeInfo> list;
     list.push_back({ kDarkId, "Dark", {}, true });
     list.push_back({ kLightId, "Light", {}, true });
-    list.push_back({ kSystemId, "Follow Windows System", {}, true });
+    list.push_back({ kSystemId, juce::String(platform_ui::followSystemThemeLabel()), {}, true });
 
     if (!dir.isDirectory()) return list;
 

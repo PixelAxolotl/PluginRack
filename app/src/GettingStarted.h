@@ -80,6 +80,20 @@ struct Section {
 };
 
 inline std::vector<Section> gettingStartedSections() {
+#if defined(__linux__)
+    const char* firstAudioAdvice =
+        "Start with the default device. PluginRack tries JACK first (including "
+        "PipeWire's JACK layer), then ALSA. System loopback capture and "
+        "per-device latency tuning are Windows-only so far.";
+    const char* virtualCableAdvice =
+        "Virtual cables and routing from JACK or PipeWire appear as normal devices.";
+#else
+    const char* firstAudioAdvice =
+        "Start with the default shared WASAPI. Try Prefer exclusive mode or "
+        "Force ASIO only when the default glitches and your driver supports it.";
+    const char* virtualCableAdvice =
+        "Virtual cables (for example VB-Audio) appear as normal devices.";
+#endif
     return {
         {"1. Check the audio first",
          {"The toolbar clock line names the output that owns the clock. Wait until "
@@ -88,15 +102,14 @@ inline std::vector<Section> gettingStartedSections() {
           "Settings shows the buffer size, the latency estimate and any device "
           "errors. The latency number is an estimate until you run the round-trip "
           "measurement.",
-          "Start with the default shared WASAPI. Try Prefer exclusive mode or "
-          "Force ASIO only when the default glitches and your driver supports it."}},
+          firstAudioAdvice}},
         {"2. Pick your devices",
          {"Click a strip's device button in Racks, Mixer or I/O to choose its input "
           "device.",
           "Outputs choose their device in I/O. One output owns the clock: keep "
           "that one on the device you trust.",
           "A strip with no device is silent, not broken.",
-          "Virtual cables (for example VB-Audio) appear as normal devices."}},
+          virtualCableAdvice}},
         {"3. Stay quiet while you wire",
          {"Mute every output before you connect or re-route anything. The M button "
           "on an output strip is the safe switch.",
@@ -161,8 +174,14 @@ struct CompatibilityItem {
 
 inline std::vector<CompatibilityItem> compatibility() {
     return {
+#if defined(__linux__)
+        {"Linux x64 (experimental)", Support::Unknown,
+         "Runs through JACK (including PipeWire's JACK layer) or ALSA, preferring "
+         "JACK; plugin DSP and editors run in crash-isolated child processes."},
+#else
         {"Windows 10 and 11, x64", Support::Verified,
          "The only tested desktop target."},
+#endif
         {"VST3 plugins", Support::Verified,
          "Hosted in isolated child processes by default; VST2 hosting is disabled."},
         {"Plugin crash or hang", Support::Verified,
@@ -171,6 +190,17 @@ inline std::vector<CompatibilityItem> compatibility() {
         {"Saves and scenes", Support::Verified,
          "Scene versions 1-20 migrate on load; files written by newer builds are "
          "rejected instead of guessed."},
+#if defined(__linux__)
+        {"JACK and ALSA", Support::Unknown,
+         "The Linux audio paths: JACK (including PipeWire's JACK layer) is "
+         "preferred, then ALSA. System loopback capture and per-device latency "
+         "tuning are Windows-only so far."},
+        {"Virtual cables", Support::Unknown,
+         "Routing through JACK or PipeWire appears as normal devices."},
+        {"Bluetooth and USB headsets", Support::Unknown,
+         "Depends on the driver and sound server; test the device before relying "
+         "on it."},
+#else
         {"WASAPI shared mode", Support::Verified,
          "The default path for inputs, outputs and system loopback."},
         {"Virtual cables (VB-Audio and similar)", Support::Verified,
@@ -182,11 +212,18 @@ inline std::vector<CompatibilityItem> compatibility() {
         {"Bluetooth and USB headsets", Support::Unknown,
          "Depends on the driver: shared mode usually works, exclusive mode often "
          "does not."},
+#endif
         {"Third-party plugins", Support::Unknown,
          "Every VST3 is different. A fault is contained, but a plugin can still "
          "fail to load or sound wrong."},
+#if defined(__linux__)
+        {"Windows and macOS", Support::Unknown,
+         "The Windows build is the supported desktop target; the macOS desktop "
+         "app is untested."},
+#else
         {"macOS and Linux", Support::Unknown,
          "The core builds there; the desktop app is untested."},
+#endif
         {"Network drives for saves or recordings", Support::Unknown,
          "Not tested. Record to a fast local disk."},
         {"Unusual sample rates and buffer sizes", Support::Unknown,

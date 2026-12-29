@@ -7,6 +7,7 @@
 
 #include "LevelMeter.h"
 #include "DeviceNames.h"
+#include "PlatformUi.h"
 
 #include <pluginrack/LatencyTuningPolicy.h>
 #include <pluginrack/OutputBufferPolicy.h>
@@ -43,6 +44,7 @@ bool latencyToggleShown(AudioEngine::LatencyOption option) {
 // frozen for this change; the label itself is parented to the body in the
 // constructor, which owns and destroys it.
 juce::String sharedModeNoteText() {
+    if (!platform_ui::showsWindowsAudioControls()) return {};
     return juce::String("Changing sample rate or bit depth can update this Windows "
                         "device's shared-mode format; PluginRack restores it when it exits.");
 }
@@ -537,11 +539,12 @@ SettingsView::SettingsView(AudioEngine& engine)
     themeLabel.setFont(theme::ui::bodyFont());
     themeLabel.setColour(juce::Label::textColourId, theme::dim());
     themeLabel.setJustificationType(juce::Justification::centredRight);
-    themeLabel.setTooltip("UI colour theme. Custom JSON themes live in %APPDATA%\\PluginRack\\themes.");
+    themeLabel.setTooltip(juce::String(platform_ui::themeTooltip(
+        theme::themesDirectory().getFullPathName().toStdString())));
     add(themeLabel);
 
     theme::ui::styleCombo(themeCombo);
-    themeCombo.setTooltip("Switch between built-in Dark, Light, Follow Windows System, or custom JSON themes.");
+    themeCombo.setTooltip(juce::String(platform_ui::themeComboTooltip()));
     themeCombo.setScrollWheelEnabled(false);
     themeCombo.onChange = [this] {
         const int idx = themeCombo.getSelectedId() - 1;
@@ -554,7 +557,7 @@ SettingsView::SettingsView(AudioEngine& engine)
     add(themeCombo);
 
     theme::ui::styleButton(openThemesFolderButton);
-    openThemesFolderButton.setTooltip("Open the custom themes folder in File Explorer.");
+    openThemesFolderButton.setTooltip(juce::String(platform_ui::openThemesFolderTooltip()));
     openThemesFolderButton.onClick = [this] {
         auto dir = theme::themesDirectory();
         dir.createDirectory();
@@ -629,6 +632,14 @@ SettingsView::SettingsView(AudioEngine& engine)
     sharedModeNote->setComponentID("sharedModeNote");
     sharedModeNote->setText(sharedModeNoteText(), theme::dim());
     body.addAndMakeVisible(sharedModeNote);
+    if (!platform_ui::showsWindowsAudioControls()) {
+        sharedModeNote->setVisible(false);
+        probeCapToggle.setVisible(false);
+        probeCapLabel.setVisible(false);
+        probeCapChannels.setVisible(false);
+        forceAsioButton.setVisible(false);
+        asioStatusLabel.setVisible(false);
+    }
 
     startTimer(250);
     refresh();
@@ -939,20 +950,22 @@ void SettingsView::refresh() {
     profileButton.setButtonText(profile.active ? "Cancel search" : "Find low-latency setting");
     profileButton.setEnabled(!busy);
 
-    const auto asioDrivers = audioEngine.getAsioDeviceNames();
-    forceAsioButton.setEnabled(!busy && !asioDrivers.isEmpty());
-    if (forceAsioStatus_.isNotEmpty()) {
-        relayout |= setWrappedText(asioStatusLabel, forceAsioStatus_,
-                                   forceAsioStatus_.startsWith("Clock is now") ? theme::green()
-                                                                              : theme::amber());
-    } else if (asioDrivers.isEmpty()) {
-        relayout |= setWrappedText(asioStatusLabel,
-                                   "No ASIO driver installed - using Windows Audio.",
-                                   theme::dim());
-    } else {
-        relayout |= setWrappedText(asioStatusLabel,
-                                   "ASIO available: " + asioDrivers.joinIntoString(", "),
-                                   theme::dim());
+    if (platform_ui::showsWindowsAudioControls()) {
+        const auto asioDrivers = audioEngine.getAsioDeviceNames();
+        forceAsioButton.setEnabled(!busy && !asioDrivers.isEmpty());
+        if (forceAsioStatus_.isNotEmpty()) {
+            relayout |= setWrappedText(asioStatusLabel, forceAsioStatus_,
+                                       forceAsioStatus_.startsWith("Clock is now") ? theme::green()
+                                                                                  : theme::amber());
+        } else if (asioDrivers.isEmpty()) {
+            relayout |= setWrappedText(asioStatusLabel,
+                                       "No ASIO driver installed - using Windows Audio.",
+                                       theme::dim());
+        } else {
+            relayout |= setWrappedText(asioStatusLabel,
+                                       "ASIO available: " + asioDrivers.joinIntoString(", "),
+                                       theme::dim());
+        }
     }
     if (profile.active) {
         relayout |= setWrappedText(profileStatusLabel,
@@ -1421,6 +1434,7 @@ int SettingsView::layoutBody(int width) {
                                                         asioStatusLabel.getFont());
         const int profileRowH = juce::jmax(theme::ui::kControlH, profileStatusH);
         const int asioRowH = juce::jmax(theme::ui::kControlH, asioStatusH);
+        const bool windowsAudio = platform_ui::showsWindowsAudioControls();
         // Two readable columns, not half the window: splitting the whole panel
         // left a wide empty gutter between the two lists. 420 px holds the
         // longest label ("Low-latency outputs... reopens outputs") on one line.
@@ -1430,14 +1444,16 @@ int SettingsView::layoutBody(int width) {
         // of two when the panel is wide enough to hold them side by side.
         const bool twoColumns = innerW >= 2 * kToggleW + kToggleColGap;
         std::vector<juce::ToggleButton*> toggles = shownTuningToggles_;
-        toggles.insert(toggles.end(), { &slicedRenderToggle, &scrubToggle, &healthReloadToggle,
-                                        &probeCapToggle });
+        toggles.insert(toggles.end(), { &slicedRenderToggle, &scrubToggle, &healthReloadToggle });
+        if (windowsAudio) toggles.push_back(&probeCapToggle);
         const int toggleCount = static_cast<int>(toggles.size());
         const int toggleRows = twoColumns ? (toggleCount + 1) / 2 : toggleCount;
         const int togglesH = toggleRows * kToggleH + (toggleRows - 1) * kToggleGap;
-        const int panelH = pad + togglesH + theme::ui::kSpace3 + theme::ui::kControlH
-                         + kRowGap + theme::ui::kControlH + theme::ui::kSpace3
-                         + profileRowH + kRowGap + asioRowH + pad;
+        const int probeRowH = windowsAudio ? kRowGap + theme::ui::kControlH : 0;
+        const int asioBlockH = windowsAudio ? kRowGap + asioRowH : 0;
+        const int panelH = pad + togglesH + theme::ui::kSpace3 + probeRowH
+                         + theme::ui::kControlH + theme::ui::kSpace3
+                         + profileRowH + asioBlockH + pad;
         const auto panel = juce::Rectangle<int>(0, panelTop, width, panelH);
         auto inner = panel.reduced(pad);
 
@@ -1457,11 +1473,12 @@ int SettingsView::layoutBody(int width) {
         inner.removeFromTop(togglesH);
 
         inner.removeFromTop(theme::ui::kSpace3);
-        auto probeCapRow = inner.removeFromTop(theme::ui::kControlH);
-        probeCapLabel.setBounds(probeCapRow.removeFromLeft(160));
-        probeCapChannels.setBounds(probeCapRow.removeFromLeft(200));
-
-        inner.removeFromTop(kRowGap);
+        if (windowsAudio) {
+            auto probeCapRow = inner.removeFromTop(theme::ui::kControlH);
+            probeCapLabel.setBounds(probeCapRow.removeFromLeft(160));
+            probeCapChannels.setBounds(probeCapRow.removeFromLeft(200));
+            inner.removeFromTop(kRowGap);
+        }
         auto healthRow = inner.removeFromTop(theme::ui::kControlH);
         healthSensitivityLabel.setBounds(healthRow.removeFromLeft(160));
         healthSensitivityCombo.setBounds(healthRow.removeFromLeft(200));
@@ -1474,13 +1491,15 @@ int SettingsView::layoutBody(int width) {
         profileStatusLabel.setBounds(profileRow.withSizeKeepingCentre(
             profileRow.getWidth(), juce::jmax(1, profileStatusH)));
 
-        inner.removeFromTop(kRowGap);
-        auto asioRow = inner.removeFromTop(asioRowH);
-        forceAsioButton.setBounds(asioRow.removeFromLeft(kActionW)
-                                      .withSizeKeepingCentre(kActionW, theme::ui::kControlH));
-        asioRow.removeFromLeft(theme::ui::kSectionGap);
-        asioStatusLabel.setBounds(
-            asioRow.withSizeKeepingCentre(asioRow.getWidth(), juce::jmax(1, asioStatusH)));
+        if (windowsAudio) {
+            inner.removeFromTop(kRowGap);
+            auto asioRow = inner.removeFromTop(asioRowH);
+            forceAsioButton.setBounds(asioRow.removeFromLeft(kActionW)
+                                          .withSizeKeepingCentre(kActionW, theme::ui::kControlH));
+            asioRow.removeFromLeft(theme::ui::kSectionGap);
+            asioStatusLabel.setBounds(
+                asioRow.withSizeKeepingCentre(asioRow.getWidth(), juce::jmax(1, asioStatusH)));
+        }
         endSection(panel);
     }
 
@@ -1558,15 +1577,18 @@ int SettingsView::layoutBody(int width) {
         const bool hasDevices = !reloadDevices_.empty();
         const int rows = juce::jlimit(0, kMaxDeviceRows, (int) reloadDevices_.size());
         const int listH = rows * kDeviceRowH;
+        const bool noteShown = platform_ui::showsWindowsAudioControls();
         // The disclosure wraps, so reserve its height at this width.
-        const int noteH = WrappedLabel::heightFor(sharedModeNoteText(), innerW,
-                                                  theme::ui::captionFont());
+        const int noteH = noteShown ? WrappedLabel::heightFor(sharedModeNoteText(), innerW,
+                                                              theme::ui::captionFont())
+                                    : 0;
         const int lastOpenH = lastOpenLabel.getText().isEmpty()
                                   ? 0
                                   : WrappedLabel::heightFor(lastOpenLabel.getText(), innerW,
                                                             lastOpenLabel.getFont());
         const int panelH = pad + theme::ui::kControlH + (hasDevices ? kRowGap + listH : 0)
-                           + kRowGap + theme::ui::kControlH + kRowGap + noteH
+                           + kRowGap + theme::ui::kControlH
+                           + (noteShown ? kRowGap + noteH : 0)
                            + (lastOpenH > 0 ? kRowGap + lastOpenH : 0) + pad;
         const auto panel = juce::Rectangle<int>(0, panelTop, width, panelH);
         auto inner = panel.reduced(pad);
@@ -1585,9 +1607,13 @@ int SettingsView::layoutBody(int width) {
 
         inner.removeFromTop(kRowGap);
         autoReloadToggle.setBounds(inner.removeFromTop(theme::ui::kControlH).removeFromLeft(380));
-        inner.removeFromTop(kRowGap);
-        if (auto* note = body.findChildWithID("sharedModeNote"))
-            note->setBounds(inner.removeFromTop(noteH));
+        if (noteShown) {
+            inner.removeFromTop(kRowGap);
+            if (auto* note = body.findChildWithID("sharedModeNote"))
+                note->setBounds(inner.removeFromTop(noteH));
+        } else if (auto* note = body.findChildWithID("sharedModeNote")) {
+            note->setBounds({});
+        }
         if (lastOpenH > 0) {
             inner.removeFromTop(kRowGap);
             lastOpenLabel.setBounds(inner.removeFromTop(lastOpenH));

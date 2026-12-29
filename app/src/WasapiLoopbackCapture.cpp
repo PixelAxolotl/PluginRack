@@ -943,7 +943,12 @@ int WasapiLoopbackDevice::getDefaultBufferSize() { return 0; }
 juce::String WasapiLoopbackDevice::open (const juce::BigInteger&, const juce::BigInteger&,
                                          double, int)
 {
-    lastError_ = "WASAPI loopback is not supported on this platform.";
+    lastError_ =
+#if defined(__linux__)
+        "Loopback capture is not supported on this platform.";
+#else
+        "WASAPI loopback is not supported on this platform.";
+#endif
     return lastError_;
 }
 void WasapiLoopbackDevice::close() {}

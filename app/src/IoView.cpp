@@ -1,4 +1,5 @@
 #include "IoView.h"
+#include "PlatformUi.h"
 
 namespace {
 constexpr int kTabWidth = 96;
@@ -205,12 +206,6 @@ void IoView::paint(juce::Graphics& g) {
     g.fillAll(theme::bg());
     g.setColour(theme::dim());
     g.setFont(theme::ui::captionFont());
-    g.drawFittedText(
-        "System loopback (WASAPI) is capture-only and never owns the clock. It captures "
-        "the Windows default multimedia output, so playback sent to another endpoint can "
-        "read silence. \"App audio\" inputs capture one running app on any output (Windows 11, or "
-        "Linux with PipeWire); "
-        "the app still plays on its own output unless you mute it in Windows. Restoring a "
-        "rewritten endpoint format is unit-tested only.",
+    g.drawFittedText(juce::String(platform_ui::ioPageNote()),
         noteBounds, juce::Justification::centredLeft, 3);
 }
