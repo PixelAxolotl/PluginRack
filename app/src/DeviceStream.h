@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string_view>
 #include <vector>
@@ -38,12 +39,31 @@ juce::String preferredTypeFor(bool wantInput,
 void refreshInBackground();
 }
 
+// Every AudioDeviceManager adds itself to one unguarded JUCE list (of MIDI
+// device listeners) and removes itself when it is destroyed. JUCE expects the
+// message thread; streams come and go on workers, and two at once corrupted the
+// heap. As the first base this is held while the manager joins or leaves.
+class DeviceManagerListLock {
+protected:
+    DeviceManagerListLock() { mutex().lock(); }
+    ~DeviceManagerListLock() { mutex().unlock(); }
+    static std::mutex& mutex() {
+        static std::mutex m;
+        return m;
+    }
+};
+
 // JUCE's manager creates and scans every backend twice before it opens anything,
 // which costs about a second per stream once an ASIO driver is installed. A
 // stream uses one backend, so this one starts empty and the opener registers
 // only the type it picked.
-class StreamDeviceManager final : public juce::AudioDeviceManager {
+class StreamDeviceManager final : private DeviceManagerListLock, public juce::AudioDeviceManager {
 public:
+    StreamDeviceManager() { mutex().unlock(); }
+    ~StreamDeviceManager() override {
+        closeAudioDevice(); // may be slow, so not under the lock
+        mutex().lock();
+    }
     void createAudioDeviceTypes(juce::OwnedArray<juce::AudioIODeviceType>&) override {}
 };
 

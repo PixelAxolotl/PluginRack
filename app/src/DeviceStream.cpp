@@ -1003,8 +1003,8 @@ const EnumerationSnapshot& ensureSnapshotLocked() {
     if (auto* alsa = juce::AudioIODeviceType::createAudioIODeviceType_ALSA()) types.add(alsa);
     if (auto* jack = juce::AudioIODeviceType::createAudioIODeviceType_JACK()) types.add(jack);
 #else
-    juce::AudioDeviceManager manager;
-    manager.createAudioDeviceTypes(types);
+    StreamDeviceManager manager;
+    manager.juce::AudioDeviceManager::createAudioDeviceTypes(types);
 #endif
 
 #if JUCE_ASIO
