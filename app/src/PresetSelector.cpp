@@ -1,4 +1,5 @@
 #include "PresetSelector.h"
+#include "DialogOwner.h"
 
 #include "AppPaths.h"
 #include "Theme.h"
@@ -149,6 +150,7 @@ void PresetSelector::promptSave() {
     window->addButton("Save", 1, juce::KeyPress(juce::KeyPress::returnKey));
     window->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
     juce::Component::SafePointer<PresetSelector> safe(this);
+    dialogs::attachToAppWindow(*window);
     window->enterModalState(
         true,
         juce::ModalCallbackFunction::create([safe, window](int result) {

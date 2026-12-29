@@ -1,4 +1,5 @@
 #include "SavesView.h"
+#include "DialogOwner.h"
 
 #include <pluginrack/SceneDocument.h>
 
@@ -821,6 +822,7 @@ void SavesView::promptRenameScene(int entryIndex, int sceneIndex) {
     w->addButton("Rename", 1, juce::KeyPress(juce::KeyPress::returnKey));
     w->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
     juce::Component::SafePointer<SavesView> safe(this);
+    dialogs::attachToAppWindow(*w);
     w->enterModalState(true, juce::ModalCallbackFunction::create(
                                  [safe, w, entry, sceneIndex](int result) {
         if (result == 1 && safe != nullptr) {
@@ -895,6 +897,7 @@ void SavesView::promptRename(const juce::String& oldName) {
     w->addButton("Rename", 1, juce::KeyPress(juce::KeyPress::returnKey));
     w->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
     juce::Component::SafePointer<SavesView> safe(this);
+    dialogs::attachToAppWindow(*w);
     w->enterModalState(true, juce::ModalCallbackFunction::create([safe, w, oldName](int result) {
         if (result == 1 && safe != nullptr) {
             const auto newName = w->getTextEditorContents("name");

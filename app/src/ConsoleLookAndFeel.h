@@ -17,6 +17,11 @@ public:
                           float sliderPos, float minSliderPos, float maxSliderPos,
                           juce::Slider::SliderStyle, juce::Slider&) override;
 
+    juce::AlertWindow* createAlertWindow(const juce::String& title, const juce::String& message,
+                                         const juce::String& button1, const juce::String& button2,
+                                         const juce::String& button3, juce::MessageBoxIconType,
+                                         int numButtons, juce::Component* associated) override;
+
     // Popup menus (every combo box dropdown, device selector and context
     // menu), scroll bars and text fields share the console's material. The
     // picked row is lit in the accent colour, like a selected lamp.

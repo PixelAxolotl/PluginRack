@@ -1,4 +1,5 @@
 #include "MainComponent.h"
+#include "DialogOwner.h"
 
 #include <algorithm>
 #include <chrono>
@@ -2635,6 +2636,7 @@ void MainComponent::saveScenePrompt(const juce::String& initialName) {
     w->addButton("Save", 1, juce::KeyPress(juce::KeyPress::returnKey));
     w->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
     juce::Component::SafePointer<MainComponent> safe(this);
+    dialogs::attachToAppWindow(*w);
     w->enterModalState(true, juce::ModalCallbackFunction::create([safe, w](int result) {
         if (result == 1 && safe != nullptr) {
             const auto typedName = w->getTextEditorContents("name").trim();
@@ -2794,6 +2796,7 @@ void MainComponent::captureSnapshotWithLive(pluginrack::Scene liveScene, const C
     w->addButton("Capture", 1, juce::KeyPress(juce::KeyPress::returnKey));
     w->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
     juce::Component::SafePointer<MainComponent> safe(this);
+    dialogs::attachToAppWindow(*w);
     w->enterModalState(true, juce::ModalCallbackFunction::create([safe, w, live, mark](int result) {
         if (result != 1 || safe == nullptr) {
             delete w;
@@ -3094,6 +3097,7 @@ void MainComponent::captureLiveSceneAsync(
     mark.structure = autosave::fingerprintOf(partial);
     auto* progress = new juce::AlertWindow(
         "Saving", "Capturing plugin settings...", juce::MessageBoxIconType::NoIcon);
+    dialogs::attachToAppWindow(*progress);
     progress->enterModalState(true, nullptr, false);
     audioEngine.captureScenePluginStates(
         std::move(partial),

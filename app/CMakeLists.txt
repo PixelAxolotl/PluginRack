@@ -36,6 +36,8 @@ target_sources(pluginrack_app PRIVATE
     src/ConsoleLookAndFeel.h
     src/CrashContext.h
     src/DeviceBackend.h
+    src/DialogOwner.cpp
+    src/DialogOwner.h
     src/DeviceControl.cpp
     src/DeviceControl.h
     src/DeviceMenu.cpp
@@ -363,6 +365,7 @@ if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
         src/PatchesView.cpp
         src/SideChainBar.cpp
         src/TouchSlideBar.cpp
+        src/DialogOwner.cpp
         src/SliderTouch.cpp
         src/ValueEditSlider.cpp
         src/ParameterMetadata.cpp

@@ -1,4 +1,5 @@
 #include "ConsoleLookAndFeel.h"
+#include "DialogOwner.h"
 
 #include "LevelMeter.h"
 #include "Theme.h"
@@ -18,6 +19,16 @@ ConsoleLookAndFeel::ConsoleLookAndFeel() {
     if (juce::Font::findAllTypefaceNames().contains("Bahnschrift"))
         setDefaultSansSerifTypefaceName("Bahnschrift");
     refreshColours();
+}
+
+juce::AlertWindow* ConsoleLookAndFeel::createAlertWindow(
+    const juce::String& title, const juce::String& message, const juce::String& button1,
+    const juce::String& button2, const juce::String& button3, juce::MessageBoxIconType icon,
+    int numButtons, juce::Component* associated) {
+    auto* alert = LookAndFeel_V4::createAlertWindow(title, message, button1, button2, button3,
+                                                    icon, numButtons, associated);
+    dialogs::attachToAppWindow(*alert);
+    return alert;
 }
 
 void ConsoleLookAndFeel::refreshColours() {

@@ -1,4 +1,5 @@
 #include "RecordView.h"
+#include "DialogOwner.h"
 
 #include <algorithm>
 #include <cmath>
@@ -978,6 +979,7 @@ void RecordView::promptRenameTake(const juce::File& takeFolder) {
     w->addButton("Rename", 1, juce::KeyPress(juce::KeyPress::returnKey));
     w->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
     juce::Component::SafePointer<RecordView> safe(this);
+    dialogs::attachToAppWindow(*w);
     w->enterModalState(true, juce::ModalCallbackFunction::create([safe, w, takeFolder](int result) {
         if (result == 1 && safe != nullptr) {
             const auto newName = juce::File::createLegalFileName(

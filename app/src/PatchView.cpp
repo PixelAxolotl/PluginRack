@@ -1,4 +1,5 @@
 #include "PatchView.h"
+#include "DialogOwner.h"
 
 #include <algorithm>
 #include <filesystem>
@@ -669,6 +670,7 @@ void PatchView::promptRecordName(const Card& card) {
     juce::Component::SafePointer<PatchView> safe(this);
     const auto kind = card.kind;
     const auto id = card.id;
+    dialogs::attachToAppWindow(*w);
     w->enterModalState(true, juce::ModalCallbackFunction::create([safe, w, kind, id](int result) {
         if (result == 1 && safe != nullptr) {
             safe->audioEngine.setRecordName(kind, id, w->getTextEditorContents("name"));
