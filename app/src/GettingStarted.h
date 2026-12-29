@@ -83,8 +83,8 @@ inline std::vector<Section> gettingStartedSections() {
 #if defined(__linux__)
     const char* firstAudioAdvice =
         "Start with the default device. PluginRack tries JACK first (including "
-        "PipeWire's JACK layer), then ALSA. System loopback capture and "
-        "per-device latency tuning are Windows-only so far.";
+        "PipeWire's JACK layer), then ALSA. System loopback capture "
+        "is Windows-only so far.";
     const char* virtualCableAdvice =
         "Virtual cables and routing from JACK or PipeWire appear as normal devices.";
 #else
@@ -193,8 +193,7 @@ inline std::vector<CompatibilityItem> compatibility() {
 #if defined(__linux__)
         {"JACK and ALSA", Support::Unknown,
          "The Linux audio paths: JACK (including PipeWire's JACK layer) is "
-         "preferred, then ALSA. System loopback capture and per-device latency "
-         "tuning are Windows-only so far."},
+         "preferred, then ALSA. System loopback capture is Windows-only so far."},
         {"Virtual cables", Support::Unknown,
          "Routing through JACK or PipeWire appears as normal devices."},
         {"Bluetooth and USB headsets", Support::Unknown,

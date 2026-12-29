@@ -51,8 +51,8 @@ inline std::string openThemesFolderTooltip() {
 inline const char* ioPageNote() {
 #if defined(__linux__)
     return "\"App audio\" inputs capture one running app through PipeWire; the app "
-           "still plays on its own output. System loopback capture and per-device "
-           "latency tuning are Windows-only so far.";
+           "still plays on its own output. System loopback capture is "
+           "Windows-only so far.";
 #else
     return "System loopback (WASAPI) is capture-only and never owns the clock. It captures "
            "the Windows default multimedia output, so playback sent to another endpoint can "
