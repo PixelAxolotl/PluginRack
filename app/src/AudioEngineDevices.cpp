@@ -1335,6 +1335,11 @@ juce::String AudioEngine::setOutputDeviceImpl(std::uint32_t outputId, const juce
                 });
             }
             out->output->setRenderActive(true);
+            // Nothing pulled these while the clock was stopped or its stream
+            // was being replaced; resume them from fresh audio, not a backlog
+            // counted as an overrun.
+            for (auto& entry : inputCaptures_)
+                if (entry.second.capture != nullptr) entry.second.capture->restartReadCursor();
         }
         out->outputDeviceName = deviceName;
         out->outputDeviceType = out->output->getActiveDeviceType();

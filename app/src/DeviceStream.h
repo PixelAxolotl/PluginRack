@@ -186,6 +186,12 @@ public:
     // cursor move once a starvation has taught this device it needs more,
     // the same rule applyRenderBlockFrames follows.
     void resettleForBufferSize(int renderBlockFrames);
+    // stateLock only (the render thread is excluded there): nothing pulled
+    // while the clock output was stopped or replaced. Read again from the
+    // newest samples instead of counting the unread history as an overrun.
+    void restartReadCursor() {
+        readCursor.restart(totalWritten.load(std::memory_order_acquire));
+    }
     // Test seam, message thread only: stub the driver side of applyBufferSize
     // (see TestDriverStub). Unset in production.
     void setTestDriverStub(std::optional<TestDriverStub> stub) { testDriverStub_ = stub; }

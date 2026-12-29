@@ -331,6 +331,29 @@ TEST_CASE("a reader that stood still skips the backlog") {
     CHECK(written - static_cast<std::uint64_t>(last.start) == kDelay);
 }
 
+TEST_CASE("a capture restarted when the clock returns starts fresh without an overrun") {
+    // The output was set to None or switched: the device kept writing while no
+    // pull ran, so the reader is behind by seconds, not by blocks. Restarting
+    // the cursor on resume drops that history instead of counting an overrun.
+    pluginrack::CaptureReadCursor cursor;
+    cursor.prepare(kCapacity, kTarget);
+    std::uint64_t written = kTarget;
+    REQUIRE_FALSE(cursor.nextBlock(written, kFrames, 1).overrun);
+
+    written += static_cast<std::uint64_t>(kCapacity) * 8;
+    cursor.restart(written);
+    std::uint64_t epoch = 2;
+    pluginrack::CaptureReadCursor::Window window;
+    for (int block = 0; block < 3 && window.available == 0; ++block) {
+        written += kFrames;
+        window = cursor.nextBlock(written, kFrames, epoch++);
+        REQUIRE_FALSE(window.overrun);
+        REQUIRE_FALSE(window.underrun);
+    }
+    REQUIRE(window.available == kFrames);
+    REQUIRE(written - static_cast<std::uint64_t>(window.start) == kTarget);
+}
+
 TEST_CASE("a reader that was only held up loses nothing") {
     // The render thread came 40 ms late and reads the missed blocks in a row.
     pluginrack::CaptureReadCursor cursor;
