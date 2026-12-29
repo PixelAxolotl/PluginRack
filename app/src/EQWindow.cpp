@@ -636,6 +636,7 @@ void EQWindow::resized() {
     // Tall enough for a label, the dial and its value box without clipping the
     // box against the window edge.
     auto controlsRow = area.removeFromBottom(theme::ui::kEffectDeckH);
+    area.removeFromBottom(theme::ui::kEffectGap);
     // Keep the side buttons off the deck border, like every other window.
     controlsRow = controlsRow.reduced(6, 0);
     auto analyzerRow = area.removeFromTop(28);
