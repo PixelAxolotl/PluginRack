@@ -18,6 +18,7 @@
 #include <pluginrack/DspMath.h>
 #include <pluginrack/InputBufferPolicy.h>
 #include <pluginrack/InputFollowPolicy.h>
+#include <pluginrack/OutputBufferPolicy.h>
 #include <pluginrack/RenderSlicer.h>
 #include <pluginrack/SampleScrub.h>
 #include <pluginrack/SceneLimits.h>
@@ -460,8 +461,10 @@ juce::String AudioEngine::setChannelInputDeviceImpl(std::uint32_t channelId, con
     // negotiated last time. A refused size is retried once without the hint
     // and the entry is forgotten, so a stale entry can never wedge a device.
     if (requestedInputBufferSize_.load() == 0) {
-        if (cachedCap.has_value() && cachedCap->negotiatedBuffer > 0) {
-            bufferRequest = cachedCap->negotiatedBuffer;
+        if (cachedCap.has_value()) {
+            const int cached =
+                pluginrack::reusableRememberedBufferSize(cachedCap->negotiatedBuffer);
+            if (cached > 0) bufferRequest = cached;
         }
     }
     // The driver call cannot be interrupted, so it runs on a helper thread
@@ -1082,9 +1085,13 @@ juce::String AudioEngine::setOutputDeviceImpl(std::uint32_t outputId, const juce
     int outputBufferRequest = requestedOutputBufferSize_;
     bool outputBufferFromCache = false;
     if (outputBufferRequest == 0) {
-        if (cachedCap.has_value() && cachedCap->negotiatedBuffer > 0) {
-            outputBufferRequest = cachedCap->negotiatedBuffer;
-            outputBufferFromCache = true;
+        if (cachedCap.has_value()) {
+            const int cached =
+                pluginrack::reusableRememberedBufferSize(cachedCap->negotiatedBuffer);
+            if (cached > 0) {
+                outputBufferRequest = cached;
+                outputBufferFromCache = true;
+            }
         }
     }
     // The driver call cannot be interrupted, so it runs on a helper bounded by
@@ -1711,7 +1718,8 @@ void AudioEngine::recordDeviceCapabilities(const juce::String& endpoint, bool in
     capabilities.negotiatedRate = capabilities.sampleRates.empty()
                                       ? 0
                                       : capabilities.sampleRates.front();
-    capabilities.negotiatedBuffer = bufferSize;
+    // Only ever reused as an Auto hint, so a manual 16 never leaks into Auto.
+    capabilities.negotiatedBuffer = pluginrack::reusableRememberedBufferSize(bufferSize);
     capabilities.mode = mode.isEmpty() ? "shared" : mode.toStdString();
     capabilities.probeMs = probeMs;
     const auto now = juce::Time::getCurrentTime();

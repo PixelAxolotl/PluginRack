@@ -8,8 +8,9 @@
 #include "LevelMeter.h"
 #include "DeviceNames.h"
 
+#include <pluginrack/OutputBufferPolicy.h>
+
 namespace {
-constexpr int kBufferSizes[] = { 32, 64, 128, 256, 480, 512, 1024, 2048, 4096 };
 constexpr int kAutoBufferItemId = 1; // ComboBox ids must be non-zero.
 
 // Shared-mode default-format disclosure shown under the device reload
@@ -32,7 +33,7 @@ void showDeviceBuffer(juce::ComboBox& combo, int current) {
     if (combo.indexOfItemId(wantedId) < 0) {
         combo.clear(juce::dontSendNotification);
         combo.addItem("Auto (driver default)", kAutoBufferItemId);
-        for (int size : kBufferSizes) {
+        for (int size : pluginrack::kUiBufferSizes) {
             combo.addItem(juce::String(size) + " samples", size + 1);
         }
         if (combo.indexOfItemId(wantedId) < 0) {
@@ -101,7 +102,7 @@ SettingsView::SettingsView(AudioEngine& engine)
 
     for (auto* combo : { &inputBufferSizeCombo, &outputBufferSizeCombo }) {
         combo->addItem("Auto (driver default)", kAutoBufferItemId);
-        for (int s : kBufferSizes) {
+        for (int s : pluginrack::kUiBufferSizes) {
             combo->addItem(juce::String(s) + " samples", s + 1);
         }
         theme::ui::styleCombo(*combo);

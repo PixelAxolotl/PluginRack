@@ -8,6 +8,7 @@
 #include <pluginrack/DelayTargetController.h>
 #include <pluginrack/DeviceTypePolicy.h>
 #include <pluginrack/InputDelayPlan.h>
+#include <pluginrack/OutputBufferPolicy.h>
 
 #include <atomic>
 #include <cstdint>
@@ -376,7 +377,9 @@ public:
     // may run another size than it was asked for, and asking again changes nothing.
     bool suitsBufferRequest(int requested) const {
         if (needsReopen()) return false;
-        return requested == 0 || requested == getBufferSize()
+        // Auto must not keep a manual 16 running; in-range sizes stay as before.
+        if (requested == 0) return pluginrack::isAutoBufferSize(getBufferSize());
+        return requested == getBufferSize()
                || requested == requestedBufferSize_.load(std::memory_order_relaxed);
     }
     // The way devices are opened was changed, or a reload was asked for: this

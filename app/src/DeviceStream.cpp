@@ -112,11 +112,15 @@ std::map<juce::String, int> bufferCache;
 int cachedBufferFor(const juce::String& deviceName) {
     const juce::ScopedLock sl(bufferCacheLock);
     const auto it = bufferCache.find(deviceName);
-    return it != bufferCache.end() ? it->second : 0;
+    // This cache only ever feeds Auto, so a manually negotiated size outside
+    // the Auto range (16) must not be handed back to the next Auto open.
+    return it != bufferCache.end()
+               ? pluginrack::reusableRememberedBufferSize(it->second)
+               : 0;
 }
 
 void rememberBufferFor(const juce::String& deviceName, int bufferSize) {
-    if (deviceName.isEmpty() || bufferSize <= 0) return;
+    if (deviceName.isEmpty() || !pluginrack::isAutoBufferSize(bufferSize)) return;
     const juce::ScopedLock sl(bufferCacheLock);
     bufferCache[deviceName] = bufferSize;
 }
