@@ -71,3 +71,26 @@ TEST_CASE("an output whose buffer was made smaller can go back to the size befor
     CHECK(playback.suitsBufferRequest(256));
     CHECK_FALSE(playback.suitsBufferRequest(512));
 }
+
+TEST_CASE("Auto keeps a stream it opened at a size only Auto could get") {
+    // JACK pinned at 16: Auto opened it, so Auto still suits it.
+    OutputPlayback autoAt16;
+    autoAt16.setTestOpenState(48000.0, 16, 2, 0, /*requestedBuffer=*/0);
+    CHECK(autoAt16.suitsBufferRequest(0));
+
+    // A cached hint in range is what Auto asked for and still suits it.
+    OutputPlayback autoCached;
+    autoCached.setTestOpenState(48000.0, 256, 2, 0, /*requestedBuffer=*/256);
+    CHECK(autoCached.suitsBufferRequest(0));
+
+    // A manual 16, opened directly or reached in place, does not suit Auto.
+    OutputPlayback manual16;
+    manual16.setTestOpenState(48000.0, 16, 2, 0, /*requestedBuffer=*/16);
+    CHECK_FALSE(manual16.suitsBufferRequest(0));
+
+    OutputPlayback shrunk16;
+    shrunk16.setTestOpenState(48000.0, 32, 2, 0, /*requestedBuffer=*/32);
+    shrunk16.setTestDriverStub(TestDriverStub{32, 16});
+    REQUIRE(shrunk16.applyBufferSize(16).isEmpty());
+    CHECK_FALSE(shrunk16.suitsBufferRequest(0));
+}

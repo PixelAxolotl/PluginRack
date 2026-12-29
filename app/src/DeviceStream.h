@@ -377,8 +377,11 @@ public:
     // may run another size than it was asked for, and asking again changes nothing.
     bool suitsBufferRequest(int requested) const {
         if (needsReopen()) return false;
-        // Auto must not keep a manual 16 running; in-range sizes stay as before.
-        if (requested == 0) return pluginrack::isAutoBufferSize(getBufferSize());
+        // Auto keeps a stream it opened itself (requestedBufferSize_ 0, even at
+        // JACK's fixed 16) or one already in range; a manual 16 is reopened.
+        if (requested == 0)
+            return pluginrack::isAutoBufferSize(getBufferSize())
+                   || requestedBufferSize_.load(std::memory_order_relaxed) == 0;
         return requested == getBufferSize()
                || requested == requestedBufferSize_.load(std::memory_order_relaxed);
     }
