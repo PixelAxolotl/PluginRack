@@ -16,6 +16,8 @@
 
 #include <pluginrack/Scene.h>
 
+#include "SettingsView.h"
+#include "WrappedLabel.h"
 #include "support/EngineHarness.h"
 
 namespace {
@@ -60,6 +62,16 @@ void checkKey(const juce::AudioBuffer<float>* key, float left, float right) {
         CHECK(std::abs(key->getSample(0, i) - 2.0f * left) <= 1e-4f);
         CHECK(std::abs(key->getSample(1, i) - 2.0f * right) <= 1e-4f);
     }
+}
+
+WrappedLabel* findLabel(juce::Component& in, const juce::String& needle) {
+    for (auto* child : in.getChildren()) {
+        if (auto* label = dynamic_cast<WrappedLabel*>(child);
+            label != nullptr && label->getText().contains(needle))
+            return label;
+        if (auto* found = findLabel(*child, needle)) return found;
+    }
+    return nullptr;
 }
 
 } // namespace
@@ -121,4 +133,24 @@ TEST_CASE("render records a telemetry sample per block") {
     harness.renderBlock({legs(0.25f, 0.125f), legs(-0.5f, -0.25f)});
     harness.renderBlock({legs(0.25f, 0.125f), legs(-0.5f, -0.25f)});
     CHECK(harness.engine().getRenderTelemetry().count >= 2);
+}
+
+TEST_CASE("settings keeps the stages row visible before any render") {
+    AudioEngine engine;
+    SettingsView page(engine);
+    page.refresh();
+    auto* row = findLabel(page, "Stages ms");
+    REQUIRE(row != nullptr);
+    CHECK(row->getText().contains("no audio running"));
+}
+
+TEST_CASE("settings shows stage timings once a block has rendered") {
+    EngineHarness harness(twoChannelScene(false), kFrames);
+    SettingsView page(harness.engine());
+    harness.renderBlock({legs(0.25f, 0.125f), legs(-0.5f, -0.25f)});
+    page.refresh();
+    auto* row = findLabel(page, "Stages ms");
+    REQUIRE(row != nullptr);
+    CHECK(row->getText().startsWith("Stages ms (in/child/dsp/mix/other) "));
+    CHECK_FALSE(row->getText().contains("no audio running"));
 }

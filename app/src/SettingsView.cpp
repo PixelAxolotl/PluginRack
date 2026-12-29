@@ -803,15 +803,13 @@ void SettingsView::refresh() {
     // age always comes from the engine's own timestamp: a sample captured
     // while this page was hidden must not pass for current on the first
     // visible tick. Before the first render there is no sample to show, so
-    // the row stays absent rather than presenting zeros that were never
-    // measured.
+    // the row stays in place with a placeholder rather than presenting zeros
+    // that were never measured.
     const auto stages = audioEngine.consumeRenderStageDiagnostics();
     const std::uint64_t stageNow[5] = { stages.inputNs, stages.childNs,
                                         stages.dspNs, stages.mixNs,
                                         stages.otherNs };
-    const bool stageSlow = stageNow[0] != 0 || stageNow[1] != 0 || stageNow[2] != 0
-                           || stageNow[3] != 0 || stageNow[4] != 0;
-    if (stageSlow) {
+    if (stages.sampleMs != 0) {
         std::copy_n(stageNow, 5, lastSlowStagesNs_);
         lastSlowStagesAtMs_ = stages.sampleMs;
     }
@@ -828,6 +826,8 @@ void SettingsView::refresh() {
                 .count());
         const auto ageS = (int) ((nowMs - lastSlowStagesAtMs_) / 1000);
         stageLine += "  (" + juce::String(juce::jmax(0, ageS)) + " s ago)";
+    } else {
+        stageLine = "Stages ms: no audio running";
     }
     // Real glitches decide the severity; the stage line is diagnostics and must
     // not turn a healthy header amber just by being on screen.
