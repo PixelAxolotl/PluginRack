@@ -27,9 +27,12 @@ private:
 
     pluginrack::SpectrumTap& tap;
     std::function<double()> sampleRate;
-    pluginrack::SpectrumAnalyzer analyzer{4096};
+    // Default FFT takes the whole 8192-frame tap ring; the window's global
+    // FFT control can switch between 2048, 4096 and 8192 (max = ring size).
+    pluginrack::SpectrumAnalyzer analyzer{pluginrack::SpectrumTap::kSize};
     std::vector<float> samples;
     std::vector<float> smoothed;
+    std::vector<float> peakHold;
     std::unique_ptr<Display> display;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(SpectrumWindow)
