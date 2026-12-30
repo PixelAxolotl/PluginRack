@@ -1,6 +1,6 @@
 # Second-window controller: manual two-window check
 
-Plan Task 4, Step 3 (`docs/superpowers/plans/2026-12-14-second-window-tablet-controller.md`).
+Verification for the shipped second-window tablet controller.
 Needs Windows with the app built via `tools/build-and-copy.ps1`, at least one input and one output device, and a few channels with an insert or two. Takes about 15 minutes. "Main" is the normal window, "Controller" is the second window (Window menu, or the toolbar Controller button).
 
 Automated cover: `pluginrack_tests "[second-window],[second-window-sync],[second-window-guard],[second-window-pin],[second-window-racks-only],[second-window-peer]"` pins the decision rules (pin, racks-only, peer fan-out, save guards). It cannot see real windows, so everything below is what is left.

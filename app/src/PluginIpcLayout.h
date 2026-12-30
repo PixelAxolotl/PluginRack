@@ -421,6 +421,10 @@ struct UiSection {
     std::atomic<std::int32_t> height{0};
     std::atomic<std::uint32_t> op{0};
     std::atomic<std::uint32_t> status{0};
+    // Request number of the last show or prepare whose window is really where
+    // it was sent. The answer comes earlier: placing a window can need the app's
+    // thread, and a plugin may build its whole UI the first time it is shown.
+    std::atomic<std::uint64_t> placedSeq{0};
     UiAudioRing audio;
     std::atomic<std::uint64_t> audioBlocksProcessed{0};
     // Move-gate telemetry (child writes, app reads): strips = foreign

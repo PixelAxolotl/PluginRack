@@ -282,6 +282,11 @@ public:
     // parameterInfo(). Returns false with `error` when the child does not
     // answer or no instance is loaded.
     bool requestParameterInfo(int timeoutMs, juce::String& error);
+    // Same without holding up the caller: a child is asked on a worker. `done`
+    // runs on the message thread, at once when the list is already stored, and
+    // not at all when this host is destroyed first. Message thread.
+    void requestParameterInfoAsync(int timeoutMs,
+                                   std::function<void(bool, const juce::String&)> done);
     // Last list stored by requestParameterInfo. Copy; the caller may hold it
     // across threads while a later request replaces the stored list.
     std::vector<ParameterInfo> parameterInfo() const;
@@ -292,30 +297,35 @@ public:
     // must live there too. In-process slots (--in-process-dsp) stay false.
     // Message thread.
     bool hasRemoteEditor() const;
-    // Shows the remote editor in the app bay at the given physical client
-    // rectangle (converted by the caller before publishing). Starts the UI host
-    // on demand with the current child state; on failure returns false and
-    // records remoteEditorError(). No in-process fallback outside
-    // --in-process-dsp. Message thread (bounded waits).
+    // The editor process goes through three states: not there, starting, and
+    // running (loaded, restored, alive). Only a running one takes commands, and
+    // no command waits for its answer: pumpRemoteEditor() collects it. The
+    // rules for what to do in which state live in RemoteEditorPolicy.h.
+    static constexpr int kEditorStartTimeoutMs = 20000;
+    // Sends the editor to the given physical client rectangle in the app
+    // (converted by the caller) and reveals it. Never starts one: false with
+    // remoteEditorError() set unless it is running and not busy.
     bool showEditorInBay(void* parentHwnd, int clientX, int clientY, int width, int height);
     // Lays out and scales a running, hidden editor without revealing it, so a
     // preloaded host settles its size before the click. No-op when the host is
     // not running. Message thread.
     bool prepareEditorInBay(void* parentHwnd, int clientX, int clientY, int width, int height);
-    // True only when the UI host process exists and is alive. resized() uses
-    // this (not hasRemoteEditor()) so a failed start keeps the placeholder
-    // instead of retrying a 5 s start on every layout. Message thread.
-    bool remoteEditorRunning() const;
-    // Hides the remote editor; the UI host process stays alive. Message thread.
+    // Takes the editor off screen; its process stays alive. Message thread.
     void hideEditorInBay();
-    // Starts the UI host for this slot's plugin and pushes `stateBase64`.
-    // Message thread (bounded wait up to timeoutMs).
-    bool startUiHost(const juce::String& stateBase64, void* parentHwnd, int timeoutMs,
-                     juce::String& error);
+    // Collects finished commands and sends queued ones. The parameter timer
+    // calls it too; the rack calls it to react sooner. Message thread.
+    void pumpRemoteEditor();
+    bool remoteEditorRunning() const;
+    // Running, sent to a bay, and not hidden since.
+    bool remoteEditorShown() const;
+    // Running, but still working on its last command.
+    bool remoteEditorBusy() const;
+    // The last showEditorInBay() was refused by the plugin or timed out.
+    bool remoteEditorRefusedShow() const;
     // Launches the UI host and returns once the process exists; the caller
-    // polls pollStartUiHost() from a timer so hover prewarming never blocks
-    // the message thread for the plugin's load time. Same generation guard
-    // and error reporting as startUiHost.
+    // polls pollStartUiHost() from a timer, so nothing waits for the plugin's
+    // load. True when it already runs or loads. A stopUiHost that lands during
+    // the load drops the client instead of installing it. Message thread.
     bool beginStartUiHost(const juce::String& stateBase64, void* parentHwnd, int timeoutMs,
                           juce::String& error);
     // 1 = ready (client installed), 0 = still loading, -1 = failed. Message
@@ -323,11 +333,8 @@ public:
     int pollStartUiHost(juce::String& error);
     // True while beginStartUiHost's host is still loading.
     bool remoteEditorStarting() const;
-    // Running or starting: reuses an in-flight prewarm instead of restarting
-    // it. Message thread (bounded wait while a prewarm finishes).
-    bool ensureUiHostStarted(const juce::String& stateBase64, void* parentHwnd, int timeoutMs,
-                             juce::String& error);
-    // Asks the UI host to exit and reaps it. Idempotent. Message thread.
+    // Asks the UI host to exit; a worker waits for it. Idempotent. Message
+    // thread.
     void stopUiHost();
     juce::String remoteEditorError() const;
     int remoteEditorWidth() const;
@@ -403,6 +410,11 @@ private:
     bool parameterInfoLoaded_ = false;
     std::atomic<std::uint64_t> parameterInfoGeneration_{0};
     void invalidateParameterInfoCache();
+    static bool fetchChildParameterInfo(PluginProcessHost& host, int timeoutMs,
+                                        std::vector<ParameterInfo>& info, juce::String& error);
+    // Refuses a list fetched before a reload.
+    bool storeParameterInfo(std::vector<ParameterInfo> info, std::uint64_t fetchGeneration,
+                            juce::String& error);
 
     // Child-process DSP state. childScratch_ is sized in prepareToPlay and is
     // the only buffer the audio thread hands to the child, so a failed block

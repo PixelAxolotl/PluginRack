@@ -45,6 +45,7 @@
   #define WIN32_LEAN_AND_MEAN
  #endif
  #include <windows.h>
+ #include <dwmapi.h>
 #endif
 
 namespace {
@@ -426,6 +427,7 @@ public:
             "--test-ui-host-param",
             "--test-ui-host-fault",
             "--test-ui-host-audio",
+            "--test-ui-host-lifecycle",
             "--test-plugin",
             "--test-app-capture",
             "--recall-probe",
@@ -553,6 +555,7 @@ public:
                 "--test-child-parameters-many",
                 "--test-ui-host-embed", "--test-ui-host-param",
                 "--test-ui-host-fault", "--test-ui-host-audio",
+                "--test-ui-host-lifecycle",
                 "--test-plugin",
             };
             for (const auto* flag : gated) {
@@ -717,6 +720,7 @@ public:
             || args.contains("--test-child-parameters-many")
             || args.contains("--test-ui-host-embed") || args.contains("--test-ui-host-param")
             || args.contains("--test-ui-host-fault") || args.contains("--test-ui-host-audio")
+            || args.contains("--test-ui-host-lifecycle")
             || args.contains("--test-ui-host-linux")
             || args.contains("--test-app-capture")
             || args.contains("--test-plugin");
@@ -1530,9 +1534,11 @@ public:
                           ui->status.load(std::memory_order_acquire))
                           == pluginHostIpc::ControlStatus::ok,
                       "the UI host rejected show");
+                // Visible alone is not enough: the editor draws itself in a
+                // window off screen before it moves into this one.
                 const auto revealDeadline =
                     juce::Time::getMillisecondCounterHiRes() + 5000.0;
-                while ((::GetWindowLongPtrW(editorNative, GWL_STYLE) & WS_VISIBLE) == 0
+                while (ui->placedSeq.load(std::memory_order_acquire) != showRequest
                        && child.isRunning()
                        && juce::Time::getMillisecondCounterHiRes() < revealDeadline)
                     juce::Thread::sleep(10);
@@ -1885,6 +1891,239 @@ public:
             });
             // No window, no devices: this diagnostic only exercises the UI host
             // through its shared channel, so it must not open the audio rig.
+            return;
+        }
+
+        // UI host lifecycle diagnostic: what the rack does to an editor from
+        // the start of its load to its close. Run with
+        // PLUGINRACK_TEST_FAULT=slow_editor. Every call here is one the rack
+        // makes on the message thread, so each has to return at once, and none
+        // may cost the user the editor or its settings.
+        // Uses a hidden STATIC parent like the embed diagnostic. No devices.
+        const int uiLifecycleTestIndex = args.indexOf("--test-ui-host-lifecycle");
+        if (uiLifecycleTestIndex >= 0 && uiLifecycleTestIndex + 1 < args.size()) {
+            const juce::File uiLifecycleTestFile(args[uiLifecycleTestIndex + 1].unquoted());
+            if (args.contains("abandon")) {
+                // Step 4 of the test below: an app that dies while an editor
+                // loads. The exit code tells which process it left behind.
+                static PluginUiHostClient abandoned;
+                juce::String ignored;
+                abandoned.beginStart(uiLifecycleTestFile, 0, {}, {}, nullptr, 20000, ignored);
+                for (int i = 0; i < 500 && abandoned.processId() <= 0; ++i)
+                    juce::Thread::sleep(10);
+                ::TerminateProcess(::GetCurrentProcess(),
+                                   static_cast<UINT>(juce::jmax(0, abandoned.processId())));
+            }
+            juce::Thread::launch([uiLifecycleTestFile] {
+                PluginUiHostClient client;
+                juce::StringArray failures;
+                const auto expect = [&failures](bool ok, const juce::String& what) {
+                    if (!ok) failures.add(what);
+                };
+                const auto nowMs = [] { return juce::Time::getMillisecondCounterHiRes(); };
+                // Longest a message-thread call may take. Generous for a loaded
+                // CI machine, far below the 800 ms and 2 s waits it guards.
+                constexpr double kMaxCallMs = 300.0;
+                // A VST3 state travels in JUCE's own container, and anything
+                // else is dropped before it reaches the plugin.
+                const auto stateHolding = [](const juce::String& text) {
+                    juce::XmlElement container("VST3PluginState");
+                    container.createNewChildElement("IComponent")->addTextElement(
+                        juce::MemoryBlock(text.toRawUTF8(), text.getNumBytesAsUTF8())
+                            .toBase64Encoding());
+                    juce::MemoryBlock binary;
+                    juce::AudioProcessor::copyXmlToBinary(container, binary);
+                    return binary.toBase64Encoding();
+                };
+                const auto textIn = [](const juce::String& base64) {
+                    juce::MemoryBlock binary, component;
+                    if (!binary.fromBase64Encoding(base64)) return juce::String("not base64");
+                    const auto xml = juce::AudioProcessor::getXmlFromBinary(
+                        binary.getData(), static_cast<int>(binary.getSize()));
+                    if (xml == nullptr) return juce::String("no container");
+                    component.fromBase64Encoding(
+                        xml->getChildElementAllSubText("IComponent", {}));
+                    return juce::String::fromUTF8(static_cast<const char*>(component.getData()),
+                                                  static_cast<int>(component.getSize()));
+                };
+                const auto state = stateHolding("state");
+                const auto undone = stateHolding("undone");
+                const auto recalled = stateHolding("recalled");
+                juce::String error;
+                const auto timed = [&](const juce::String& what, const std::function<void()>& call) {
+                    const double callBegin = nowMs();
+                    call();
+                    const double ms = nowMs() - callBegin;
+                    expect(ms < kMaxCallMs, what + " blocked for " + juce::String(ms, 0) + " ms");
+                };
+                // Runs the client like the app's timer does, with this thread
+                // answering window messages, until `done` or the time is up.
+                const auto pumpUntil = [&](double limitMs, const std::function<bool()>& done) {
+                    const double end = nowMs() + limitMs;
+                    for (;;) {
+                        client.pump();
+                        MSG message;
+                        while (::PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+                            ::TranslateMessage(&message);
+                            ::DispatchMessageW(&message);
+                        }
+                        if (done()) return true;
+                        if (nowMs() >= end) return false;
+                        juce::Thread::sleep(10);
+                    }
+                };
+                const auto idle = [&client] { return !client.isBusy(); };
+
+                // 1. The user picks another plugin or tab during the load.
+                expect(client.beginStart(uiLifecycleTestFile, 0, {}, state, nullptr, 1000, error),
+                       "start: " + error);
+                double begin = nowMs();
+                client.hide(error);
+                double took = nowMs() - begin;
+                expect(took < kMaxCallMs,
+                       "hide during the load blocked for " + juce::String(took, 0) + " ms");
+                timed("undo during the load", [&] { client.queueState(undone); });
+                const bool survivedHide = client.isAlive() && client.isStarting();
+                expect(survivedHide, "hide during the load killed the editor");
+                if (!survivedHide) {
+                    client.close();
+                    client.beginStart(uiLifecycleTestFile, 0, {}, state, nullptr, 1000, error);
+                }
+
+                // 2. Nobody polls until the load is over and the deadline has
+                // passed (the rack timer stops while its tab is hidden). The
+                // published width is the last thing the host sets before ready.
+                const double loadDeadline = nowMs() + 20000.0;
+                while (client.isAlive() && client.editorWidth() <= 0 && nowMs() < loadDeadline)
+                    juce::Thread::sleep(20);
+                juce::Thread::sleep(200);
+                int polled = 0;
+                double slowestPoll = 0.0;
+                const double readyDeadline = nowMs() + 10000.0;
+                while (polled == 0 && nowMs() < readyDeadline) {
+                    begin = nowMs();
+                    polled = client.pollStart(error);
+                    slowestPoll = juce::jmax(slowestPoll, nowMs() - begin);
+                    if (polled == 0) juce::Thread::sleep(15);
+                }
+                expect(polled > 0, "a loaded editor was thrown away: " + error);
+                expect(slowestPoll < kMaxCallMs,
+                       "polling the start blocked for " + juce::String(slowestPoll, 0) + " ms");
+                auto held = textIn(client.stateAsBase64(3000, error));
+                expect(held.startsWith("undone"),
+                       "an undo during the load never reached the editor, it holds '" + held + "'");
+
+                // 2b. Preloaded for another window (the controller has its own
+                // bay), then shown, hidden and closed. The style bit is read
+                // because IsWindowVisible also asks the hidden parent.
+                const HWND bay = ::CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"STATIC",
+                                                   L"bay bay bay bay", WS_OVERLAPPEDWINDOW, 0, 0,
+                                                   400, 300, nullptr, nullptr, nullptr, nullptr);
+                // Open but cloaked: a real parent that never appears on screen.
+                const BOOL cloakBay = TRUE;
+                ::DwmSetWindowAttribute(bay, DWMWA_CLOAK, &cloakBay, sizeof(cloakBay));
+                ::ShowWindow(bay, SW_SHOWNOACTIVATE);
+                const auto editorWindow = static_cast<HWND>(client.editorHwnd());
+                const auto revealed = [editorWindow] {
+                    return (::GetWindowLongPtrW(editorWindow, GWL_STYLE) & WS_VISIBLE) != 0;
+                };
+                timed("prepare", [&] {
+                    expect(client.prepare(bay, 5, 5, 64, 64, error), "prepare: " + error);
+                });
+                pumpUntil(5000.0, idle);
+                expect(revealed(), "a preloaded editor was not drawn off screen");
+                DWORD cloaked = 0;
+                ::DwmGetWindowAttribute(::GetAncestor(editorWindow, GA_ROOT), DWMWA_CLOAKED,
+                                        &cloaked, sizeof(cloaked));
+                expect(cloaked != 0 && ::GetAncestor(editorWindow, GA_PARENT) != bay,
+                       "a preloaded editor revealed itself");
+                // JUCE plugins repaint on their monitor's vblank only: without
+                // one the preview keeps the first, unscaled drawing.
+                expect(::MonitorFromWindow(editorWindow, MONITOR_DEFAULTTONULL) != nullptr,
+                       "a preloaded editor is on no monitor and cannot repaint");
+                expect(pumpUntil(3000.0, [editorWindow] {
+                           return !nativedisplay::captureWindow(editorWindow, 0).isNull();
+                       }),
+                       "a preloaded editor gave no preview");
+                expect(!client.isShown(), "a preloaded editor counts as shown");
+                timed("show", [&] {
+                    expect(client.beginShow(bay, 5, 5, 64, 64, error), "show: " + error);
+                });
+                expect(client.isShown(), "a shown editor does not count as shown");
+                expect(pumpUntil(5000.0, idle) && revealed()
+                           && ::GetAncestor(editorWindow, GA_PARENT) == bay,
+                       "show never revealed the editor " + client.showError());
+                const int shownWidth = client.editorWidth();
+                timed("recall", [&] { client.queueState(recalled); });
+                timed("hide during a recall", [&] { client.beginHide(); });
+                expect(!client.isShown(), "a hidden editor counts as shown");
+                expect(pumpUntil(5000.0, [&] {
+                           RECT rect{};
+                           ::GetWindowRect(editorWindow, &rect);
+                           return idle() && rect.left < -10000;
+                       }),
+                       "hide left the editor on screen");
+                // A late capture must not put a picture of the bay on the card.
+                expect(nativedisplay::captureWindow(editorWindow, 0).isNull(),
+                       "a hidden editor gave a preview of its parent");
+                expect(client.editorWidth() == shownWidth,
+                       "hiding changed the editor's natural size");
+                held = textIn(client.stateAsBase64(3000, error));
+                expect(held.startsWith("recalled"),
+                       "a recall never reached the open editor, it holds '" + held + "'");
+                const HANDLE hostProcess = ::OpenProcess(
+                    SYNCHRONIZE, FALSE, static_cast<DWORD>(client.processId()));
+                timed("close", [&] { client.closeAsync(); });
+                expect(!client.isAlive() && !client.isReady(), "close left the client running");
+                expect(hostProcess != nullptr
+                           && pumpUntil(6000.0, [hostProcess] {
+                                  return ::WaitForSingleObject(hostProcess, 0) == WAIT_OBJECT_0;
+                              }),
+                       "close left the editor process running");
+                if (hostProcess != nullptr) ::CloseHandle(hostProcess);
+                ::DestroyWindow(bay);
+
+                // 3. The strip is removed or a scene loads during the load.
+                expect(client.beginStart(uiLifecycleTestFile, 0, {}, state, nullptr, 20000, error),
+                       "second start: " + error);
+                juce::Thread::sleep(300);
+                begin = nowMs();
+                client.close();
+                took = nowMs() - begin;
+                expect(took < kMaxCallMs,
+                       "close during the load blocked for " + juce::String(took, 0) + " ms");
+                expect(!client.isAlive() && !client.isStarting(),
+                       "close during the load left the editor running");
+
+                // 4. The app itself goes away during a load. The app leaves by
+                // TerminateProcess, so this is every quit during a start-up.
+                juce::ChildProcess abandoner;
+                juce::uint32 orphanPid = 0;
+                if (abandoner.start(juce::StringArray(
+                        juce::File::getSpecialLocation(juce::File::currentExecutableFile)
+                            .getFullPathName(),
+                        "--test-ui-host-lifecycle", uiLifecycleTestFile.getFullPathName(),
+                        "abandon"))
+                    && abandoner.waitForProcessToFinish(10000))
+                    orphanPid = abandoner.getExitCode();
+                expect(orphanPid != 0, "the abandoned editor never started");
+                const HANDLE orphan = ::OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, FALSE, orphanPid);
+                if (orphan != nullptr) { // null: gone already
+                    const bool left = ::WaitForSingleObject(orphan, 6000) == WAIT_OBJECT_0;
+                    expect(left, "an editor that was loading outlived the app");
+                    if (!left) ::TerminateProcess(orphan, 1);
+                    ::CloseHandle(orphan);
+                }
+
+                const auto result = failures.isEmpty()
+                    ? juce::String("PASS - no editor command blocks, and no load or state is lost")
+                    : "FAIL - " + failures.joinIntoString("; ");
+                client.close();
+                juce::Logger::writeToLog("test-ui-host-lifecycle: " + result);
+                std::cout << result.toStdString() << "\n";
+                std::cout.flush();
+                ::exit(failures.isEmpty() ? 0 : 1);
+            });
             return;
         }
 

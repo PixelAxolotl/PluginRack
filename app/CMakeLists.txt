@@ -533,6 +533,16 @@ if(PLUGINRACK_BUILD_APP_TESTS AND TARGET Catch2::Catch2WithMain)
                      --test-ui-host-audio "${fault_plugin_bundle}")
     set_tests_properties(pluginrack_ui_host_audio
                          PROPERTIES TIMEOUT 60 LABELS "fault-containment")
+    # Isolated editor lifecycle: hiding, polling and closing a slow editor while
+    # it loads must neither block the message thread nor lose the editor.
+    add_test(NAME pluginrack_ui_host_lifecycle
+             COMMAND ${CMAKE_COMMAND} -E env
+                     PLUGINRACK_ENABLE_DIAGNOSTICS=1
+                     PLUGINRACK_TEST_FAULT=slow_editor
+                     $<TARGET_FILE:pluginrack_app>
+                     --test-ui-host-lifecycle "${fault_plugin_bundle}")
+    set_tests_properties(pluginrack_ui_host_lifecycle
+                         PROPERTIES TIMEOUT 60 LABELS "fault-containment")
     get_property(app_tests DIRECTORY PROPERTY TESTS)
     list(FILTER app_tests INCLUDE REGEX "^pluginrack_(child_|ui_host_)")
     set_tests_properties(${app_tests} PROPERTIES ENVIRONMENT "PLUGINRACK_ISOLATED_TESTS=1")

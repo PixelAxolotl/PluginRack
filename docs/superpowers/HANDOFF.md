@@ -61,7 +61,7 @@ endpoint fault.
 | Item | State |
 | --- | --- |
 | §1.1 Virtual input/output kinds | Pending design — see `specs/2026-12-01-virtual-device-kinds.md`. The validator keeps rejecting them and now says the feature is planned, not broken. |
-| §1.2 Child-process DSP | **Default since 2026-12-06; render-fault containment only.** A 30-run live soak (2026-12-06, `tools/soak-child-dsp.ps1`, 20 s per run, 7 third-party VST3 inserts in the restored scene) finished **30/30 ok, 0 crashes, exit code 0 every run**, window ready in ~6.07 s. Keyed inserts stay on the child renderer (the child IPC carries the key with the block), and loading, editors and state capture remain in-process. `--in-process-dsp` restores the old whole-app rendering. A shared per-block deadline bounds all child inserts to half a block in total. Pipelined IPC is still required before the mode can claim hard real-time safety. Live latency changes from a child slot are reported per block and realigned on the 250 ms poll (2026-12-10, [`plans/2026-12-10-child-latency-and-editor-audio.md`](plans/2026-12-10-child-latency-and-editor-audio.md)). |
+| §1.2 Child-process DSP | **Default since 2026-12-06; render-fault containment only.** A 30-run live soak (2026-12-06, `tools/soak-child-dsp.ps1`, 20 s per run, 7 third-party VST3 inserts in the restored scene) finished **30/30 ok, 0 crashes, exit code 0 every run**, window ready in ~6.07 s. Keyed inserts stay on the child renderer (the child IPC carries the key with the block), and loading, editors and state capture remain in-process. `--in-process-dsp` restores the old whole-app rendering. A shared per-block deadline bounds all child inserts to half a block in total. Pipelined IPC is still required before the mode can claim hard real-time safety. Live latency changes from a child slot are reported per block and realigned on the 250 ms poll (2026-12-10). |
 | §1.3 Structural snapshot recall | **Implemented and measured; opt-in, off by default.** `--staged-recall` swaps each rebuilt channel in its own short lock window. It crashed with `0xC0000005` on the first run (null strip placeholders reaching the plan rebuild); cause found with cdb, fixed, and re-measured. Three runs each on the test rig: wholesale 1364.7/1415.3/1342.7 ms, per-strip 1384.6/1378.6/1383.7 ms, both ~325 MB peak and **zero render misses**. No measurable win at this size, so the default is unchanged. Numbers and cause in `docs/snapshot-open-items.md`. |
 | §1.4 WASAPI loopback | **Hardware-verified 2026-12-07.** On the live rig, a channel fed by `System loopback (WASAPI)` metered with audio playing on the default multimedia output. It captures that default endpoint only, so playback sent to another endpoint (for example a VB-Audio cable) reads silence; the I/O page now says so. |
 | §1.5 Endpoint-format journal restore | **Hardware-verified 2026-12-10.** Opening `Display (AMD High Definition Audio Device)` at 48000 against its 44100 default journaled the original, and the clean-quit shutdown restored 44100 (`ok`) and cleared the entry. A ghost entry for a permanently unplugged M-Audio instance proves the journal also survives abnormal death; it retries `failed` every launch and never clears (no expiry for gone endpoints — open follow-up). The I/O page caveat stands until that follow-up lands. |
@@ -123,8 +123,9 @@ move between these files without breaking a test.
 - `docs/NEXT_SESSION_MIXER.md` — deleted. It described a routing view and an
   unrouted mixer layout that no longer exist, and listed channel renaming as
   "not started" long after it shipped.
-- `docs/superpowers/plans/2026-10-29-pending-tasks.md` — superseded. Rack UI
-  tasks 2–7 shipped; the file stays for history only.
+- Completed implementation plans under `docs/superpowers/plans/` — deleted on
+  2026-12-23 after code confirmed they shipped. This includes the superseded
+  2026-10-29 pending-tasks list, whose Rack UI tasks 2–7 shipped.
 - The former contents of this file (a 2026-10-29 handoff plus 2026-10-31
   stability notes) described placeholder views and a 57-test suite. Those notes
   were read and folded into the audit where they still applied.

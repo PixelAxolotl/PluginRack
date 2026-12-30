@@ -389,6 +389,10 @@ bool PluginHost::applyState(const juce::String& stateBase64, int timeoutMs,
     if (stateBase64.isEmpty()) return true;
     if (auto host = childHost_.load(std::memory_order_acquire)) {
         if (!host->setState(stateBase64, timeoutMs, error)) return false;
+        // An open or preloaded editor is a second instance of the plugin: it
+        // has to follow, or its next edit writes the old settings back.
+        editorStatePushPending_ = false;
+        if (uiClient_ != nullptr) uiClient_->queueState(stateBase64);
         refreshLatencyCache();
         return true;
     }
@@ -448,13 +452,7 @@ bool PluginHost::requestParameterInfo(int timeoutMs, juce::String& error) {
     }
     std::vector<ParameterInfo> info;
     if (auto host = childHost_.load(std::memory_order_acquire)) {
-        if (!host->isAlive()) {
-            error = "The plugin host is not running.";
-            return false;
-        }
-        juce::String json;
-        if (!host->getParameters(timeoutMs, json, error)) return false;
-        if (!pluginrack::parseParameterMetadataJson(json, info, error)) return false;
+        if (!fetchChildParameterInfo(*host, timeoutMs, info, error)) return false;
     } else {
         const juce::ScopedLock lock(pluginLock);
         if (plugin == nullptr) {
@@ -476,6 +474,57 @@ bool PluginHost::requestParameterInfo(int timeoutMs, juce::String& error) {
             info.push_back(entry);
         }
     }
+    return storeParameterInfo(std::move(info), fetchGeneration, error);
+}
+
+bool PluginHost::fetchChildParameterInfo(PluginProcessHost& host, int timeoutMs,
+                                         std::vector<ParameterInfo>& info, juce::String& error) {
+    if (!host.isAlive()) {
+        error = "The plugin host is not running.";
+        return false;
+    }
+    juce::String json;
+    return host.getParameters(timeoutMs, json, error)
+        && pluginrack::parseParameterMetadataJson(json, info, error);
+}
+
+void PluginHost::requestParameterInfoAsync(int timeoutMs,
+                                           std::function<void(bool, const juce::String&)> done) {
+    auto host = childHost_.load(std::memory_order_acquire);
+    bool stored = false;
+    std::uint64_t fetchGeneration = 0;
+    {
+        const juce::ScopedLock lock(pluginLock);
+        stored = parameterInfoLoaded_;
+        fetchGeneration = parameterInfoGeneration_.load(std::memory_order_relaxed);
+    }
+    if (stored || host == nullptr) {
+        juce::String error;
+        const bool ok = requestParameterInfo(timeoutMs, error);
+        done(ok, error);
+        return;
+    }
+    // The worker holds the child and nothing of this object: `this` is only
+    // touched back on the message thread, behind the lifetime token.
+    const auto alive = paramResyncAlive_;
+    const bool launched = juce::Thread::launch(
+        [this, alive, host, timeoutMs, fetchGeneration, done] {
+            std::vector<ParameterInfo> info;
+            juce::String error;
+            const bool fetched = fetchChildParameterInfo(*host, timeoutMs, info, error);
+            juce::MessageManager::callAsync(
+                [this, alive, fetchGeneration, done, fetched, info, error] {
+                    if (!alive->load(std::memory_order_acquire)) return;
+                    auto reason = error;
+                    const bool ok = fetched && storeParameterInfo(info, fetchGeneration, reason);
+                    done(ok, reason);
+                });
+        });
+    if (!launched) done(false, "The parameter list could not be requested.");
+}
+
+bool PluginHost::storeParameterInfo(std::vector<ParameterInfo> info,
+                                    std::uint64_t fetchGeneration, juce::String& error) {
     const juce::ScopedLock lock(pluginLock);
     if (parameterInfoGeneration_.load(std::memory_order_relaxed) != fetchGeneration) {
         // A reload landed while the fetch was in flight: this metadata
@@ -483,7 +532,7 @@ bool PluginHost::requestParameterInfo(int timeoutMs, juce::String& error) {
         error = "The plugin was reloaded while its parameters were listed.";
         return false;
     }
-    parameterInfo_ = info;
+    parameterInfo_ = std::move(info);
     parameterInfoLoaded_ = true;
     return true;
 }
@@ -683,11 +732,16 @@ void PluginHost::timerCallback() {
         else if (!uiClient_->stateReplyPending())
             maybeResyncStateFromEditor(false);
         retryPendingUiHostParameters();
+        // After the state read above: it needs the channel first, because what
+        // it fetches is the user's own edit.
+        pumpRemoteEditor();
     }
     // A dead UI host leaves a stale client behind: the watcher already marked
     // it, so retire it here on the message thread. The object itself stays
-    // alive for the slot, only the process is gone.
-    if (uiClient_ != nullptr && !uiClient_->isAlive()) {
+    // alive for the slot, only the process is gone. One that died while it
+    // loaded is left to pollStartUiHost, which still has to report why.
+    if (uiClient_ != nullptr && uiClient_->hasProcess() && !uiClient_->isAlive()
+        && !uiClient_->isStarting()) {
         stopUiHost();
     }
     // The DSP child latched dead on the audio thread (noteChildMiss): retire
@@ -695,9 +749,9 @@ void PluginHost::timerCallback() {
     // foreign window dies with its process; keeping the client would pin a
     // dead host in the bay. Audio already falls through the child-miss path
     // and plays dry.
-    if (childFailed_.load(std::memory_order_acquire) && uiClient_ != nullptr) {
-        if (uiClient_->isAlive())
-            juce::Logger::writeToLog("plugin: stopping editor after audio stall: " + uiPluginFile_.getFileName());
+    if (childFailed_.load(std::memory_order_acquire) && uiClient_ != nullptr
+        && uiClient_->hasProcess()) {
+        juce::Logger::writeToLog("plugin: stopping editor after audio stall: " + uiPluginFile_.getFileName());
         stopUiHost();
     }
     auto host = childHost_.load(std::memory_order_acquire);
@@ -866,6 +920,12 @@ void PluginHost::startParamResyncRound() {
         endRound();
         return;
     }
+    if (!late && uiClient_ != nullptr && uiClient_->isBusy()) {
+        // Another command has the channel. Ask again instead of losing the edit.
+        editorStatePushPending_ = true;
+        endRound();
+        return;
+    }
     const auto snapshotSeq = late ? lateStateSeq_ : currentSeq;
     // Read the state now, at push time, so every edit that arrived while
     // the resync was coalescing is covered by this single snapshot.
@@ -952,10 +1012,12 @@ juce::String PluginHost::editorStateAsBase64() {
     // the side holding the stale parameters.
     if (hasRemoteEditor()) {
         juce::String uiState;
-        if (uiClient_ != nullptr && uiClient_->isAlive()) {
+        if (uiClient_ != nullptr && uiClient_->isReady()) {
+            // Asks and returns: a big plugin needs a while, and this is the
+            // message thread. The timer collects the answer (stateReplyReady).
             juce::String error;
-            uiState = uiClient_->stateAsBase64(500, error);
-            if (error.isNotEmpty())
+            uiState = uiClient_->stateAsBase64(0, error);
+            if (error.isNotEmpty() && !uiClient_->stateReplyPending())
                 juce::Logger::writeToLog("plugin: editor state read failed for "
                     + uiPluginFile_.getFileName() + ": " + error);
         }
@@ -1020,24 +1082,6 @@ bool PluginHost::hasRemoteEditor() const {
     return childHost_.load(std::memory_order_acquire) != nullptr;
 }
 
-bool PluginHost::startUiHost(const juce::String& stateBase64, void* parentHwnd, int timeoutMs,
-                             juce::String& error) {
-    error.clear();
-    if (!safeMode::allowsPluginEditor()) {
-        error = safeMode::kEditorBlockedMessage;
-        remoteEditorError_ = error;
-        return false;
-    }
-    if (remoteEditorRunning()) return true;
-    if (!beginStartUiHost(stateBase64, parentHwnd, timeoutMs, error)) return false;
-    for (;;) {
-        const int result = pollStartUiHost(error);
-        if (result < 0) return false;
-        if (result > 0) return true;
-        juce::Thread::sleep(20);
-    }
-}
-
 bool PluginHost::beginStartUiHost(const juce::String& stateBase64, void* parentHwnd,
                                   int timeoutMs, juce::String& error) {
     error.clear();
@@ -1046,7 +1090,7 @@ bool PluginHost::beginStartUiHost(const juce::String& stateBase64, void* parentH
         remoteEditorError_ = error;
         return false;
     }
-    if (remoteEditorRunning()) return true;
+    if (remoteEditorRunning() || remoteEditorStarting()) return true;
     // Retire any previous host first, then capture the generation: a
     // stopUiHost that lands while this start is pending (slot removed, timer
     // on a dead child) bumps it, and the client below must then be dropped,
@@ -1088,8 +1132,8 @@ int PluginHost::pollStartUiHost(juce::String& error) {
         // stays alive for the slot lifetime.
         error = "The plugin editor was stopped while it started.";
         remoteEditorError_ = error;
-        uiClient_->close();
         uiAudioClient_.store(nullptr, std::memory_order_release);
+        uiClient_->closeAsync();
         return -1;
     }
     uiAudioClient_.store(uiClient_.get(), std::memory_order_release);
@@ -1105,91 +1149,59 @@ bool PluginHost::remoteEditorStarting() const {
     return uiClient_ != nullptr && uiClient_->isStarting();
 }
 
-bool PluginHost::ensureUiHostStarted(const juce::String& stateBase64, void* parentHwnd,
-                                     int timeoutMs, juce::String& error) {
-    error.clear();
-    if (!safeMode::allowsPluginEditor()) {
-        error = safeMode::kEditorBlockedMessage;
-        remoteEditorError_ = error;
-        return false;
-    }
-    if (remoteEditorRunning()) return true;
-    if (remoteEditorStarting()) {
-        // A preload is already loading this slot: reuse it instead of stopping
-        // it and paying the load again. Never sleep on the message thread
-        // waiting for it - the rack timer polls the start and re-docks.
-        error = "The plugin editor is still loading.";
-        return false;
-    }
-    return startUiHost(stateBase64, parentHwnd, timeoutMs, error);
-}
-
 void PluginHost::stopUiHost() {
     editorStatePushPending_ = false;
     // Idempotent and safe while a start is pending: the generation bump makes
     // the pending start drop its client. Never call this while holding
-    // AudioEngine::stateLock (close/kill can block); every caller runs outside
-    // it on the message thread. The client object outlives the stop so the
-    // audio thread keeps a stable pointer: only close it.
+    // AudioEngine::stateLock (it waits out an audio block in flight); every
+    // caller runs outside it on the message thread. The client object outlives
+    // the stop so the audio thread keeps a stable pointer: only close it.
     uiGeneration_.fetch_add(1, std::memory_order_acq_rel);
     uiAudioClient_.store(nullptr, std::memory_order_release);
     // Keep pending edits: closing an editor must not discard the strip's last
     // value, and load paths clear them explicitly when the plugin changes.
-    if (uiClient_ != nullptr) uiClient_->close();
+    if (uiClient_ != nullptr) uiClient_->closeAsync();
 }
 
 bool PluginHost::showEditorInBay(void* parentHwnd, int clientX, int clientY, int width,
                                  int height) {
-    // Starts the UI host on demand: the first dock pays the 5 s load, later
-    // docks reuse the running editor. The state is the live child state with
-    // the last-known fallback, never a truncated or in-process blob.
-    if (!safeMode::allowsPluginEditor()) {
-        remoteEditorError_ = safeMode::kEditorBlockedMessage;
-        return false;
-    }
-    if (remoteEditorStarting()) {
-        // The process exists but is still loading: sending show now would time
-        // out and kill it. The rack timer finishes the start and re-docks.
-        return false;
-    }
-    if (!remoteEditorRunning()) {
-        juce::String error;
-        if (remoteEditorStarting()) {
-            // A hover prewarm is already loading this slot: never start a
-            // second host (startUiHost would stop it), and never sleep on the
-            // message thread - the rack timer polls and re-docks when ready.
-            return false;
-        } else {
-            // The live child state, falling back to the last state it
-            // confirmed (getStateAsBase64 already does both).
-            const juce::String state = getStateAsBase64();
-            if (!startUiHost(state, parentHwnd, 5000, error)) return false;
-        }
-    }
     juce::String error;
-    if (uiClient_ == nullptr
-        || !uiClient_->show(parentHwnd, clientX, clientY, width, height, error)) {
-        remoteEditorError_ = error;
-        return false;
-    }
-    remoteEditorError_.clear();
-    return true;
+    if (!safeMode::allowsPluginEditor()) error = safeMode::kEditorBlockedMessage;
+    else if (uiClient_ == nullptr) error = "The plugin editor is not running.";
+    else uiClient_->beginShow(parentHwnd, clientX, clientY, width, height, error);
+    remoteEditorError_ = error;
+    return error.isEmpty();
 }
 
 void PluginHost::hideEditorInBay() {
     // Keeps the process alive: reopening re-sends show instead of reloading
     // the plugin, which is what makes panel switches cheap.
-    if (uiClient_ != nullptr && uiClient_->isAlive()) {
-        juce::String ignored;
-        uiClient_->hide(ignored);
-    }
+    if (uiClient_ != nullptr) uiClient_->beginHide();
 }
 
 bool PluginHost::prepareEditorInBay(void* parentHwnd, int clientX, int clientY, int width,
                                     int height) {
-    if (uiClient_ == nullptr || !uiClient_->isAlive()) return false;
+    if (uiClient_ == nullptr) return false;
     juce::String ignored;
     return uiClient_->prepare(parentHwnd, clientX, clientY, width, height, ignored);
+}
+
+void PluginHost::pumpRemoteEditor() {
+    if (uiClient_ == nullptr) return;
+    uiClient_->pump();
+    if (uiClient_->showError().isNotEmpty()) remoteEditorError_ = uiClient_->showError();
+}
+
+bool PluginHost::remoteEditorShown() const {
+    return uiClient_ != nullptr && uiClient_->isShown();
+}
+
+bool PluginHost::remoteEditorBusy() const {
+    return uiClient_ != nullptr && uiClient_->isBusy();
+}
+
+bool PluginHost::remoteEditorRefusedShow() const {
+    return uiClient_ != nullptr && uiClient_->showError().isNotEmpty();
 }
 
 juce::String PluginHost::remoteEditorError() const {
@@ -1197,7 +1209,7 @@ juce::String PluginHost::remoteEditorError() const {
 }
 
 bool PluginHost::remoteEditorRunning() const {
-    return uiClient_ != nullptr && uiClient_->isAlive();
+    return uiClient_ != nullptr && uiClient_->isReady();
 }
 
 int PluginHost::remoteEditorWidth() const {

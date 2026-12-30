@@ -49,37 +49,6 @@ DWORD parentProcessId() {
     return parent;
 }
 
-// The app exits with TerminateProcess (plugin teardown can hang forever), so it
-// cannot send a quit message. Watch its process handle instead and end this
-// process when it goes away; otherwise orphaned hosts keep the exe locked.
-void terminateWhenParentExits() {
-    const DWORD parentPid = parentProcessId();
-    if (parentPid == 0) return;
-
-    const HANDLE parent = ::OpenProcess(SYNCHRONIZE, FALSE, parentPid);
-    if (parent == nullptr) return;
-
-    std::thread([parent] {
-        ::WaitForSingleObject(parent, INFINITE);
-        ::TerminateProcess(::GetCurrentProcess(), 0);
-    }).detach();
-}
-#else
-// The app can die without telling us (crash, kill -9), and an orphaned host
-// would keep rendering nothing forever. Poll the parent process id: it changes
-// to the reaper's the moment the app is gone. PR_SET_PDEATHSIG is deliberately
-// not used: it fires when the forking *thread* exits, and the app spawns hosts
-// from short-lived worker threads, which would kill a healthy host.
-void terminateWhenParentExits() {
-    const pid_t parentPid = ::getppid();
-    if (parentPid <= 1) return;
-    std::thread([parentPid] {
-        for (;;) {
-            if (::getppid() != parentPid) ::_exit(0);
-            std::this_thread::sleep_for(std::chrono::milliseconds(250));
-        }
-    }).detach();
-}
 #endif
 
 juce::String errorReply(const juce::String& message) {
@@ -101,6 +70,40 @@ juce::var parseObject(const juce::String& json) {
 }
 
 } // namespace
+
+#if JUCE_WINDOWS
+// The app exits with TerminateProcess (plugin teardown can hang forever), so it
+// cannot send a quit message. Watch its process handle instead and end this
+// process when it goes away; otherwise orphaned hosts keep the exe locked.
+void RestrictedHost::terminateWhenParentExits() {
+    const DWORD parentPid = parentProcessId();
+    if (parentPid == 0) return;
+
+    const HANDLE parent = ::OpenProcess(SYNCHRONIZE, FALSE, parentPid);
+    if (parent == nullptr) return;
+
+    std::thread([parent] {
+        ::WaitForSingleObject(parent, INFINITE);
+        ::TerminateProcess(::GetCurrentProcess(), 0);
+    }).detach();
+}
+#else
+// The app can die without telling us (crash, kill -9), and an orphaned host
+// would keep rendering nothing forever. Poll the parent process id: it changes
+// to the reaper's the moment the app is gone. PR_SET_PDEATHSIG is deliberately
+// not used: it fires when the forking *thread* exits, and the app spawns hosts
+// from short-lived worker threads, which would kill a healthy host.
+void RestrictedHost::terminateWhenParentExits() {
+    const pid_t parentPid = ::getppid();
+    if (parentPid <= 1) return;
+    std::thread([parentPid] {
+        for (;;) {
+            if (::getppid() != parentPid) ::_exit(0);
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        }
+    }).detach();
+}
+#endif
 
 int RestrictedHost::runHost(const juce::File& file, int pluginUniqueId,
                             const juce::String& stateBase64, const juce::String& sharedMappingName,

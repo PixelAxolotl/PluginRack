@@ -210,8 +210,8 @@ struct Scene {
 | 3 | Virtual audio endpoints and signed installer | Plan 2 |
 | 4 | Mixer UI, insert editor, routing matrix, scene browser | Plan 2 |
 
-Each plan produces software that runs and can be verified on its own. Plan 1 is
-specified in `docs/superpowers/plans/2026-10-28-pluginrack-core-engine.md`.
+Each plan produces software that runs and can be verified on its own. Plan 1
+shipped as the core engine library and render CLI under `core/` and `tools/`.
 
 ## 8. Open Risks
 

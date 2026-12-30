@@ -3,7 +3,6 @@
 #include "SafeMode.h"
 
 #include <atomic>
-#include <chrono>
 #include <cstring>
 #include <functional>
 
@@ -16,6 +15,15 @@ constexpr int kDefaultStartTimeoutMs = 5000;
 // briefly, then kill.
 constexpr int kCloseTimeoutMs = 2000;
 constexpr int kCommandTimeoutMs = 2000;
+// Limit for commands nobody waits on: past it the editor counts as hung. Long,
+// because it costs nothing: a healthy plugin has been seen to spend 6 s on
+// drawing itself for the first time.
+constexpr int kPostedTimeoutMs = 20000;
+// A state restore after the load. Nothing waits on it, so it may be slow.
+constexpr int kRestoreTimeoutMs = 10000;
+// How long a poll lingers for the answer to that restore: most plugins need a
+// millisecond or two, and catching it here saves a whole poll period.
+constexpr int kRestoreLingerMs = 10;
 
 bool payloadFits(const char* text, std::size_t length) {
     return text != nullptr && length <= sizeof(pluginHostIpc::UiSection::payload) - 1;
@@ -29,6 +37,7 @@ const char* uiOperationName(pluginHostIpc::UiOp op) {
         case pluginHostIpc::UiOp::close: return "close";
         case pluginHostIpc::UiOp::ping: return "ping";
         case pluginHostIpc::UiOp::getState: return "getState";
+        case pluginHostIpc::UiOp::prepare: return "prepare";
         case pluginHostIpc::UiOp::none: return "none";
     }
     return "unknown";
@@ -48,6 +57,53 @@ bool PluginUiHostClient::keepWarmAudioEnabled() {
 
 PluginUiHostClient::~PluginUiHostClient() {
     close();
+}
+
+pluginHostIpc::UiSection* PluginUiHostClient::section() const {
+    return channel_ != nullptr
+        ? static_cast<pluginHostIpc::UiSection*>(channel_->ui.data()) : nullptr;
+}
+
+pluginHostIpc::UiParamSection* PluginUiHostClient::paramSection() const {
+    return channel_ != nullptr
+        ? static_cast<pluginHostIpc::UiParamSection*>(channel_->params.data()) : nullptr;
+}
+
+bool PluginUiHostClient::answered(const pluginHostIpc::UiSection& ui) {
+    return ui.responseSeq.load(std::memory_order_acquire)
+        == ui.requestSeq.load(std::memory_order_acquire);
+}
+
+std::uint64_t PluginUiHostClient::post(Channel& channel, pluginHostIpc::UiOp op) {
+    auto& ui = *static_cast<pluginHostIpc::UiSection*>(channel.ui.data());
+    ui.status.store(static_cast<std::uint32_t>(0), std::memory_order_release);
+    ui.error[0] = '\0';
+    ui.op.store(static_cast<std::uint32_t>(op), std::memory_order_release);
+    const auto next = ui.requestSeq.load(std::memory_order_acquire) + 1;
+    ui.requestSeq.store(next, std::memory_order_release);
+    channel.request.signal();
+    return next;
+}
+
+std::uint64_t PluginUiHostClient::send(pluginHostIpc::UiOp op) {
+    lateState_ = false;
+    lastSendMs_ = juce::Time::getMillisecondCounterHiRes();
+    const auto sequence = post(*channel_, op);
+    if (op == pluginHostIpc::UiOp::show || op == pluginHostIpc::UiOp::prepare)
+        placeSeq_ = sequence;
+    else if (op == pluginHostIpc::UiOp::hide)
+        placeSeq_ = 0; // also cancels a reveal that has not happened yet
+    return sequence;
+}
+
+bool PluginUiHostClient::commandRefused(juce::String& reason) const {
+    const auto& ui = *section();
+    if (ui.status.load(std::memory_order_acquire)
+        == static_cast<std::uint32_t>(pluginHostIpc::ControlStatus::ok))
+        return false;
+    reason = juce::String::fromUTF8(ui.error).trim();
+    if (reason.isEmpty()) reason = "The plugin editor refused the command.";
+    return true;
 }
 
 bool PluginUiHostClient::setUiPayload(pluginHostIpc::UiSection& ui, const juce::String& text,
@@ -85,9 +141,8 @@ bool PluginUiHostClient::beginStart(const juce::File& file, int uniqueId,
         error = safeMode::kEditorBlockedMessage;
         return false;
     }
-    close();
-    starting_ = false;
-    pendingStateBase64_.clear();
+    closeAsync();
+    showError_.clear();
     lastHostPid_.store(0, std::memory_order_relaxed);
     if (timeoutMs <= 0) timeoutMs = kDefaultStartTimeoutMs;
 
@@ -103,19 +158,14 @@ bool PluginUiHostClient::beginStart(const juce::File& file, int uniqueId,
 
     // Per hosted slot, never per plugin file: a scene can show the same VST3
     // in several bays, and two hosts must never share one channel.
-    static std::atomic<unsigned> channelCounter{0};
     channelName_ = channelName.isNotEmpty()
         ? channelName
-        : pluginHostIpc::sharedNameFor(file.getFullPathName()) + "-ui-"
-            + juce::String(static_cast<int>(++channelCounter));
+        : pluginHostIpc::uniqueChannelNameFor(file.getFullPathName(), "-ui");
 
-    if (!uiSection.create(pluginHostIpc::uiSectionNameFor(channelName_).toWideCharPointer(),
-                          sizeof(pluginHostIpc::UiSection))) {
-        error = "Could not create the plugin editor channel.";
-        teardown();
-        return false;
-    }
-    if (!uiParamSection.create(
+    channel_ = std::make_unique<Channel>();
+    if (!channel_->ui.create(pluginHostIpc::uiSectionNameFor(channelName_).toWideCharPointer(),
+                             sizeof(pluginHostIpc::UiSection))
+        || !channel_->params.create(
             pluginHostIpc::uiParamSectionNameFor(channelName_).toWideCharPointer(),
             sizeof(pluginHostIpc::UiParamSection))) {
         error = "Could not create the plugin editor channel.";
@@ -124,8 +174,8 @@ bool PluginUiHostClient::beginStart(const juce::File& file, int uniqueId,
     }
     const auto requestName = pluginHostIpc::uiRequestEventNameFor(channelName_);
     const auto responseName = pluginHostIpc::uiResponseEventNameFor(channelName_);
-    if (!requestEvent.create(requestName.toWideCharPointer())
-        || !responseEvent.create(responseName.toWideCharPointer())) {
+    if (!channel_->request.create(requestName.toWideCharPointer())
+        || !channel_->response.create(responseName.toWideCharPointer())) {
         error = "Could not create the plugin editor events.";
         teardown();
         return false;
@@ -151,79 +201,81 @@ bool PluginUiHostClient::beginStart(const juce::File& file, int uniqueId,
     pendingStateBase64_ = stateBase64;
     startDeadlineMs_ = juce::Time::getMillisecondCounterHiRes() + timeoutMs;
     startTimeoutMs_ = timeoutMs;
-    starting_ = true;
+    phase_ = Phase::loading;
     return true;
+}
+
+int PluginUiHostClient::failStart(const juce::String& reason, juce::String& error) {
+    error = reason;
+    abort();
+    return -1;
 }
 
 int PluginUiHostClient::pollStart(juce::String& error) {
     error.clear();
-    if (!starting_) {
-        if (isAlive()) return 1;
+    if (!isStarting()) {
+        if (isReady()) return 1;
         error = "The plugin editor is not running.";
         return -1;
     }
-    auto* ui = static_cast<pluginHostIpc::UiSection*>(uiSection.data());
-    if (ui == nullptr) {
-        error = "The plugin editor channel is gone.";
-        starting_ = false;
-        return -1;
-    }
+    auto* ui = section();
+    if (ui == nullptr) return failStart("The plugin editor channel is gone.", error);
     // Snapshot the host PID every poll: a failed start tears the section
     // down, and the caller still needs the PID for the orphan check.
     lastHostPid_.store(static_cast<int>(ui->hostPid.load(std::memory_order_acquire)),
                        std::memory_order_relaxed);
-    const auto state = ui->hostReady.load(std::memory_order_acquire);
-    if (state == pluginHostIpc::kUiReadyFailed) {
+    const auto handshake = ui->hostReady.load(std::memory_order_acquire);
+    if (handshake == pluginHostIpc::kUiReadyFailed) {
         const juce::String note = juce::String::fromUTF8(ui->error).trim();
-        error = "The plugin editor could not load '"
-            + pendingFile_.getFileName() + "'."
-            + (note.isNotEmpty() ? " " + note : "");
-        starting_ = false;
-        abort();
-        return -1;
+        return failStart("The plugin editor could not load '" + pendingFile_.getFileName() + "'."
+                             + (note.isNotEmpty() ? " " + note : ""), error);
     }
-    if (!isAlive()) {
-        error = "The plugin editor exited before it was ready. " + outputAfterExit();
-        starting_ = false;
-        abort();
-        return -1;
-    }
-    if (juce::Time::getMillisecondCounterHiRes() >= startDeadlineMs_) {
-        error = "The plugin editor did not load '" + pendingFile_.getFileName()
-            + "' within " + juce::String(startTimeoutMs_ / 1000) + " s.";
-        starting_ = false;
-        abort();
-        return -1;
-    }
-    if (state != pluginHostIpc::kUiReadyLoaded) return 0;
+    if (!isAlive())
+        return failStart("The plugin editor exited before it was ready. " + outputAfterExit(),
+                         error);
 
-    cachedEditorHwndValue_.store(
-        static_cast<std::uintptr_t>(ui->editorHwnd.load(std::memory_order_acquire)),
-        std::memory_order_relaxed);
-    cachedEditorWidth_ = ui->editorWidth.load(std::memory_order_acquire);
-    cachedEditorHeight_ = ui->editorHeight.load(std::memory_order_acquire);
-
-    // The launch carries no state (a megabyte of base64 does not fit on a
-    // Windows command line), so it travels as the first command instead.
-    if (pendingStateBase64_.isNotEmpty()) {
-        if (!setUiPayload(*ui, pendingStateBase64_, error)) {
-            starting_ = false;
-            abort();
-            return -1;
+    const double now = juce::Time::getMillisecondCounterHiRes();
+    if (phase_ == Phase::loading) {
+        if (handshake != pluginHostIpc::kUiReadyLoaded) {
+            if (now < startDeadlineMs_) return 0;
+            return failStart("The plugin editor did not load '" + pendingFile_.getFileName()
+                                 + "' within " + juce::String(startTimeoutMs_ / 1000) + " s.",
+                             error);
         }
-        if (!uiCall(pluginHostIpc::UiOp::setState, kCommandTimeoutMs, error)) {
-            starting_ = false;
-            abort();
-            return -1;
+        cachedEditorHwndValue_.store(
+            static_cast<std::uintptr_t>(ui->editorHwnd.load(std::memory_order_acquire)),
+            std::memory_order_relaxed);
+        cachedEditorWidth_ = ui->editorWidth.load(std::memory_order_acquire);
+        cachedEditorHeight_ = ui->editorHeight.load(std::memory_order_acquire);
+        if (pendingStateBase64_.isEmpty()) {
+            phase_ = Phase::ready;
+            return 1;
         }
+        // The launch carries no state (a megabyte of base64 does not fit on a
+        // Windows command line), so it travels as the first command instead.
+        juce::String payloadError;
+        if (!setUiPayload(*ui, pendingStateBase64_, payloadError))
+            return failStart(payloadError, error);
+        pendingStateBase64_.clear();
+        send(pluginHostIpc::UiOp::setState);
+        phase_ = Phase::restoring;
+        startDeadlineMs_ = now + kRestoreTimeoutMs;
+        channel_->response.wait(kRestoreLingerMs);
     }
-    pendingStateBase64_.clear();
-    starting_ = false;
+
+    if (!answered(*ui)) {
+        if (now < startDeadlineMs_) return 0;
+        return failStart("The plugin editor did not restore the plugin's settings in time.",
+                         error);
+    }
+    juce::String reason;
+    if (commandRefused(reason)) return failStart(reason, error);
+    phase_ = Phase::ready;
     return 1;
 }
 
 void PluginUiHostClient::setShowFields(void* parentHwnd, int x, int y, int width, int height) {
-    auto* ui = static_cast<pluginHostIpc::UiSection*>(uiSection.data());
+    auto* ui = section();
     ui->parentHwnd.store(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(parentHwnd)),
                          std::memory_order_release);
     ui->x.store(x, std::memory_order_release);
@@ -235,17 +287,20 @@ void PluginUiHostClient::setShowFields(void* parentHwnd, int x, int y, int width
 bool PluginUiHostClient::show(void* parentHwnd, int clientX, int clientY, int width,
                               int height, juce::String& error) {
     error.clear();
-    if (!isAlive() || uiSection.data() == nullptr) {
-        error = "The plugin editor is not running.";
+    if (!isReady()) {
+        error = isStarting() ? "The plugin editor is still loading."
+                             : "The plugin editor is not running.";
         return false;
     }
     // Physical client coordinates arrive ready: the caller (RackView)
     // converted the logical screen bay with peer->globalToLocal and the
     // platform scale, because SetParent parents in the window's client pixels.
-    auto* ui = static_cast<pluginHostIpc::UiSection*>(uiSection.data());
+    // The previous command reads the same fields, so it must be done first.
+    if (!awaitAnswer(kCommandTimeoutMs, true, error)) return false;
     setShowFields(parentHwnd, clientX, clientY, width, height);
     if (!uiCall(pluginHostIpc::UiOp::show, kCommandTimeoutMs, error)) return false;
     audioOpen_.store(true, std::memory_order_release);
+    auto* ui = section();
     cachedEditorWidth_ = ui->editorWidth.load(std::memory_order_acquire);
     cachedEditorHeight_ = ui->editorHeight.load(std::memory_order_acquire);
     return true;
@@ -254,19 +309,20 @@ bool PluginUiHostClient::show(void* parentHwnd, int clientX, int clientY, int wi
 bool PluginUiHostClient::prepare(void* parentHwnd, int clientX, int clientY, int width,
                                  int height, juce::String& error) {
     error.clear();
-    if (!isAlive() || uiSection.data() == nullptr) {
+    if (!isReady()) {
         error = "The plugin editor is not running.";
         return false;
     }
-    auto* ui = static_cast<pluginHostIpc::UiSection*>(uiSection.data());
+    if (!answered(*section())) {
+        error = "The plugin editor is still answering its previous command.";
+        return false;
+    }
     setShowFields(parentHwnd, clientX, clientY, width, height);
-    if (!uiCall(pluginHostIpc::UiOp::prepare, kCommandTimeoutMs, error)) return false;
+    send(pluginHostIpc::UiOp::prepare);
     // The host stays prepared after hide(); publishAudio decides whether that
     // alone is enough to keep feeding it, so the setting applies to hosts that
     // are already warm.
     prepared_.store(true, std::memory_order_release);
-    cachedEditorWidth_ = ui->editorWidth.load(std::memory_order_acquire);
-    cachedEditorHeight_ = ui->editorHeight.load(std::memory_order_acquire);
     return true;
 }
 
@@ -275,17 +331,110 @@ bool PluginUiHostClient::hide(juce::String& error) {
     // Docked state only. A prepared host keeps prepared_ and publishAudio
     // decides from the setting whether it stays fed.
     audioOpen_.store(false, std::memory_order_release);
-    if (!isAlive() || uiSection.data() == nullptr) {
+    if (isStarting()) return true;
+    if (!isReady()) {
         error = "The plugin editor is not running.";
         return false;
     }
     return uiCall(pluginHostIpc::UiOp::hide, kCommandTimeoutMs, error);
 }
 
+bool PluginUiHostClient::beginShow(void* parentHwnd, int clientX, int clientY, int width,
+                                   int height, juce::String& error) {
+    error.clear();
+    if (!isReady()) {
+        error = isStarting() ? "The plugin editor is still loading."
+                             : "The plugin editor is not running.";
+        return false;
+    }
+    if (isBusy()) {
+        error = "The plugin editor is still answering its previous command.";
+        return false;
+    }
+    hideQueued_ = false;
+    showError_.clear();
+    setShowFields(parentHwnd, clientX, clientY, width, height);
+    send(pluginHostIpc::UiOp::show);
+    showInFlight_ = true;
+    audioOpen_.store(true, std::memory_order_release);
+    return true;
+}
+
+void PluginUiHostClient::beginHide() {
+    audioOpen_.store(false, std::memory_order_release);
+    if (!isReady()) return; // still loading, so it is not on screen
+    hideQueued_ = true;
+    pump();
+}
+
+bool PluginUiHostClient::isBusy() const {
+    if (!isReady()) return false;
+    const auto& ui = *section();
+    return !answered(ui) || ui.placedSeq.load(std::memory_order_acquire) < placeSeq_;
+}
+
+void PluginUiHostClient::pump() {
+    if (!isReady()) return;
+    auto* ui = section();
+    if (isBusy() && juce::Time::getMillisecondCounterHiRes() - lastSendMs_ >= kPostedTimeoutMs) {
+        const auto op = static_cast<pluginHostIpc::UiOp>(ui->op.load(std::memory_order_acquire));
+        const auto reason = "The plugin editor did not answer '"
+            + juce::String(uiOperationName(op)) + "' in time.";
+        juce::Logger::writeToLog("plugin: closing a hung editor. " + reason);
+        closeAsync();
+        showError_ = reason;
+        return;
+    }
+    if (!answered(*ui)) return;
+    juce::String refusal;
+    if (placeSeq_ == ui->requestSeq.load(std::memory_order_acquire) && commandRefused(refusal)) {
+        // Nothing will be placed, so there is nothing to wait for either.
+        placeSeq_ = 0;
+        if (showInFlight_) {
+            showError_ = refusal;
+            audioOpen_.store(false, std::memory_order_release);
+        }
+    }
+    showInFlight_ = false;
+    // One command at a time; the rest goes out on a later call. Off screen
+    // first: that is the one the user sees.
+    if (hideQueued_) {
+        hideQueued_ = false;
+        send(pluginHostIpc::UiOp::hide);
+        return;
+    }
+    if (queuedStateBase64_.isEmpty()) return;
+    juce::String error;
+    if (!setUiPayload(*ui, queuedStateBase64_, error)) {
+        // An editor left on the old settings would write them back over the
+        // restored ones. Better no editor than that one.
+        juce::Logger::writeToLog("plugin: editor closed, its new settings do not fit ("
+                                 + error + ")");
+        closeAsync();
+        return;
+    }
+    queuedStateBase64_.clear();
+    send(pluginHostIpc::UiOp::setState);
+}
+
+void PluginUiHostClient::queueState(const juce::String& stateBase64) {
+    if (stateBase64.isEmpty()) return;
+    if (phase_ == Phase::loading) {
+        pendingStateBase64_ = stateBase64;
+        return;
+    }
+    if (phase_ == Phase::idle) return; // the next start reads the live state
+    // A read still in flight answers with the settings this state replaces.
+    lateState_ = false;
+    queuedStateBase64_ = stateBase64;
+    pump();
+}
+
 bool PluginUiHostClient::pushParameterToHost(int parameterIndex, float normalisedValue) {
-    if (parameterIndex < 0 || uiParamSection.data() == nullptr) return false;
-    if (!isAlive()) return false;
-    auto* params = static_cast<pluginHostIpc::UiParamSection*>(uiParamSection.data());
+    // Refused while the editor loads, so the caller keeps the edit: one that
+    // got in now would be overwritten by the saved state that follows.
+    if (parameterIndex < 0 || !isReady()) return false;
+    auto* params = paramSection();
     pluginHostIpc::ParamMsg msg;
     msg.id = static_cast<std::uint32_t>(parameterIndex);
     msg.value = juce::jlimit(0.0f, 1.0f, normalisedValue);
@@ -298,8 +447,8 @@ bool PluginUiHostClient::pushParameterToHost(int parameterIndex, float normalise
 bool PluginUiHostClient::drainParameterEdits(
     const std::function<void(int, float, bool gestureStart, bool gestureEnd,
                              const juce::String& text)>& sink) {
-    if (uiParamSection.data() == nullptr) return false;
-    auto* params = static_cast<pluginHostIpc::UiParamSection*>(uiParamSection.data());
+    auto* params = paramSection();
+    if (params == nullptr) return false;
     bool loss = false;
     if (sink != nullptr) {
         pluginHostIpc::ParamMsg msg;
@@ -343,66 +492,60 @@ void PluginUiHostClient::drainParameterEdits(const std::function<void(int, float
 }
 
 bool PluginUiHostClient::stateReplyReady() const {
-    const auto* ui = static_cast<const pluginHostIpc::UiSection*>(uiSection.data());
-    return lateState_ && ui != nullptr && ui->responseSeq.load(std::memory_order_acquire)
-        == ui->requestSeq.load(std::memory_order_acquire);
+    const auto* ui = section();
+    return lateState_ && ui != nullptr && answered(*ui);
 }
 
 juce::String PluginUiHostClient::stateAsBase64(int timeoutMs, juce::String& error) {
     error.clear();
-    if (!isAlive() || uiSection.data() == nullptr) {
-        error = "The plugin editor is not running.";
+    if (!isReady()) {
+        error = isStarting() ? "The plugin editor is still loading."
+                             : "The plugin editor is not running.";
+        return {};
+    }
+    if (queuedStateBase64_.isNotEmpty()) {
+        error = "The plugin editor is taking over new settings.";
         return {};
     }
     if (!uiCall(pluginHostIpc::UiOp::getState, timeoutMs, error)) return {};
-    auto* ui = static_cast<pluginHostIpc::UiSection*>(uiSection.data());
+    auto* ui = section();
     ui->payload[sizeof(ui->payload) - 1] = '\0'; // clamp a torn writer
     return juce::String::fromUTF8(ui->payload);
 }
 
-bool PluginUiHostClient::uiCall(pluginHostIpc::UiOp op, int timeoutMs, juce::String& error) {
-    auto* ui = static_cast<pluginHostIpc::UiSection*>(uiSection.data());
-    if (ui == nullptr || !requestEvent.isOpen() || !responseEvent.isOpen()) {
-        error = "The plugin editor channel is not open.";
-        return false;
-    }
-    if (!isAlive()) {
-        error = "The plugin editor is not running.";
-        return false;
-    }
-
-    // One command at a time: the host refuses a request that arrives more than
-    // one ahead of its last answer, so wait for the catch-up first.
-    const auto catchUpDeadline = juce::Time::getMillisecondCounterHiRes() + timeoutMs;
-    for (;;) {
-        const auto request = ui->requestSeq.load(std::memory_order_acquire);
-        const auto responded = ui->responseSeq.load(std::memory_order_acquire);
-        if (responded == request) break;
+bool PluginUiHostClient::awaitAnswer(int timeoutMs, bool killOnTimeout, juce::String& error) {
+    const auto deadline = juce::Time::getMillisecondCounterHiRes() + timeoutMs;
+    while (!answered(*section())) {
         if (!isAlive()) {
             error = "The plugin editor exited.";
             abort();
             return false;
         }
-        if (juce::Time::getMillisecondCounterHiRes() >= catchUpDeadline) {
+        if (juce::Time::getMillisecondCounterHiRes() >= deadline) {
             error = "The plugin editor is still answering its previous command.";
-            if (op != pluginHostIpc::UiOp::getState) abort();
+            if (killOnTimeout) abort();
             return false;
         }
-        responseEvent.wait(10);
+        channel_->response.wait(10);
     }
+    return true;
+}
+
+bool PluginUiHostClient::uiCall(pluginHostIpc::UiOp op, int timeoutMs, juce::String& error) {
+    if (!isReady() || section() == nullptr) {
+        error = "The plugin editor is not running.";
+        return false;
+    }
+    // One command at a time: the host refuses a request that arrives more than
+    // one ahead of its last answer, so wait for the catch-up first.
+    if (!awaitAnswer(timeoutMs, op != pluginHostIpc::UiOp::getState, error)) return false;
 
     // Only the next read may consume a late reply. A different command
     // supersedes it, but never writes the slot until the host has finished.
+    auto* ui = section();
     const bool reuse = lateState_ && op == pluginHostIpc::UiOp::getState;
+    const auto next = reuse ? ui->requestSeq.load(std::memory_order_acquire) : send(op);
     lateState_ = false;
-    auto next = ui->requestSeq.load(std::memory_order_acquire);
-    if (!reuse) {
-        ui->status.store(static_cast<std::uint32_t>(0), std::memory_order_release);
-        ui->error[0] = '\0';
-        ui->op.store(static_cast<std::uint32_t>(op), std::memory_order_release);
-        ui->requestSeq.store(++next, std::memory_order_release);
-        requestEvent.signal();
-    }
 
     const auto deadline = juce::Time::getMillisecondCounterHiRes() + timeoutMs;
     for (;;) {
@@ -420,15 +563,9 @@ bool PluginUiHostClient::uiCall(pluginHostIpc::UiOp op, int timeoutMs, juce::Str
             else abort();
             return false;
         }
-        responseEvent.wait(static_cast<unsigned long>(juce::jmin(remaining, 100.0)));
+        channel_->response.wait(static_cast<unsigned long>(juce::jmin(remaining, 100.0)));
     }
-    if (ui->status.load(std::memory_order_acquire)
-        != static_cast<std::uint32_t>(pluginHostIpc::ControlStatus::ok)) {
-        const juce::String note = juce::String::fromUTF8(ui->error).trim();
-        error = note.isNotEmpty() ? note : "The plugin editor refused the command.";
-        return false;
-    }
-    return true;
+    return !commandRefused(error);
 }
 
 void PluginUiHostClient::publishAudio(const juce::AudioBuffer<float>& buffer, int frames,
@@ -466,7 +603,7 @@ void PluginUiHostClient::publishAudio(const juce::AudioBuffer<float>& buffer, in
         audioScratch_[static_cast<std::size_t>(i) * 2 + 1] =
             right != nullptr ? right[i] : (left != nullptr ? left[i] : 0.0f);
     }
-    if (auto* ui = static_cast<pluginHostIpc::UiSection*>(uiSection.data())) {
+    if (auto* ui = section()) {
         pluginHostIpc::uiAudioWrite(ui->audio, audioScratch_.data(), safeFrames, sampleRate,
                                     blockSize);
     }
@@ -474,23 +611,23 @@ void PluginUiHostClient::publishAudio(const juce::AudioBuffer<float>& buffer, in
 }
 
 std::uint64_t PluginUiHostClient::audioBlocksProcessed() const noexcept {
-    auto* ui = static_cast<const pluginHostIpc::UiSection*>(uiSection.data());
+    const auto* ui = section();
     if (ui == nullptr) return 0;
     return ui->audioBlocksProcessed.load(std::memory_order_acquire);
 }
 
 void PluginUiHostClient::close() {
-    // A close during a pending beginStart cancels it: pollStart must not
-    // report the host ready after the caller asked for it to stop.
-    starting_ = false;
     if (!launched && child == nullptr) {
         teardown();
         return;
     }
-    if (isAlive() && uiSection.data() != nullptr && requestEvent.isOpen()
-        && responseEvent.isOpen()) {
+    // A loading host cannot answer and holds nothing worth keeping, so asking
+    // it first would only sit out the timeout.
+    if (isReady()) {
         juce::String ignored;
         uiCall(pluginHostIpc::UiOp::close, kCloseTimeoutMs, ignored);
+    } else if (child != nullptr) {
+        child->kill();
     }
     if (child != nullptr && child->isRunning()) {
         if (!child->waitForProcessToFinish(kCloseTimeoutMs)) {
@@ -499,6 +636,50 @@ void PluginUiHostClient::close() {
         }
     }
     teardown();
+}
+
+// A host on its way out, with the channel it still answers on.
+struct PluginUiHostClient::Retired {
+    std::unique_ptr<juce::ChildProcess> child;
+    std::unique_ptr<Channel> channel;
+    bool asked = false; // the close command is already in the slot
+};
+
+void PluginUiHostClient::reap(Retired& retired) {
+    if (!retired.asked) {
+        // A state read was still in the slot: let it finish, then ask.
+        const auto* ui = static_cast<const pluginHostIpc::UiSection*>(retired.channel->ui.data());
+        const auto deadline = juce::Time::getMillisecondCounterHiRes() + kCloseTimeoutMs;
+        while (!answered(*ui) && retired.child->isRunning()
+               && juce::Time::getMillisecondCounterHiRes() < deadline)
+            retired.channel->response.wait(20);
+        if (answered(*ui)) post(*retired.channel, pluginHostIpc::UiOp::close);
+    }
+    if (retired.child->waitForProcessToFinish(kCloseTimeoutMs)) return;
+    retired.child->kill();
+    retired.child->waitForProcessToFinish(kCloseTimeoutMs);
+}
+
+void PluginUiHostClient::closeAsync() {
+    if (child == nullptr || section() == nullptr) {
+        close();
+        return;
+    }
+    const bool ready = isReady();
+    closeAudioFeed();
+    stopWatcher();
+    auto retired = std::make_shared<Retired>();
+    retired->child = std::move(child);
+    retired->channel = std::move(channel_);
+    if (!ready) {
+        retired->child->kill();
+        retired->asked = true;
+    } else if (answered(*static_cast<pluginHostIpc::UiSection*>(retired->channel->ui.data()))) {
+        post(*retired->channel, pluginHostIpc::UiOp::close);
+        retired->asked = true;
+    }
+    teardown();
+    if (!juce::Thread::launch([retired] { reap(*retired); })) reap(*retired);
 }
 
 bool PluginUiHostClient::isAlive() const {
@@ -514,8 +695,7 @@ void* PluginUiHostClient::editorHwnd() const {
 }
 
 int PluginUiHostClient::editorWidth() const {
-    if (uiSection.data() != nullptr) {
-        const auto* ui = static_cast<const pluginHostIpc::UiSection*>(uiSection.data());
+    if (const auto* ui = section()) {
         const int live = ui->editorWidth.load(std::memory_order_acquire);
         if (live > 0) return live;
     }
@@ -523,8 +703,7 @@ int PluginUiHostClient::editorWidth() const {
 }
 
 int PluginUiHostClient::editorHeight() const {
-    if (uiSection.data() != nullptr) {
-        const auto* ui = static_cast<const pluginHostIpc::UiSection*>(uiSection.data());
+    if (const auto* ui = section()) {
         const int live = ui->editorHeight.load(std::memory_order_acquire);
         if (live > 0) return live;
     }
@@ -534,28 +713,26 @@ int PluginUiHostClient::editorHeight() const {
 int PluginUiHostClient::processId() const {
     // Live while the section is mapped; the last snapshot after teardown so
     // a failed start can still name its process.
-    if (uiSection.data() != nullptr) {
-        const auto* ui = static_cast<const pluginHostIpc::UiSection*>(uiSection.data());
+    if (const auto* ui = section())
         return static_cast<int>(ui->hostPid.load(std::memory_order_acquire));
-    }
     return lastHostPid_.load(std::memory_order_acquire);
 }
 
 std::uint64_t PluginUiHostClient::gateStrips() const {
-    if (uiSection.data() == nullptr) return 0;
-    const auto* ui = static_cast<const pluginHostIpc::UiSection*>(uiSection.data());
+    const auto* ui = section();
+    if (ui == nullptr) return 0;
     return ui->gateStrips.load(std::memory_order_acquire);
 }
 
 std::uint64_t PluginUiHostClient::gateRegates() const {
-    if (uiSection.data() == nullptr) return 0;
-    const auto* ui = static_cast<const pluginHostIpc::UiSection*>(uiSection.data());
+    const auto* ui = section();
+    if (ui == nullptr) return 0;
     return ui->gateRegates.load(std::memory_order_acquire);
 }
 
 std::uint64_t PluginUiHostClient::gateReentrant() const {
-    if (uiSection.data() == nullptr) return 0;
-    const auto* ui = static_cast<const pluginHostIpc::UiSection*>(uiSection.data());
+    const auto* ui = section();
+    if (ui == nullptr) return 0;
     return ui->gateReentrant.load(std::memory_order_acquire);
 }
 
@@ -570,29 +747,40 @@ juce::String PluginUiHostClient::outputAfterExit() {
     return child->readAllProcessOutput().trim();
 }
 
-void PluginUiHostClient::teardown() {
-    // Every teardown path, including abort() after a timed-out UI command, must
-    // stop the audio feed and wait out in-flight writers before unmapping: the
-    // tap holds the client pointer across close. The flags are cleared first
-    // (seq_cst so a writer that read them before the clear is ordered before
-    // the drain) and each writer is a bounded memcpy, so the wait is short.
+void PluginUiHostClient::closeAudioFeed() {
+    // Every path that lets the channel go must stop the audio feed and wait
+    // out in-flight writers first: the tap holds the client pointer across
+    // close. The flags are cleared first (seq_cst so a writer that read them
+    // before the clear is ordered before the drain) and each writer is a
+    // bounded memcpy, so the wait is short.
     audioOpen_.store(false, std::memory_order_seq_cst);
     prepared_.store(false, std::memory_order_seq_cst);
     while (audioWriters_.load(std::memory_order_seq_cst) != 0) {
         juce::Thread::sleep(1);
     }
+}
+
+void PluginUiHostClient::teardown() {
+    closeAudioFeed();
     stopWatcher();
+    phase_ = Phase::idle;
+    pendingStateBase64_.clear();
+    queuedStateBase64_.clear();
+    hideQueued_ = false;
+    showInFlight_ = false;
+    placeSeq_ = 0;
     lateState_ = false;
     launched = false;
     alive_.store(false, std::memory_order_release);
     child.reset();
+    channel_.reset();
     lastToAppSeq_ = 0;
     reportedToAppPending_ = 0;
-    uiSection.close();
-    uiParamSection.close();
-    requestEvent.close();
-    responseEvent.close();
     cachedEditorHwndValue_.store(0, std::memory_order_relaxed);
+    // The next plugin's size is unknown until it loads; the old one must not
+    // stand in for it.
+    cachedEditorWidth_ = 0;
+    cachedEditorHeight_ = 0;
 }
 
 void PluginUiHostClient::startWatcher() {
@@ -615,13 +803,14 @@ void PluginUiHostClient::startWatcher() {
                 alive_.store(false, std::memory_order_release);
                 return;
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            watchWake_.wait(20);
         }
     });
 }
 
 void PluginUiHostClient::stopWatcher() {
     watchStop_.store(true, std::memory_order_release);
+    watchWake_.signal();
     // Never join from inside the watcher itself: it never calls close,
     // teardown or abort, so this is always the message thread (or the
     // destructor on it).
