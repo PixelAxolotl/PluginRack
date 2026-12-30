@@ -79,3 +79,18 @@ TEST_CASE("device teardown runs on the caller thread without a message loop") {
         CHECK(playback.getFillFrames() == 0);
     }));
 }
+
+TEST_CASE("stream managers can come and go at the same time on several threads") {
+    // JUCE keeps one unguarded list of all device managers, meant for the message
+    // thread. Streams are opened and closed on workers, often several at once.
+    std::atomic<bool> go{false};
+    std::vector<std::thread> workers;
+    for (int i = 0; i < 4; ++i)
+        workers.emplace_back([&] {
+            while (!go) std::this_thread::yield();
+            for (int n = 0; n < 2000; ++n) StreamDeviceManager manager;
+        });
+    go = true;
+    for (auto& worker : workers) worker.join();
+    SUCCEED();
+}

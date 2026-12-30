@@ -74,6 +74,13 @@ void LimiterWindow::syncControls() {
 }
 
 void LimiterWindow::setBypassed(bool b) { effect.bypassed = b; enableButton.setToggleState(!b, juce::dontSendNotification); }
+void LimiterWindow::setEffect(const LimiterEffect& newEffect) {
+    effect = newEffect;
+    syncControls();
+    setBypassed(effect.bypassed);
+    presetSelector.refresh();
+    graph.repaint(); // the ceiling line
+}
 void LimiterWindow::setAnalyzerMode(int m) { if (m == 0) stopTimer(); else startTimer(kHistoryTickMs); }
 
 void LimiterWindow::timerCallback() {
@@ -90,9 +97,10 @@ void LimiterWindow::timerCallback() {
             peak = std::max(peak, std::max(std::fabs(left[i]), std::fabs(right[i])));
         return 20.0f * std::log10(std::max(peak, 1.0e-8f));
     };
-    const float inputDb = measurePeakDb(preTapL, preTapR) + effect.inputGainDb;
+    // Switched off, it applies neither the gain nor a reduction.
+    const float inputDb = measurePeakDb(preTapL, preTapR) + (effect.bypassed ? 0.0f : effect.inputGainDb);
     const float outputDb = measurePeakDb(postTapL, postTapR);
-    const float reductionDb = std::max(0.0f, inputDb - outputDb);
+    const float reductionDb = effect.bypassed ? 0.0f : std::max(0.0f, inputDb - outputDb);
     levelHistory.push(inputDb, reductionDb, outputDb);
     levelHistory.copyOrderedTo(std::span<float>(historyInput),
                                std::span<float>(historyReduction),
@@ -117,7 +125,7 @@ void LimiterWindow::paint(juce::Graphics& g) {
     theme::ui::drawWindowHeader(
         g, getLocalBounds().reduced(theme::ui::kEffectPad)
                .removeFromTop(theme::ui::kEffectHeaderH));
-    theme::ui::drawDeck(g, *this, { &inputGain, &ceiling, &lookahead, &release });
+    theme::ui::drawDeck(g, *this, { &inputGain, &ceiling, &lookahead, &release }, &graph);
 }
 
 void LimiterWindow::lookAndFeelChanged() {

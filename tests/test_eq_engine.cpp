@@ -566,6 +566,96 @@ TEST_CASE("eq 12 dB/oct is the single-stage filter") {
     REQUIRE(R == directR);
 }
 
+TEST_CASE("eq band switched back on does not replay old audio") {
+    constexpr int kFrames = 480;
+    auto bands = defaultEqBands();
+    for (auto& band : bands) band.enabled = false;
+    bands[1].enabled = true;
+    bands[1].gainDb = 12.0f;
+    bands[0].slopeDbPerOct = 48;
+
+    EqEngine eq;
+    eq.prepare(48000.0);
+    eq.setBands(bands);
+    std::vector<float> left(kFrames);
+    std::vector<float> right(kFrames);
+    const auto feedBass = [&] {
+        for (int i = 0; i < kFrames; ++i) {
+            left[static_cast<std::size_t>(i)] = std::cos(0.0065f * static_cast<float>(i));
+            right[static_cast<std::size_t>(i)] = -left[static_cast<std::size_t>(i)];
+        }
+        eq.process(left.data(), right.data(), kFrames);
+    };
+    const auto feedSilence = [&] {
+        std::fill(left.begin(), left.end(), 0.0f);
+        std::fill(right.begin(), right.end(), 0.0f);
+        eq.process(left.data(), right.data(), kFrames);
+        float peak = 0.0f;
+        for (const float x : left) peak = std::max(peak, std::fabs(x));
+        for (const float x : right) peak = std::max(peak, std::fabs(x));
+        return peak;
+    };
+
+    SECTION("a band") {
+        feedBass();
+        bands[1].enabled = false;
+        eq.setBands(bands);
+        REQUIRE(feedSilence() == 0.0f);
+        bands[1].enabled = true;
+        eq.setBands(bands);
+        REQUIRE(feedSilence() == 0.0f);
+    }
+    SECTION("the extra stages of a steeper slope") {
+        bands[1].enabled = false;
+        bands[0].enabled = true;
+        eq.setBands(bands);
+        feedBass();
+        bands[0].slopeDbPerOct = 12;
+        eq.setBands(bands);
+        for (int i = 0; i < 100; ++i) feedSilence();
+        bands[0].slopeDbPerOct = 48;
+        eq.setBands(bands);
+        REQUIRE(feedSilence() < 1.0e-6f);
+    }
+}
+
+TEST_CASE("eq band back at 0 dB rings out, then leaves the signal alone") {
+    constexpr int kFrames = 128;
+    auto bands = defaultEqBands();
+    for (auto& band : bands) band.enabled = band.type == EqType::Peak;
+    bands[3].gainDb = 12.0f;
+
+    EqEngine eq;
+    eq.prepare(48000.0);
+    eq.setBands(bands);
+    std::vector<float> in(kFrames);
+    std::vector<float> left(kFrames);
+    std::vector<float> right(kFrames);
+    double phase = 0.0;
+    float last = 0.0f;
+    const auto next = [&] {
+        for (auto& x : in) {
+            x = static_cast<float>(0.5 * std::sin(phase));
+            phase += 0.13;
+        }
+        left = in;
+        right = in;
+        eq.process(left.data(), right.data(), kFrames);
+    };
+    for (int block = 0; block < 40; ++block) next();
+    last = left.back();
+
+    bands[3].gainDb = 0.0f;
+    eq.setBands(bands);
+    next();
+    // Still ringing out: the step is no larger than the filter itself makes it.
+    REQUIRE(left != in);
+    REQUIRE(std::fabs(left.front() - last) < 0.5f);
+    for (int block = 0; block < 100; ++block) next();
+    REQUIRE(left == in);
+    REQUIRE(right == in);
+}
+
 TEST_CASE("eq prepare resets biquad states") {
     // A sample-rate change re-prepares every strip. Stale biquad state from
     // the old rate used to leak into the first block after prepare(); the

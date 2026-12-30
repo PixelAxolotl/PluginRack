@@ -120,6 +120,93 @@ TEST_CASE("true peak ignores non-finite samples and null sides", "[truepeak]") {
     REQUIRE(detector.process(nullptr, nullptr, 0, kRate) == 0.0f);
 }
 
+TEST_CASE("one infinite sample is not a true peak", "[truepeak]") {
+    // The reading would hold on to it for good: infinity never falls back.
+    for (const double rate : {48000.0, 96000.0}) {
+        for (const std::size_t at : {std::size_t{8}, std::size_t{256}}) { // in fours, and the rest
+            CAPTURE(rate, at);
+            pluginrack::TruePeakDetector detector;
+            std::vector<float> x(257, 0.25f);
+            x[at] = -std::numeric_limits<float>::infinity();
+            const float peak = detector.process(x.data(), x.data(), 257, rate);
+            REQUIRE(peak >= 0.25f);
+            REQUIRE(peak < 0.4f);
+        }
+    }
+}
+
+TEST_CASE("true peak skips only what cannot change the reading", "[truepeak]") {
+    // Plain version of the interpolator: every point, one after the other.
+    const auto reference = [](const std::vector<float>& x) {
+        constexpr int kTaps = pluginrack::TruePeakDetector::kHistory;
+        double peak = 0.0;
+        for (std::size_t i = 0; i < x.size(); ++i) {
+            peak = std::max(peak, std::fabs(static_cast<double>(x[i])));
+            for (int phase = 1; phase < 4; ++phase) {
+                double sum = 0.0;
+                double weights = 0.0;
+                for (int k = 0; k < kTaps; ++k) {
+                    const double offset = k - kTaps / 2 + 1 - phase / 4.0;
+                    const double tap = std::sin(kPi * offset) / (kPi * offset) * 0.5
+                                       * (1.0 + std::cos(kPi * offset / (kTaps / 2)));
+                    weights += tap;
+                    if (static_cast<int>(i) >= k) sum += tap * x[i - static_cast<std::size_t>(k)];
+                }
+                peak = std::max(peak, std::fabs(sum / weights));
+            }
+        }
+        return peak;
+    };
+    unsigned seed = 1;
+    const auto noise = [&seed] {
+        seed = seed * 1664525u + 1013904223u;
+        return static_cast<float>(seed >> 8) / 8388608.0f - 1.0f;
+    };
+    // From white noise, where nothing can be skipped, to a smooth rumble.
+    for (const float smoothing : {1.0f, 0.5f, 0.2f, 0.05f, 0.01f}) {
+        for (int run = 0; run < 20; ++run) {
+            std::vector<float> x(300);
+            float a = 0.0f;
+            float b = 0.0f;
+            for (auto& sample : x) {
+                a += smoothing * (noise() - a);
+                b += smoothing * (a - b);
+                sample = b;
+            }
+            pluginrack::TruePeakDetector detector;
+            const auto measured = detector.process(x.data(), nullptr, 300, kRate);
+            const double expected = reference(x);
+            REQUIRE(measured == Catch::Approx(expected).epsilon(1.0e-5));
+
+            // A floor below the peak changes nothing, one above it is returned.
+            for (const double factor : {0.5, 0.99, 1.01}) {
+                const auto floor = static_cast<float>(expected * factor);
+                detector.reset();
+                REQUIRE(detector.process(x.data(), nullptr, 300, kRate, floor)
+                        == std::max(floor, measured));
+            }
+        }
+    }
+}
+
+TEST_CASE("a held clipping level does not set the clip light again", "[clip]") {
+    pluginrack::StripMetering strip;
+    const auto hot = sineWave(2.0, 1000.0, 0.0, 480);
+    strip.process(hot.data(), hot.data(), 480, kRate);
+    const auto quiet = sineWave(0.1, 1000.0, 0.0, 480);
+    strip.process(quiet.data(), quiet.data(), 480, kRate); // reads the last samples of `hot`
+    REQUIRE(strip.clipLatched());
+    strip.clearClip();
+    // The reading still falls from +6 dB, but nothing clips any more.
+    strip.process(quiet.data(), quiet.data(), 480, kRate);
+    REQUIRE(strip.truePeak() > 1.5f);
+    REQUIRE_FALSE(strip.clipLatched());
+    // A new clip below the held level sets it.
+    const auto over = sineWave(1.1, 1000.0, 0.0, 480);
+    strip.process(over.data(), over.data(), 480, kRate);
+    REQUIRE(strip.clipLatched());
+}
+
 TEST_CASE("true peak at 96 kHz and above is the sample peak", "[truepeak]") {
     const auto x = sineWave(1.0, 96000.0 / 4.0, kPi / 4.0, 4800, 96000.0);
     REQUIRE(truePeakOf(x, 96000.0) == Catch::Approx(0.7071f).margin(0.001f));

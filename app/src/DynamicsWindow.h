@@ -43,6 +43,9 @@ public:
     void setBypassed(bool bypassed);
     // Keeps the gate row (and its curve) in step with the strip.
     void setGate(const pluginrack::DynamicsEffect& newGate);
+    const pluginrack::DynamicsEffect& getGate() const { return gateEffect; }
+    const pluginrack::DynamicsEffect& getEffect() const { return effect; }
+    void setEffect(const pluginrack::DynamicsEffect& newEffect); // see effectedit::follow
     pluginrack::DynamicsEffectType getType() const { return type; }
 
     void closeButtonPressed() override {

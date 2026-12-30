@@ -373,6 +373,7 @@ void MultibandWindow::syncControls() {
     lookahead.setValue(effect.lookaheadMs, juce::dontSendNotification);
     soloButton.setToggleState(band.soloed, juce::dontSendNotification);
     muteButton.setToggleState(band.bypassed, juce::dontSendNotification);
+    autoMakeupButton.setToggleState(effect.autoMakeup, juce::dontSendNotification);
     bandLabel.setText("Band " + juce::String(selectedBand + 1) + " / "
                           + juce::String(static_cast<int>(effect.bands.size())),
                       juce::dontSendNotification);
@@ -382,6 +383,18 @@ void MultibandWindow::syncPresetLabel() {
     // The selector compares the settings with every preset and shows "Custom"
     // when none matches.
     presetSelector.refresh();
+}
+
+void MultibandWindow::setEffect(const pluginrack::MultibandEffect& newEffect) {
+    auto next = newEffect;
+    MultibandCurveComponent::normaliseEffect(next);
+    if (next == effect) return; // the strip keeps it as it was before that
+    effect = std::move(next);
+    selectedBand = juce::jlimit(0, static_cast<int>(effect.bands.size()) - 1, selectedBand);
+    setBypassed(effect.bypassed); // hands the curve the whole effect
+    curve.setSelectedBand(selectedBand);
+    syncControls();
+    syncPresetLabel();
 }
 
 void MultibandWindow::setBypassed(bool bypassed) {
@@ -418,11 +431,15 @@ void MultibandWindow::timerCallback() {
     double dt = lastTimerSeconds > 0.0 ? nowSeconds - lastTimerSeconds : 0.016;
     dt = juce::jlimit(0.001, 0.25, dt);
     lastTimerSeconds = nowSeconds;
+    float inputPeak = 0.0f;
+    for (std::size_t i = 0; i < static_cast<std::size_t>(kAnalyzerFftSize); ++i)
+        inputPeak = std::max(inputPeak, std::max(std::abs(tapL[i]), std::abs(tapR[i])));
     for (std::size_t b = 0; b < bandCount; ++b) {
         const auto coeffs = pluginrack::multibandBandCoefficients(effect.bands[b], sampleRateHz);
         float s1L = 0.0f, s2L = 0.0f, s1R = 0.0f, s2R = 0.0f;
         float peak = 0.0f;
-        for (int i = 0; i < kAnalyzerFftSize; ++i) {
+        // Silence stays silent in every band.
+        for (int i = 0; inputPeak >= kSilentTapPeak && i < kAnalyzerFftSize; ++i) {
             const std::size_t idx = static_cast<std::size_t>(i);
             const float bl = pluginrack::dsp::applyBiquadSample(tapL[idx], coeffs, s1L, s2L);
             const float br = pluginrack::dsp::applyBiquadSample(tapR[idx], coeffs, s1R, s2R);
@@ -435,7 +452,7 @@ void MultibandWindow::timerCallback() {
         // with the band's attack/release (and hold) so the amber curve follows
         // the audio instead of snapping to the static law.
         const auto& band = effect.bands[b];
-        float targetDb = MultibandCurveComponent::compressionGainDb(
+        float targetDb = effect.bypassed ? 0.0f : MultibandCurveComponent::compressionGainDb(
             bandLevelDb, band, effect.inputGainDb);
         const bool engaged = band.rangeDb < 0.0f ? targetDb < 0.0f
                            : band.rangeDb > 0.0f ? targetDb > 0.0f : false;
@@ -483,8 +500,8 @@ void MultibandWindow::paint(juce::Graphics& g) {
     theme::ui::drawWindowHeader(
         g, getLocalBounds().reduced(theme::ui::kEffectPad)
                .removeFromTop(theme::ui::kEffectHeaderH));
-    theme::ui::drawDeck(g, *this, { &freq, &q, &threshold, &range, &attack, &release, &hold });
-    theme::ui::drawDeck(g, *this, { &inputGain, &outputGain, &mix, &lookahead });
+    theme::ui::drawDeck(g, *this, { &freq, &q, &threshold, &range, &attack, &release, &hold }, &curve);
+    theme::ui::drawDeck(g, *this, { &inputGain, &outputGain, &mix, &lookahead }, &presetSelector);
 }
 
 void MultibandWindow::lookAndFeelChanged() {
@@ -540,6 +557,7 @@ void MultibandWindow::resized() {
     // share the same slot width and height, so Input/Output/Dry-Wet/Lookahead
     // read at the same size as Freq/Gain/Q/...
     const int bandSlotWidth = juce::jmax(64, (area.getWidth() - 158) / 7);
+    area.removeFromTop(8); // the top deck stays clear of the header
     auto globalStrip = area.removeFromTop(120);
     {
         auto knobs = globalStrip;

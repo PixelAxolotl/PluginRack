@@ -476,7 +476,9 @@ int RestrictedHost::runHost(const juce::File& file, int pluginUniqueId,
                     reply = okReply();
                     break;
                 case pluginHostIpc::ControlOp::getParameters: {
-                    std::lock_guard<std::mutex> gate(audioGate);
+                    // No audio gate: names and texts come from the plugin's
+                    // controller, which hosts call while audio runs, and a long
+                    // list can take longer than a block.
                     const auto& parameters = plugin->getParameters();
                     if (parameters.size() > pluginrack::kMaxParameterMetadataEntries) {
                         status = pluginHostIpc::ControlStatus::refused;
@@ -645,12 +647,13 @@ int RestrictedHost::runHost(const juce::File& file, int pluginUniqueId,
 
     // The main thread stays the JUCE message thread so VST3 prepare/state
     // calls work, and it pumps async plugin notifications (such as latency
-    // changes) while waiting for control requests.
+    // changes) while waiting for control requests. Both end the wait at once, so
+    // an idle plugin sleeps; the timeout is only a safety net.
 #if JUCE_WINDOWS
     const HANDLE controlHandle = controlRequestEvent.nativeHandle();
     for (;;) {
-        const DWORD signalled =
-            ::MsgWaitForMultipleObjects(1, &controlHandle, FALSE, 5, QS_ALLINPUT);
+        const DWORD signalled = ::MsgWaitForMultipleObjectsEx(1, &controlHandle, 1000, QS_ALLINPUT,
+                                                              MWMO_INPUTAVAILABLE);
         if (signalled == WAIT_OBJECT_0) serviceControl();
         MSG message;
         while (::PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
@@ -659,8 +662,8 @@ int RestrictedHost::runHost(const juce::File& file, int pluginUniqueId,
         }
     }
 #else
-    // Wake immediately on a control request, otherwise run the JUCE dispatch
-    // loop for the same 5 ms slice the Windows pump uses.
+    // Wake immediately on a control request. A JUCE message cannot end this
+    // wait, so look for one every 5 ms.
     for (;;) {
         if (controlRequestEvent.wait(5)) serviceControl();
         juce::MessageManager::getInstance()->runDispatchLoopUntil(0);

@@ -25,6 +25,7 @@ public:
     void closeButtonPressed() override { if (onClose) onClose(); }
     std::function<void()> onClose;
     const pluginrack::GeneratorEffect& getEffect() const { return effect; }
+    void setEffect(const pluginrack::GeneratorEffect& newEffect); // see effectedit::follow
 
 private:
     pluginrack::GeneratorEffect effect;

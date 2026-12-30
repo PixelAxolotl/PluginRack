@@ -1,4 +1,5 @@
 #include "SliderTouch.h"
+#include "DialogOwner.h"
 
 #include <optional>
 
@@ -48,6 +49,7 @@ void showValueBox(juce::Slider& slider) {
     window->addTextEditor("value", slider.getTextFromValue(slider.getValue()));
     window->addButton("OK", 1, juce::KeyPress(juce::KeyPress::returnKey));
     window->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
+    dialogs::attachToAppWindow(*window);
     window->enterModalState(
         true,
         juce::ModalCallbackFunction::create([safe, window](int result) {

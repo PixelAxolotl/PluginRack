@@ -744,6 +744,17 @@ SceneBridge::CrashRestore SceneBridge::loadCrashedSession(const juce::File& scen
     return result;
 }
 
+bool SceneBridge::rigWasReplaced(const juce::String& result) {
+    return !result.startsWith(kLoadCancelled) && !result.startsWith(kRecallCancelled)
+        && !result.startsWith(kNotStarted);
+}
+
+juce::String SceneBridge::whyNotStarted(const juce::String& result) {
+    return result.startsWith(kNotStarted)
+               ? result.fromFirstOccurrenceOf(kNotStarted, false, false)
+               : juce::String();
+}
+
 void SceneBridge::applySessionUndo(const SessionUndo& undo, juce::String& saveName,
                                    std::vector<pluginrack::Scene>& scenes, int& activeScene,
                                    int& defaultScene, bool& namedSaveDirty) {
@@ -764,7 +775,7 @@ void SceneBridge::SessionUndoSlot::cancelRestore() {
 
 bool SceneBridge::SessionUndoSlot::finishRestore(const juce::String& restoreResult) {
     if (!pending_.has_value()) return false;
-    if (restoreResult.startsWith("Scene recall cancelled.")) {
+    if (!rigWasReplaced(restoreResult)) {
         pending_.reset();
         return false;
     }

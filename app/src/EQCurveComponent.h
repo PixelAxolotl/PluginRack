@@ -91,6 +91,7 @@ public:
     // Wheel over a node: Q for bells/shelves, slope for the high/low cuts.
     void mouseWheelMove(const juce::MouseEvent& e, const juce::MouseWheelDetails& wheel) override;
     void mouseUp(const juce::MouseEvent&) override { dragBand = -1; }
+    bool isDragging() const { return dragBand >= 0; }
 
 private:
     // Node colour by filter kind: shelves blue, bells green. The two filter

@@ -54,6 +54,25 @@ TEST_CASE("value recall carries strip record names") {
     REQUIRE(recalled.buses[0].recordName == "Plate");
 }
 
+TEST_CASE("value recall leaves alone what does not change") {
+    AudioEngine engine;
+    engine.addChannel();
+    engine.addBus("Bus");
+    const auto live = engine.makeScene();
+    const auto before = engine.getStructureRevision();
+    REQUIRE(engine.applySceneValues(live, live).isEmpty());
+    CHECK(engine.getStructureRevision() == before);
+
+    auto target = live;
+    target.channels[1].gainDb = -6.0f;
+    target.buses[0].trimDb = 3.0f;
+    REQUIRE(engine.applySceneValues(target, live).isEmpty());
+    const auto recalled = engine.makeScene();
+    CHECK(recalled.channels[0] == live.channels[0]);
+    CHECK(recalled.channels[1] == target.channels[1]);
+    CHECK(recalled.buses[0] == target.buses[0]);
+}
+
 TEST_CASE("record names are sanitized and drop a wav suffix") {
     AudioEngine engine;
     const auto channelId = engine.getChannels().front()->id;
@@ -81,6 +100,35 @@ TEST_CASE("the engine snaps illegal EQ slopes to the legal set") {
     const auto recalled = engine.makeScene().channels[0].eqBands;
     REQUIRE(recalled.size() == bands.size());
     CHECK(recalled[0].slopeDbPerOct == 48);
+}
+
+TEST_CASE("the engine keeps EQ bands within what can be saved") {
+    AudioEngine engine;
+    auto bands = pluginrack::defaultEqBands();
+    bands[1].gainDb = -40.0f; // a node dragged to the bottom of the graph
+    bands[2].gainDb = std::numeric_limits<float>::quiet_NaN();
+    bands[2].freqHz = 1.0e6f;
+    bands[2].q = 0.0f;
+    engine.setChannelEq(engine.getChannels().front()->id, bands);
+    engine.setOutputEq(engine.getOutputs().front()->id, bands);
+    CHECK(pluginrack::validate(engine.makeScene()).empty());
+}
+
+TEST_CASE("a side chain without a usable source does not stop saving") {
+    using Source = pluginrack::SideChainSource;
+    AudioEngine engine;
+    const auto channel = engine.getChannels().front()->id;
+    const auto output = engine.getOutputs().front()->id;
+    const auto bus = engine.addBus({});
+    const auto tap = pluginrack::SideChainTap::PostFader;
+    const auto probe = engine.addTestSideChainProbe(channel, Source::Output, output, tap);
+    REQUIRE(pluginrack::validate(engine.makeScene()).empty());
+    for (const auto& [source, id] : {std::pair{Source::Bus, 0u}, std::pair{Source::Channel, channel}}) {
+        engine.setPluginSideChain(channel, probe, source, id, tap, 0.0f);
+        CHECK(pluginrack::validate(engine.makeScene()).empty());
+    }
+    engine.setPluginSideChain(channel, probe, Source::Bus, bus, tap, 0.0f);
+    CHECK(engine.getChannels().front()->inserts.front()->sideChainSource == Source::Bus);
 }
 
 TEST_CASE("deleting a watched strip drops its watch entry so the scene saves") {

@@ -2,8 +2,12 @@
 
 #include <algorithm>
 #include <cmath>
+#include <type_traits>
 
 namespace pluginrack {
+
+using dsp::Pair;
+
 namespace {
 
 // The sibilance band lives inside the de-esser's own domain so a sweep cannot
@@ -108,27 +112,52 @@ void DeEsserProcessor::process(float* left, float* right, int frames) noexcept {
     // still boost the way the old formula did).
     const float thresholdGain = dsp::dbToGain(effect_.thresholdDb);
     const float minGain = dsp::dbToGain(-effect_.rangeDb);
-    for (int i = 0; i < frames; ++i) {
-        // Sanitize at the door: one non-finite sample used to poison the
-        // envelope and gain forever (and stay in the split forever).
-        const float inL = std::isfinite(left[i]) ? left[i] : 0.0f;
-        const float inR = std::isfinite(right[i]) ? right[i] : 0.0f;
-        // The detector reads the band it reduces; both splits read the
-        // untouched input so the two branches stay comparable.
-        const float bandL = split ? dsp::applyBiquadSample(inL, band_, s1L_, s2L_) : inL;
-        const float bandR = split ? dsp::applyBiquadSample(inR, band_, s1R_, s2R_) : inR;
-        const float detLevel = std::max(std::fabs(bandL), std::fabs(bandR));
-        envelope_ += (detLevel - envelope_) * (detLevel > envelope_ ? attack : release);
-        dsp::flushState(envelope_);
-        const float targetGain = envelope_ <= thresholdGain
-                                     ? 1.0f
-                                     : std::max(minGain, thresholdGain / envelope_);
-        const float gainRate = targetGain < gain_ ? attack : release;
-        gain_ += (targetGain - gain_) * gainRate;
-        dsp::flushState(gain_);
-        left[i] = split ? (inL - bandL) + bandL * gain_ : inL * gain_;
-        right[i] = split ? (inR - bandR) + bandR * gain_ : inR * gain_;
-    }
+    // Everything that changes per sample is in locals, and nothing below jumps:
+    // the band, the level and the gain each wait for their own last value only.
+    const Pair b0 = Pair::both(band_.b0);
+    const Pair b1 = Pair::both(band_.b1);
+    const Pair b2 = Pair::both(band_.b2);
+    const Pair a1 = Pair::both(band_.a1);
+    const Pair a2 = Pair::both(band_.a2);
+    Pair s1 = Pair::of(s1L_, s1R_);
+    Pair s2 = Pair::of(s2L_, s2R_);
+    float envelope = envelope_;
+    float gain = gain_;
+    // Sanitize at the door: one non-finite sample used to poison the envelope
+    // and gain forever (and stay in the split forever).
+    dsp::copySound(left, left, frames);
+    dsp::copySound(right, right, frames);
+    const auto run = [&](auto isSplit) {
+        for (int i = 0; i < frames; ++i) {
+            const Pair in = Pair::of(left[i], right[i]);
+            // The detector reads the band it reduces; both splits read the
+            // untouched input so the two branches stay comparable.
+            Pair band = in;
+            if constexpr (isSplit) {
+                band = b0 * in + s1;
+                s1 = b1 * in - a1 * band + s2;
+                s2 = b2 * in - a2 * band;
+            }
+            const float level = band.peak();
+            envelope += (level - envelope) * dsp::whereLess(envelope, level, attack, release);
+            const float reduced = dsp::whereLess(minGain, thresholdGain / envelope, thresholdGain / envelope, minGain);
+            const float target = dsp::whereLess(thresholdGain, envelope, reduced, 1.0f);
+            gain += (target - gain) * dsp::whereLess(target, gain, attack, release);
+            Pair out = band * Pair::both(gain);
+            if constexpr (isSplit) out = in - band + out;
+            left[i] = out.left();
+            right[i] = out.right();
+        }
+    };
+    if (split) run(std::true_type{});
+    else run(std::false_type{});
+    s1L_ = s1.left();
+    s1R_ = s1.right();
+    s2L_ = s2.left();
+    s2R_ = s2.right();
+    envelope_ = envelope;
+    gain_ = gain;
+    for (float* state : {&s1L_, &s1R_, &s2L_, &s2R_, &envelope_, &gain_}) dsp::flushState(*state);
     // Meter only: the per-sample write could only ever leave the value of the
     // last frame, so evaluate it once here with the original dB-domain helper.
     reductionDb_ = -deEsserStaticGainDb(dsp::gainToDb(envelope_), effect_);

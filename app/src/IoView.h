@@ -31,9 +31,13 @@ public:
     // Closes every effect window on the three boards. Strips hold engine
     // references, so this must run while the engine strips are still alive.
     void closeAllEffectWindows();
+    // See MixerComponent::dropStrip.
+    void dropStrip(std::uint32_t id, bool isChannel);
     // Device assignments changed in the engine (a background open finished);
     // update the strips in place instead of rebuilding them.
     void refreshDeviceStrips();
+    // See MixerComponent::refreshControlValues.
+    void refreshControlValues();
     // Stores the shared warning result and updates the active board only.
     void refreshWarnings(const pluginrack::SafetyWarnings& warnings);
 

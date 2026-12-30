@@ -12,6 +12,11 @@
 // and the latency budget can never disagree about what a stream is running on.
 inline juce::String deviceBackendTag(const juce::String& deviceType) {
     if (deviceType.isEmpty()) return {};
+#if defined(__linux__)
+    // The synthetic loopback type keeps its cross-platform identifier; the
+    // Linux capture behind it runs through PipeWire.
+    if (deviceType == "WASAPI Loopback") return "PipeWire";
+#endif
     const auto backend = pluginrack::deviceBackendOf(deviceType.toRawUTF8());
     const auto tag = pluginrack::deviceBackendTag(backend);
     return tag.empty() ? deviceType : juce::String(tag.data(), static_cast<int>(tag.size()));

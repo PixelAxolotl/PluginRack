@@ -10,6 +10,7 @@
 // Only the Linux build with libpipewire available compiles this; WasapiLoopbackCapture.cpp
 // holds the Windows reader and the stub for every other build.
 
+#include "BackendLogGate.h"
 #include "WasapiLoopbackCapture.h"
 
 #if ! JUCE_WINDOWS && defined (PLUGINRACK_HAVE_PIPEWIRE)
@@ -21,6 +22,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdarg>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -29,10 +32,79 @@
 
 namespace {
 
+pluginrack::BackendLogGate& pipewireGate()
+{
+    static pluginrack::BackendLogGate gate;
+    return gate;
+}
+
+void writePipewireLog (const char* fmt, va_list args)
+{
+    if (fmt == nullptr)
+        return;
+    char text[1024];
+    std::vsnprintf (text, sizeof (text), fmt, args);
+    if (pipewireGate().shouldLog (text))
+        std::fprintf (stderr, "%s\n", text);
+}
+
+void pipewireLog (void*, spa_log_level, const char*, int, const char*,
+                  const char* fmt, ...)
+{
+    if (fmt == nullptr)
+        return;
+    va_list args;
+    va_start (args, fmt);
+    writePipewireLog (fmt, args);
+    va_end (args);
+}
+
+void pipewireLogV (void*, spa_log_level, const char*, int, const char*,
+                   const char* fmt, va_list args)
+{
+    writePipewireLog (fmt, args);
+}
+
+void pipewireLogTopic (void*, spa_log_level, const spa_log_topic*, const char*, int,
+                       const char*, const char* fmt, ...)
+{
+    if (fmt == nullptr)
+        return;
+    va_list args;
+    va_start (args, fmt);
+    writePipewireLog (fmt, args);
+    va_end (args);
+}
+
+void pipewireLogTopicV (void*, spa_log_level, const spa_log_topic*, const char*, int,
+                        const char*, const char* fmt, va_list args)
+{
+    writePipewireLog (fmt, args);
+}
+
+void pipewireTopicInit (void*, spa_log_topic*) {}
+
+const spa_log_methods pipewireLogMethods = {
+    SPA_VERSION_LOG_METHODS,
+    pipewireLog,
+    pipewireLogV,
+    pipewireLogTopic,
+    pipewireLogTopicV,
+    pipewireTopicInit
+};
+
+spa_log pipewireLogSink = {
+    { SPA_TYPE_INTERFACE_Log, SPA_VERSION_LOG, { &pipewireLogMethods, nullptr } },
+    SPA_LOG_LEVEL_WARN
+};
+
 void initPipewireOnce()
 {
     static std::once_flag once;
-    std::call_once (once, [] { pw_init (nullptr, nullptr); });
+    std::call_once (once, [] {
+        pw_log_set (&pipewireLogSink);
+        pw_init (nullptr, nullptr);
+    });
 }
 
 struct GraphNode
@@ -188,6 +260,7 @@ juce::StringArray listRunningApps()
         return apps;
     auto* context = pw_context_new (pw_main_loop_get_loop (loop), nullptr, 0);
     auto* core = context != nullptr ? pw_context_connect (context, nullptr, 0) : nullptr;
+    pipewireGate().setAvailable (core != nullptr);
     if (core != nullptr)
     {
         GraphWatcher watcher;

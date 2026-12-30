@@ -1,4 +1,5 @@
 #include "IoView.h"
+#include "PlatformUi.h"
 
 namespace {
 constexpr int kTabWidth = 96;
@@ -125,6 +126,10 @@ void IoView::closeAllEffectWindows() {
     busesBoard.closeAllEqWindows();
 }
 
+void IoView::dropStrip(std::uint32_t id, bool isChannel) {
+    for (auto* board : { &inputsBoard, &outputsBoard, &busesBoard }) board->dropStrip(id, isChannel);
+}
+
 void IoView::rebuild() {
     inputsDirty_ = true;
     outputsDirty_ = true;
@@ -154,6 +159,11 @@ void IoView::refreshDeviceStrips() {
     if (!inputsDirty_) inputsBoard.refreshStrips();
     if (!outputsDirty_) outputsBoard.refreshStrips();
     if (!busesDirty_) busesBoard.refreshStrips();
+}
+
+void IoView::refreshControlValues() {
+    // A tab that has to be rebuilt holds no strips.
+    for (auto* board : { &inputsBoard, &outputsBoard, &busesBoard }) board->refreshControlValues();
 }
 
 MixerComponent& IoView::activeBoard() {
@@ -196,12 +206,6 @@ void IoView::paint(juce::Graphics& g) {
     g.fillAll(theme::bg());
     g.setColour(theme::dim());
     g.setFont(theme::ui::captionFont());
-    g.drawFittedText(
-        "System loopback (WASAPI) is capture-only and never owns the clock. It captures "
-        "the Windows default multimedia output, so playback sent to another endpoint can "
-        "read silence. \"App audio\" inputs capture one running app on any output (Windows 11, or "
-        "Linux with PipeWire); "
-        "the app still plays on its own output unless you mute it in Windows. Restoring a "
-        "rewritten endpoint format is unit-tested only.",
+    g.drawFittedText(juce::String(platform_ui::ioPageNote()),
         noteBounds, juce::Justification::centredLeft, 3);
 }

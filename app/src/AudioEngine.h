@@ -1,6 +1,7 @@
 #pragma once
 
 #include "AnalyzerConfig.h"
+#include "DiskScan.h"
 
 #include <JuceHeader.h>
 
@@ -16,6 +17,7 @@
 #include <vector>
 
 #include <pluginrack/AudioTelemetry.h>
+#include <pluginrack/AutoReload.h>
 #include <pluginrack/ClockFailover.h>
 #include <pluginrack/DeviceCache.h>
 #include <pluginrack/EqEngine.h>
@@ -180,6 +182,12 @@ public:
         // UI thread: copy the newest maxFrames samples (oldest first) of one
         // side into destL/destR; dest capacity is assumed to be maxFrames.
         void snapshot(bool postEq, float* destL, float* destR, int maxFrames) const noexcept;
+        // For a window that is open for longer: whoever else showed this tap
+        // (a rack card, the same window elsewhere) switches it off on leaving.
+        void snapshotArmed(bool postEq, float* destL, float* destR, int maxFrames) {
+            if (mode.get() != kPost) setMode(kPost);
+            snapshot(postEq, destL, destR, maxFrames);
+        }
 
         juce::AudioBuffer<float> pre;
         juce::AudioBuffer<float> post;
@@ -761,7 +769,7 @@ public:
         std::uint32_t maxInsertId = 0;
         juce::String maxInsertName;
         double maxInsertMs = 0.0;
-        bool valid = false;
+        bool valid = false; // false only when no open output owns the clock
         // Measured input-to-output latency: the click's loop plus the capture
         // read delay and plugin chain it never passes through. Comparable
         // with totalMs; unexpectedMs is their difference.
@@ -777,7 +785,6 @@ public:
     };
 
     struct FifoDiagnostics {
-        bool valid = false;
         std::uint64_t inputOverruns = 0;
         std::uint64_t inputUnderruns = 0;
         std::uint64_t inputDroppedFrames = 0;
@@ -787,10 +794,9 @@ public:
         std::uint64_t renderMisses = 0;
     };
 
-    // One try-lock read of strip counts and stream health, for diagnostics that
-    // must not take a blocking lock per strip.
+    // Strip counts and stream health in one read, for diagnostics that must not
+    // take a lock per strip.
     struct SupportSnapshot {
-        bool valid = false;
         int channels = 0;
         int outputs = 0;
         int inserts = 0;
@@ -842,7 +848,8 @@ public:
     void reopenInputsAsync();
     bool isOpeningDevices() const {
         return openingDevices_.load(std::memory_order_relaxed)
-            || changingDevice_.load(std::memory_order_relaxed);
+            || changingDevice_.load(std::memory_order_relaxed)
+            || inputPicks_.load(std::memory_order_relaxed) > 0;
     }
     int getDeviceOpenProgress() const { return deviceOpenProgress_.load(std::memory_order_relaxed); }
     int getDeviceOpenTotal() const { return deviceOpenTotal_.load(std::memory_order_relaxed); }
@@ -929,7 +936,10 @@ public:
     // Armed strips for the disk-usage estimate shown before recording.
     std::vector<pluginrack::RecordTrackSpec> getArmedTrackSpecs() const;
     // Persisted by Main.cpp through the user settings, not by scenes.
-    void setRecordFolder(const juce::String& folder) { recordFolder_ = folder; }
+    void setRecordFolder(const juce::String& folder) {
+        recordFolder_ = folder;
+        listRecordedTakes(0); // read ahead, so the first menu has the list
+    }
     juce::String getRecordFolder() const { return recordFolder_; }
     void setRecordFormat(const pluginrack::RecordFormat& format) { recordFormat_ = format; }
     pluginrack::RecordFormat getRecordFormat() const { return recordFormat_; }
@@ -1023,24 +1033,37 @@ public:
     void seekAllLinked(double seconds);
     void setAllLinkedLoop(bool loop);
     bool playAllLinked();
+    // What one press of a Play button on the Record tab links: each recorded
+    // track with the channel it goes to. Tracks the last press linked and this
+    // one did not are unlinked, or they would play along; links made by hand
+    // stay. playAllLinked() is left to the caller.
+    struct PlayLinkResult {
+        int linked = 0;
+        juce::StringArray errors;
+    };
+    PlayLinkResult linkPlayTracks(const std::vector<std::pair<std::uint32_t, juce::File>>& tracks);
     void pauseAllLinked();
     void stopAllLinked();
     int getLinkedPlaybackCount() const;
     bool isAnyLinkedPlaying() const;
     // Take folders under the record folder (<yyyymmdd_hhmmss>), newest first.
     juce::Array<juce::File> listRecordedTakes(int maxTakes = 20) const;
+    // False while the list lacks the folder's first read or the last take.
+    bool recordedTakesListed() const;
     // Message thread, ~250 ms: opens players that a scene restore or an engine
     // rate change left missing. Cheap when nothing needs doing.
     void refreshPlaybackSources();
 
-    // Auto-reload: the watcher lives in Settings, but the flag and the watched
-    // strips are session state, so they belong to the engine that saves them.
+    // Auto-reload: the flag and the watched strips are session state, so they
+    // belong to the engine that saves them.
     void setAutoReloadDevices(bool enabled);
     bool getAutoReloadDevices() const { return autoReloadDevices_.load(); }
     // Rack insert thumbnails: takes effect on the next UI tick, never reopens
     // a stream, so it is set straight from Settings instead of being staged.
     void setRackThumbnailFps(int fps);
     int getRackThumbnailFps() const { return rackThumbnailFps_.load(); }
+    // Running outputs only take over what an open decides when they are opened again.
+    void markOutputsForReopen();
     void setWatchedDevices(const std::vector<pluginrack::WatchedDevice>& devices);
     std::vector<pluginrack::WatchedDevice> getWatchedDevices() const;
     // Drops watched entries whose channel or output strip no longer exists, so
@@ -1086,6 +1109,12 @@ public:
         bool quiet = false;
     };
     std::vector<ReloadableDevice> getReloadableDevices() const;
+    // Several channels can share an input device and any of them may be the one
+    // that was watched, so an input counts by its device and an output by its strip.
+    bool isDeviceWatched(const ReloadableDevice& device) const;
+    // Message thread, a few times a second, from as many windows as there are:
+    // opens watched devices again that fail. See pluginrack::AutoReload.
+    void pollAutoReload(std::uint32_t nowMs);
     // Reopens one device on the background opener. If it refuses, the current
     // stream is kept (the old playback/capture is only replaced on success).
     void reloadDeviceAsync(const ReloadableDevice& device);
@@ -1154,6 +1183,10 @@ public:
     // across a device probe, and the scene validator needs at least one
     // channel, so the last strip cannot be removed.
     juce::String removeChannel(std::uint32_t channelId);
+    // Called on the message thread just before a channel, output or bus is
+    // freed, and only when it really will be. Several boards and two windows
+    // can show the same strip; whatever refers to it has to let go here.
+    std::function<void(std::uint32_t id, bool isChannel)> onStripRemoving;
     // Moves a channel to scene-order position targetIndex (clamped). The mixer's
     // drag handle calls this; the engine order is what scenes save, so the new
     // arrangement survives a save/load. Channel objects never move in memory
@@ -1178,12 +1211,10 @@ public:
     // True for the single output strip whose stream currently drives the
     // engine clock; the mixer paints its status dot blue.
     bool isClockOutput(std::uint32_t outputId) const;
+    // On the message thread these never wait for a scan: they return the last
+    // list and refresh it in the background when it is stale.
     juce::StringArray getAvailableInputDevices() const;
     juce::StringArray getAvailableOutputDevices() const;
-    // UI variants: never scan on the calling thread. They return the last
-    // snapshot and refresh it in the background when it is stale.
-    juce::StringArray getAvailableInputDevicesForUi() const;
-    juce::StringArray getAvailableOutputDevicesForUi() const;
     // ASIO drivers this build can reach; empty means "Force ASIO" is a no-op.
     juce::StringArray getAsioDeviceNames() const;
     // Points the clock output at the ASIO device that corresponds to the
@@ -1344,7 +1375,8 @@ public:
     void setSendGain(std::uint32_t channelId, std::uint32_t outputId, float gainDb);
     void setSendGainL(std::uint32_t channelId, std::uint32_t outputId, float gainDb);
     void setSendGainR(std::uint32_t channelId, std::uint32_t outputId, float gainDb);
-    // Patches drag-and-drop: create a 0 dB route if absent, then move its tap.
+    // Patches drag-and-drop: create a 0 dB route if absent or off, else keep its
+    // level, then move its tap.
     // removeSend erases the route so the output stops receiving the channel.
     void connectSend(std::uint32_t channelId, std::uint32_t outputId,
                      const pluginrack::Tap& tap);
@@ -1431,6 +1463,9 @@ public:
                                      const std::vector<pluginrack::FeedbackSuppressorEffect>& effects);
     void setChannelSpectralDenoisers(std::uint32_t channelId,
                                      const std::vector<pluginrack::SpectralDenoiserEffect>& effects);
+    // Listen plays only what the denoiser takes out. It belongs to the open
+    // editor: left on, a strip sends nothing but noise and nothing shows why.
+    void endDenoiserListen(std::uint32_t stripId, bool isOutput);
     void setOutputSpectralDenoisers(std::uint32_t outputId,
                                     const std::vector<pluginrack::SpectralDenoiserEffect>& effects);
     // Test-tone generator chain items.
@@ -1479,7 +1514,7 @@ public:
     // Lock-free mirror of getSampleRate for the UI timers. The engine rate is
     // published to atomicSampleRate_ wherever currentSampleRate is written
     // (the clock output's open path), so a view can follow it without taking
-    // stateLock; getLatencyReport() is a try-lock and can fail.
+    // stateLock.
     double getCurrentSampleRate() const noexcept {
         return atomicSampleRate_.load(std::memory_order_relaxed);
     }
@@ -1583,9 +1618,8 @@ public:
         int remainingMs = 0;
     };
     // Guided search for the smallest buffer this device survives: it steps the
-    // size down one notch, watches for real audio events, and reverts to the
-    // starting size on the first failure. Every step goes through
-    // applyDeviceSettings, so a refused size still restores the previous one.
+    // size down one notch, watches for real audio events, and puts the sizes it
+    // found back on the first failure.
     void startLatencyProfile();
     void cancelLatencyProfile();
     // Call from a UI timer while the search is active.
@@ -1735,6 +1769,11 @@ private:
         std::uint32_t maxChannelId = 0;
         std::uint32_t maxOutputId = 0;
         bool openDevicesNow = false;
+        // Scenes written before schema 4 carry no tuning block, and loading
+        // one leaves the live settings alone.
+        std::optional<pluginrack::AudioSettings> audio;
+        bool listenSolo = false;
+        bool listenAfterFader = false;
         // A scene recall keeps the device streams and their render hook alive;
         // only a full load that may reopen devices parks the clock.
         bool keepClockRunning = false;
@@ -1785,6 +1824,11 @@ private:
     // The two commit shapes. The dispatcher above picks one per job.
     juce::String commitSceneRestoreWholeRig();
     juce::String commitSceneRestorePerStrip();
+    // Both need stateLock. The tuning goes in while the old strips are still in
+    // place, so their streams are the ones told to reopen; the solo mode goes
+    // in with the strips whose solo buttons it reads.
+    void applyRestoreTuningLocked(const SceneRestoreJob& job);
+    void applyRestoreSoloModeLocked(const SceneRestoreJob& job);
     // True when the job keeps every strip the live rig already has, in the
     // same order, so a per-strip swap can publish the target order once and
     // then replace one channel at a time.
@@ -1814,10 +1858,23 @@ private:
     };
     LatencyPollTimer latencyPollTimer{*this};
     void pruneDetachedSends();
+    // Tap and landing of channel to bus sends that were switched off, by
+    // {channel, bus}. Under stateLock; a scene starts without any.
+    std::map<std::pair<std::uint32_t, std::uint32_t>, std::pair<pluginrack::Tap, pluginrack::Tap>>
+        droppedBusSendTaps_;
 
+    template <typename Strip, typename Effect, typename Processor>
+    void setStripEffects(Strip* (AudioEngine::*find)(std::uint32_t), std::uint32_t stripId,
+                         std::vector<Effect> Strip::*stored, std::vector<Processor> Strip::*running,
+                         const std::vector<Effect>& effects);
     Channel* findChannel(std::uint32_t channelId);
     // Locked copy of a recording channel's player (null when it has none).
     std::shared_ptr<pluginrack::FilePlayer> findPlayer(std::uint32_t channelId) const;
+    // The two halves of linking a recording, without the device job: each says
+    // when a live input is left to reopen, so several changes share one job.
+    juce::String linkPlaybackFile(std::uint32_t channelId, const juce::File& file,
+                                  bool& reopenLiveInputs);
+    bool unlinkPlayback(std::uint32_t channelId, bool restoreLiveInput);
     InsertSlot* findInsert(std::uint32_t channelId, std::uint32_t insertId);
     Output* findOutput(std::uint32_t outputId);
     InsertSlot* findOutputInsert(std::uint32_t outputId, std::uint32_t insertId);
@@ -1863,7 +1920,12 @@ private:
     // the full list).
     void rebuildRenderPlan(Channel& channel, double sampleRate);
     void rebuildRenderPlan(Output& output, double sampleRate);
-    void rebuildAllRenderPlansLocked();
+    // Every strip at once. The alignment between strips is worked out one time at
+    // the end, not once per strip: audio waits while this runs.
+    void rebuildAllRenderPlansLocked(double sampleRate);
+    // The strip's own part of a rebuild, without that alignment.
+    template <typename Strip>
+    void rebuildStripPlan(Strip& strip, double sampleRate);
     // Retargets every patch tap that names a row this output/bus strip no
     // longer has: destination taps fall back to the pre-chain sum, source
     // taps to post-fader, so no patch names a dead row (the latency refresh
@@ -2082,9 +2144,38 @@ private:
                                     bool allowClockReopenOnMessageThread);
     void openStripsDevicesNow(const std::function<bool()>& shouldExit, bool forceInputs,
                               bool allowClockReopenOnMessageThread);
-    // Returns false when a job is already running; the caller then leaves its
-    // work to that job through inputsReopenPending_ (or simply retries later).
-    bool startDeviceJob(std::function<void(const std::function<bool()>&)> job);
+    // Who is opening devices. The openers keep bare Channel and Output pointers
+    // across driver calls, so nothing else may open a device or change the strips
+    // meanwhile. Input picks are the exception: several may run side by side.
+    enum class DeviceWork { job, outputChange, inputPick };
+    // Returns false while other work is in the way.
+    bool claimDevices(DeviceWork work);
+    // Returns true when an input pass was asked for meanwhile. The devices are
+    // then already claimed for it as a job, and the caller has to run that job.
+    bool releaseDevices(DeviceWork work);
+    // Holds the devices for a change that runs on the caller's thread.
+    class DeviceClaim {
+    public:
+        DeviceClaim(AudioEngine& engine, DeviceWork work)
+            : engine_(engine), work_(work), held_(engine.claimDevices(work)) {}
+        ~DeviceClaim() {
+            if (held_ && engine_.releaseDevices(work_))
+                engine_.launchDeviceJob([&engine = engine_](const auto&) { engine.prepareInputs(); });
+        }
+        DeviceClaim(const DeviceClaim&) = delete;
+        DeviceClaim& operator=(const DeviceClaim&) = delete;
+        explicit operator bool() const { return held_; }
+
+    private:
+        AudioEngine& engine_;
+        const DeviceWork work_;
+        const bool held_;
+    };
+    using DeviceJob = std::function<void(const std::function<bool()>&)>;
+    // Returns false, without running the job, while the devices are in use.
+    bool startDeviceJob(DeviceJob job);
+    // Runs a job for which the devices are already claimed.
+    void launchDeviceJob(DeviceJob job);
     // Tracks which endpoints are mid-open so the UI can show them all.
     void beginDeviceOpen(const juce::String& label);
     void endDeviceOpen(const juce::String& label);
@@ -2132,6 +2223,11 @@ private:
     // keep rendering on a free-running internal clock when none qualifies.
     // Called from the message-thread availability watchdog; never silent.
     void handleClockLoss();
+    // The clock output was removed or set to None: hands the clock over, or
+    // leaves the session without one when no other output is open.
+    void giveUpClock();
+    // Requires stateLock.
+    void stopDuplexInputLocked();
     void startInternalClock(int sampleRate);
     void stopInternalClock();
     // Records and persists what one endpoint cost and negotiated. Worker
@@ -2235,12 +2331,21 @@ private:
     // Serialises start and stop: the device worker can end a take too.
     juce::CriticalSection recordControlLock_;
     // listRecordedTakes() is polled by views; rescan at most every 2 s.
-    mutable juce::Array<juce::File> takeCache_;
-    mutable juce::String takeCacheFolder_;
-    mutable juce::uint32 takeCacheTime_ = 0;
+    struct TakeList {
+        juce::String folder;
+        juce::Array<juce::File> takes;
+        int ended = 0; // takesEnded_ when the read began
+    };
+    std::atomic<int> takesEnded_{0}; // the device worker ends takes too
+    mutable int takeScanEnded_ = 0;
+    mutable DiskScan<TakeList> takeScan_;
+    mutable juce::String takeScanFolder_;
+    mutable juce::uint32 takeScanTime_ = 0;
     // Starts every recording channel on one render block; beginBlock() runs at
     // the top of each render pass. Members are the Channel::player objects.
     pluginrack::PlaybackGroup playbackGroup_;
+    // Channel id and file of each link a Play button made. Session only.
+    std::vector<std::pair<std::uint32_t, juce::String>> playLinks_;
     pluginrack::RecordFormat recordFormat_;
     juce::String recordFolder_;
     std::atomic<bool> recordInterrupted_{false};
@@ -2264,8 +2369,16 @@ private:
     pluginrack::LatencyProfile latencyProfile_;
     std::uint32_t latencyProfileLastMs_ = 0;
     std::uint64_t latencyProfileLastEvents_ = 0;
-    bool latencyProfileAwaitingOpen_ = false;
-    int latencyProfileRequested_ = 0;
+    // Devices are reopening, or did so a moment ago.
+    bool latencyProfileSettling_ = false;
+    std::uint32_t latencyProfileReopenedMs_ = 0;
+    std::size_t latencyProfileErrors_ = 0; // strips without their device so far
+    // The sizes to go back to.
+    int latencyProfileInputBuffer_ = 0;
+    int latencyProfileOutputBuffer_ = 0;
+    // Tells the search what was heard since the last look and does what it asks.
+    void advanceLatencyProfile(int events, double elapsedMs);
+    void restoreLatencyProfileBuffers();
     // Lock-free playback snapshot for the render-miss silence path. Slots are
     // published under stateLock and a replaced playback stays allocated in
     // retiredOutputs_ until reclaimRetiredOutputs() proves the audio thread
@@ -2315,19 +2428,23 @@ private:
     // Background device opener (startup path). Kept last so its lifetime ends
     // before the strips it reports on.
     std::unique_ptr<DeviceOpenThread> deviceOpenThread_;
+    // Guards the claims below, the thread above and inputsReopenPending_. The
+    // flags are atomics only so that the busy checks need no lock.
+    juce::CriticalSection deviceClaimLock_;
     // Cleared in the destructor so a prepare callback posted from the device
     // worker cannot run against a destroyed engine.
     std::shared_ptr<std::atomic<bool>> prepareAliveToken_ =
         std::make_shared<std::atomic<bool>>(true);
     std::atomic<bool> openingDevices_{false};
-    // A synchronous single-output change (the device menu) claims this slot
-    // instead of openingDevices_. Public busy guards see either flag, while
-    // the startup-only size/prepare branches read openingDevices_ directly.
+    // Changes that run on the caller's thread (the device menus) instead of the
+    // device worker. The startup-only size/prepare branches read
+    // openingDevices_ directly.
     std::atomic<bool> changingDevice_{false};
-    // A mapping edit arrived while a device job was already running; that job
-    // may have read the old channel state, so the inputs get one more pass
-    // when it finishes instead of the edit being dropped.
-    std::atomic<bool> inputsReopenPending_{false};
+    std::atomic<int> inputPicks_{0};
+    // A mapping edit arrived while the devices were in use. That work may have
+    // read the old channel state, so the inputs get one more pass when it ends.
+    bool inputsReopenPending_ = false;
+    bool devicesShutDown_ = false; // the engine is going away: no new claims
     std::atomic<int> deviceOpenProgress_{0};
     std::atomic<int> deviceOpenTotal_{0};
     std::atomic<bool> deviceOpenFinished_{false};
@@ -2385,6 +2502,7 @@ private:
     std::atomic<int> rackThumbnailFps_{15};
     juce::CriticalSection watchedDevicesLock_;
     std::vector<pluginrack::WatchedDevice> watchedDevices_;
+    std::map<juce::String, pluginrack::AutoReload> autoReloads_; // message thread
 
     // Round-trip latency measurement state.
     std::atomic<bool> latencyMeasureActive_{false};

@@ -182,6 +182,12 @@ void DeEsserWindow::syncPresetLabel() {
 }
 
 void DeEsserWindow::setBypassed(bool b) { effect.bypassed = b; enableButton.setToggleState(!b, juce::dontSendNotification); }
+void DeEsserWindow::setEffect(const DeEsserEffect& newEffect) {
+    effect = newEffect;
+    syncControls();
+    setBypassed(effect.bypassed);
+    syncPresetLabel();
+}
 void DeEsserWindow::setAnalyzerMode(int m) { if (m == 0) stopTimer(); else startTimer(33); }
 
 void DeEsserWindow::timerCallback() {
@@ -240,7 +246,7 @@ void DeEsserWindow::paint(juce::Graphics& g) {
     theme::ui::drawWindowHeader(
         g, getLocalBounds().reduced(theme::ui::kEffectPad)
                .removeFromTop(theme::ui::kEffectHeaderH));
-    theme::ui::drawDeck(g, *this, { &freq, &q, &threshold, &range, &attack, &release });
+    theme::ui::drawDeck(g, *this, { &freq, &q, &threshold, &range, &attack, &release }, &graph);
 }
 
 void DeEsserWindow::lookAndFeelChanged() {

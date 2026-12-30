@@ -35,6 +35,11 @@
 // the statements that read it spelled the way they always were.
 using audioengine_detail::kLatencyMeasureTimeoutMs;
 
+namespace {
+// How long reopened devices run before the buffer search listens to them.
+constexpr std::uint32_t kLatencyProfileSettleMs = 1000;
+}
+
 void AudioEngine::refreshLatencyAlignmentLocked() {
     for (auto& output : outputs) {
         output->cachedIncomingLatencySamples = 0;
@@ -412,12 +417,6 @@ void AudioEngine::refreshLatencyAlignmentLocked() {
                                          std::memory_order_relaxed);
 }
 
-void AudioEngine::rebuildAllRenderPlansLocked() {
-    for (auto& channel : channels) rebuildRenderPlan(*channel, currentSampleRate);
-    for (auto& output : outputs) rebuildRenderPlan(*output, currentSampleRate);
-    for (auto& bus : buses) rebuildRenderPlan(*bus, currentSampleRate);
-}
-
 void AudioEngine::pollPluginLatencyChanges() {
     reclaimRetiredOutputs();
     std::vector<InsertSlot*> changed;
@@ -438,13 +437,15 @@ void AudioEngine::pollPluginLatencyChanges() {
     }
     if (changed.empty()) return;
 
-    // Probe outside the lock: a child-backed slot can wait on its process. On
-    // a failed probe the revision stays unseen, so the next tick retries
-    // instead of keeping a stale latency for the session.
+    // A child-backed slot has nothing to ask: its value came with the audio
+    // block that raised the revision. For the others, on a failed probe the
+    // revision stays unseen, so the next tick retries instead of keeping a
+    // stale latency for the session.
     bool refreshed = false;
     for (auto* insert : changed) {
         const auto revision = insert->pluginHost.getLatencyRevision();
-        if (!insert->pluginHost.refreshLatencyCache()) continue;
+        if (insert->pluginHost.rendererMode() != 1
+            && !insert->pluginHost.refreshLatencyCache()) continue;
         insert->latencySamples.store(insert->pluginHost.getLatencySamples());
         insert->seenLatencyRevision = revision;
         refreshed = true;
@@ -452,7 +453,7 @@ void AudioEngine::pollPluginLatencyChanges() {
     if (!refreshed) return;
 
     const juce::ScopedLock lock(stateLock);
-    rebuildAllRenderPlansLocked();
+    rebuildAllRenderPlansLocked(currentSampleRate);
 }
 
 void AudioEngine::republishPluginLatencies() {
@@ -484,78 +485,80 @@ void AudioEngine::republishPluginLatencies() {
     if (!changed) return;
 
     const juce::ScopedLock lock(stateLock);
-    rebuildAllRenderPlansLocked();
+    rebuildAllRenderPlansLocked(currentSampleRate);
 }
 
 void AudioEngine::startLatencyProfile() {
-    const auto diagnostics = getFifoDiagnostics();
-    latencyProfileLastEvents_ = diagnostics.inputUnderruns + diagnostics.inputOverruns
-                              + diagnostics.outputUnderruns + diagnostics.outputLowWatermarks
-                              + diagnostics.renderMisses;
     const int startBuffer = currentBufferSize > 0 ? currentBufferSize : 480;
+    // "Auto" would keep the size the search opened last, so going back to it
+    // means the size that is running now.
+    const auto settings = getDeviceSettings();
+    latencyProfileInputBuffer_ = settings.inputBuffer > 0 ? settings.inputBuffer : startBuffer;
+    latencyProfileOutputBuffer_ = settings.outputBuffer > 0 ? settings.outputBuffer : startBuffer;
+    latencyProfileErrors_ = getDeviceErrors().size();
     latencyProfile_.start(startBuffer, pluginrack::LatencyProfile::Config{});
-    latencyProfileLastMs_ = juce::Time::getMillisecondCounter();
-    latencyProfileAwaitingOpen_ = false;
-    (void) takeDeviceOpenErrors();
-    tickLatencyProfile();
+    advanceLatencyProfile(0, 0.0);
 }
 
 void AudioEngine::cancelLatencyProfile() {
     if (!latencyProfile_.status().active) return;
-    const int startBuffer = latencyProfile_.status().startBuffer;
     latencyProfile_.cancel();
-    latencyProfileAwaitingOpen_ = false;
-    if (startBuffer > 0) {
+    restoreLatencyProfileBuffers();
+}
+
+void AudioEngine::restoreLatencyProfileBuffers() {
+    auto settings = getDeviceSettings();
+    settings.inputBuffer = latencyProfileInputBuffer_;
+    settings.outputBuffer = latencyProfileOutputBuffer_;
+    applyDeviceSettings(settings);
+}
+
+void AudioEngine::advanceLatencyProfile(int events, double elapsedMs) {
+    using Action = pluginrack::LatencyProfile::Action;
+    const auto action = latencyProfile_.tick(events, elapsedMs);
+    if (action == Action::Apply) {
         auto settings = getDeviceSettings();
-        settings.inputBuffer = startBuffer;
-        settings.outputBuffer = startBuffer;
+        settings.inputBuffer = latencyProfile_.status().currentBuffer;
+        settings.outputBuffer = settings.inputBuffer;
         applyDeviceSettings(settings);
+        latencyProfileSettling_ = true;
+        latencyProfileReopenedMs_ = juce::Time::getMillisecondCounter();
+    } else if (action == Action::Revert) {
+        restoreLatencyProfileBuffers();
     }
 }
 
 AudioEngine::LatencyProfileState AudioEngine::tickLatencyProfile() {
     if (!latencyProfile_.status().active) return getLatencyProfileState();
 
+    // Reopening a device drops audio, whatever its size. Nothing counts until
+    // the devices have run again for a moment.
     const auto now = juce::Time::getMillisecondCounter();
-    const double elapsedMs = latencyProfileLastMs_ == 0
-                                 ? 0.0
-                                 : static_cast<double>(now - latencyProfileLastMs_);
-    latencyProfileLastMs_ = now;
+    if (isOpeningDevices()) {
+        latencyProfileSettling_ = true;
+        latencyProfileReopenedMs_ = now;
+    }
+    if (latencyProfileSettling_ && now - latencyProfileReopenedMs_ < kLatencyProfileSettleMs)
+        return getLatencyProfileState();
 
-    const auto diagnostics = getFifoDiagnostics();
-    const auto events = diagnostics.inputUnderruns + diagnostics.inputOverruns
-                      + diagnostics.outputUnderruns + diagnostics.outputLowWatermarks
-                      + diagnostics.renderMisses;
-    // A device reload can reset counters; never treat that as negative input.
-    const auto delta = events >= latencyProfileLastEvents_ ? events - latencyProfileLastEvents_ : 0;
+    const auto fifo = getFifoDiagnostics();
+    const auto events = fifo.inputUnderruns + fifo.inputOverruns + fifo.outputUnderruns
+                      + fifo.outputLowWatermarks + fifo.renderMisses;
+    if (std::exchange(latencyProfileSettling_, false)) {
+        latencyProfileLastMs_ = now;
+        latencyProfileLastEvents_ = events;
+        // The driver has the last word on the size. A step is refused when it
+        // cost a strip its device; one that was missing before proves nothing.
+        const auto errors = getDeviceErrors().size();
+        latencyProfile_.onApplied(currentBufferSize, errors > latencyProfileErrors_);
+        latencyProfileErrors_ = errors;
+    }
+    // A reopened stream counts from zero again; that is not a negative glitch.
+    const auto heard = events - juce::jmin(events, latencyProfileLastEvents_);
+    const auto elapsedMs = static_cast<double>(now - latencyProfileLastMs_);
     latencyProfileLastEvents_ = events;
-
-    // The step we applied last tick has finished opening: that is the only
-    // point where a refusal is attributable to this step.
-    if (latencyProfileAwaitingOpen_ && !isOpeningDevices()) {
-        latencyProfileAwaitingOpen_ = false;
-        const bool refused = !takeDeviceOpenErrors().isEmpty();
-        latencyProfile_.onApplied(latencyProfileRequested_, refused);
-    }
-
-    const auto action = latencyProfile_.tick(
-        static_cast<int>(juce::jmin<std::uint64_t>(delta, 1000)), elapsedMs);
-    if (action == pluginrack::LatencyProfile::Action::Apply) {
-        const int target = latencyProfile_.status().currentBuffer;
-        auto settings = getDeviceSettings();
-        settings.inputBuffer = target;
-        settings.outputBuffer = target;
-        latencyProfileRequested_ = target;
-        (void) takeDeviceOpenErrors();
-        applyDeviceSettings(settings);
-        latencyProfileAwaitingOpen_ = true;
-    } else if (action == pluginrack::LatencyProfile::Action::Revert) {
-        auto settings = getDeviceSettings();
-        const int target = latencyProfile_.status().startBuffer;
-        settings.inputBuffer = target;
-        settings.outputBuffer = target;
-        applyDeviceSettings(settings);
-    }
+    latencyProfileLastMs_ = now;
+    advanceLatencyProfile(static_cast<int>(juce::jmin<std::uint64_t>(heard, 1000)), elapsedMs);
     return getLatencyProfileState();
 }
 
@@ -746,12 +749,11 @@ bool insertIsInChain(const Strip& strip, std::uint32_t insertId) {
 } // namespace
 
 AudioEngine::LatencyReport AudioEngine::getLatencyReport() const {
+    // These readers wait for the lock. render() holds it for the whole block, so
+    // under load a try-lock fails most of the time, and a report full of zeros
+    // reads as "no device" and as counters that went backwards.
+    const juce::ScopedLock lock(stateLock);
     LatencyReport report;
-    const juce::ScopedTryLock lock(stateLock);
-    if (!lock.isLocked()) {
-        report.valid = false;
-        return report;
-    }
 
     // A channel is an input path when it reads a capture ring or is fed by the
     // clock's duplex callback (which has no ring, so `input` is null).
@@ -922,22 +924,9 @@ AudioEngine::LatencyReport AudioEngine::getLatencyReport() const {
     report.inputBufferSize = inputBufferSize;
     report.outputBufferSize = outputBufferSize;
     report.sampleRate = sampleRate;
-    // Aggregate the FIFO counters directly: getFifoDiagnostics() takes its
-    // own try-lock on stateLock, which is already held here, so calling it
-    // would always fall through to zeros.
-    report.underruns = 0;
-    report.overruns = 0;
-    for (const auto& entry : inputCaptures_) {
-        if (entry.second.capture != nullptr) {
-            report.overruns += entry.second.capture->getInputOverruns();
-            report.underruns += entry.second.capture->getInputUnderruns();
-        }
-    }
-    for (const auto& output : outputs) {
-        if (output->output != nullptr) {
-            report.underruns += output->output->getOutputUnderruns();
-        }
-    }
+    const auto fifo = getFifoDiagnostics();
+    report.underruns = fifo.inputUnderruns + fifo.outputUnderruns;
+    report.overruns = fifo.inputOverruns;
     report.valid = valid;
     report.measuredValid = measuredValidNow;
     // The click leaves the clock output after every strip has run and is
@@ -963,12 +952,7 @@ AudioEngine::LatencyReport AudioEngine::getLatencyReport() const {
 
 AudioEngine::FifoDiagnostics AudioEngine::getFifoDiagnostics() const {
     FifoDiagnostics diagnostics;
-    const juce::ScopedTryLock lock(stateLock);
-    if (!lock.isLocked()) {
-        return diagnostics;
-    }
-    diagnostics.valid = true;
-
+    const juce::ScopedLock lock(stateLock);
     for (const auto& entry : inputCaptures_) {
         const auto& capture = entry.second.capture;
         if (capture != nullptr) {
@@ -992,8 +976,7 @@ AudioEngine::FifoDiagnostics AudioEngine::getFifoDiagnostics() const {
 
 AudioEngine::RenderStageSample AudioEngine::consumeRenderStageDiagnostics() {
     RenderStageSample sample;
-    const juce::ScopedTryLock lock(stateLock);
-    if (!lock.isLocked()) return sample;
+    const juce::ScopedLock lock(stateLock);
 
     // The publisher stores the peak last, so a peak that stays put across the
     // loads means the five values and the timestamp are one sample. If a newer
@@ -1084,8 +1067,7 @@ double AudioEngine::getMeasuredLatencyMs() const {
 AudioEngine::HighestLatencyInsert AudioEngine::getHighestLatencyInsert(std::uint32_t channelId) const {
     HighestLatencyInsert result;
     result.channelId = channelId;
-    const juce::ScopedTryLock lock(stateLock);
-    if (!lock.isLocked()) return result;
+    const juce::ScopedLock lock(stateLock);
     const Channel* ch = nullptr;
     for (const auto& c : channels) if (c->id == channelId) { ch = c.get(); break; }
     if (ch == nullptr) return result;

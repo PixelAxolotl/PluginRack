@@ -8,11 +8,13 @@
 #include <pluginrack/DelayTargetController.h>
 #include <pluginrack/DeviceTypePolicy.h>
 #include <pluginrack/InputDelayPlan.h>
+#include <pluginrack/OutputBufferPolicy.h>
 
 #include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string_view>
 #include <vector>
@@ -20,11 +22,6 @@
 namespace DeviceEnumeration {
 juce::StringArray inputs();
 juce::StringArray outputs();
-// Cached forms for the UI: hand back the last snapshot and refresh it in the
-// background when it is stale, so opening a menu never scans drivers on the
-// message thread. The first call ever still scans once.
-juce::StringArray inputsCached();
-juce::StringArray outputsCached();
 // ASIO driver names only. Empty when this build has no ASIO support or no
 // driver is installed, which is exactly what "Force ASIO" needs to know.
 juce::StringArray asioDevices();
@@ -42,12 +39,31 @@ juce::String preferredTypeFor(bool wantInput,
 void refreshInBackground();
 }
 
+// Every AudioDeviceManager adds itself to one unguarded JUCE list (of MIDI
+// device listeners) and removes itself when it is destroyed. JUCE expects the
+// message thread; streams come and go on workers, and two at once corrupted the
+// heap. As the first base this is held while the manager joins or leaves.
+class DeviceManagerListLock {
+protected:
+    DeviceManagerListLock() { mutex().lock(); }
+    ~DeviceManagerListLock() { mutex().unlock(); }
+    static std::mutex& mutex() {
+        static std::mutex m;
+        return m;
+    }
+};
+
 // JUCE's manager creates and scans every backend twice before it opens anything,
 // which costs about a second per stream once an ASIO driver is installed. A
 // stream uses one backend, so this one starts empty and the opener registers
 // only the type it picked.
-class StreamDeviceManager final : public juce::AudioDeviceManager {
+class StreamDeviceManager final : private DeviceManagerListLock, public juce::AudioDeviceManager {
 public:
+    StreamDeviceManager() { mutex().unlock(); }
+    ~StreamDeviceManager() override {
+        closeAudioDevice(); // may be slow, so not under the lock
+        mutex().lock();
+    }
     void createAudioDeviceTypes(juce::OwnedArray<juce::AudioIODeviceType>&) override {}
 };
 
@@ -93,30 +109,21 @@ inline bool bufferRestartNeedsFullOpen(int newSize, int actual) {
     return actual != newSize;
 }
 
-struct OutputFifoLayout {
-    int targetFrames = 0;
-    int renderHeadroom = 0;
-    int capacity = 0;
-    int primeFrames = 0;
-};
+// How much rendered audio an output keeps in front of its device while another
+// stream drives the engine: the larger of the two blocks, so that a whole one is
+// always there, and spare device blocks for a callback that comes late. At the
+// worst moment a quarter block still has to be left over.
+inline int outputQueueFrames(int deviceBlock, int renderBlock, int blocks) {
+    if (blocks <= 0) return 0;
+    if (renderBlock <= 0) renderBlock = deviceBlock;
+    const int depth = juce::jmax(deviceBlock, renderBlock) + deviceBlock * (blocks - 1);
+    const int needed = deviceBlock + juce::jmax(1, deviceBlock / 4);
+    return depth + juce::jmax(0, needed - pluginrack::worstLevel(depth, renderBlock, deviceBlock));
+}
 
-// FIFO depth for OutputPlayback::open: targetFillBlocks device buffers of
-// headroom, room for a whole render block (the clock block can be larger
-// than a non-clock buffer), and a primed start so a delayed first callback
-// never exposes an empty FIFO. primeBlocks < 0 means "same as the target".
-inline OutputFifoLayout outputFifoLayout(int bufferSize, int targetFillBlocks,
-                                         int primeBlocks, int renderBlockFrames) {
-    OutputFifoLayout layout;
-    const int renderBlock = renderBlockFrames > 0 ? renderBlockFrames : bufferSize;
-    layout.targetFrames = bufferSize * juce::jmax(0, targetFillBlocks);
-    layout.renderHeadroom = juce::jmax(bufferSize, renderBlock * 2);
-    layout.capacity = juce::jmax(layout.targetFrames + layout.renderHeadroom,
-                                 juce::jmin(juce::jmax(bufferSize * 8, renderBlock * 2),
-                                            65536));
-    const int prime = primeBlocks >= 0 ? primeBlocks : targetFillBlocks;
-    layout.primeFrames = juce::jlimit(0, juce::jmax(0, layout.capacity - bufferSize),
-                                      bufferSize * juce::jmax(0, prime));
-    return layout;
+inline int outputRingCapacity(int deviceBlock, int renderBlockReserve, int blocks) {
+    return 4 * juce::jmax(deviceBlock, renderBlockReserve)
+           + deviceBlock * juce::jmax(0, blocks - 1);
 }
 
 // Ring depth for InputCapture::open. blockFrames covers the larger of the
@@ -199,9 +206,19 @@ public:
     // cursor move once a starvation has taught this device it needs more,
     // the same rule applyRenderBlockFrames follows.
     void resettleForBufferSize(int renderBlockFrames);
+    // stateLock only (the render thread is excluded there): nothing pulled
+    // while the clock output was stopped or replaced. Read again from the
+    // newest samples instead of counting the unread history as an overrun.
+    void restartReadCursor() {
+        readCursor.restart(totalWritten.load(std::memory_order_acquire));
+    }
     // Test seam, message thread only: stub the driver side of applyBufferSize
     // (see TestDriverStub). Unset in production.
     void setTestDriverStub(std::optional<TestDriverStub> stub) { testDriverStub_ = stub; }
+    // Test seam: a running capture without a device. The test plays the driver
+    // and calls audioDeviceIOCallbackWithContext().
+    void openForTest(double rate, int inputs, int deviceBlock, int renderBlockFrames,
+                     int readDelayBlocks, bool pausesInSilence = false);
 
     // Total inputs the device itself provides; may exceed the channels the
     // opener requested. Atomic because the opener writes it on its worker
@@ -272,6 +289,9 @@ public:
     void audioDeviceStopped() override;
 
 private:
+    // Sizes the ring for the opened device and settles the read delay.
+    void prepareRing(int renderBlockFrames, int readDelayBlocks, int capacityReserveFrames);
+
     StreamDeviceManager manager;
     // A stream that never opened has nothing to close, and closing waits for
     // the message thread.
@@ -287,7 +307,10 @@ private:
     std::atomic<std::uint64_t> totalWritten{0};
     // Reader state (render/audio thread only).
     pluginrack::CaptureReadCursor readCursor;
-    float lastPlayed_[2] = {0.0f, 0.0f};
+    // Last sample every device input played in the current render pass and in the
+    // one before it. Fades start there, however the strips map the inputs.
+    std::vector<float> blockEnd_;
+    std::vector<float> previousBlockEnd_;
     // Declick: remember the epoch whose window was short and the next full
     // epoch that should ramp in. Epoch-scoped so every channel sharing this
     // capture receives the same fade.
@@ -301,9 +324,14 @@ private:
     // Where the delay comes from: one place that knows the device buffer and
     // the final render block, so every load settles on the same value.
     pluginrack::InputDelayPlan delayPlan_;
-    // Starvation reports in the first half second are the device priming, not
-    // a sign the margin is too small; honouring them made loads inconsistent.
-    std::atomic<std::uint32_t> openedAtMs_{0};
+    // Frames played since the open. The first half second is the device
+    // starting up, not a sign of a sick stream or of a margin that is too
+    // small; honouring it made loads inconsistent. Reader-thread only.
+    std::int64_t playedFrames_ = 0;
+    // A loopback capture: nothing arrives while no app plays, which is no fault
+    // of the device and no reason for a longer delay.
+    bool pausesInSilence_ = false;
+    std::int64_t gapFrames_ = -1; // length of the running gap, -1 when there is none
     std::atomic<double> sampleRate{0.0};
     // Open/close run on device workers while the UI reads these.
     mutable juce::SpinLock textLock;
@@ -324,7 +352,6 @@ private:
     std::atomic<std::uint64_t> inputDroppedFrames{0};
     pluginrack::StreamHealthTracker health_;
     std::atomic<pluginrack::StreamHealth> publishedHealth_{pluginrack::StreamHealth::Green};
-    std::uint64_t lastHealthEpoch_ = 0;
     // Round-trip latency measurement support.
     std::atomic<bool> latencyMeasureActive{false};
     std::atomic<bool> latencyImpulseDetected{false};
@@ -342,29 +369,25 @@ public:
                       double engineSampleRate,
                       juce::String& errorOut,
                       int requestedBufferSize = 0,
-                      // FIFO depth to keep filled, in device buffers. The
-                      // clock output renders and drains in the same callback,
-                      // so it needs far less headroom than a stream drained
-                      // by an independent device clock.
-                      int targetFillBlocks = 4,
-                      // Blocks written before the device callback can read.
-                      // -1 = same as targetFillBlocks.
-                      int primeBlocks = -1,
+                      // Rendered audio to keep ahead of the device, in device
+                      // buffers (see outputQueueFrames). Only used while another
+                      // stream drives the engine: the clock output renders
+                      // straight into its device buffer.
+                      int queueBlocks = 4,
                       // Try exclusive mode before the shared modes.
                       bool preferExclusive = false,
-                      // Maximum render block that will be pushed into this
-                      // FIFO. Independent output buffers can be smaller than
-                      // the clock block, so the FIFO must still fit a whole
-                      // render block.
-                      int renderBlockFrames = 0,
+                      // Largest render block to make room for. The clock may
+                      // still be negotiating; setRenderBlockFrames() then says
+                      // what it really renders.
+                      int renderBlockReserve = 0,
                       // The clock is the only stream allowed to prefer ASIO or
                       // exclusive WASAPI; captures and extra outputs must stay
                       // on types other applications can share.
                       pluginrack::StreamRole role = pluginrack::StreamRole::Output,
                       // > 0 opens the endpoint for capture as well, so one
                       // driver client serves the clock and its inputs. The
-                      // callback then renders and writes straight into the
-                      // device buffer: no input ring, no output FIFO.
+                      // callback then hands them to the render without an
+                      // input ring.
                       int duplexInputChannels = 0,
                       // Advisory backend type name to probe first (policy-gated).
                       const juce::String& preferredBackendHint = {});
@@ -376,8 +399,36 @@ public:
 
     double getSampleRate() const { return sampleRate.load(std::memory_order_relaxed); }
     int getBufferSize() const { return bufferSize.load(std::memory_order_relaxed); }
+    // Whether this stream is what an open with this request would get. A device
+    // may run another size than it was asked for, and asking again changes nothing.
+    bool suitsBufferRequest(int requested) const {
+        if (needsReopen()) return false;
+        // Auto keeps a stream it opened itself (requestedBufferSize_ 0, even at
+        // JACK's fixed 16) or one already in range; a manual 16 is reopened.
+        if (requested == 0)
+            return pluginrack::isAutoBufferSize(getBufferSize())
+                   || requestedBufferSize_.load(std::memory_order_relaxed) == 0;
+        return requested == getBufferSize()
+               || requested == requestedBufferSize_.load(std::memory_order_relaxed);
+    }
+    // The way devices are opened was changed, or a reload was asked for: this
+    // stream may not be kept although it still runs. Any thread.
+    void markForReopen() { needsReopen_.store(true, std::memory_order_relaxed); }
+    bool needsReopen() const { return needsReopen_.load(std::memory_order_relaxed); }
     int getFillFrames() const { return fillFrames.load(std::memory_order_relaxed); }
-    int getTargetFillFrames() const { return targetFillFrames.load(std::memory_order_relaxed); }
+    // The queue depth this stream holds, 0 while it drives the engine itself.
+    int getTargetFillFrames() const {
+        return renderActive.load(std::memory_order_relaxed)
+                   ? 0
+                   : outputQueueFrames(bufferSize.load(std::memory_order_relaxed),
+                                       renderBlock_.load(std::memory_order_relaxed),
+                                       queueBlocks_.load(std::memory_order_relaxed));
+    }
+    // The engine's render block belongs to the clock and can change while this
+    // stream runs. Any thread.
+    void setRenderBlockFrames(int frames) {
+        renderBlock_.store(juce::jmax(1, frames), std::memory_order_relaxed);
+    }
     // Device type the last successful open() selected (e.g. "Windows Audio
     // (Low Latency Mode)"). Diagnostics only; empty while closed.
     juce::String getActiveDeviceType() const
@@ -433,31 +484,29 @@ public:
     }
     int getDuplexInputChannels() const { return duplexInputChannels_.load(std::memory_order_relaxed); }
     int getDuplexInputLatencySamples() const { return deviceInputLatency_.load(std::memory_order_relaxed); }
-    // Depth the FIFO is held at while this stream is actually being fed, in
-    // device buffers. A device opened before its render hook is running needs
-    // a deep prime so it never starves during the hand-off, but that prime is
-    // pure latency once rendering starts — this retargets it and lets the
-    // device callback discard the stale backlog.
-    void setTargetFillBlocks(int blocks);
     // In-place buffer change without a reopen: restarts the driver on the
     // same endpoint at newSize and returns an error when the driver refuses.
-    // Shrink-only: the FIFO was sized for the running buffer, so a larger
-    // size falls back to the caller's full open. Refits the fill target to
-    // the same block depth. Runs the driver call on the message thread;
-    // never hold stateLock across it.
+    // Shrink-only: the ring was sized for the running buffer, so a larger
+    // size falls back to the caller's full open. Runs the driver call on the
+    // message thread; never hold stateLock across it.
     juce::String applyBufferSize(int newSize);
     // Test seam, message thread only: stub the driver side of applyBufferSize
     // (see TestDriverStub). Unset in production.
     void setTestDriverStub(std::optional<TestDriverStub> stub) { testDriverStub_ = stub; }
     // Test seam, message thread only: seed the open-state getters without a
     // device so the engine's in-place buffer path can be driven in tests.
-    void setTestOpenState(double rate, int buffer, int channels, int firstChannel = 0) {
+    void setTestOpenState(double rate, int buffer, int channels, int firstChannel = 0,
+                          int requestedBuffer = 0) {
         sampleRate.store(rate, std::memory_order_relaxed);
         bufferSize.store(buffer, std::memory_order_relaxed);
+        requestedBufferSize_.store(requestedBuffer, std::memory_order_relaxed);
         currentNumOutputChannels.store(channels, std::memory_order_relaxed);
         pairOffset_ = juce::jmax(0, firstChannel);
         fullyClosed_.store(false, std::memory_order_relaxed);
     }
+    // Test seam: a running stream without a device. The test plays the driver
+    // and calls audioDeviceIOCallbackWithContext().
+    void openForTest(double rate, int deviceBlock, int renderBlock, int queueBlocks);
     // Device channel pair this stream plays on, as a zero-based even offset:
     // 0 = device channels 1/2, 2 = 3/4. Installed before open() starts the
     // device callback (same rule as the render hook): the audio thread only
@@ -465,12 +514,13 @@ public:
     void setFirstChannel(int firstChannel);
     int getFirstChannel() const { return pairOffset_; }
 
-    void push(const juce::AudioBuffer<float>& src, int frames);
-    // Fills the FIFO with a fade-to-silence block. Used by the engine's
-    // render-miss fallback: keeping the FIFO at its target fill means a UI
-    // stall turns into one clean dropout instead of starving the device and
-    // stuttering the last block. The next real push fades back in.
-    void pushSilence(int frames);
+    // Hands over one rendered block: straight to the device while this stream's
+    // own callback is rendering, into the queue otherwise.
+    void push(const juce::AudioBuffer<float>& src, int frames) { writeBlock(&src, frames); }
+    // Stands in for a block the engine could not render: the audio fades into
+    // silence and the next real block fades back in. The queue keeps its depth,
+    // so a stall is one clean dropout and not a starved device as well.
+    void pushSilence(int frames) { writeBlock(nullptr, frames); }
 
     int getNumDeviceOutputChannels() const
     {
@@ -488,18 +538,32 @@ private:
     bool everOpened_ = false;
     // Test stub for the driver side of applyBufferSize (see setTestDriverStub).
     std::optional<TestDriverStub> testDriverStub_;
-    // Guards fifo/storage against close() racing a push from the clock
-    // device's render thread. push() only tries the lock and drops the block
-    // when contended; the audio thread never blocks.
-    juce::SpinLock fifoLock;
-    std::unique_ptr<juce::AbstractFifo> fifo;
+    // The last samples handed over, for the fade in and out of missed blocks.
+    struct BlockTail {
+        float last[2] = {0.0f, 0.0f};
+        bool silent = false;
+    };
+    // nullptr stands for a block that was not rendered.
+    void writeBlock(const juce::AudioBuffer<float>* block, int frames);
+    static void copyBlock(const juce::AudioBuffer<float>* block, int frames, float* const* dest,
+                          int size, int start, BlockTail& tail);
+    void prepareRing(int renderBlockReserve, int queueBlocks);
+    int playQueue(float* const* pair, int numSamples, bool& jumped);
+    void updateHealth(bool dropout, bool low);
+
+    // Guards the ring against close() racing a push from the clock device's
+    // render thread. A push only tries the lock and drops its block when
+    // contended; the audio thread never blocks.
+    juce::SpinLock ringLock_;
     juce::AudioBuffer<float> storage;
     int capacity = 0;
+    std::atomic<std::uint64_t> totalWritten_{0};
+    BlockTail ringTail_;
     std::atomic<int> bufferSize{256};
-    int renderBlockFrames_ = 0;
-    // Atomic because the device callback can raise it (a short read at a zero
-    // target) while the message thread lowers it on a reopen.
-    std::atomic<int> targetFillFrames{0};
+    std::atomic<int> requestedBufferSize_{0};
+    std::atomic<bool> needsReopen_{false};
+    std::atomic<int> renderBlock_{0};
+    std::atomic<int> queueBlocks_{4};
     std::atomic<double> sampleRate{0.0};
     // Open/close run on device workers while the UI reads these.
     mutable juce::SpinLock textLock;
@@ -508,11 +572,8 @@ private:
     std::atomic<int> deviceOutputLatency{0};
     std::atomic<int> latencySamples{0};
     std::atomic<int> fillFrames{0};
-    // Fractional FIFO read position for independent-clock drift correction.
-    // Audio-callback thread only; stays 0.0 on the clock output and exact reads.
-    double resamplePhase_ = 0.0;
     // Set while close() is retiring this stream: its callback may still run
-    // until the device thread stops, but it must not read or count a FIFO the
+    // until the device thread stops, but it must not read or count a queue the
     // engine no longer feeds.
     std::atomic<bool> closing_{false};
     std::atomic<bool> fullyClosed_{false};
@@ -527,28 +588,34 @@ private:
     std::atomic<std::uint64_t> outputLowWatermarks{0};
     pluginrack::StreamHealthTracker health_;
     std::atomic<pluginrack::StreamHealth> publishedHealth_{pluginrack::StreamHealth::Green};
-    // Declick state. pushFadeInPending is only touched by push() /
-    // pushSilence() (clock render thread); deviceFadeInRemaining only by the
-    // device callback.
-    bool pushFadeInPending = false;
-    int deviceFadeInRemaining = 0;
+    // Everything down to renderHook belongs to the device callback thread.
+    pluginrack::CaptureReadCursor readCursor_;
+    std::uint64_t readEpoch_ = 0;
+    // The queue holds audio from before a restart or from before this stream was
+    // the clock. Set by the callback, or while no callback runs.
+    bool queueStale_ = false;
     bool lowWatermarkActive = false;
-    float lastPushedSample[2] = {0.0f, 0.0f};
+    // Where the last block came from and how it ended: anything that does not
+    // follow on from it is joined with a short fade.
+    enum class Source { nothing, render, queue };
+    Source playing_ = Source::nothing;
+    float lastPlayed_[2] = {0.0f, 0.0f};
+    // The device block being rendered into while the render hook runs.
+    float* directPair_[2] = {nullptr, nullptr};
+    int directFrames_ = 0;
+    int directWritten_ = 0;
+    BlockTail directTail_;
     std::function<void(int)> renderHook;
     // Off until the engine makes this stream the clock. Every stream carries
     // the same immutable hook, so a promoted output only flips this atomic.
     std::atomic<bool> renderActive{false};
     // Duplex mode: capture and playback share one driver client, so the input
     // arrives in the same callback that produces the output. The hook hands the
-    // input pointers to the engine, and push() writes straight to the device.
+    // input pointers to the engine.
     std::atomic<bool> duplex_{false};
     std::atomic<int> duplexInputChannels_{0};
     std::atomic<int> deviceInputLatency_{0};
     std::function<void(const float* const*, int)> duplexInputHook;
-    // Set by setTargetFillBlocks(); the device callback performs the trim so
-    // the FIFO is only ever consumed by one thread.
-    std::atomic<bool> trimToTarget{false};
-    float* const* currentOutputChannels = nullptr;
     // The device callback writes this every block; the engine's scene carry
     // reads it from the message thread.
     std::atomic<int> currentNumOutputChannels{0};

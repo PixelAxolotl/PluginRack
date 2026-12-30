@@ -23,6 +23,12 @@
 #include <propidl.h>
 #endif
 
+#if JUCE_LINUX && JUCE_JACK
+#include "BackendLogGate.h"
+#include <cstdio>
+#include <dlfcn.h>
+#endif
+
 namespace {
 // Every declick ramp the streams apply is this length, so the fade in, the
 // fade out and the resume ramp stay in step.
@@ -37,6 +43,42 @@ float fadeInGain(int step, int length) {
 
 float fadeOutGain(int step, int length) {
     return 1.0f - fadeInGain(step, length);
+}
+
+// The stream whose callback is rendering on this thread right now.
+thread_local const OutputPlayback* renderingStream = nullptr;
+
+// Reads the first `count` samples of a cursor window out of its ring. Off the
+// sample grid it draws a cubic curve through four samples: a straight line
+// between two dulls the treble for as long as clock drift is being corrected.
+void readWindow(const float* ring, int capacity,
+                const pluginrack::CaptureReadCursor::Window& window,
+                std::uint64_t written, int count, float* out) {
+    if (count <= 0) return;
+    const int startIndex = static_cast<int>(window.start % capacity);
+    if (window.ratio == 1.0 && window.fraction == 0.0) {
+        const int first = juce::jmin(count, capacity - startIndex);
+        std::memcpy(out, ring + startIndex, sizeof(float) * static_cast<std::size_t>(first));
+        std::memcpy(out + first, ring, sizeof(float) * static_cast<std::size_t>(count - first));
+        return;
+    }
+    // Neighbours outside the written samples repeat the last one inside: the
+    // producer may be filling the slot behind the newest sample right now.
+    const auto newest = static_cast<int>(static_cast<std::int64_t>(written) - 1 - window.start);
+    const int oldest = window.start > 0 ? -1 : 0;
+    const auto at = [&](int offset) {
+        int index = startIndex + juce::jlimit(oldest, newest, offset);
+        if (index < 0) index += capacity;
+        return ring[index < capacity ? index : index - capacity];
+    };
+    for (int s = 0; s < count; ++s) {
+        const double position = window.fraction + s * window.ratio;
+        const int base = static_cast<int>(position);
+        const float t = static_cast<float>(position - base);
+        const float a = at(base - 1), b = at(base), c = at(base + 1), d = at(base + 2);
+        out[s] = b + 0.5f * t * (c - a + t * (2.0f * a - 5.0f * b + 4.0f * c - d
+                                              + t * (3.0f * (b - c) + d - a)));
+    }
 }
 
 juce::String formatKhz(double rate) {
@@ -76,11 +118,15 @@ std::map<juce::String, int> bufferCache;
 int cachedBufferFor(const juce::String& deviceName) {
     const juce::ScopedLock sl(bufferCacheLock);
     const auto it = bufferCache.find(deviceName);
-    return it != bufferCache.end() ? it->second : 0;
+    // This cache only ever feeds Auto, so a manually negotiated size outside
+    // the Auto range (16) must not be handed back to the next Auto open.
+    return it != bufferCache.end()
+               ? pluginrack::reusableRememberedBufferSize(it->second)
+               : 0;
 }
 
 void rememberBufferFor(const juce::String& deviceName, int bufferSize) {
-    if (deviceName.isEmpty() || bufferSize <= 0) return;
+    if (deviceName.isEmpty() || !pluginrack::isAutoBufferSize(bufferSize)) return;
     const juce::ScopedLock sl(bufferCacheLock);
     bufferCache[deviceName] = bufferSize;
 }
@@ -132,6 +178,72 @@ std::unique_ptr<juce::AudioIODeviceType> createTypeInstance(const juce::String& 
     return {};
 }
 
+#if JUCE_LINUX && JUCE_JACK
+namespace linux_jack {
+struct Api {
+    using SetCallback = void (*)(void (*)(const char*));
+    SetCallback setError = nullptr;
+    SetCallback setInfo = nullptr;
+};
+
+const Api& api() {
+    static const Api loaded = [] {
+        Api found;
+        void* library = dlopen("libjack.so.0", RTLD_LAZY);
+        if (library == nullptr) library = dlopen("libjack.so", RTLD_LAZY);
+        if (library == nullptr) return found;
+        found.setError =
+            reinterpret_cast<Api::SetCallback>(dlsym(library, "jack_set_error_function"));
+        found.setInfo =
+            reinterpret_cast<Api::SetCallback>(dlsym(library, "jack_set_info_function"));
+        return found;
+    }();
+    return loaded;
+}
+
+pluginrack::BackendLogGate& gate() {
+    static pluginrack::BackendLogGate logGate;
+    return logGate;
+}
+
+bool& scanSawError() {
+    thread_local bool saw = false;
+    return saw;
+}
+
+void reportMessage(const char* message) {
+    if (message == nullptr) return;
+    if (gate().shouldLog(message)) std::fprintf(stderr, "%s\n", message);
+}
+
+void errorCallback(const char* message) {
+    scanSawError() = true;
+    reportMessage(message);
+}
+
+void infoCallback(const char* message) { reportMessage(message); }
+
+bool installCallbacks() {
+    const auto& jack = api();
+    if (jack.setError == nullptr) return false;
+    jack.setError(errorCallback);
+    if (jack.setInfo != nullptr) jack.setInfo(infoCallback);
+    return true;
+}
+
+void scanForDevices(juce::AudioIODeviceType& type) {
+    if (!installCallbacks()) {
+        type.scanForDevices();
+        return;
+    }
+    gate().setAvailable(false);
+    scanSawError() = false;
+    type.scanForDevices();
+    gate().setAvailable(!scanSawError());
+}
+} // namespace linux_jack
+#endif
+
 // The backend order for a stream role on this platform: the Windows list of
 // WASAPI modes and ASIO there, JACK then ALSA elsewhere.
 std::vector<std::string_view> platformTypeOrder(pluginrack::StreamRole role,
@@ -157,7 +269,12 @@ juce::AudioIODeviceType* ensureTypeRegistered(juce::AudioDeviceManager& manager,
         return nullptr;
     auto* raw = fresh.get();
     manager.addAudioDeviceType(std::move(fresh));
-    raw->scanForDevices(); // the manager only scanned the types it had before
+#if JUCE_LINUX && JUCE_JACK
+    if (typeName == deviceTypeName(pluginrack::DeviceTypeNames::jack))
+        linux_jack::scanForDevices(*raw);
+    else
+#endif
+        raw->scanForDevices(); // the manager only scanned the types it had before
     return raw;
 }
 
@@ -817,7 +934,17 @@ namespace DeviceEnumeration {
 namespace {
 constexpr juce::int64 kCacheTtlMs = 5000;
 
+// What one backend offers.
+struct BackendDevices {
+    juce::StringArray inputs;
+    juce::StringArray outputs;
+    juce::String defaultOutput;
+    bool valid = false;
+};
+
 struct EnumerationSnapshot {
+    BackendDevices asioBackend;
+    std::uint64_t asioStamp = 0; // see asioRegistryStamp()
     juce::StringArray inputs;
     juce::StringArray outputs;
     juce::StringArray asio;
@@ -839,6 +966,28 @@ juce::CriticalSection publishedLock;
 EnumerationSnapshot published;
 std::atomic<bool> refreshQueued{false};
 
+#if JUCE_ASIO
+// Changes when an ASIO driver is installed or removed, 0 when unknown. JUCE looks
+// every driver up by walking all registered COM classes. That takes hundreds of
+// milliseconds of processor time, far too much for a list that is refreshed every
+// few seconds.
+std::uint64_t asioRegistryStamp() {
+#if JUCE_WINDOWS
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"software\\asio", 0, KEY_READ, &key) != ERROR_SUCCESS)
+        return 0;
+    FILETIME changed{};
+    const auto result = RegQueryInfoKeyW(key, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                         nullptr, nullptr, nullptr, nullptr, &changed);
+    RegCloseKey(key);
+    if (result != ERROR_SUCCESS) return 0;
+    return (static_cast<std::uint64_t>(changed.dwHighDateTime) << 32) | changed.dwLowDateTime;
+#else
+    return 0; // Linux builds define JUCE_ASIO as well, without a driver to find
+#endif
+}
+#endif
+
 const EnumerationSnapshot& ensureSnapshotLocked() {
     const auto now = juce::Time::currentTimeMillis();
     if (snapshot.valid && (now - snapshot.timeMs) < kCacheTtlMs) {
@@ -846,44 +995,74 @@ const EnumerationSnapshot& ensureSnapshotLocked() {
     }
 
     EnumerationSnapshot next;
-    juce::AudioDeviceManager manager;
     juce::OwnedArray<juce::AudioIODeviceType> types;
-    manager.createAudioDeviceTypes(types);
+#if JUCE_LINUX
+    // A temporary AudioDeviceManager attaches its MIDI list connection off
+    // the message thread and asserts on every scan; Linux only needs its types.
+    if (auto* asio = juce::AudioIODeviceType::createAudioIODeviceType_ASIO()) types.add(asio);
+    if (auto* alsa = juce::AudioIODeviceType::createAudioIODeviceType_ALSA()) types.add(alsa);
+    if (auto* jack = juce::AudioIODeviceType::createAudioIODeviceType_JACK()) types.add(jack);
+#else
+    StreamDeviceManager manager;
+    manager.juce::AudioDeviceManager::createAudioDeviceTypes(types);
+#endif
 
 #if JUCE_ASIO
     bool sawAsio = false;
     const auto asioTypeName = deviceTypeName(pluginrack::DeviceTypeNames::asio);
 #endif
 
+    BackendDevices wasapi;
     for (auto* type : types) {
-        type->scanForDevices();
         const auto typeName = type->getTypeName();
-
-        for (const auto& name : type->getDeviceNames(true)) {
-            if (!next.inputs.contains(name)) next.inputs.add(name);
-            next.inputBackendsByName[name].addIfNotAlreadyThere(typeName);
-        }
-        const auto outputNames = type->getDeviceNames(false);
-        for (const auto& name : outputNames) {
-            if (!next.outputs.contains(name)) next.outputs.add(name);
-            next.outputBackendsByName[name].addIfNotAlreadyThere(typeName);
-        }
-        // WASAPI lists the Windows default render endpoint first.
         const bool sharedType = typeName == deviceTypeName(pluginrack::DeviceTypeNames::shared);
         const bool lowLatencyType =
             typeName == deviceTypeName(pluginrack::DeviceTypeNames::sharedLowLatency);
-        if ((sharedType || lowLatencyType) && (sharedType || next.defaultOutput.isEmpty())) {
-            const int defaultIndex = type->getDefaultDeviceIndex(false);
-            if (defaultIndex >= 0 && defaultIndex < outputNames.size())
-                next.defaultOutput = outputNames[defaultIndex];
+        // Windows Audio lists the same endpoints in each of its modes.
+        const bool wasapiType = sharedType || lowLatencyType
+            || typeName == deviceTypeName(pluginrack::DeviceTypeNames::exclusive);
+
+        BackendDevices found;
+        if (wasapiType && wasapi.valid) found = wasapi;
+#if JUCE_ASIO
+        if (typeName == asioTypeName) {
+            next.asioStamp = asioRegistryStamp();
+            if (next.asioStamp != 0 && next.asioStamp == snapshot.asioStamp
+                && !snapshot.asioBackend.outputs.isEmpty())
+                found = snapshot.asioBackend;
         }
+#endif
+        if (!found.valid) {
+#if JUCE_LINUX && JUCE_JACK
+            if (typeName == deviceTypeName(pluginrack::DeviceTypeNames::jack))
+                linux_jack::scanForDevices(*type);
+            else
+#endif
+                type->scanForDevices();
+            found.inputs = type->getDeviceNames(true);
+            found.outputs = type->getDeviceNames(false);
+            // WASAPI lists the Windows default render endpoint first.
+            found.defaultOutput = found.outputs[type->getDefaultDeviceIndex(false)];
+            found.valid = true;
+        }
+        if (wasapiType) wasapi = found;
+
+        for (const auto& name : found.inputs) {
+            if (!next.inputs.contains(name)) next.inputs.add(name);
+            next.inputBackendsByName[name].addIfNotAlreadyThere(typeName);
+        }
+        for (const auto& name : found.outputs) {
+            if (!next.outputs.contains(name)) next.outputs.add(name);
+            next.outputBackendsByName[name].addIfNotAlreadyThere(typeName);
+        }
+        if ((sharedType || lowLatencyType) && (sharedType || next.defaultOutput.isEmpty()))
+            next.defaultOutput = found.defaultOutput;
 
 #if JUCE_ASIO
         if (typeName == asioTypeName) {
             sawAsio = true;
-            auto asioNames = type->getDeviceNames(false);
-            if (asioNames.isEmpty()) asioNames = type->getDeviceNames(true);
-            for (const auto& name : asioNames) {
+            next.asioBackend = found;
+            for (const auto& name : found.outputs.isEmpty() ? found.inputs : found.outputs) {
                 if (!next.asio.contains(name)) next.asio.add(name);
             }
         }
@@ -994,36 +1173,6 @@ juce::StringArray outputs() {
     return currentSnapshot().outputs;
 }
 
-juce::StringArray inputsCached() {
-    juce::StringArray cached;
-    bool valid = false;
-    bool stale = false;
-    {
-        const juce::ScopedLock sl(snapshotLock);
-        valid = snapshot.valid;
-        cached = snapshot.inputs;
-        stale = !valid || (juce::Time::currentTimeMillis() - snapshot.timeMs) >= kCacheTtlMs;
-    }
-    if (!valid) return inputs(); // first call ever: one scan, as today
-    if (stale) refreshInBackground();
-    return cached;
-}
-
-juce::StringArray outputsCached() {
-    juce::StringArray cached;
-    bool valid = false;
-    bool stale = false;
-    {
-        const juce::ScopedLock sl(snapshotLock);
-        valid = snapshot.valid;
-        cached = snapshot.outputs;
-        stale = !valid || (juce::Time::currentTimeMillis() - snapshot.timeMs) >= kCacheTtlMs;
-    }
-    if (!valid) return outputs();
-    if (stale) refreshInBackground();
-    return cached;
-}
-
 juce::StringArray asioDevices() {
 #if JUCE_ASIO
     return currentSnapshot().asio;
@@ -1099,6 +1248,7 @@ juce::String InputCapture::open(const juce::String& preferredDeviceName,
     if (activeType.isEmpty()) {
         return errorOut;
     }
+    pausesInSilence_ = activeType == WasapiLoopbackDeviceType::kTypeName;
 
     auto* dev = manager.getCurrentAudioDevice();
     if (dev == nullptr) {
@@ -1139,6 +1289,23 @@ juce::String InputCapture::open(const juce::String& preferredDeviceName,
         inputUnavailable_.store(true, std::memory_order_relaxed);
     }
 
+    prepareRing(renderBlockFrames, readDelayBlocks, capacityReserveFrames);
+    manager.addAudioCallback(this);
+    return {};
+}
+
+void InputCapture::openForTest(double rate, int inputs, int deviceBlock, int renderBlockFrames,
+                               int readDelayBlocks, bool pausesInSilence) {
+    pausesInSilence_ = pausesInSilence;
+    sampleRate.store(rate, std::memory_order_relaxed);
+    deviceBufferSize.store(deviceBlock, std::memory_order_relaxed);
+    inputChannelCount_ = inputs;
+    prepareRing(renderBlockFrames, readDelayBlocks, 4096);
+}
+
+void InputCapture::prepareRing(int renderBlockFrames, int readDelayBlocks,
+                               int capacityReserveFrames) {
+    const int openedBuffer = deviceBufferSize.load(std::memory_order_relaxed);
     // The render consumes this capture in output-clock blocks, which may be
     // larger than the input device's own buffer (independent input/output
     // buffer settings). Size the history for the larger of the two so a
@@ -1169,6 +1336,7 @@ juce::String InputCapture::open(const juce::String& preferredDeviceName,
     readDelaySamples.store(delay, std::memory_order_relaxed);
     initialReadDelay_.store(delay, std::memory_order_relaxed);
     readCursor.prepare(capacity, delay, 0.005);
+    readCursor.setLevelSwing(delayPlan_.swing());
     pluginrack::DelayTargetController::Config targetConfig;
     targetConfig.blockFrames = juce::jmax(1, delayPlan_.blockFrames());
     targetConfig.minDelaySamples = delayPlan_.floor();
@@ -1176,9 +1344,10 @@ juce::String InputCapture::open(const juce::String& preferredDeviceName,
     targetConfig.maxDelaySamples = juce::jmin(maxDelay, delayPlan_.blockFrames() * 8);
     delayTarget_.configure(targetConfig);
     delayTarget_.reset(delay);
-    openedAtMs_.store(juce::Time::getMillisecondCounter(), std::memory_order_relaxed);
-    lastPlayed_[0] = 0.0f;
-    lastPlayed_[1] = 0.0f;
+    playedFrames_ = 0;
+    gapFrames_ = -1;
+    blockEnd_.assign(static_cast<std::size_t>(inputChannelCount_), 0.0f);
+    previousBlockEnd_ = blockEnd_;
     lastUnderrunEpoch_ = 0;
     fadeInEpoch_ = 0;
     latencySamples.store(deviceInputLatency.load(std::memory_order_relaxed) + delay,
@@ -1186,9 +1355,6 @@ juce::String InputCapture::open(const juce::String& preferredDeviceName,
     inputOverruns.store(0, std::memory_order_relaxed);
     inputUnderruns.store(0, std::memory_order_relaxed);
     inputDroppedFrames.store(0, std::memory_order_relaxed);
-
-    manager.addAudioCallback(this);
-    return {};
 }
 
 void InputCapture::close() {
@@ -1213,8 +1379,6 @@ void InputCapture::close() {
     totalWritten.store(0, std::memory_order_relaxed);
     capacity = 0;
     readCursor.reset();
-    lastPlayed_[0] = 0.0f;
-    lastPlayed_[1] = 0.0f;
     lastUnderrunEpoch_ = 0;
     fadeInEpoch_ = 0;
     readDelaySamples.store(0, std::memory_order_relaxed);
@@ -1224,21 +1388,23 @@ void InputCapture::close() {
 
 void InputCapture::applyRenderBlockFrames(int blockFrames) {
     if (capacity <= 0 || blockFrames <= 0) return;
+    const int current = readDelaySamples.load(std::memory_order_relaxed);
+    const auto maxDelay = juce::jmax(0, capacity - blockFrames - 2);
+    int delay = delayPlan_.applyRenderBlock(blockFrames);
+    readCursor.setLevelSwing(delayPlan_.swing());
     // A starvation already told us this device needs more than the minimum.
     // Re-settling would give that safety back and glitch again.
-    if (inputUnderruns.load(std::memory_order_relaxed) != 0) return;
-
-    const auto maxDelay = juce::jmax(0, capacity - blockFrames - 2);
-    const int delay = juce::jlimit(0, maxDelay, delayPlan_.applyRenderBlock(blockFrames));
-    if (delay == readDelaySamples.load(std::memory_order_relaxed)) return;
+    if (inputUnderruns.load(std::memory_order_relaxed) != 0) delay = juce::jmax(delay, current);
+    delay = juce::jlimit(0, maxDelay, delay);
+    if (delay == current) return;
 
     readDelaySamples.store(delay, std::memory_order_relaxed);
     readCursor.setTargetDelay(delay);
 
     pluginrack::DelayTargetController::Config config = delayTarget_.config();
-    config.blockFrames = juce::jmax(1, blockFrames);
+    config.blockFrames = delayPlan_.blockFrames();
     config.minDelaySamples = delayPlan_.floor();
-    config.maxDelaySamples = juce::jmin(maxDelay, blockFrames * 8);
+    config.maxDelaySamples = juce::jmin(maxDelay, delayPlan_.blockFrames() * 8);
     delayTarget_.configure(config);
     delayTarget_.reset(delay);
 }
@@ -1325,29 +1491,38 @@ bool InputCapture::pull(juce::AudioBuffer<float>& dest, int frames,
     // or skip a whole block (the old "read the newest frames" behaviour).
     const auto written = totalWritten.load(std::memory_order_acquire);
     const auto window = readCursor.nextBlock(written, frames, epoch);
-    // Startup and a stopped/restarting device legitimately have less than one
-    // block of history; only a starved reader *after* the target delay was
-    // reached counts as a real underrun.
-    const auto targetDelay =
-        static_cast<std::uint64_t>(readDelaySamples.load(std::memory_order_relaxed));
-    // A one-block delay necessarily has less than a look-ahead sample on the
-    // first pull. Do not report that expected startup condition as a glitch.
-    const bool primedEnough = written >= targetDelay + static_cast<std::uint64_t>(frames);
-    if (window.underrun && window.fresh && primedEnough) {
-        inputUnderruns.fetch_add(1, std::memory_order_relaxed);
-    }
-    if (window.overrun && window.fresh) inputOverruns.fetch_add(1, std::memory_order_relaxed);
+    const int n = juce::jlimit(0, frames, window.available);
 
+    // Once per render epoch, however many channels share this capture.
     if (window.fresh) {
-        // One health sample per render epoch, even when several channels share
-        // this capture: the stream's health must not be multiplied by fan-out.
-        if (epoch != lastHealthEpoch_) {
-            lastHealthEpoch_ = epoch;
-            const double nowMs = static_cast<double>(juce::Time::getMillisecondCounter());
-            health_.onBlock(nowMs, window.underrun,
-                            window.underrun || window.overrun);
-            publishedHealth_.store(health_.health(nowMs), std::memory_order_relaxed);
+        // A device starts unevenly. What happens in its first half second says
+        // nothing about its health or about the margin the stream needs.
+        const double currentRate = sampleRate.load(std::memory_order_relaxed);
+        const bool settled = static_cast<double>(playedFrames_) >= 0.5 * currentRate;
+        if (n > 0) playedFrames_ += frames;
+        bool starved = window.underrun && settled;
+        bool missing = n < frames && settled;
+        if (pausesInSilence_) {
+            // Windows sends no packets while no app plays. A gap is judged when
+            // it ends: only a short one was a late packet.
+            if (starved) gapFrames_ = 0;
+            starved = false;
+            missing = false;
+            if (gapFrames_ >= 0) {
+                if (n < frames) gapFrames_ += frames;
+                else starved = std::exchange(gapFrames_, -1) < 0.1 * currentRate;
+            }
         }
+        if (starved) inputUnderruns.fetch_add(1, std::memory_order_relaxed);
+        if (window.overrun) inputOverruns.fetch_add(1, std::memory_order_relaxed);
+        if (missing) {
+            inputDroppedFrames.fetch_add((std::uint64_t)(frames - n),
+                                         std::memory_order_relaxed);
+        }
+        const double nowMs = static_cast<double>(juce::Time::getMillisecondCounter());
+        health_.onBlock(nowMs, starved, (n < frames && !pausesInSilence_) || window.overrun);
+        publishedHealth_.store(health_.health(nowMs), std::memory_order_relaxed);
+
         const int currentDelay = readDelaySamples.load(std::memory_order_relaxed);
         // The cursor clamps `available` to one block whenever it can serve a
         // full window, so it cannot report how much history is left: deriving a
@@ -1355,27 +1530,14 @@ bool InputCapture::pull(juce::AudioBuffer<float>& dest, int frames,
         // Calm is therefore "no starvation and no overrun", which is exactly
         // what the controller needs; the cursor already steers clock drift
         // through its read ratio.
-        const double currentRate = sampleRate.load(std::memory_order_relaxed);
         const double blockMs = currentRate > 0.0
                                    ? static_cast<double>(frames) / currentRate * 1000.0
                                    : 0.0;
-        // The first half second is the device priming: a short window there is
-        // expected and says nothing about how much margin the stream needs.
-        const auto openedAt = openedAtMs_.load(std::memory_order_relaxed);
-        const bool settledIn = openedAt == 0
-                               || juce::Time::getMillisecondCounter() - openedAt > 500;
-        const bool starved = window.underrun && primedEnough && settledIn;
         const int nextDelay = delayTarget_.onBlock(currentDelay, starved, window.overrun,
                                                    0, blockMs);
         if (nextDelay != currentDelay) {
             readDelaySamples.store(nextDelay, std::memory_order_relaxed);
             readCursor.setTargetDelay(nextDelay);
-        }
-        if (starved) {
-            // The cursor drops to the writer position on a starvation, so the
-            // delay we just asked for does not exist yet. Re-prime it or every
-            // following block is short as well and the delay walks upward.
-            readCursor.requestReprime();
         }
     }
 
@@ -1383,22 +1545,20 @@ bool InputCapture::pull(juce::AudioBuffer<float>& dest, int frames,
     // designate the first full epoch after it as the ramp-in epoch. Both the
     // fresh and replayed pulls of that same epoch see the same value.
     if (window.fresh) {
-        if (window.underrun) {
+        std::copy(blockEnd_.begin(), blockEnd_.end(), previousBlockEnd_.begin());
+        if (n < frames) {
             lastUnderrunEpoch_ = epoch;
         } else if (lastUnderrunEpoch_ != 0 && epoch > lastUnderrunEpoch_) {
             fadeInEpoch_ = epoch;
             lastUnderrunEpoch_ = 0;
         }
     }
-    const bool applyFadeIn = !window.underrun && epoch == fadeInEpoch_;
+    const bool applyFadeIn = n == frames && epoch == fadeInEpoch_;
 
     latencySamples.store(deviceInputLatency.load(std::memory_order_relaxed) +
                              readDelaySamples.load(std::memory_order_relaxed),
                          std::memory_order_relaxed);
 
-    const int n = juce::jlimit(0, frames, juce::jmin(window.available, frames));
-    const bool exact = window.ratio == 1.0 && window.fraction == 0.0;
-    const int startIdx = capacity > 0 ? (int)(window.start % capacity) : 0;
     bool ok = true;
     bool missing = false;
 
@@ -1412,55 +1572,31 @@ bool InputCapture::pull(juce::AudioBuffer<float>& dest, int frames,
             ok = false;
             continue;
         }
-        const float* ring = storage.getReadPointer(src);
         float* out = dest.getWritePointer(i);
-        if (exact) {
-            const int first = juce::jmin(n, capacity - startIdx);
-            if (first > 0) {
-                std::memcpy(out, ring + startIdx, sizeof(float) * (std::size_t)first);
-            }
-            if (n > first) {
-                std::memcpy(out + first, ring, sizeof(float) * (std::size_t)(n - first));
-            }
-        } else {
-            // Fractional read for clock drift: the cursor moves a fraction of
-            // a sample per block instead of jumping a whole block.
-            double pos = static_cast<double>(window.start) + window.fraction;
-            for (int s = 0; s < n; ++s) {
-                const auto base = (std::int64_t)std::floor(pos);
-                const float frac = static_cast<float>(pos - (double)base);
-                const int i0 = (int)(base % capacity);
-                // The last sample never interpolates toward base + 1: that
-                // slot can sit one past the published window (a short block,
-                // or a window whose available count ends exactly at n) where
-                // the producer may be overwriting it. Gate on the sample
-                // index, not on window.fraction - an underrun re-primes the
-                // cursor to an integer position, so the window fraction can
-                // be 0 while the accumulated per-sample fraction is ~1. When
-                // that fraction is 0 the clamp changes nothing.
-                const int i1 = (s == n - 1) ? i0 : ((i0 + 1 == capacity) ? 0 : i0 + 1);
-                const float v0 = ring[i0];
-                out[s] = v0 + (ring[i1] - v0) * frac;
-                pos += window.ratio;
-            }
-        }
+        readWindow(storage.getReadPointer(src), capacity, window, written, n, out);
 
         // A capture underrun fades the last real sample to silence instead of
         // ending in a hard step (or repeating the previous block), and the
-        // next complete block ramps back in.
+        // next complete block ramps back in. A window that skipped ahead blends
+        // over from where the previous one ended.
+        const float before = previousBlockEnd_[(size_t)src];
+        const int fade = juce::jmin(kDeclickSamples, frames);
         if (n < frames) {
-            const float last = n > 0 ? out[n - 1] : lastPlayed_[i];
+            const float last = n > 0 ? out[n - 1] : before;
             const int gap = frames - n;
             for (int s = 0; s < gap; ++s) {
                 out[n + s] = last * fadeOutGain(s, gap);
             }
         } else if (applyFadeIn) {
-            const int fade = juce::jmin(kDeclickSamples, frames);
             for (int s = 0; s < fade; ++s) {
                 out[s] *= fadeInGain(s, fade);
             }
+        } else if (window.jumped) {
+            for (int s = 0; s < fade; ++s) {
+                out[s] = before + (out[s] - before) * fadeInGain(s, fade);
+            }
         }
-        lastPlayed_[i] = out[frames - 1];
+        blockEnd_[(size_t)src] = out[frames - 1];
 
         // Mono (single physical channel): upmix to both L and R so that
         // panning works correctly (50/50 at center).
@@ -1471,10 +1607,6 @@ bool InputCapture::pull(juce::AudioBuffer<float>& dest, int frames,
     }
     if (missing)
         inputUnavailable_.store(true, std::memory_order_relaxed);
-    if (n < frames && primedEnough && window.fresh) {
-        inputDroppedFrames.fetch_add((std::uint64_t)(frames - n),
-                                     std::memory_order_relaxed);
-    }
 
     // Round-trip latency measurement: detect the injected impulse on input.
     if (latencyMeasureActive.load(std::memory_order_relaxed) &&
@@ -1575,10 +1707,9 @@ juce::String OutputPlayback::open(const juce::String& preferredDeviceName,
                                   double engineSampleRate,
                                   juce::String& errorOut,
                                   int requestedBufferSize,
-                                  int targetFillBlocks,
-                                  int primeBlocks,
+                                  int queueBlocks,
                                   bool preferExclusive,
-                                  int renderBlockFrames,
+                                  int renderBlockReserve,
                                   pluginrack::StreamRole role,
                                   int duplexInputChannels,
                                   const juce::String& preferredBackendHint) {
@@ -1633,54 +1764,18 @@ juce::String OutputPlayback::open(const juce::String& preferredDeviceName,
     }
 
     sampleRate.store(actual, std::memory_order_relaxed);
+    requestedBufferSize_.store(requestedBufferSize, std::memory_order_relaxed);
     duplex_.store(duplexInputChannels > 0, std::memory_order_relaxed);
     if (duplex_.load(std::memory_order_relaxed)) {
         duplexInputChannels_.store(static_cast<int>(dev->getInputChannelNames().size()),
                                    std::memory_order_relaxed);
         deviceInputLatency_.store(dev->getInputLatencyInSamples(), std::memory_order_relaxed);
-        // The callback owns both directions and writes the render result
-        // straight into the device buffer, so a FIFO target here would only add
-        // latency: there is nothing to queue.
-        targetFillBlocks = 0;
-        primeBlocks = 0;
     }
     int openedBuffer = dev->getCurrentBufferSizeSamples();
     if (openedBuffer <= 0) openedBuffer = 256;
     bufferSize.store(openedBuffer, std::memory_order_relaxed);
-    renderBlockFrames_ = renderBlockFrames > 0 ? renderBlockFrames : openedBuffer;
     deviceOutputLatency.store(dev->getOutputLatencyInSamples(), std::memory_order_relaxed);
-    // Target the requested number of device buffers of headroom with two
-    // spare blocks for bursts. The old fixed 16384 cap could make the ring
-    // smaller than the priming target at large device buffer sizes, so the
-    // first push was always dropped.
-    const auto layout = outputFifoLayout(openedBuffer, targetFillBlocks, primeBlocks,
-                                         renderBlockFrames);
-    const int targetFrames = layout.targetFrames;
-    targetFillFrames.store(targetFrames, std::memory_order_relaxed);
-    // The render block belongs to the clock output and can differ from this
-    // device's callback size. Reserve enough room for a complete render block
-    // as well as the normal device-buffer headroom; otherwise a small
-    // non-clock buffer rejects every push from a larger clock block.
-    capacity = layout.capacity;
-    fifo = std::make_unique<juce::AbstractFifo>(capacity);
-    storage.setSize(2, capacity);
-    storage.clear();
-    pushFadeInPending = false;
-    deviceFadeInRemaining = 0;
-    lowWatermarkActive = false;
-    resamplePhase_ = 0.0;
-    lastPushedSample[0] = 0.0f;
-    lastPushedSample[1] = 0.0f;
-    // Prime the FIFO so startup and a single delayed render callback cannot
-    // expose an empty FIFO to the device. Leave room for one rendered block
-    // so the first push is never dropped. primeBlocks = 0 is used by the
-    // minimal-latency clock: the render/drain happen in the same callback, so
-    // a primed block would only add latency there.
-    const int primeFrames = layout.primeFrames;
-    if (primeFrames > 0) {
-        fifo->write(primeFrames);
-    }
-    fillFrames.store(primeFrames > 0 ? primeFrames : 0, std::memory_order_relaxed);
+    prepareRing(renderBlockReserve, queueBlocks);
     latencySamples.store(deviceOutputLatency.load(std::memory_order_relaxed) + openedBuffer,
                          std::memory_order_relaxed);
 
@@ -1691,6 +1786,28 @@ juce::String OutputPlayback::open(const juce::String& preferredDeviceName,
     // forever just because the endpoint still enumerates.
     lastCallbackMs.store(juce::Time::getMillisecondCounter(), std::memory_order_relaxed);
     return {};
+}
+
+void OutputPlayback::openForTest(double rate, int deviceBlock, int renderBlock, int queueBlocks) {
+    setTestOpenState(rate, deviceBlock, 2);
+    setRenderBlockFrames(renderBlock);
+    prepareRing(4096, queueBlocks);
+}
+
+void OutputPlayback::prepareRing(int renderBlockReserve, int queueBlocks) {
+    queueBlocks_.store(queueBlocks, std::memory_order_relaxed);
+    capacity = outputRingCapacity(bufferSize.load(std::memory_order_relaxed), renderBlockReserve,
+                                  queueBlocks);
+    storage.setSize(2, capacity);
+    storage.clear();
+    totalWritten_.store(0, std::memory_order_relaxed);
+    readCursor_.prepare(capacity, 0);
+    ringTail_ = {};
+    directTail_ = {};
+    queueStale_ = false;
+    lowWatermarkActive = false;
+    playing_ = Source::nothing;
+    fillFrames.store(0, std::memory_order_relaxed);
 }
 
 void OutputPlayback::close() {
@@ -1709,10 +1826,10 @@ void OutputPlayback::close() {
     duplexInputHook = nullptr;
     {
         // The clock device's render thread may still be inside push() from an
-        // in-flight render. Keep close() from pulling the FIFO out from under
+        // in-flight render. Keep close() from pulling the ring out from under
         // it; push() only tries this lock and drops its block when contended.
-        const juce::SpinLock::ScopedLockType lock(fifoLock);
-        fifo.reset();
+        const juce::SpinLock::ScopedLockType lock(ringLock_);
+        capacity = 0;
         storage.setSize(0, 0, false, true, false);
     }
     sampleRate.store(0.0, std::memory_order_relaxed);
@@ -1721,24 +1838,10 @@ void OutputPlayback::close() {
         activeDeviceType_.clear();
     }
     deviceOutputLatency.store(0, std::memory_order_relaxed);
-    renderBlockFrames_ = 0;
     latencySamples.store(0, std::memory_order_relaxed);
     fillFrames.store(0, std::memory_order_relaxed);
-    deviceFadeInRemaining = 0;
-    pushFadeInPending = false;
-    lowWatermarkActive = false;
-    resamplePhase_ = 0.0;
     // Last statement: after this the object may be destroyed by another thread.
     fullyClosed_.store(true, std::memory_order_release);
-}
-
-void OutputPlayback::setTargetFillBlocks(int blocks) {
-    const int currentBuffer = bufferSize.load(std::memory_order_relaxed);
-    if (currentBuffer <= 0) return;
-    const int wanted = currentBuffer * juce::jmax(0, blocks);
-    if (wanted == targetFillFrames.load(std::memory_order_relaxed)) return;
-    targetFillFrames.store(wanted, std::memory_order_relaxed);
-    trimToTarget.store(true, std::memory_order_release);
 }
 
 juce::String OutputPlayback::applyBufferSize(int newSize) {
@@ -1751,16 +1854,15 @@ juce::String OutputPlayback::applyBufferSize(int newSize) {
         if (dev == nullptr) return "No output device is open.";
         current = dev->getCurrentBufferSizeSamples();
     }
-    if (newSize == current) return {};
+    if (newSize == current) {
+        requestedBufferSize_.store(newSize, std::memory_order_relaxed);
+        return {};
+    }
     if (newSize > current) {
         juce::Logger::writeToLog("device: in-place output buffer refused (grows "
             + juce::String(current) + " -> " + juce::String(newSize) + ")");
         return "The new buffer is larger than the running one.";
     }
-    // The fill target is stored in frames but sized in blocks; keep the same
-    // block depth across the restart below.
-    const int blocks = current > 0
-        ? targetFillFrames.load(std::memory_order_relaxed) / current : 0;
     int actual = 0;
     if (testDriverStub_.has_value()) {
         if (testDriverStub_->onRestart) testDriverStub_->onRestart();
@@ -1796,8 +1898,9 @@ juce::String OutputPlayback::applyBufferSize(int newSize) {
                              std::memory_order_relaxed);
     }
     // audioDeviceAboutToStart already moved bufferSize/latency onto the new
-    // size; refit the fill target to the same block depth.
-    setTargetFillBlocks(blocks);
+    // size, and the queue depth follows from it. The size of the open before is
+    // no longer what this stream was asked for.
+    requestedBufferSize_.store(newSize, std::memory_order_relaxed);
     juce::Logger::writeToLog("device: in-place output buffer "
         + juce::String(current) + " -> " + juce::String(actual));
     return {};
@@ -1810,370 +1913,174 @@ void OutputPlayback::setFirstChannel(int firstChannel) {
     pairOffset_ = juce::jmax(0, firstChannel);
 }
 
-void OutputPlayback::push(const juce::AudioBuffer<float>& src, int frames) {
-    if (frames <= 0) return;
-
-    // Duplex: the render result goes straight into the device buffer that this
-    // same callback is about to hand to the driver. No queue, no latency, and
-    // no consumer to race with.
-    if (duplex_.load(std::memory_order_relaxed)) {
-        if (currentOutputChannels == nullptr) {
-            outputDroppedFrames.fetch_add((std::uint64_t) frames,
-                                          std::memory_order_relaxed);
-            return;
-        }
-        const int srcChans = juce::jmax(1, src.getNumChannels());
-        const int outputChannels = currentNumOutputChannels.load(std::memory_order_relaxed);
-        const int base = effectivePairOffset(outputChannels);
-        const int chans = juce::jmin(2, outputChannels - base);
-        for (int ch = base; ch < base + chans; ++ch) {
-            float* dst = currentOutputChannels[ch];
-            if (dst == nullptr) continue;
-            const int srcCh = juce::jmin(ch - base, srcChans - 1);
-            std::memcpy(dst, src.getReadPointer(srcCh),
-                        sizeof(float) * (std::size_t) frames);
-        }
-        fillFrames.store(0, std::memory_order_relaxed);
-        return;
-    }
-
-    const juce::SpinLock::ScopedTryLockType lock(fifoLock);
-    if (!lock.isLocked() || fifo == nullptr) {
-        outputDroppedFrames.fetch_add((std::uint64_t) frames,
-                                      std::memory_order_relaxed);
-        return;
-    }
-    if (frames > capacity || fifo->getFreeSpace() < frames) {
-        outputDroppedFrames.fetch_add((std::uint64_t) frames,
-                                      std::memory_order_relaxed);
-        return;
-    }
-    // getFreeSpace() >= frames is checked above, so write() always covers all
-    // frames; an early return on a short block would commit the write anyway
-    // (the handle commits in its destructor) with no samples copied.
-    auto writeHandle = fifo->write(frames);
-    const int b1 = writeHandle.blockSize1;
-    const int b2 = writeHandle.blockSize2;
-    const int srcChans = juce::jmax(1, src.getNumChannels());
-    const int fade = pushFadeInPending ? juce::jmin(kDeclickSamples, frames) : 0;
-
-    for (int ch = 0; ch < 2; ++ch) {
-        const int srcCh = juce::jmin(ch, srcChans - 1);
-        float* dst = storage.getWritePointer(ch);
-        if (b1 > 0) {
-            std::memcpy(dst + writeHandle.startIndex1, src.getReadPointer(srcCh),
-                        sizeof(float) * (std::size_t)b1);
-        }
-        if (b2 > 0) {
-            std::memcpy(dst + writeHandle.startIndex2,
-                        src.getReadPointer(srcCh) + b1,
-                        sizeof(float) * (std::size_t)b2);
-        }
-        if (fade > 0) {
-            // Resume after a silent fallback with a short ramp so the first
-            // real block does not start with a step.
-            int seen = 0;
-            for (int i = 0; i < b1; ++i, ++seen) {
-                if (seen < fade) {
-                    dst[writeHandle.startIndex1 + i] *=
-                        fadeInGain(seen, fade);
-                }
-            }
-            for (int i = 0; i < b2; ++i, ++seen) {
-                if (seen < fade) {
-                    dst[writeHandle.startIndex2 + i] *=
-                        fadeInGain(seen, fade);
-                }
-            }
-        }
-        const int lastIndex = b2 > 0 ? writeHandle.startIndex2 + b2 - 1
-                                     : writeHandle.startIndex1 + b1 - 1;
-        lastPushedSample[ch] = dst[lastIndex];
-    }
-    pushFadeInPending = false;
-    fillFrames.store(fifo->getNumReady(), std::memory_order_relaxed);
-    // Structural delay only (see InputCapture::pull): device + one buffer.
-    // The FIFO fill itself is reported separately by getFillFrames().
-    latencySamples.store(deviceOutputLatency.load(std::memory_order_relaxed)
-                             + bufferSize.load(std::memory_order_relaxed),
-                         std::memory_order_relaxed);
-}
-
-void OutputPlayback::pushSilence(int frames) {
-    if (frames <= 0) return;
-
-    if (duplex_.load(std::memory_order_relaxed)) {
-        // Nothing is queued in duplex mode: silence the device buffer directly.
-        if (currentOutputChannels != nullptr) {
-            const int outputChannels = currentNumOutputChannels.load(std::memory_order_relaxed);
-            const int base = effectivePairOffset(outputChannels);
-            const int chans = juce::jmin(2, outputChannels - base);
-            for (int ch = base; ch < base + chans; ++ch) {
-                if (currentOutputChannels[ch] != nullptr) {
-                    juce::FloatVectorOperations::clear(currentOutputChannels[ch], frames);
-                }
-            }
-        }
-        return;
-    }
-
-    const juce::SpinLock::ScopedTryLockType lock(fifoLock);
-    if (!lock.isLocked() || fifo == nullptr || capacity <= 0) return;
-    // Only top the FIFO back up to its target. A single missed render is
-    // already covered by the buffered audio; inserting silence on top of a
-    // full FIFO would both delay the dropout and spam the dropped-frame
-    // counter for the whole stall.
-    if (targetFillFrames.load(std::memory_order_relaxed) > 0
-        && fifo->getNumReady() >= targetFillFrames.load(std::memory_order_relaxed)) {
-        return;
-    }
-    if (frames > capacity || fifo->getFreeSpace() < frames) {
-        outputDroppedFrames.fetch_add((std::uint64_t) frames,
-                                      std::memory_order_relaxed);
-        return;
-    }
-    auto writeHandle = fifo->write(frames);
-    const int b1 = writeHandle.blockSize1;
-    const int b2 = writeHandle.blockSize2;
+void OutputPlayback::copyBlock(const juce::AudioBuffer<float>* block, int frames,
+                               float* const* dest, int size, int start, BlockTail& tail) {
+    const int first = juce::jmin(frames, size - start);
     const int fade = juce::jmin(kDeclickSamples, frames);
     for (int ch = 0; ch < 2; ++ch) {
-        float* dst = storage.getWritePointer(ch);
-        const float start = lastPushedSample[ch];
-        int seen = 0;
-        for (int i = 0; i < b1; ++i, ++seen) {
-            const float gain = seen < fade ? fadeOutGain(seen, fade) : 0.0f;
-            dst[writeHandle.startIndex1 + i] = start * gain;
+        float* out = dest[ch];
+        if (out == nullptr) continue;
+        const auto at = [out, first, start](int i) -> float& {
+            return out[i < first ? start + i : i - first];
+        };
+        if (block != nullptr) {
+            const float* in = block->getReadPointer(juce::jmin(ch, block->getNumChannels() - 1));
+            std::memcpy(out + start, in, sizeof(float) * (std::size_t) first);
+            std::memcpy(out, in + first, sizeof(float) * (std::size_t) (frames - first));
+            if (tail.silent)
+                for (int i = 0; i < fade; ++i) at(i) *= fadeInGain(i, fade);
+            tail.last[ch] = at(frames - 1);
+        } else {
+            for (int i = 0; i < frames; ++i)
+                at(i) = i < fade ? tail.last[ch] * fadeOutGain(i, fade) : 0.0f;
+            tail.last[ch] = 0.0f;
         }
-        for (int i = 0; i < b2; ++i, ++seen) {
-            const float gain = seen < fade ? fadeOutGain(seen, fade) : 0.0f;
-            dst[writeHandle.startIndex2 + i] = start * gain;
-        }
-        lastPushedSample[ch] = 0.0f;
     }
-    pushFadeInPending = true;
-    fillFrames.store(fifo->getNumReady(), std::memory_order_relaxed);
+    tail.silent = block == nullptr;
+}
+
+void OutputPlayback::writeBlock(const juce::AudioBuffer<float>* block, int frames) {
+    if (frames <= 0) return;
+
+    if (renderingStream == this) {
+        const int count = juce::jmin(frames, directFrames_ - directWritten_);
+        if (count <= 0) return;
+        copyBlock(block, count, directPair_, directFrames_, directWritten_, directTail_);
+        directWritten_ += count;
+        return;
+    }
+
+    const juce::SpinLock::ScopedTryLockType lock(ringLock_);
+    if (!lock.isLocked() || frames > capacity) {
+        if (block != nullptr)
+            outputDroppedFrames.fetch_add((std::uint64_t) frames, std::memory_order_relaxed);
+        return;
+    }
+    // One writer at a time (the lock), one reader (the device callback). The
+    // writer never waits for the reader: a device that stopped finds newer audio
+    // when it comes back.
+    const auto written = totalWritten_.load(std::memory_order_relaxed);
+    copyBlock(block, frames, storage.getArrayOfWritePointers(), capacity,
+              static_cast<int>(written % static_cast<std::uint64_t>(capacity)), ringTail_);
+    totalWritten_.store(written + static_cast<std::uint64_t>(frames), std::memory_order_release);
+}
+
+// Plays the next block out of the queue. This device and the clock count time
+// differently, so the read speed follows the clock (see CaptureReadCursor).
+int OutputPlayback::playQueue(float* const* pair, int numSamples, bool& jumped) {
+    const int deviceBlock = juce::jmax(1, bufferSize.load(std::memory_order_relaxed));
+    const int rendered = renderBlock_.load(std::memory_order_relaxed);
+    const int renderBlock = rendered > 0 ? rendered : deviceBlock;
+    const int depth = outputQueueFrames(deviceBlock, renderBlock,
+                                        queueBlocks_.load(std::memory_order_relaxed));
+    readCursor_.setTargetDelay(depth);
+    readCursor_.setLevelSwing(pluginrack::levelSwing(renderBlock, deviceBlock));
+    const auto written = totalWritten_.load(std::memory_order_acquire);
+    if (std::exchange(queueStale_, false)) readCursor_.restart(written);
+    const auto window = readCursor_.nextBlock(written, numSamples, ++readEpoch_);
+    const int count = window.available;
+    jumped = window.jumped;
+    if (count > 0) {
+        for (int ch = 0; ch < 2; ++ch)
+            if (pair[ch] != nullptr)
+                readWindow(storage.getReadPointer(ch), capacity, window, written, count, pair[ch]);
+    }
+    // Only a queue that ran dry is a dropout. Waiting for the engine to start or
+    // to come back says nothing about this device.
+    if (window.underrun) {
+        outputUnderruns.fetch_add(1, std::memory_order_relaxed);
+        outputDroppedFrames.fetch_add((std::uint64_t) (numSamples - count),
+                                      std::memory_order_relaxed);
+    }
+
+    const int left = count > 0
+        ? juce::jmax(0, static_cast<int>(static_cast<double>(static_cast<std::int64_t>(written)
+                                                             - window.start)
+                                         - window.fraction - count * window.ratio))
+        : 0;
+    fillFrames.store(left, std::memory_order_relaxed);
+    // Count low-watermark events, not every callback spent below the mark: a
+    // queue that hovers there would otherwise inflate the counter forever.
+    const int spare = pluginrack::worstLevel(depth, renderBlock, deviceBlock) - deviceBlock;
+    const bool low = count > 0 && left < spare / 4;
+    if (low && !std::exchange(lowWatermarkActive, true))
+        outputLowWatermarks.fetch_add(1, std::memory_order_relaxed);
+    if (left >= spare) lowWatermarkActive = false;
+    updateHealth(window.underrun, low);
+    return count;
+}
+
+void OutputPlayback::updateHealth(bool dropout, bool low) {
+    const double nowMs = static_cast<double>(juce::Time::getMillisecondCounter());
+    health_.onBlock(nowMs, dropout, low);
+    publishedHealth_.store(health_.health(nowMs), std::memory_order_relaxed);
 }
 
 void OutputPlayback::audioDeviceIOCallbackWithContext (const float* const* inputChannelData, int numInputChannels, float* const* outputChannelData, int numOutputChannels, int numSamples, const juce::AudioIODeviceCallbackContext&) {
     realtime::registerProAudioThread();
     const juce::ScopedNoDenormals noDenormals;
-    if (closing_.load(std::memory_order_relaxed)) {
-        for (int ch = 0; ch < numOutputChannels; ++ch) {
-            if (outputChannelData[ch] != nullptr) {
-                juce::FloatVectorOperations::clear(outputChannelData[ch], numSamples);
-            }
+    const bool closing = closing_.load(std::memory_order_relaxed);
+    const int pairBase = effectivePairOffset(numOutputChannels);
+    float* pair[2] = {nullptr, nullptr};
+    for (int ch = 0; ch < 2 && !closing && pairBase + ch < numOutputChannels; ++ch)
+        pair[ch] = outputChannelData[pairBase + ch];
+
+    if (!closing) {
+        lastCallbackMs.store(juce::Time::getMillisecondCounter(), std::memory_order_relaxed);
+        callbackCount.fetch_add(1, std::memory_order_relaxed);
+        currentNumOutputChannels.store(numOutputChannels, std::memory_order_relaxed);
+
+        Source source = Source::queue;
+        bool jumped = false;
+        int played = 0;
+        if (renderActive.load() && renderHook) {
+            // This stream drives the engine: the block it renders now is the
+            // block the device plays now, with nothing in between.
+            source = Source::render;
+            if (duplex_.load(std::memory_order_relaxed) && duplexInputHook)
+                duplexInputHook(inputChannelData, numInputChannels);
+            directPair_[0] = pair[0];
+            directPair_[1] = pair[1];
+            directFrames_ = numSamples;
+            directWritten_ = 0;
+            renderingStream = this;
+            renderHook(numSamples);
+            renderingStream = nullptr;
+            played = directWritten_;
+            queueStale_ = true;
+            fillFrames.store(0, std::memory_order_relaxed);
+            updateHealth(false, false);
+        } else {
+            played = playQueue(pair, numSamples, jumped);
         }
-        return;
-    }
 
-    lastCallbackMs.store(juce::Time::getMillisecondCounter(), std::memory_order_relaxed);
-    callbackCount.fetch_add(1, std::memory_order_relaxed);
-
-    currentOutputChannels = outputChannelData;
-    currentNumOutputChannels.store(numOutputChannels, std::memory_order_relaxed);
-
-    // Duplex: this callback owns both directions, so hand the capture to the
-    // engine before it renders. No ring, no second device client.
-    const bool duplex = duplex_.load(std::memory_order_relaxed);
-    if (duplex && duplexInputHook) {
-        duplexInputHook(inputChannelData, numInputChannels);
-    }
-
-    // A stream opened before its feed was running is primed deep enough to
-    // survive the hand-off. Once it is fed every callback that prime is pure
-    // latency, so drop the stale backlog here, on the only thread that reads
-    // this FIFO, before the new block is pushed.
-    if (trimToTarget.exchange(false, std::memory_order_acquire)) {
-        const int ready = fifo->getNumReady();
-        const int target = juce::jmax(0, targetFillFrames.load(std::memory_order_relaxed));
-        if (ready > target) {
-            auto stale = fifo->read(ready - target);
-            juce::ignoreUnused(stale);
-            deviceFadeInRemaining = kDeclickSamples;
-            lowWatermarkActive = false;
-            resamplePhase_ = 0.0;
+        const int gap = numSamples - played;
+        const int fade = juce::jmin(kDeclickSamples, played);
+        const bool joins = source != playing_ || jumped;
+        for (int ch = 0; ch < 2; ++ch) {
+            float* out = pair[ch];
+            if (out == nullptr) continue;
+            const float before = lastPlayed_[ch];
+            if (joins)
+                for (int i = 0; i < fade; ++i)
+                    out[i] = before + (out[i] - before) * fadeInGain(i, fade);
+            const float last = played > 0 ? out[played - 1] : before;
+            for (int i = 0; i < gap; ++i) out[played + i] = last * fadeOutGain(i, gap);
+            lastPlayed_[ch] = gap > 0 ? 0.0f : last;
         }
-    }
-
-    bool rendered = false;
-    if (renderActive.load() && renderHook) {
-        renderHook(numSamples);
-        rendered = true;
-    }
-
-    if (duplex) {
-        // push() wrote the rendered block straight into these buffers, so a
-        // clear here would erase it. Only a callback that did not render needs
-        // one, and there is no FIFO to drain either way.
-        if (!rendered) {
-            for (int ch = 0; ch < numOutputChannels; ++ch) {
-                if (outputChannelData[ch] != nullptr) {
-                    juce::FloatVectorOperations::clear(outputChannelData[ch], numSamples);
-                }
-            }
-        }
-        currentOutputChannels = nullptr;
-        fillFrames.store(0, std::memory_order_relaxed);
-        return;
+        playing_ = gap > 0 ? Source::nothing : source;
     }
 
     for (int ch = 0; ch < numOutputChannels; ++ch) {
-        if (outputChannelData[ch] != nullptr) {
-            juce::FloatVectorOperations::clear(outputChannelData[ch], numSamples);
-        }
+        float* out = outputChannelData[ch];
+        if (out != nullptr && out != pair[0] && out != pair[1])
+            juce::FloatVectorOperations::clear(out, numSamples);
     }
-
-    if (fifo == nullptr) {
-        currentOutputChannels = nullptr;
-        return;
-    }
-
-    // Independent output devices do not share a sample clock with the clock
-    // output. Nudge the read rate by at most 0.5% according to FIFO fill so a
-    // two-buffer low-latency target does not slowly drain or grow over time.
-    // The clock output itself (`rendered == true`) produces and consumes on the
-    // same hardware clock, so it never resamples and stays bit-perfect.
-    const int readyBefore = fifo->getNumReady();
-    constexpr double kMaxDriftCorrection = 0.005;
-    const int targetFill = targetFillFrames.load(std::memory_order_relaxed);
-    const int fillScale = juce::jmax(1, juce::jmax(targetFill, bufferSize.load(std::memory_order_relaxed)));
-    const int fillError = readyBefore - targetFill;
-    const int deadband = juce::jmax(2, bufferSize / 8);
-    const double fillCorrection = (!rendered && targetFill > 0 && std::abs(fillError) > deadband)
-        ? std::clamp((double)fillError / (double)fillScale * kMaxDriftCorrection,
-                     -kMaxDriftCorrection, kMaxDriftCorrection)
-        : 0.0;
-    const double readRatio = 1.0 + fillCorrection;
-    if (rendered) resamplePhase_ = 0.0;
-    const bool wantExact = std::abs(readRatio - 1.0) < 1.0e-12 && resamplePhase_ < 1.0e-6;
-    if (wantExact) resamplePhase_ = 0.0;
-    const double nextPhase = resamplePhase_ + (double)numSamples * readRatio;
-    const int consumeFrames = wantExact
-        ? juce::jlimit(1, juce::jmax(1, capacity), numSamples)
-        : juce::jlimit(1, juce::jmax(1, capacity), static_cast<int>(std::floor(nextPhase)));
-    // Non-exact reads peek one lookahead sample past consumeFrames - 1 without
-    // consuming it, keeping fractional interpolation continuous across blocks.
-    const int sourceFrames = wantExact
-        ? consumeFrames
-        : juce::jlimit(1, juce::jmax(1, capacity), consumeFrames + 1);
-    int start1 = 0;
-    int b1 = 0;
-    int start2 = 0;
-    int b2 = 0;
-    fifo->prepareToRead(sourceFrames, start1, b1, start2, b2);
-    const int total = b1 + b2;
-    const bool shortRead = total < sourceFrames;
-    const int produced = total > 0
-        ? (shortRead
-               ? juce::jlimit(0, numSamples,
-                              static_cast<int>(std::floor(
-                                  ((double)total - resamplePhase_) / readRatio)))
-               : numSamples)
-        : 0;
-    if (shortRead) {
-        outputUnderruns.fetch_add(1, std::memory_order_relaxed);
-        outputDroppedFrames.fetch_add((std::uint64_t)(numSamples - produced),
-                                      std::memory_order_relaxed);
-        // Fade the short tail to silence; the next complete block fades back
-        // in instead of starting at an arbitrary amplitude.
-        deviceFadeInRemaining = kDeclickSamples;
-        // A zero target assumes the render hook always pushes exactly one
-        // device block before this read. If that assumption ever fails, buy
-        // one block of margin back rather than glitching on every callback.
-        if (targetFillFrames.load(std::memory_order_relaxed) == 0
-            && !trimToTarget.load(std::memory_order_relaxed)) {
-            targetFillFrames.store(bufferSize, std::memory_order_relaxed);
-        }
-    }
-
-    const int pairBase = effectivePairOffset(numOutputChannels);
-    const int chans = juce::jmin(2, numOutputChannels - pairBase);
-    const bool exactRead = !shortRead && wantExact && sourceFrames == numSamples;
-    const int fadeIn = shortRead ? 0 : juce::jmin(deviceFadeInRemaining, numSamples);
-    const int fadeDone = kDeclickSamples - deviceFadeInRemaining;
-    for (int ch = 0; ch < chans; ++ch) {
-        float* out = outputChannelData[pairBase + ch];
-        if (out == nullptr) continue;
-        if (exactRead) {
-            const float* src = storage.getReadPointer(ch);
-            if (b1 > 0) {
-                std::memcpy(out, src + start1,
-                            sizeof(float) * (std::size_t)b1);
-            }
-            if (b2 > 0) {
-                std::memcpy(out + b1, src + start2,
-                            sizeof(float) * (std::size_t)b2);
-            }
-        } else {
-            // Two rows of the same channel, split by the FIFO wrap. Hoisting
-            // them out of the loop keeps per-sample work to the interpolation
-            // itself instead of re-reading the channel pointer each time.
-            const float* firstRow = storage.getReadPointer(ch) + start1;
-            const float* secondRow = storage.getReadPointer(ch) + start2;
-            const auto sampleAt = [b1, firstRow, secondRow](int index) noexcept {
-                return index < b1 ? firstRow[index] : secondRow[index - b1];
-            };
-            for (int i = 0; i < produced; ++i) {
-                const double position = resamplePhase_ + (double)i * readRatio;
-                const int base = juce::jmin(static_cast<int>(std::floor(position)), total - 1);
-                const float fraction = static_cast<float>(position - (double)base);
-                const float first = sampleAt(base);
-                out[i] = base + 1 < total
-                    ? first + (sampleAt(base + 1) - first) * fraction
-                    : first;
-            }
-        }
-        if (produced < numSamples) {
-            const float last = produced > 0 ? out[produced - 1] : 0.0f;
-            const int gap = numSamples - produced;
-            for (int i = 0; i < gap; ++i) {
-                out[produced + i] = last * fadeOutGain(i, gap);
-            }
-        } else if (fadeIn > 0) {
-            // Continue the same ramp across small device blocks so the gain
-            // does not restart at every block boundary.
-            for (int i = 0; i < fadeIn; ++i) {
-                out[i] *= fadeInGain(fadeDone + i, kDeclickSamples);
-            }
-        }
-    }
-
-    if (shortRead) {
-        fifo->finishedRead(total);
-        resamplePhase_ = 0.0;
-    } else {
-        fifo->finishedRead(consumeFrames);
-        resamplePhase_ = wantExact ? 0.0 : (nextPhase - (double)consumeFrames);
-    }
-
-    if (!shortRead && deviceFadeInRemaining > 0)
-        deviceFadeInRemaining -= fadeIn;
-
-    const int ready = fifo->getNumReady();
-    fillFrames.store(ready, std::memory_order_relaxed);
-    // Count low-watermark events, not every callback spent below the mark: a
-    // persistent starvation would otherwise inflate the counter forever. A
-    // zero target (the clock's running depth) is not a watermark at all.
-    const int currentBuffer = bufferSize.load(std::memory_order_relaxed);
-    const bool low = targetFill > 0 && ready < currentBuffer;
-    if (low) {
-        if (!lowWatermarkActive) {
-            outputLowWatermarks.fetch_add(1, std::memory_order_relaxed);
-            lowWatermarkActive = true;
-        }
-    } else if (ready >= currentBuffer * 2) {
-        lowWatermarkActive = false;
-    }
-    {
-        const double nowMs = static_cast<double>(juce::Time::getMillisecondCounter());
-        health_.onBlock(nowMs, shortRead || low, low);
-        publishedHealth_.store(health_.health(nowMs), std::memory_order_relaxed);
-    }
-    currentOutputChannels = nullptr;
 }
 
 void OutputPlayback::audioDeviceAboutToStart(juce::AudioIODevice* device) {
     deviceStopped_.store(false, std::memory_order_relaxed);
+    queueStale_ = true;
     lastCallbackMs.store(juce::Time::getMillisecondCounter(), std::memory_order_relaxed);
     if (device != nullptr) {
         sampleRate.store(device->getCurrentSampleRate(), std::memory_order_relaxed);

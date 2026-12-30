@@ -3,6 +3,7 @@
 #include "pluginrack/DeEsserEffect.h"
 #include "pluginrack/DelayEffect.h"
 #include "pluginrack/LimiterEffect.h"
+#include "pluginrack/OutputBufferPolicy.h"
 #include "pluginrack/ReverbEffect.h"
 #include "pluginrack/SaturationEffect.h"
 #include "pluginrack/SceneLimits.h"
@@ -28,12 +29,6 @@ constexpr float kMinTrimDb = -12.0f;
 constexpr float kMaxTrimDb = 12.0f;
 constexpr float kMinPan = -1.0f;
 constexpr float kMaxPan = 1.0f;
-constexpr float kMinEqFreqHz = 10.0f;
-constexpr float kMaxEqFreqHz = 22050.0f;
-constexpr float kMinEqGainDb = -15.0f;
-constexpr float kMaxEqGainDb = 15.0f;
-constexpr float kMinEqQ = 0.1f;
-constexpr float kMaxEqQ = 20.0f;
 constexpr float kMinEqDelayMs = 0.0f;
 constexpr float kMaxEqDelayMs = 1000.0f;
 constexpr std::size_t kMaxEqBands = 7;
@@ -47,10 +42,9 @@ constexpr std::size_t kMaxInserts = 64;
 constexpr std::size_t kMaxChainItems = kMaxInserts + 16;
 constexpr std::size_t kMaxWatchedDevices = 64;
 // Buffer sizes the device layer negotiates; anything outside this is a sign of
-// a hand-edited or foreign file, not a real session. 32 is the lowest block an
-// ASIO interface offers (M-Audio M-Track), so a session can legitimately save
-// and restore at that size.
-constexpr int kMinBufferFrames = 32;
+// a hand-edited or foreign file, not a real session. 16 is the smallest size a
+// user can pick (ASIO drivers offer it), so a session can save and restore at it.
+constexpr int kMinBufferFrames = kMinManualBufferSize;
 // A device pair offset must name two real channels, so it is even and
 // non-negative. The ceiling only rejects impossible files: the device may
 // open narrower than the save (fewer physical channels), and the runtime
@@ -667,7 +661,8 @@ std::vector<SceneError> validate(const Scene& scene) {
     if (scene.bufferFrames < kMinBufferFrames || scene.bufferFrames > kMaxBufferFrames) {
         errors.push_back({SceneErrorCode::ValueOutOfRange, 0,
                           "bufferFrames " + std::to_string(scene.bufferFrames) +
-                              " is not within [32, 8192]"});
+                              " is not within [" + std::to_string(kMinBufferFrames) +
+                              ", " + std::to_string(kMaxBufferFrames) + "]"});
     }
 
     std::unordered_set<std::uint32_t> channelIds;

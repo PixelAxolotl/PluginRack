@@ -484,7 +484,7 @@ TEST_CASE("buffer size is bounded") {
     pluginrack::Scene scene = makeValidScene();
 
     SECTION("below floor") {
-        scene.bufferFrames = 16;
+        scene.bufferFrames = 8;
         const std::vector<pluginrack::SceneError> errors = pluginrack::validate(scene);
         REQUIRE(errors.size() == 1);
         REQUIRE(errors[0].code == pluginrack::SceneErrorCode::ValueOutOfRange);
@@ -495,8 +495,10 @@ TEST_CASE("buffer size is bounded") {
         REQUIRE(pluginrack::validate(scene).size() == 1);
     }
     SECTION("both ends of the range are accepted") {
-        // 32 is a real ASIO block size (M-Audio M-Track), so a scene saved at
-        // 32 samples must validate.
+        // 16 is a real ASIO block size and a manual choice, so a scene saved
+        // at 16 samples must validate.
+        scene.bufferFrames = 16;
+        REQUIRE(pluginrack::validate(scene).empty());
         scene.bufferFrames = 32;
         REQUIRE(pluginrack::validate(scene).empty());
         scene.bufferFrames = 8192;

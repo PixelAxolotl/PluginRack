@@ -1,6 +1,7 @@
 #include "ChannelStrip.h"
 
 #include "EffectEdits.h"
+#include "OpenEffectWindows.h"
 
 #include <algorithm>
 #include <cmath>
@@ -85,13 +86,14 @@ ChannelStrip::ChannelStrip(MeterTicker& ticker, AudioEngine::Channel& channelSta
         // Recorded-track source entries (a file chooser or a recorded take).
         DeviceMenu::RecordingChoices recording;
         recording.takes = audioEngine.listRecordedTakes();
+        recording.stillReading = !audioEngine.recordedTakesListed();
         recording.currentFile = juce::String(audioEngine.getChannelPlaybackState(channelId).file);
         recording.onBrowse = [safe] { if (safe != nullptr) safe->browseForRecording(); };
         recording.onChooseFile = [safe](juce::File file) {
             if (safe != nullptr) safe->chooseRecording(file);
         };
         DeviceMenu::showDeviceMenu(true, deviceControl, current.deviceName,
-                                  audioEngine.getAvailableInputDevicesForUi(),
+                                  audioEngine.getAvailableInputDevices(),
                                   [engine, channelId, safe](juce::String chosen) {
             juce::Thread::launch([engine, channelId, chosen, safe] {
                 const auto err = engine->setChannelInputDevice(channelId, chosen);
@@ -130,7 +132,8 @@ ChannelStrip::ChannelStrip(MeterTicker& ticker, AudioEngine::Channel& channelSta
     inputComboA.setTooltip("Physical input for this channel (1-based)");
     inputComboB.setTooltip("Physical input for the right side (1-based)");
     const auto setupCombo = [this](juce::ComboBox& combo) {
-        combo.setLookAndFeel(&noArrowLookAndFeel);
+        combo.getProperties().set("noArrow", true);
+        combo.getProperties().set("fontPx", 11.0f);
         combo.onChange = [this] { applyInputMapping(); };
         addAndMakeVisible(combo);
     };
@@ -329,7 +332,7 @@ void ChannelStrip::openMultibandWindow() {
             delete w;
         }
     };
-    multibandWindow->pullAnalyzerTap = [safe](bool post, float* l, float* r, int n) { if (safe != nullptr) safe->channel.multibandTap.snapshot(post, l, r, n); };
+    multibandWindow->pullAnalyzerTap = [safe](bool post, float* l, float* r, int n) { if (safe != nullptr) safe->channel.multibandTap.snapshotArmed(post, l, r, n); };
     channel.multibandTap.setMode(AudioEngine::AnalyzerTap::kPost);
 }
 void ChannelStrip::openDeEsserWindow() {
@@ -364,7 +367,7 @@ void ChannelStrip::openDeEsserWindow() {
             delete w;
         }
     };
-    deEsserWindow->pullAnalyzerTap = [safe](bool post, float* l, float* r, int n) { if (safe != nullptr) safe->channel.deEsserTap.snapshot(post, l, r, n); };
+    deEsserWindow->pullAnalyzerTap = [safe](bool post, float* l, float* r, int n) { if (safe != nullptr) safe->channel.deEsserTap.snapshotArmed(post, l, r, n); };
     channel.deEsserTap.setMode(AudioEngine::AnalyzerTap::kPost);
 }
 void ChannelStrip::openLimiterWindow() {
@@ -393,7 +396,7 @@ void ChannelStrip::openLimiterWindow() {
         }
     };
     limiterWindow->pullAnalyzerTap = [safe](bool post, float* l, float* r, int n) {
-        if (safe != nullptr) safe->channel.limiterTap.snapshot(post, l, r, n);
+        if (safe != nullptr) safe->channel.limiterTap.snapshotArmed(post, l, r, n);
     };
     channel.limiterTap.setMode(AudioEngine::AnalyzerTap::kPost);
 }
@@ -443,7 +446,7 @@ void ChannelStrip::openFeedbackSuppressorWindow() {
         }
     };
     feedbackSuppressorWindow->pullAnalyzerTap = [safe](bool postEq, float* l, float* r, int n) {
-        if (safe != nullptr) safe->channel.feedbackTap.snapshot(postEq, l, r, n);
+        if (safe != nullptr) safe->channel.feedbackTap.snapshotArmed(postEq, l, r, n);
     };
     feedbackSuppressorWindow->pullNotches = [safe](float* f, float* d, int n) {
         return safe == nullptr ? 0
@@ -549,6 +552,9 @@ void ChannelStrip::openSaturationWindow() {
             safe->saturationWindow = nullptr;
             delete w;
         }
+    };
+    saturationWindow->pullLevels = [safe, id = channel.saturationEffects.front().id] {
+        return safe != nullptr ? effectedit::saturationLevels(safe->channel, id) : pluginrack::SaturationLevels{};
     };
 }
 
@@ -685,7 +691,7 @@ void ChannelStrip::openEqWindow() {
         "EQ - " + channel.name, channel.eqBands,
         [safe](const std::vector<pluginrack::EqBand>& bands) {
             if (safe == nullptr) return;
-            safe->audioEngine.setChannelEqBypassed(safe->channel.id, false);
+            safe->engageEq();
             safe->audioEngine.setChannelEq(safe->channel.id, bands);
         },
         liveRateHz, false, channel.eqRtaOffsetDb, channel.eqRtaWeighting);
@@ -719,7 +725,7 @@ void ChannelStrip::openEqWindow() {
     window->setDelayMs(channel.eqDelayMs);
     window->applyDelayMs = [safe](float delayMs) {
         if (safe == nullptr) return;
-        safe->audioEngine.setChannelEqBypassed(safe->channel.id, false);
+        safe->engageEq();
         safe->audioEngine.setChannelEqDelay(safe->channel.id, delayMs);
     };
     // Phase flip: seeded from the strip, persisted through the engine.
@@ -727,7 +733,7 @@ void ChannelStrip::openEqWindow() {
     window->setPhaseFlip(channel.eqPhaseFlip.get());
     window->applyPhaseFlip = [safe](bool flipped) {
         if (safe == nullptr) return;
-        safe->audioEngine.setChannelEqBypassed(safe->channel.id, false);
+        safe->engageEq();
         safe->audioEngine.setChannelEqPhaseFlip(safe->channel.id, flipped);
     };
     // Whole-EQ enable: seed from the strip's bypass flag (the ctor defaults to
@@ -744,6 +750,12 @@ void ChannelStrip::openEqWindow() {
         if (safe == nullptr) return;
         safe->closeEqWindow();
     };
+}
+
+void ChannelStrip::engageEq() {
+    if (!channel.eqBypassed.get()) return;
+    audioEngine.setChannelEqBypassed(channel.id, false);
+    refreshInserts(); // the B button of its row
 }
 
 void ChannelStrip::closeEqWindow() {
@@ -1167,6 +1179,9 @@ void ChannelStrip::refreshControlValues() {
     // Record dot: strips with a track in the running take, armed or not.
     recButton.setButtonText(audioEngine.isInRunningTake(pluginrack::RecordSourceKind::Channel, channel.id)
                                 ? juce::String::fromUTF8("\xe2\x97\x8f Rec") : "Rec");
+    effectedit::followStrip(channel, eqWindow, dynamicsWindow, multibandWindow, deEsserWindow, limiterWindow,
+                            feedbackSuppressorWindow, spectralDenoiserWindow, generatorWindow, saturationWindow,
+                            reverbWindow, delayWindow);
 }
 
 void ChannelStrip::applyInputMapping() {
@@ -1590,6 +1605,7 @@ void ChannelStrip::paint(juce::Graphics& g) {
     // Identity colour: bottom accent bar in the strip's own hue, inset for
     // the rounded corners so it never clips under the buttons above.
     theme::drawStripAccent(g, getLocalBounds(), channel.colourHue);
+    if (levelMeter.isClipping()) theme::drawStripEmber(g, getLocalBounds());
     paintDragHandle(g);
     if (chainDropTarget >= 0) {
         g.setColour(theme::cyan());

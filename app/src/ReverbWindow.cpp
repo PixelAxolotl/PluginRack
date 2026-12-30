@@ -86,6 +86,13 @@ void ReverbWindow::syncControls() {
     mix.setValue(effect.mix * 100.0, juce::dontSendNotification);
 }
 
+void ReverbWindow::setEffect(const pluginrack::ReverbEffect& newEffect) {
+    effect = newEffect;
+    syncControls();
+    setBypassed(effect.bypassed); // draws the graph as well
+    presetSelector.refresh();
+}
+
 void ReverbWindow::setBypassed(bool b) {
     effect.bypassed = b;
     graph.showReverb(effect);
@@ -97,7 +104,7 @@ void ReverbWindow::paint(juce::Graphics& g) {
     theme::ui::drawWindowHeader(
         g, getLocalBounds().reduced(theme::ui::kEffectPad)
                .removeFromTop(theme::ui::kEffectHeaderH));
-    theme::ui::drawDeck(g, *this, { &size, &damping, &preDelay, &width, &mix });
+    theme::ui::drawDeck(g, *this, { &size, &damping, &preDelay, &width, &mix }, &graph);
 }
 
 void ReverbWindow::lookAndFeelChanged() {

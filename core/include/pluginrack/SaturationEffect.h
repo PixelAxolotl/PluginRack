@@ -48,9 +48,6 @@ int saturationLatencySamples(const SaturationEffect& effect, double sampleRate) 
 
 class SaturationProcessor {
 public:
-    static constexpr int kTaps = 2 * kSaturationHalfbandDelay + 1;
-    static constexpr int kUpHistory = kSaturationHalfbandDelay;
-
     // No allocation is needed (every buffer is fixed size); kept for symmetry
     // with the other processors and to cache rate-dependent coefficients.
     void prepare(double sampleRate);
@@ -60,38 +57,29 @@ public:
     void reset() noexcept;
 
 private:
-    struct Upsampler {
-        std::array<float, 2 * kUpHistory> buffer{};
-        int pos = 0;
-        void clear() noexcept { buffer.fill(0.0f); pos = 0; }
-        void process(float x, float& even, float& odd) noexcept;
-    };
-    struct Downsampler {
-        std::array<float, 2 * kTaps> buffer{};
-        int pos = 0;
-        void clear() noexcept { buffer.fill(0.0f); pos = 0; }
-        void push(float x) noexcept;
-        float output() const noexcept;
-    };
+    // The longest look back: the dry signal waits this long at 4x.
+    static constexpr int kMemory = kSaturationHalfbandDelay * 3 / 2;
+    // The last samples of a signal, for the filter that reads it next.
+    using Memory = std::array<float, kMemory>;
     struct Channel {
-        Upsampler upA, upB;
-        Downsampler downA, downB;
-        std::array<float, 64> dry{};
+        Memory input{};
+        Memory doubled{};            // 4x: at twice the rate, before it doubles again
+        Memory evenA{}, oddA{};      // on the way back from 2x, every other sample each
+        Memory evenB{}, oddB{};      // on the way back from 4x
         float dcX = 0.0f;
         float dcY = 0.0f;
         float toneLow = 0.0f;
         float tapeLow = 0.0f;
-        void clear() noexcept;
     };
 
-    float shape(float x) const noexcept;
-    float processSample(Channel& ch, float in, int factor, float drive, float toneT,
-                        float outGain, float mix, int latency) noexcept;
+    void drive(Channel& channel, const float* in, const float* gain, float* out, int frames) const noexcept;
+    template <bool tape>
+    void finish(float* left, float* right, const float* dryLeft, const float* dryRight,
+                int frames) noexcept;
 
     double sampleRate_ = 48000.0;
     SaturationEffect effect_;
     Channel channels_[2];
-    int dryWrite_ = 0;
     float dcCoeff_ = 0.999f;
     float toneCoeff_ = 0.1f;
     float tapeCoeff_ = 0.9f;

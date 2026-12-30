@@ -4,6 +4,7 @@
 
 #include "AudioEngine.h"
 #include "DeviceBackend.h"
+#include "PlatformUi.h"
 #include "Theme.h"
 
 // The per-stage latency budget. The single round-trip figure answers "how
@@ -139,9 +140,7 @@ public:
                             .reduced(kPadX, 2);
             g.setColour(theme::amber().withAlpha(0.85f));
             g.setFont(theme::ui::captionFont());
-            g.drawFittedText("Capture and playback are different devices, so the read delay "
-                             "bridges two clocks. Put the clock on the input's interface "
-                             "(Force ASIO) to remove it.",
+            g.drawFittedText(juce::String(platform_ui::clockBridgeHint()),
                              hint, juce::Justification::topLeft, 2, 0.8f);
         }
     }

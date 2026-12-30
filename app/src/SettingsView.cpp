@@ -7,21 +7,44 @@
 
 #include "LevelMeter.h"
 #include "DeviceNames.h"
+#include "PlatformUi.h"
+
+#include <pluginrack/LatencyTuningPolicy.h>
+#include <pluginrack/OutputBufferPolicy.h>
 
 namespace {
-constexpr int kBufferSizes[] = { 32, 64, 128, 256, 480, 512, 1024, 2048, 4096 };
 constexpr int kAutoBufferItemId = 1; // ComboBox ids must be non-zero.
 
-// Auto-reload pacing: a broken device gets three rounds five seconds apart,
-// then it stays down until the user reloads it or the error clears.
-constexpr std::uint32_t kAutoReloadCooldownMs = 5000;
-constexpr int kMaxAutoReloadRounds = 3;
+#if JUCE_WINDOWS
+constexpr bool kWindowsDeviceModes = true;
+#else
+constexpr bool kWindowsDeviceModes = false;
+#endif
+
+bool latencyToggleShown(AudioEngine::LatencyOption option) {
+    using pluginrack::LatencyTuningOption;
+    LatencyTuningOption mapped = LatencyTuningOption::LowLatencyInput;
+    switch (option) {
+        case AudioEngine::LatencyOption::LowLatencyInput:
+            mapped = LatencyTuningOption::LowLatencyInput; break;
+        case AudioEngine::LatencyOption::PreferExclusive:
+            mapped = LatencyTuningOption::PreferExclusive; break;
+        case AudioEngine::LatencyOption::LowLatencyOutputs:
+            mapped = LatencyTuningOption::LowLatencyOutputs; break;
+        case AudioEngine::LatencyOption::MinimalClockFifo:
+            mapped = LatencyTuningOption::MinimalClockFifo; break;
+        case AudioEngine::LatencyOption::FullDuplexInput:
+            mapped = LatencyTuningOption::FullDuplexInput; break;
+    }
+    return pluginrack::latencyTuningOptionApplies(mapped, kWindowsDeviceModes);
+}
 
 // Shared-mode default-format disclosure shown under the device reload
 // controls. A free function (not a member) because the view's header is
 // frozen for this change; the label itself is parented to the body in the
 // constructor, which owns and destroys it.
 juce::String sharedModeNoteText() {
+    if (!platform_ui::showsWindowsAudioControls()) return {};
     return juce::String("Changing sample rate or bit depth can update this Windows "
                         "device's shared-mode format; PluginRack restores it when it exits.");
 }
@@ -37,7 +60,7 @@ void showDeviceBuffer(juce::ComboBox& combo, int current) {
     if (combo.indexOfItemId(wantedId) < 0) {
         combo.clear(juce::dontSendNotification);
         combo.addItem("Auto (driver default)", kAutoBufferItemId);
-        for (int size : kBufferSizes) {
+        for (int size : pluginrack::kUiBufferSizes) {
             combo.addItem(juce::String(size) + " samples", size + 1);
         }
         if (combo.indexOfItemId(wantedId) < 0) {
@@ -106,7 +129,7 @@ SettingsView::SettingsView(AudioEngine& engine)
 
     for (auto* combo : { &inputBufferSizeCombo, &outputBufferSizeCombo }) {
         combo->addItem("Auto (driver default)", kAutoBufferItemId);
-        for (int s : kBufferSizes) {
+        for (int s : pluginrack::kUiBufferSizes) {
             combo->addItem(juce::String(s) + " samples", s + 1);
         }
         theme::ui::styleCombo(*combo);
@@ -218,7 +241,10 @@ SettingsView::SettingsView(AudioEngine& engine)
                                       || staged_.fullDuplexInput;
             updatePendingState();
         };
-        add(*toggle);
+        if (latencyToggleShown(option)) {
+            add(*toggle);
+            shownTuningToggles_.push_back(toggle);
+        }
     }
     lowLatencyInputToggle.setTooltip(
         "Input capture keeps one render block of read delay instead of two. "
@@ -268,6 +294,7 @@ SettingsView::SettingsView(AudioEngine& engine)
     probeCapChannels.setRange(2.0, 64.0, 1.0);
     probeCapChannels.setValue(8.0, juce::dontSendNotification);
     probeCapChannels.setTextValueSuffix(" ch");
+    probeCapChannels.setScrollWheelEnabled(false); // like the boxes above
     probeCapChannels.setColour(juce::Slider::textBoxTextColourId, theme::text());
     probeCapChannels.setColour(juce::Slider::textBoxBackgroundColourId, theme::control());
     probeCapChannels.setColour(juce::Slider::textBoxOutlineColourId, theme::line());
@@ -301,8 +328,9 @@ SettingsView::SettingsView(AudioEngine& engine)
         updatePendingState();
     };
     healthReloadToggle.setTooltip(
-        "Reopens a stream that stays yellow or red in the telemetry window, "
-        "using the same three attempts five seconds apart as a hard error.");
+        "Also reopens a checked device whose stream stays red for five seconds "
+        "or yellow for more than a minute, three times at most. Sound stops for "
+        "a moment each time.");
     healthReloadToggle.onClick = [this] {
         staged_.healthReload = healthReloadToggle.getToggleState();
         updatePendingState();
@@ -511,11 +539,12 @@ SettingsView::SettingsView(AudioEngine& engine)
     themeLabel.setFont(theme::ui::bodyFont());
     themeLabel.setColour(juce::Label::textColourId, theme::dim());
     themeLabel.setJustificationType(juce::Justification::centredRight);
-    themeLabel.setTooltip("UI colour theme. Custom JSON themes live in %APPDATA%\\PluginRack\\themes.");
+    themeLabel.setTooltip(juce::String(platform_ui::themeTooltip(
+        theme::themesDirectory().getFullPathName().toStdString())));
     add(themeLabel);
 
     theme::ui::styleCombo(themeCombo);
-    themeCombo.setTooltip("Switch between built-in Dark, Light, Follow Windows System, or custom JSON themes.");
+    themeCombo.setTooltip(juce::String(platform_ui::themeComboTooltip()));
     themeCombo.setScrollWheelEnabled(false);
     themeCombo.onChange = [this] {
         const int idx = themeCombo.getSelectedId() - 1;
@@ -528,7 +557,7 @@ SettingsView::SettingsView(AudioEngine& engine)
     add(themeCombo);
 
     theme::ui::styleButton(openThemesFolderButton);
-    openThemesFolderButton.setTooltip("Open the custom themes folder in File Explorer.");
+    openThemesFolderButton.setTooltip(juce::String(platform_ui::openThemesFolderTooltip()));
     openThemesFolderButton.onClick = [this] {
         auto dir = theme::themesDirectory();
         dir.createDirectory();
@@ -603,6 +632,14 @@ SettingsView::SettingsView(AudioEngine& engine)
     sharedModeNote->setComponentID("sharedModeNote");
     sharedModeNote->setText(sharedModeNoteText(), theme::dim());
     body.addAndMakeVisible(sharedModeNote);
+    if (!platform_ui::showsWindowsAudioControls()) {
+        sharedModeNote->setVisible(false);
+        probeCapToggle.setVisible(false);
+        probeCapLabel.setVisible(false);
+        probeCapChannels.setVisible(false);
+        forceAsioButton.setVisible(false);
+        asioStatusLabel.setVisible(false);
+    }
 
     startTimer(250);
     refresh();
@@ -726,6 +763,8 @@ void SettingsView::lookAndFeelChanged() {
 void SettingsView::refresh() {
     audioEngine.pollLatencyMeasurement();
     if (!dirty_) staged_ = audioEngine.getDeviceSettings();
+    latencyCompensationToggle.setToggleState(audioEngine.isLatencyCompensationEnabled(),
+                                             juce::dontSendNotification);
     // F02: surface a capped plan instead of silently claiming full alignment.
     latencyCompensationToggle.setTooltip(
         audioEngine.isLatencyCompensationIncomplete()
@@ -804,15 +843,13 @@ void SettingsView::refresh() {
     // age always comes from the engine's own timestamp: a sample captured
     // while this page was hidden must not pass for current on the first
     // visible tick. Before the first render there is no sample to show, so
-    // the row stays absent rather than presenting zeros that were never
-    // measured.
+    // the row stays in place with a placeholder rather than presenting zeros
+    // that were never measured.
     const auto stages = audioEngine.consumeRenderStageDiagnostics();
     const std::uint64_t stageNow[5] = { stages.inputNs, stages.childNs,
                                         stages.dspNs, stages.mixNs,
                                         stages.otherNs };
-    const bool stageSlow = stageNow[0] != 0 || stageNow[1] != 0 || stageNow[2] != 0
-                           || stageNow[3] != 0 || stageNow[4] != 0;
-    if (stageSlow) {
+    if (stages.sampleMs != 0) {
         std::copy_n(stageNow, 5, lastSlowStagesNs_);
         lastSlowStagesAtMs_ = stages.sampleMs;
     }
@@ -829,6 +866,8 @@ void SettingsView::refresh() {
                 .count());
         const auto ageS = (int) ((nowMs - lastSlowStagesAtMs_) / 1000);
         stageLine += "  (" + juce::String(juce::jmax(0, ageS)) + " s ago)";
+    } else {
+        stageLine = "Stages ms: no audio running";
     }
     // Real glitches decide the severity; the stage line is diagnostics and must
     // not turn a healthy header amber just by being on screen.
@@ -911,20 +950,22 @@ void SettingsView::refresh() {
     profileButton.setButtonText(profile.active ? "Cancel search" : "Find low-latency setting");
     profileButton.setEnabled(!busy);
 
-    const auto asioDrivers = audioEngine.getAsioDeviceNames();
-    forceAsioButton.setEnabled(!busy && !asioDrivers.isEmpty());
-    if (forceAsioStatus_.isNotEmpty()) {
-        relayout |= setWrappedText(asioStatusLabel, forceAsioStatus_,
-                                   forceAsioStatus_.startsWith("Clock is now") ? theme::green()
-                                                                              : theme::amber());
-    } else if (asioDrivers.isEmpty()) {
-        relayout |= setWrappedText(asioStatusLabel,
-                                   "No ASIO driver installed - using Windows Audio.",
-                                   theme::dim());
-    } else {
-        relayout |= setWrappedText(asioStatusLabel,
-                                   "ASIO available: " + asioDrivers.joinIntoString(", "),
-                                   theme::dim());
+    if (platform_ui::showsWindowsAudioControls()) {
+        const auto asioDrivers = audioEngine.getAsioDeviceNames();
+        forceAsioButton.setEnabled(!busy && !asioDrivers.isEmpty());
+        if (forceAsioStatus_.isNotEmpty()) {
+            relayout |= setWrappedText(asioStatusLabel, forceAsioStatus_,
+                                       forceAsioStatus_.startsWith("Clock is now") ? theme::green()
+                                                                                  : theme::amber());
+        } else if (asioDrivers.isEmpty()) {
+            relayout |= setWrappedText(asioStatusLabel,
+                                       "No ASIO driver installed - using Windows Audio.",
+                                       theme::dim());
+        } else {
+            relayout |= setWrappedText(asioStatusLabel,
+                                       "ASIO available: " + asioDrivers.joinIntoString(", "),
+                                       theme::dim());
+        }
     }
     if (profile.active) {
         relayout |= setWrappedText(profileStatusLabel,
@@ -988,10 +1029,6 @@ void SettingsView::refresh() {
                                        : "Last open: " + summary.joinIntoString("; "),
                                    theme::dim());
     }
-    // pollAutoReload() is not called here: timerCallback() drives it on every
-    // tick whether or not this page is on screen, so a refresh would only run
-    // it a second time on the same tick.
-
     // Wrapped lines decide the section heights, so only a change in one of them
     // is worth re-running the layout.
     if (relayout) layoutBodyToFit();
@@ -1004,8 +1041,18 @@ bool SettingsView::setWrappedText(WrappedLabel& label, const juce::String& text,
     return true;
 }
 
+// These act at once and never wait for Apply. A staged copy of them would put
+// the old value back.
+void SettingsView::followUnstagedSettings(const AudioEngine::DeviceSettings& live) {
+    staged_.autoReloadDevices = live.autoReloadDevices;
+    staged_.watchedDevices = live.watchedDevices;
+    staged_.rackThumbnailFps = live.rackThumbnailFps;
+    staged_.latencyCompensation = live.latencyCompensation;
+}
+
 void SettingsView::updatePendingState() {
     const auto applied = audioEngine.getDeviceSettings();
+    followUnstagedSettings(applied);
     // One comparison over one struct: every field the page can stage is part
     // of it, so a new setting cannot be forgotten here (the previous
     // hand-written list had already lost three).
@@ -1018,6 +1065,7 @@ void SettingsView::updatePendingState() {
 }
 
 void SettingsView::applyPending() {
+    followUnstagedSettings(audioEngine.getDeviceSettings());
     audioEngine.applyDeviceSettings(staged_);
     dirty_ = false;
     refresh();
@@ -1133,6 +1181,7 @@ void SettingsView::refreshReloadDevices() {
     if (changed) {
         reloadDevices_ = devices;
         reloadDeviceToggles.clear();
+        selectedReloadDevices_.clear(); // the new boxes start unticked
         constexpr int rowHeight = 24;
         for (std::size_t i = 0; i < devices.size(); ++i) {
             auto* toggle = reloadDeviceToggles.add(new juce::ToggleButton(devices[i].label));
@@ -1167,18 +1216,10 @@ void SettingsView::pushWatchedDevices() {
 
 void SettingsView::syncWatchedFromEngine() {
     // The engine owns the selection: a scene load replaces it, and the checks
-    // here follow. Strip ids (not labels) are the identity, so a rename does
-    // not drop a device from the watch list.
-    const auto watched = audioEngine.getWatchedDevices();
+    // here follow.
     juce::StringArray labels;
-    for (const auto& device : reloadDevices_) {
-        for (const auto& entry : watched) {
-            if (entry.isInput == device.isInput && entry.stripId == device.stripId) {
-                labels.add(device.label);
-                break;
-            }
-        }
-    }
+    for (const auto& device : reloadDevices_)
+        if (audioEngine.isDeviceWatched(device)) labels.add(device.label);
 
     if (labels != selectedReloadDevices_) {
         selectedReloadDevices_ = labels;
@@ -1192,66 +1233,12 @@ void SettingsView::syncWatchedFromEngine() {
     autoReloadToggle.setEnabled(!audioEngine.isOpeningDevices());
 }
 
-void SettingsView::pollAutoReload() {
-    if (!audioEngine.getAutoReloadDevices() || audioEngine.isOpeningDevices()) return;
-
-    const auto watched = audioEngine.getWatchedDevices();
-    const auto now = juce::Time::getMillisecondCounter();
-    for (const auto& device : reloadDevices_) {
-        const std::pair<bool, std::uint32_t> key{device.isInput, device.stripId};
-        const bool isWatched = std::any_of(watched.begin(), watched.end(),
-                                           [&device](const pluginrack::WatchedDevice& entry) {
-                                               return entry.isInput == device.isInput
-                                                      && entry.stripId == device.stripId;
-                                           });
-        if (!isWatched) continue;
-
-        // A device that is not installed cannot be reopened. Skip it without
-        // spending one of the bounded rounds, so re-plugging it retries at once.
-        const auto present = device.isInput ? audioEngine.getAvailableInputDevices()
-                                            : audioEngine.getAvailableOutputDevices();
-        if (!present.isEmpty() && present.indexOf(device.deviceName, true) < 0
-            && !isSystemDefaultName(device.deviceName)
-            && !isSilentDeviceName(device.deviceName))
-            continue;
-
-        // Health-driven recovery: a starving stream is yellow/red before it
-        // raises a hard error, so the same bounded 3 x 5 s reload backoff now
-        // starts on the telemetry classification, not only on a driver error.
-        const auto health = device.isInput
-            ? audioEngine.getChannelHealth(device.stripId)
-            : audioEngine.getOutputHealth(device.stripId);
-        const bool healthFailing = audioEngine.getHealthReloadDevices()
-            && health != pluginrack::StreamHealth::Green;
-        const bool failing =
-            healthFailing
-            || (device.isInput
-                    ? audioEngine.getChannelDeviceState(device.stripId).error.isNotEmpty()
-                    : audioEngine.getOutputDeviceState(device.stripId).error.isNotEmpty());
-
-        auto& state = autoReloadState_[key];
-        if (!failing) {
-            state = {0, 0}; // healthy again: the next error starts over
-            continue;
-        }
-        if (state.second >= kMaxAutoReloadRounds) continue;
-        if (state.first != 0 && now - state.first < kAutoReloadCooldownMs) continue;
-        // One reopen at a time: the rest wait for the next tick instead of
-        // spending an attempt on a job the engine would refuse.
-        if (audioEngine.isOpeningDevices()) break;
-
-        state.first = now;
-        ++state.second;
-        audioEngine.reloadDevicesAsync({device});
-    }
-}
-
 void SettingsView::timerCallback() {
     // Background duties stay on while the page is hidden: the latency profile
     // has to finish measuring and a broken watched device has to be reopened
     // whether or not Settings is on screen.
     if (audioEngine.isLatencyProfileActive()) (void) audioEngine.tickLatencyProfile();
-    pollAutoReload();
+    audioEngine.pollAutoReload(juce::Time::getMillisecondCounter());
     // The full readout/layout refresh only matters on screen; becoming visible
     // runs it once (see visibilityChanged), so a hidden page costs one tick.
     if (!isShowing()) return;
@@ -1447,48 +1434,51 @@ int SettingsView::layoutBody(int width) {
                                                         asioStatusLabel.getFont());
         const int profileRowH = juce::jmax(theme::ui::kControlH, profileStatusH);
         const int asioRowH = juce::jmax(theme::ui::kControlH, asioStatusH);
+        const bool windowsAudio = platform_ui::showsWindowsAudioControls();
         // Two readable columns, not half the window: splitting the whole panel
         // left a wide empty gutter between the two lists. 420 px holds the
         // longest label ("Low-latency outputs... reopens outputs") on one line.
         constexpr int kToggleW = 420;
         constexpr int kToggleColGap = theme::ui::kSectionGap;
-        // Nine opt-in switches read as one list in a narrow window and as rows
+        // The opt-in switches read as one list in a narrow window and as rows
         // of two when the panel is wide enough to hold them side by side.
         const bool twoColumns = innerW >= 2 * kToggleW + kToggleColGap;
-        constexpr int kToggleCount = 9;
-        const int toggleRows = twoColumns ? (kToggleCount + 1) / 2 : kToggleCount;
+        std::vector<juce::ToggleButton*> toggles = shownTuningToggles_;
+        toggles.insert(toggles.end(), { &slicedRenderToggle, &scrubToggle, &healthReloadToggle });
+        if (windowsAudio) toggles.push_back(&probeCapToggle);
+        const int toggleCount = static_cast<int>(toggles.size());
+        const int toggleRows = twoColumns ? (toggleCount + 1) / 2 : toggleCount;
         const int togglesH = toggleRows * kToggleH + (toggleRows - 1) * kToggleGap;
-        const int panelH = pad + togglesH + theme::ui::kSpace3 + theme::ui::kControlH
-                         + kRowGap + theme::ui::kControlH + theme::ui::kSpace3
-                         + profileRowH + kRowGap + asioRowH + pad;
+        const int probeRowH = windowsAudio ? kRowGap + theme::ui::kControlH : 0;
+        const int asioBlockH = windowsAudio ? kRowGap + asioRowH : 0;
+        const int panelH = pad + togglesH + theme::ui::kSpace3 + probeRowH
+                         + theme::ui::kControlH + theme::ui::kSpace3
+                         + profileRowH + asioBlockH + pad;
         const auto panel = juce::Rectangle<int>(0, panelTop, width, panelH);
         auto inner = panel.reduced(pad);
 
-        const std::array<juce::ToggleButton*, kToggleCount> toggles{{
-            &lowLatencyInputToggle, &exclusiveToggle, &lowLatencyOutputsToggle,
-            &minimalClockFifoToggle, &fullDuplexToggle,
-            &slicedRenderToggle, &scrubToggle, &healthReloadToggle,
-            &probeCapToggle,
-        }};
         const int columnW = twoColumns ? kToggleW : innerW;
-        for (int i = 0; i < (int) toggles.size(); ++i) {
-            const int column = twoColumns ? i % 2 : 0;
-            const int line = twoColumns ? i / 2 : i;
+        int toggleIndex = 0;
+        for (auto* toggle : toggles) {
+            const int column = twoColumns ? toggleIndex % 2 : 0;
+            const int line = twoColumns ? toggleIndex / 2 : toggleIndex;
             // Start from the panel's inner edge, not the body origin: the
             // tick boxes were previously flush against the panel border while
             // every other control sat one panel pad inside it.
-            toggles[i]->setBounds(inner.getX() + column * (columnW + kToggleColGap),
-                                  inner.getY() + line * (kToggleH + kToggleGap),
-                                  columnW, kToggleH);
+            toggle->setBounds(inner.getX() + column * (columnW + kToggleColGap),
+                              inner.getY() + line * (kToggleH + kToggleGap),
+                              columnW, kToggleH);
+            ++toggleIndex;
         }
         inner.removeFromTop(togglesH);
 
         inner.removeFromTop(theme::ui::kSpace3);
-        auto probeCapRow = inner.removeFromTop(theme::ui::kControlH);
-        probeCapLabel.setBounds(probeCapRow.removeFromLeft(160));
-        probeCapChannels.setBounds(probeCapRow.removeFromLeft(200));
-
-        inner.removeFromTop(kRowGap);
+        if (windowsAudio) {
+            auto probeCapRow = inner.removeFromTop(theme::ui::kControlH);
+            probeCapLabel.setBounds(probeCapRow.removeFromLeft(160));
+            probeCapChannels.setBounds(probeCapRow.removeFromLeft(200));
+            inner.removeFromTop(kRowGap);
+        }
         auto healthRow = inner.removeFromTop(theme::ui::kControlH);
         healthSensitivityLabel.setBounds(healthRow.removeFromLeft(160));
         healthSensitivityCombo.setBounds(healthRow.removeFromLeft(200));
@@ -1501,13 +1491,15 @@ int SettingsView::layoutBody(int width) {
         profileStatusLabel.setBounds(profileRow.withSizeKeepingCentre(
             profileRow.getWidth(), juce::jmax(1, profileStatusH)));
 
-        inner.removeFromTop(kRowGap);
-        auto asioRow = inner.removeFromTop(asioRowH);
-        forceAsioButton.setBounds(asioRow.removeFromLeft(kActionW)
-                                      .withSizeKeepingCentre(kActionW, theme::ui::kControlH));
-        asioRow.removeFromLeft(theme::ui::kSectionGap);
-        asioStatusLabel.setBounds(
-            asioRow.withSizeKeepingCentre(asioRow.getWidth(), juce::jmax(1, asioStatusH)));
+        if (windowsAudio) {
+            inner.removeFromTop(kRowGap);
+            auto asioRow = inner.removeFromTop(asioRowH);
+            forceAsioButton.setBounds(asioRow.removeFromLeft(kActionW)
+                                          .withSizeKeepingCentre(kActionW, theme::ui::kControlH));
+            asioRow.removeFromLeft(theme::ui::kSectionGap);
+            asioStatusLabel.setBounds(
+                asioRow.withSizeKeepingCentre(asioRow.getWidth(), juce::jmax(1, asioStatusH)));
+        }
         endSection(panel);
     }
 
@@ -1585,15 +1577,18 @@ int SettingsView::layoutBody(int width) {
         const bool hasDevices = !reloadDevices_.empty();
         const int rows = juce::jlimit(0, kMaxDeviceRows, (int) reloadDevices_.size());
         const int listH = rows * kDeviceRowH;
+        const bool noteShown = platform_ui::showsWindowsAudioControls();
         // The disclosure wraps, so reserve its height at this width.
-        const int noteH = WrappedLabel::heightFor(sharedModeNoteText(), innerW,
-                                                  theme::ui::captionFont());
+        const int noteH = noteShown ? WrappedLabel::heightFor(sharedModeNoteText(), innerW,
+                                                              theme::ui::captionFont())
+                                    : 0;
         const int lastOpenH = lastOpenLabel.getText().isEmpty()
                                   ? 0
                                   : WrappedLabel::heightFor(lastOpenLabel.getText(), innerW,
                                                             lastOpenLabel.getFont());
         const int panelH = pad + theme::ui::kControlH + (hasDevices ? kRowGap + listH : 0)
-                           + kRowGap + theme::ui::kControlH + kRowGap + noteH
+                           + kRowGap + theme::ui::kControlH
+                           + (noteShown ? kRowGap + noteH : 0)
                            + (lastOpenH > 0 ? kRowGap + lastOpenH : 0) + pad;
         const auto panel = juce::Rectangle<int>(0, panelTop, width, panelH);
         auto inner = panel.reduced(pad);
@@ -1612,9 +1607,13 @@ int SettingsView::layoutBody(int width) {
 
         inner.removeFromTop(kRowGap);
         autoReloadToggle.setBounds(inner.removeFromTop(theme::ui::kControlH).removeFromLeft(380));
-        inner.removeFromTop(kRowGap);
-        if (auto* note = body.findChildWithID("sharedModeNote"))
-            note->setBounds(inner.removeFromTop(noteH));
+        if (noteShown) {
+            inner.removeFromTop(kRowGap);
+            if (auto* note = body.findChildWithID("sharedModeNote"))
+                note->setBounds(inner.removeFromTop(noteH));
+        } else if (auto* note = body.findChildWithID("sharedModeNote")) {
+            note->setBounds({});
+        }
         if (lastOpenH > 0) {
             inner.removeFromTop(kRowGap);
             lastOpenLabel.setBounds(inner.removeFromTop(lastOpenH));

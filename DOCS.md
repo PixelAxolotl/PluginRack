@@ -160,9 +160,9 @@ Buffer sizes and tuning switches in **Settings** are **staged**—nothing restar
 ### Latency Tuning & Hardening Toggles *(BETA / Opt-In)*
 - **Low-latency input (1-block read delay):** Starts capture at 1 block of read delay (~10 ms) instead of 2, adapting upward on starvation and gradually reclaiming margin during calm runs. (On by default since schema v5 for new sessions.)
 - **Low-latency outputs (2-block FIFO):** Non-clock monitor outputs hold 2 device buffers instead of 4 (~20 ms saved) with bounded drift correction. (On by default since schema v5 for new sessions.)
-- **Prefer exclusive mode:** Attempts exclusive WASAPI for the standalone clock output (other streams stay in shared mode).
-- **Minimal clock FIFO:** Opens the clock without a primed FIFO (changes device hand-off behavior).
-- **Same-device input (one-block start):** When input and clock output share the same endpoint, starts with one block of read delay—and on ASIO, opens full-duplex in a single driver callback with zero capture ring and zero clock FIFO (falls back to output-only if refused).
+- **Prefer exclusive mode:** Attempts exclusive WASAPI for the standalone clock output (other streams stay in shared mode). Windows only; hidden on Linux, where the control would have no effect.
+- **Minimal clock FIFO:** Currently has no effect (stored in scenes, no longer read when opening streams); hidden on Linux.
+- **Same-device input (one-block start):** When input and clock output share the same endpoint, opens both directions in a single driver callback with no capture ring or clock FIFO and forces the one-block read delay on JACK, ALSA and ASIO (falls back to a separate capture if refused).
 - **Cap WASAPI channel probe:** Caps JUCE's channel-count probing (`2–64`, default `8`) to dramatically cut slow USB driver startup times without limiting endpoints whose Windows default is already wider.
 - **Deadline-aware sliced rendering:** Splits clock callbacks into quarter-block slices with a deadline so a stalling plugin drops at most one slice instead of the whole block.
 - **Scrub non-finite samples at inserts:** Replaces `NaN`/`Inf` samples with silence after inserts and at the mix bus.
@@ -224,8 +224,8 @@ Buffer sizes and tuning switches in **Settings** are **staged**—nothing restar
 | --- | --- |
 | **Toolbar says `Starting audio...` for a long time** | Opening a WASAPI device probes channel counts (up to 64 down to 2) and sample rates; slow USB drivers can take ~12–16 s. Independent streams open concurrently, and every probe times out at **20 s** (`Timed out`) so the rest of the rig opens. Enable **Cap WASAPI channel probe** (default `8 ch`) in **Settings** and click **Apply** to speed up slow USB probes. |
 | **A device is silent or disappeared** | Check **Settings** → **AUDIO DEVICES**, check the affected device(s), and click **Reload All Audio Devices**. Enable **Auto-reload checked devices on error** to recover automatically (3 rounds, 5 s apart). |
-| **New buffer size is rejected** | The device keeps its previous working stream and an alert displays the driver's error. Shared WASAPI does not support very small buffers; use **Force ASIO** or **Prefer exclusive mode**. |
-| **Exclusive mode fails or glitches** | Turn **Prefer exclusive mode** off and click **Apply**. Shared WASAPI is the stable default. |
+| **New buffer size is rejected** | The device keeps its previous working stream and an alert displays the driver's error. Shared WASAPI (Windows) does not support very small buffers; use **Force ASIO** or **Prefer exclusive mode**. |
+| **Exclusive mode fails or glitches** | Turn **Prefer exclusive mode** off and click **Apply** (Windows; hidden on Linux). Shared WASAPI is the stable default. |
 | **Round-trip measurement says "No return"** | Connect a physical cable from the clock output to the input selected in **Listen on**. |
 | **Multiple `PluginRack.exe` processes appear** | Normal: VST3 scans run in short-lived `--scan-plugin` processes, each active VST3 insert runs in a `--plugin-host` DSP child process, and each open VST3 editor runs in a `--plugin-ui-host` child process. |
 | **Opening an editor pauses the UI briefly** | Opening a VST3 UI host has a **5 s** startup timeout on the message thread. If a plugin wedges while opening its editor, the UI host is killed and the editor bay reports the error while audio keeps playing. |
@@ -243,7 +243,7 @@ Buffer sizes and tuning switches in **Settings** are **staged**—nothing restar
 | Requirement | Notes |
 | --- | --- |
 | **Windows 10/11 x64** | The supported desktop target. |
-| **Linux x64 (experimental)** | The app builds with GCC or Clang and runs through JACK (including PipeWire's JACK layer) or ALSA, preferring JACK; plugin DSP and editors run in crash-isolated child processes like on Windows (`--in-process-dsp` turns that off). Build dependencies: `libasound2-dev libfreetype-dev libfontconfig1-dev libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxext-dev libxi-dev libgl-dev` and optionally `libjack-jackd2-dev` for JACK; configure with `-DPLUGINRACK_PATCH_JUCE_WASAPI_PROBE=OFF`. Editors embed through X11, so Wayland desktops use XWayland. System loopback capture and per-device latency tuning are Windows-only so far. |
+| **Linux x64 (experimental)** | The app builds with GCC or Clang and runs through JACK (including PipeWire's JACK layer) or ALSA, preferring JACK; plugin DSP and editors run in crash-isolated child processes like on Windows (`--in-process-dsp` turns that off). Build dependencies: `libasound2-dev libfreetype-dev libfontconfig1-dev libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxext-dev libxi-dev libgl-dev` and optionally `libjack-jackd2-dev` for JACK; configure with `-DPLUGINRACK_PATCH_JUCE_WASAPI_PROBE=OFF`. Editors embed through X11, so Wayland desktops use XWayland. System loopback capture, ASIO and exclusive-mode WASAPI are Windows-only. The latency tuning controls that apply on Linux are low-latency input, low-latency outputs and same-device input; **Prefer exclusive mode** and the unused **Minimal clock FIFO** are hidden there, and saved scenes keep their values. |
 | **CMake ≥ 3.28** | `CMakePresets.json` uses the `Ninja` generator. |
 | **Ninja** | Ensure `ninja` is on `PATH` (or select another CMake generator). |
 | **MSVC (C++20)** | Visual Studio 2022+ or Build Tools; run from Developer PowerShell / after `vcvars64.bat`. |

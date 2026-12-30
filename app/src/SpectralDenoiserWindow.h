@@ -62,13 +62,15 @@ public:
                            const pluginrack::SpectralDenoiserEffect& initialEffect,
                            AudioEngine& engine, bool isOutput, std::uint32_t stripId,
                            ApplyCallback apply);
-    ~SpectralDenoiserWindow() override = default;
+    ~SpectralDenoiserWindow() override;
 
     void resized() override;
     void paint(juce::Graphics& g) override;
     void lookAndFeelChanged() override;
     void timerCallback() override;
     void setBypassed(bool b);
+    const pluginrack::SpectralDenoiserEffect& getEffect() const { return effect; }
+    void setEffect(const pluginrack::SpectralDenoiserEffect& newEffect); // see effectedit::follow
     void closeButtonPressed() override;
 
     std::function<void()> onClose;

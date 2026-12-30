@@ -142,6 +142,7 @@ DynamicsWindow::DynamicsWindow(
     for (auto* label : {&thresholdLabel, &ratioLabel, &attackLabel, &releaseLabel, &makeupLabel,
                         &inputGainLabel, &kneeLabel, &mixLabel}) {
         label->setJustificationType(juce::Justification::centred);
+        label->setFont(juce::Font(juce::FontOptions(11.0f)));
         label->setColour(juce::Label::textColourId, theme::dim());
         content.addAndMakeVisible(*label);
     }
@@ -182,6 +183,7 @@ DynamicsWindow::DynamicsWindow(
                             &gateReleaseLabel, &gateHoldLabel, &gateHysteresisLabel,
                             &gateSidechainLabel}) {
             label->setJustificationType(juce::Justification::centred);
+            label->setFont(juce::Font(juce::FontOptions(11.0f)));
             label->setColour(juce::Label::textColourId, theme::dim());
             content.addAndMakeVisible(*label);
         }
@@ -263,8 +265,8 @@ void DynamicsWindow::paint(juce::Graphics& g) {
     theme::ui::drawWindowHeader(
         g, getLocalBounds().reduced(theme::ui::kEffectPad)
                .removeFromTop(theme::ui::kEffectHeaderH));
-    theme::ui::drawDeck(g, *this, { &gateThreshold, &gateRange, &gateAttack, &gateRelease, &gateHold, &gateHysteresis, &gateSidechain });
-    theme::ui::drawDeck(g, *this, { &threshold, &ratio, &attack, &release, &makeup, &inputGain, &knee, &mix });
+    theme::ui::drawDeck(g, *this, { &gateThreshold, &gateRange, &gateAttack, &gateRelease, &gateHold, &gateHysteresis, &gateSidechain }, &curve);
+    theme::ui::drawDeck(g, *this, { &threshold, &ratio, &attack, &release, &makeup, &inputGain, &knee, &mix }, &curve);
 }
 
 void DynamicsWindow::lookAndFeelChanged() {
@@ -423,11 +425,19 @@ void DynamicsWindow::setBypassed(bool bypassed) {
     curve.setEffect(effect);
 }
 
+void DynamicsWindow::setEffect(const pluginrack::DynamicsEffect& newEffect) {
+    effect = newEffect;
+    syncControls();
+    curve.setEffect(effect);
+    presetSelector.refresh();
+}
+
 void DynamicsWindow::setGate(const pluginrack::DynamicsEffect& newGate) {
     if (!hasGate) return;
     gateEffect = newGate;
     syncGateControls();
     curve.setGate(gateEffect, !gateEffect.bypassed);
+    gatePresetSelector.refresh();
 }
 
 void DynamicsWindow::syncGateControls() {

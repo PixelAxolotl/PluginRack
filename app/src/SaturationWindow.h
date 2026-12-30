@@ -27,6 +27,8 @@ public:
     void paint(juce::Graphics& g) override;
     void lookAndFeelChanged() override;
     void setBypassed(bool b);
+    const pluginrack::SaturationEffect& getEffect() const { return effect; }
+    void setEffect(const pluginrack::SaturationEffect& newEffect); // see effectedit::follow
     void closeButtonPressed() override;
 
     std::function<void()> onClose;

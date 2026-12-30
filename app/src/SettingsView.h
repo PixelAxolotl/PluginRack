@@ -40,8 +40,8 @@ private:
     void revertPending();
     void updatePendingState();
     void refreshReloadDevices();
-    void pollAutoReload();
     void pushWatchedDevices();
+    void followUnstagedSettings(const AudioEngine::DeviceSettings& live);
     void syncWatchedFromEngine();
     void refreshListenChoices();
     void updateMeasurement(const AudioEngine::LatencyReport& report);
@@ -118,6 +118,9 @@ private:
     juce::ToggleButton lowLatencyOutputsToggle { "Low-latency outputs (2-block FIFO) - reopens outputs" };
     juce::ToggleButton minimalClockFifoToggle { "Minimal clock FIFO - reopens devices" };
     juce::ToggleButton fullDuplexToggle { "Same-device input (one-block start)" };
+    // Only the tuning switches shown on this platform; hidden ones still keep
+    // their saved value in the scene.
+    std::vector<juce::ToggleButton*> shownTuningToggles_;
     juce::ToggleButton probeCapToggle { "Cap WASAPI channel probe" };
     juce::Label probeCapLabel { "", "Max channels" };
     juce::Slider probeCapChannels;
@@ -185,9 +188,6 @@ private:
     juce::ToggleButton autoReloadToggle { "Auto-reload checked devices on error" };
     // Last pass's per-endpoint result: opened, failed, or timed out.
     WrappedLabel lastOpenLabel;
-    // Per watched strip: last automatic attempt (ms) and how many rounds it
-    // has had, so a permanently broken device cannot spin forever.
-    std::map<std::pair<bool, std::uint32_t>, std::pair<std::uint32_t, int>> autoReloadState_;
 
     // Staged settings: nothing reaches the engine until Apply.
     AudioEngine::DeviceSettings staged_;

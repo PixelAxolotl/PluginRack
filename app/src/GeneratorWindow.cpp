@@ -104,10 +104,12 @@ GeneratorWindow::GeneratorWindow(const juce::String& title, const GeneratorEffec
     sweepStart.onValueChange = [this] {
         // Keep start below end so the effect stays valid for the scene validator.
         effect.sweepStartHz = std::min(static_cast<float>(sweepStart.getValue()), effect.sweepEndHz - 1.0f);
+        sweepStart.setValue(effect.sweepStartHz, juce::dontSendNotification);
         push();
     };
     sweepEnd.onValueChange = [this] {
         effect.sweepEndHz = std::max(static_cast<float>(sweepEnd.getValue()), effect.sweepStartHz + 1.0f);
+        sweepEnd.setValue(effect.sweepEndHz, juce::dontSendNotification);
         push();
     };
     sweepSeconds.onValueChange = [this] { effect.sweepSeconds = static_cast<float>(sweepSeconds.getValue()); push(); };
@@ -149,6 +151,13 @@ void GeneratorWindow::updateVisibility() {
     resized();
 }
 
+void GeneratorWindow::setEffect(const GeneratorEffect& newEffect) {
+    effect = newEffect;
+    syncControls();
+    updateVisibility();
+    presetSelector.refresh();
+}
+
 void GeneratorWindow::setBypassed(bool b) {
     effect.bypassed = b;
     enableButton.setToggleState(!b, juce::dontSendNotification);
@@ -158,7 +167,7 @@ void GeneratorWindow::paint(juce::Graphics& g) {
     g.fillAll(theme::bg());
     theme::ui::drawWindowHeader(
         g, getLocalBounds().reduced(theme::ui::kEffectPad).removeFromTop(theme::ui::kEffectHeaderH));
-    theme::ui::drawDeck(g, *this, { &level, &frequency, &sweepStart, &sweepEnd, &sweepSeconds });
+    theme::ui::drawDeck(g, *this, { &level, &frequency, &sweepStart, &sweepEnd, &sweepSeconds }, &presetSelector);
 }
 
 void GeneratorWindow::lookAndFeelChanged() {

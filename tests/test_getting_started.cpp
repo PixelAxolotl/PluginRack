@@ -4,6 +4,7 @@
 #include <string>
 
 #include "GettingStarted.h"
+#include "PlatformUi.h"
 
 #include <pluginrack/SceneValidator.h>
 
@@ -131,11 +132,52 @@ TEST_CASE("examples always confirm and never overlap a restore", "[guide]") {
   CHECK(guide::exampleRequest(false, false, false) == ExampleRequest::Confirm);
 }
 
-TEST_CASE("a cancelled example restore keeps the session identity", "[guide]") {
-  // Only a committed restore replaces the save identity; a cancel leaves the
-  // rig, snapshots, dirty state and undo entry alone (pinned by the
-  // SessionUndoSlot tests in the app suite).
-  CHECK_FALSE(guide::exampleReplacedRig("Scene recall cancelled."));
-  CHECK(guide::exampleReplacedRig("")); // committed
-  CHECK(guide::exampleReplacedRig("a plugin could not be restored")); // committed with errors
+TEST_CASE("platform wording names only the audio stack this platform runs", "[guide]") {
+  std::string text = guide::firstRunIntro();
+  for (const auto& section : guide::gettingStartedSections()) {
+    text += section.heading;
+    for (const auto& line : section.lines) text += line;
+  }
+  for (const auto& entry : guide::compatibility()) {
+    text += entry.item;
+    text += entry.note;
+  }
+  text += platform_ui::followSystemThemeLabel();
+  text += platform_ui::themeTooltip("/tmp/example-themes");
+  text += platform_ui::themeComboTooltip();
+  text += platform_ui::openThemesFolderTooltip();
+  text += platform_ui::ioPageNote();
+  text += platform_ui::clockBridgeHint();
+
+#if defined(__linux__)
+  CHECK_FALSE(platform_ui::showsWindowsAudioControls());
+  for (const char* term : {"WASAPI", "ASIO", "VB-Audio", "APPDATA", "File Explorer",
+                           "Windows Audio", "shared mode", "exclusive mode"}) {
+    INFO(term);
+    CHECK(text.find(term) == std::string::npos);
+  }
+  CHECK(text.find("JACK") != std::string::npos);
+  CHECK(text.find("ALSA") != std::string::npos);
+  CHECK(text.find("Windows-only") != std::string::npos);
+  CHECK(platform_ui::followSystemThemeLabel() == "Follow system");
+  CHECK(platform_ui::themeTooltip("/tmp/example-themes").find("/tmp/example-themes")
+        != std::string::npos);
+#else
+  CHECK(platform_ui::showsWindowsAudioControls());
+  CHECK(platform_ui::followSystemThemeLabel() == "Follow Windows System");
+  CHECK(platform_ui::themeTooltip("/x")
+        == "UI colour theme. Custom JSON themes live in %APPDATA%\\PluginRack\\themes.");
+  CHECK(std::string(platform_ui::ioPageNote()).find("System loopback (WASAPI)")
+        == 0);
+  CHECK(platform_ui::clockBridgeHint().find("(Force ASIO)") != std::string::npos);
+  CHECK(guide::gettingStartedSections()[0].lines[2]
+        == "Start with the default shared WASAPI. Try Prefer exclusive mode or "
+           "Force ASIO only when the default glitches and your driver supports it.");
+  bool hasWasapiCard = false;
+  for (const auto& entry : guide::compatibility())
+    if (entry.item == "WASAPI shared mode" && entry.support == guide::Support::Verified)
+      hasWasapiCard = true;
+  CHECK(hasWasapiCard);
+#endif
 }
+

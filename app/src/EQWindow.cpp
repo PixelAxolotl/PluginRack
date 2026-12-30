@@ -15,6 +15,15 @@ bool spectrumSettledAtFloor(const std::vector<float>& bins) {
         if (db > -99.9f) return false;
     return true;
 }
+
+// Scenes written before the EQ gained its low-pass point carry six bands; pad
+// with the factory points so the HPF/LPF switches always have a point to drive
+// (and so the curve always shows the full set).
+std::vector<pluginrack::EqBand> withAllPoints(std::vector<pluginrack::EqBand> bands) {
+    const auto defaults = pluginrack::defaultEqBands();
+    for (std::size_t i = bands.size(); i < defaults.size(); ++i) bands.push_back(defaults[i]);
+    return bands;
+}
 } // namespace
 
 EQWindow::EQWindow(const juce::String& title,
@@ -65,16 +74,7 @@ EQWindow::EQWindow(const juce::String& title,
     Component::addAndMakeVisible(enableButton);
 
     curve.setSampleRateHz(sampleRateHz); // live rate before the first paint
-    // Scenes written before the EQ gained its low-pass point carry six bands;
-    // pad with the factory points so the HPF/LPF switches always have a point
-    // to drive (and so the curve always shows the full set).
-    {
-        auto bands = initialBands;
-        const auto defaults = pluginrack::defaultEqBands();
-        for (std::size_t i = bands.size(); i < defaults.size(); ++i)
-            bands.push_back(defaults[i]);
-        curve.setBands(bands);
-    }
+    curve.setBands(withAllPoints(initialBands));
     curve.onBandsChanged = [this] {
         markPresetCustom(); // a node drag is a manual edit
         if (applyBands) applyBands(curve.getBands());
@@ -101,6 +101,7 @@ EQWindow::EQWindow(const juce::String& title,
         const bool next = !flipButton.getToggleState();
         flipButton.setToggleState(next);
         if (applyPhaseFlip) applyPhaseFlip(next);
+        setEqEnabled(true); // the owner engages the EQ with it
     });
     Component::addAndMakeVisible(flipButton);
 
@@ -460,6 +461,7 @@ void EQWindow::applyFromControls() {
 
 void EQWindow::applyDelayFromControl() {
     if (applyDelayMs) applyDelayMs(static_cast<float>(delayKnob.getValue()));
+    setEqEnabled(true); // the owner engages the EQ with it
 }
 
 void EQWindow::commitBands(std::vector<pluginrack::EqBand> bands) {
@@ -523,6 +525,18 @@ void EQWindow::setEqEnabled(bool enabled) {
     enableButton.setToggleState(enabled, juce::dontSendNotification);
 }
 
+void EQWindow::showStrip(const std::vector<pluginrack::EqBand>& bands, float delayMs, bool flipped,
+                         bool enabled) {
+    if (auto all = withAllPoints(bands); !curve.isDragging() && all != curve.getBands()) {
+        curve.setBands(all);
+        syncControls();
+        presetSelector.refresh();
+    }
+    setDelayMs(delayMs);
+    setPhaseFlip(flipped);
+    setEqEnabled(enabled);
+}
+
 void EQWindow::syncControls() {
     const auto& bands = curve.getBands();
     const int sel = curve.getSelectedBand();
@@ -583,7 +597,7 @@ void EQWindow::closeButtonPressed() {
 void EQWindow::paint(juce::Graphics& g) {
     g.fillAll(theme::bg());
     theme::ui::drawWindowHeader(g, getLocalBounds().reduced(theme::ui::kEffectPad).removeFromTop(36));
-    theme::ui::drawDeck(g, *this, { &freqKnob, &gainKnob, &qKnob, &delayKnob });
+    theme::ui::drawDeck(g, *this, { &freqKnob, &gainKnob, &qKnob, &delayKnob }, &curve);
 }
 
 void EQWindow::lookAndFeelChanged() {
@@ -622,6 +636,7 @@ void EQWindow::resized() {
     // Tall enough for a label, the dial and its value box without clipping the
     // box against the window edge.
     auto controlsRow = area.removeFromBottom(132);
+    area.removeFromBottom(8); // the deck behind the knobs stays clear of the graph
     auto analyzerRow = area.removeFromTop(28);
     analyzerLabel.setBounds(analyzerRow.removeFromLeft(60));
     analyzerRow.removeFromLeft(4);

@@ -145,15 +145,20 @@ double detectorFilterDbAt(double freq, float highPassHz, float lowPassHz,
 void FeedbackSuppressorGraph::setNotches(const float* freqs, const float* depthsDb, int count) {
     // No frequencies means nothing to plot: clear rather than read nullptr.
     // depthsDb falling back to 0 dB is harmless, so only it stays optional.
+    const int before = notchCount;
     notchCount = freqs == nullptr
                      ? 0
                      : juce::jlimit(0, static_cast<int>(notchFreqs.size()), count);
+    // Asked thirty times a second, and most of the time nothing rings.
+    bool changed = notchCount != before;
     for (int i = 0; i < notchCount; ++i) {
         const auto index = static_cast<std::size_t>(i);
+        const float depthDb = depthsDb != nullptr ? depthsDb[i] : 0.0f;
+        changed = changed || notchFreqs[index] != freqs[i] || notchDepthsDb[index] != depthDb;
         notchFreqs[index] = freqs[i];
-        notchDepthsDb[index] = depthsDb != nullptr ? depthsDb[i] : 0.0f;
+        notchDepthsDb[index] = depthDb;
     }
-    repaint();
+    if (changed) repaint();
 }
 
 void FeedbackSuppressorGraph::setSpectrum(const std::vector<float>& values) {
@@ -675,6 +680,14 @@ void FeedbackSuppressorWindow::syncControls() {
     graph.setNotches(lastNotches.data(), lastDepths.data(), lastNotchCount);
 }
 
+void FeedbackSuppressorWindow::setEffect(const FeedbackSuppressorEffect& newEffect) {
+    effect = newEffect;
+    syncControls();
+    graph.setInputSensitivityDb(effect.inputSensitivityDb);
+    setBypassed(effect.bypassed);
+    presetSelector.refresh();
+}
+
 void FeedbackSuppressorWindow::setBypassed(bool b) {
     effect.bypassed = b;
     enableButton.setToggleState(!b, juce::dontSendNotification);
@@ -763,7 +776,7 @@ void FeedbackSuppressorWindow::paint(juce::Graphics& g) {
     theme::ui::drawWindowHeader(
         g, getLocalBounds().reduced(theme::ui::kEffectPad)
                .removeFromTop(theme::ui::kEffectHeaderH));
-    theme::ui::drawDeck(g, *this, { &strength, &attenuation, &gainReductionMultiplier, &sensitivity, &highPass, &lowPass, &attack, &hold, &release, &detectionDelay });
+    theme::ui::drawDeck(g, *this, { &strength, &attenuation, &gainReductionMultiplier, &sensitivity, &highPass, &lowPass, &attack, &hold, &release, &detectionDelay }, &graph);
 }
 
 void FeedbackSuppressorWindow::lookAndFeelChanged() {
@@ -843,6 +856,7 @@ void FeedbackSuppressorWindow::resized() {
                                              (area.getHeight() - (wide ? 140 : 110) - 12) / 4);
     const int rowsHeight = juce::jmin(area.getHeight(), targetRowHeight * 4 + 12);
     auto knobRows = area.removeFromBottom(rowsHeight);
+    area.removeFromBottom(8); // the deck behind the knobs stays clear of the graph
     const int rowHeight = juce::jmax(0, (knobRows.getHeight() - 12) / 4);
     const int rowGap = 4;
     graph.setBounds(area);

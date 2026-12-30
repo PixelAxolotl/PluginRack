@@ -192,6 +192,17 @@ inline void drawStripFace(juce::Graphics& g, juce::Rectangle<int> bounds) {
     g.drawRoundedRectangle(bounds.toFloat().reduced(0.5f), kCorner, 1.0f);
 }
 
+// Clipping ember: a faint amber wash and warm outline over an already painted
+// strip face. The bottom identity accent stays untouched so the strip keeps
+// its own colour, and no edge is recoloured.
+inline void drawStripEmber(juce::Graphics& g, juce::Rectangle<int> bounds) {
+    constexpr float kCorner = 6.0f;
+    g.setColour(amber().withAlpha(0.06f));
+    g.fillRoundedRectangle(bounds.toFloat(), kCorner);
+    g.setColour(border().interpolatedWith(amber(), 0.55f));
+    g.drawRoundedRectangle(bounds.toFloat().reduced(0.5f), kCorner, 1.0f);
+}
+
 // Shared strip metrics: input and output strips are read side by side, so a
 // button or field must not change height when it moves between them.
 namespace metrics {
@@ -274,13 +285,23 @@ inline juce::Font captionFont() {
 // platform monospace face so a live value ("0.0 dB" -> "-12.5 dB") keeps every
 // digit in place instead of shifting the text around it. Text keeps the sans
 // face; only readouts, value boxes and axis labels use these.
+// Courier New is the platform monospace default on Windows and reads as a
+// typewriter next to the console's sans face, so prefer a modern fixed-width
+// face when the machine has one.
+inline const juce::String& numberTypefaceName() {
+    static const juce::String name = [] {
+        const auto installed = juce::Font::findAllTypefaceNames();
+        for (const char* candidate : { "Cascadia Mono", "Consolas", "JetBrains Mono", "Menlo" })
+            if (installed.contains(candidate)) return juce::String(candidate);
+        return juce::Font::getDefaultMonospacedFontName();
+    }();
+    return name;
+}
 inline juce::Font numberFont(float heightPx) {
-    return juce::Font(juce::FontOptions(juce::Font::getDefaultMonospacedFontName(),
-                                        heightPx, juce::Font::plain));
+    return juce::Font(juce::FontOptions(numberTypefaceName(), heightPx, juce::Font::plain));
 }
 inline juce::Font numberBoldFont(float heightPx) {
-    return juce::Font(juce::FontOptions(juce::Font::getDefaultMonospacedFontName(),
-                                        heightPx, juce::Font::bold));
+    return juce::Font(juce::FontOptions(numberTypefaceName(), heightPx, juce::Font::bold));
 }
 inline juce::Font numberFont() { return numberFont(kBodyPt); }
 inline juce::Font numberBoldFont() { return numberBoldFont(kBodyPt); }
@@ -333,15 +354,22 @@ inline void styleTitleLabel(juce::Label& label) {
 
 // Raised deck behind a window's controls: wraps whatever the given components
 // cover, so the panel follows the layout instead of repeating its numbers.
+// `above` is the graph or header sitting over the deck: the deck never climbs
+// into it, and it always stays 10 px inside the window so no edge is cut.
 inline void drawDeck(juce::Graphics& g, const juce::Component& window,
-                     std::initializer_list<const juce::Component*> controls) {
+                     std::initializer_list<const juce::Component*> controls,
+                     const juce::Component* above = nullptr) {
     juce::Rectangle<int> deck;
     for (const auto* control : controls)
         if (control->isVisible() && !control->getBounds().isEmpty())
             deck = deck.getUnion(window.getLocalArea(control, control->getLocalBounds()));
     if (deck.isEmpty()) return;
     // The extra height takes in the captions that sit above the knobs.
-    deck = deck.expanded(8, 4).withTop(deck.getY() - 18).getIntersection(window.getLocalBounds().reduced(2));
+    deck = deck.expanded(8, 4).withTop(deck.getY() - 18);
+    if (above != nullptr && above->isVisible())
+        deck.setTop(juce::jmax(deck.getY(), window.getLocalArea(above, above->getLocalBounds()).getBottom() + 4));
+    deck = deck.getIntersection(window.getLocalBounds().reduced(10));
+    if (deck.isEmpty()) return;
     drawPanel(g, deck);
 }
 

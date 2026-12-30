@@ -88,6 +88,12 @@ public:
     // Closes the docked built-in panels (EQ, Dynamics and the effect windows)
     // so a strip swap cannot leave one editing the replacement strip.
     void closeBuiltInWindows();
+    // Both of the above when the rack shows this strip; it is about to go.
+    void releaseStrip(std::uint32_t id, bool isChannel) {
+        if (selectedChainId() != id || selectedIsOutput == isChannel) return;
+        releaseEditorsNow();
+        closeBuiltInWindows();
+    }
     // Releases the docked editor only when its insert is gone from the engine.
     // A structure change (adding an insert) must not tear a live editor down and
     // rebuild it: that costs a full UI re-create and some plugins hang on the
@@ -294,19 +300,8 @@ private:
     std::uint32_t focusedInsertId = 0;
 
     // Channel selector
-    // A ComboBox takes its text font from the LookAndFeel, so scaling just this
-    // one control needs its own small override. Declared before the combo so it
-    // outlives it.
-    class SelectorLookAndFeel final : public juce::LookAndFeel_V4 {
-    public:
-        juce::Font getComboBoxFont(juce::ComboBox&) override {
-            return juce::Font(juce::FontOptions(15.0f, juce::Font::bold));
-        }
-        juce::Font getPopupMenuFont() override {
-            return juce::Font(juce::FontOptions(14.0f));
-        }
-    };
-    SelectorLookAndFeel selectorLookAndFeel;
+    // The channel selector is the page title, so its box reads larger
+    // ("fontPx" / "fontBold" are read by ConsoleLookAndFeel).
     juce::ComboBox channelCombo;
     juce::TextButton inputChip;
     bool inputEditing = false;

@@ -1,4 +1,5 @@
 #include "MainComponent.h"
+#include "DialogOwner.h"
 
 #include <algorithm>
 #include <chrono>
@@ -12,6 +13,7 @@
 
 #include "AppLogos.h"
 #include "AppPaths.h"
+#include "DefaultRig.h"
 #include "PluginLibrary.h"
 #include "SafeMode.h"
 #include "SceneBridge.h"
@@ -48,28 +50,13 @@ juce::File canonicalTrackFile(const juce::File& wav) {
     return toJuceFile(pluginrack::canonicalTrackFile(toFsPath(wav)));
 }
 
-// How long the scene must stay unchanged before the autosave writes it.
-// Debounced so a busy edit session produces one write, not one every 30 s.
-constexpr double kAutosaveIntervalMs = 30000.0;
-// Continuous fader/knob movement keeps resetting the debounce. Never let an
-// edit stay unautosaved longer than this, or a plugin crash can lose a set.
-constexpr double kAutosaveMaxStalenessMs = 120000.0;
+// How often the safety net looks for a change that nothing reported.
+constexpr double kFullSceneCheckIntervalMs = 30000.0;
 
 // Cheap change detection: serializes the scene structure without any plugin
 // state blobs. Once a second is enough to notice an edit and does not enter
 // plugin code, so it cannot cause an audio dropout.
 constexpr double kScenePollIntervalMs = 1000.0;
-
-// FNV-1a over the serialized scene. The JSON embeds every plugin's state blob
-// and is only built for the comparison, so keep the digest cheap.
-juce::uint64 sceneFingerprint(const std::string& text) {
-    juce::uint64 hash = 1469598103934665603ull;
-    for (const unsigned char byte : text) {
-        hash ^= byte;
-        hash *= 1099511628211ull;
-    }
-    return hash;
-}
 
 // The toolbar logo: dark and light app icons decoded once and shared by every
 // ToolbarComponent. Binary data keeps them inside the exe, so the header never
@@ -895,6 +882,12 @@ void ViewRouter::releaseSceneSwapEditors() {
     ioView.closeAllEffectWindows();
 }
 
+void ViewRouter::releaseStrip(std::uint32_t id, bool isChannel) {
+    rackView.releaseStrip(id, isChannel);
+    mixerView.dropStrip(id, isChannel);
+    ioView.dropStrip(id, isChannel);
+}
+
 void ViewRouter::setView(AppView view) {
     const AppView oldView = currentView;
     currentView = view;
@@ -1140,14 +1133,14 @@ MainComponent::MainComponent(AudioEngine* shared, bool controller)
             juce::ModalCallbackFunction::create(
                 [safe, target, done](int confirmed) mutable {
                     if (confirmed != 1) {
-                        if (*done) (*done)("Load cancelled.");
+                        if (*done) (*done)(SceneBridge::kLoadCancelled);
                         return;
                     }
                     if (safe == nullptr) return;
                     auto callback = *done;
                     const auto error =
                         safe->applySceneAsync(*target, true, std::move(callback));
-                    if (error.isNotEmpty() && *done) (*done)("Load failed: " + error);
+                    if (error.isNotEmpty()) safe->reportNotStarted(error, *done);
                 }));
         return juce::String();
     };
@@ -1190,6 +1183,8 @@ MainComponent::MainComponent(AudioEngine* shared, bool controller)
             activeScene_ = 0;
             namedSaveDirty_ = true;
         }
+        // last.json still names the old save as the one it came from.
+        autosaveSchedule_.hurry(juce::Time::getMillisecondCounterHiRes());
         refreshSceneSelector();
     };
     toolbar.onSave = [this] {
@@ -1225,7 +1220,8 @@ MainComponent::MainComponent(AudioEngine* shared, bool controller)
     // _3 suffix added to duplicates), then start every linked channel together.
     // Linking replaces that channel's input source until it is changed in the
     // channel's device menu.
-    const auto linkTrack = [this](const juce::File& wav) {
+    using Track = std::pair<std::uint32_t, juce::File>;
+    const auto findTrack = [this](const juce::File& wav) -> std::optional<Track> {
         const juce::File trackFile = canonicalTrackFile(wav);
         const auto stem = trackFile.getFileNameWithoutExtension().toLowerCase();
         // A channel matches by the file name it records under (its patch name,
@@ -1238,17 +1234,12 @@ MainComponent::MainComponent(AudioEngine* shared, bool controller)
         };
         // Exact names first. A "_2" suffix means the second strip recording
         // under that name, so two strips called alike each get their own file.
-        const auto link = [this, trackFile](std::uint32_t id) {
-            const auto error = audioEngine.setChannelPlaybackFile(id, trackFile);
-            if (error.isNotEmpty()) showError(error);
-            return error.isEmpty();
-        };
         const auto baseOf = [](const juce::String& text) {
             return juce::String(pluginrack::sanitizeTrackName(text.toStdString())).toLowerCase();
         };
         for (const auto& channel : audioEngine.getChannels()) {
             const auto& own = channel->recordName.isNotEmpty() ? channel->recordName : channel->name;
-            if (baseOf(own) == stem) return link(channel->id);
+            if (baseOf(own) == stem) return Track{channel->id, trackFile};
         }
         const auto suffix = stem.fromLastOccurrenceOf("_", false, false);
         if (stem.containsChar('_') && suffix.isNotEmpty() && suffix.containsOnly("0123456789")) {
@@ -1261,29 +1252,35 @@ MainComponent::MainComponent(AudioEngine* shared, bool controller)
             if (!named.empty()) {
                 const auto index = juce::jlimit(0, static_cast<int>(named.size()) - 1,
                                                 suffix.getIntValue() - 1);
-                return link(named[static_cast<std::size_t>(index)]);
+                return Track{named[static_cast<std::size_t>(index)], trackFile};
             }
         }
         // Takes made before a patch name was set carry the strip name.
         for (const auto& channel : audioEngine.getChannels())
-            if (matches(channel->name)) return link(channel->id);
-        return false;
+            if (matches(channel->name)) return Track{channel->id, trackFile};
+        return std::nullopt;
     };
-    router.getRecordView().onPlayTake = [this, linkTrack](const juce::File& folder) {
-        int linked = 0;
+    const auto playTracks = [this](const std::vector<Track>& tracks, const char* noMatch) {
+        const auto result = audioEngine.linkPlayTracks(tracks);
+        for (const auto& error : result.errors) showError(error);
+        if (result.linked == 0) showError(noMatch);
+        else audioEngine.playAllLinked();
+    };
+    router.getRecordView().onPlayTake = [findTrack, playTracks](const juce::File& folder) {
+        std::vector<Track> tracks;
         juce::StringArray seen;
         for (const auto& wav : folder.findChildFiles(juce::File::findFiles, false, "*.wav")) {
             const auto trackFile = canonicalTrackFile(wav);
             if (seen.contains(trackFile.getFullPathName())) continue;
             seen.add(trackFile.getFullPathName());
-            if (linkTrack(trackFile)) ++linked;
+            if (const auto track = findTrack(trackFile)) tracks.push_back(*track);
         }
-        if (linked == 0) showError("No channel in this scene matches the tracks in that take.");
-        else audioEngine.playAllLinked();
+        playTracks(tracks, "No channel in this scene matches the tracks in that take.");
     };
-    router.getRecordView().onPlayTrack = [this, linkTrack](const juce::File& wav) {
-        if (linkTrack(wav)) audioEngine.playAllLinked();
-        else showError("No channel in this scene matches that track.");
+    router.getRecordView().onPlayTrack = [findTrack, playTracks](const juce::File& wav) {
+        std::vector<Track> tracks;
+        if (const auto track = findTrack(wav)) tracks.push_back(*track);
+        playTracks(tracks, "No channel in this scene matches that track.");
     };
     toolbar.onSnapshot = [this] { captureSnapshot(); };
     toolbar.onControllerWindow = [this] {
@@ -1330,7 +1327,7 @@ MainComponent::MainComponent(AudioEngine* shared, bool controller)
         };
     }
     toolbar.onCancelRestore = [this] {
-        if (audioEngine.cancelSceneRestore("Scene recall cancelled.")) {
+        if (audioEngine.cancelSceneRestore(SceneBridge::kRecallCancelled)) {
             juce::Logger::writeToLog("scene: recall cancelled by user");
         }
     };
@@ -1392,10 +1389,14 @@ MainComponent::MainComponent(AudioEngine* shared, bool controller)
         router.releaseDockedEditor();
         if (peer_ != nullptr) peer_->router.releaseDockedEditor();
     };
+    audioEngine.onStripRemoving = [this](std::uint32_t id, bool isChannel) {
+        router.releaseStrip(id, isChannel);
+        if (peer_ != nullptr) peer_->router.releaseStrip(id, isChannel);
+    };
     startTimerHz(4);
     const auto nowMs = juce::Time::getMillisecondCounterHiRes();
     nextScenePollMs_ = nowMs + kScenePollIntervalMs;
-    nextFullSceneCheckMs_ = nowMs + kAutosaveIntervalMs;
+    nextFullSceneCheckMs_ = nowMs + kFullSceneCheckIntervalMs;
     timerCallback(); // populate the toolbar readouts before the first tick
     setSize(1600, 900);
 }
@@ -1427,6 +1428,13 @@ void MainComponent::updateRecordReadout() {
         toolbar.setRecordState(false, "RECORD ERROR", true,
                                error.isNotEmpty() ? "Last take: " + error
                                                   : juce::String("The last take had a recording error."));
+        return;
+    }
+    // The count lasts until the next take starts.
+    if (audioEngine.getRecordDroppedFrames() > 0) {
+        toolbar.setRecordState(false, "LAST TAKE HAS GAPS", true,
+                               "The disk could not keep up. What it could not take in time is "
+                               "silent in the files.");
         return;
     }
     // Disk estimate shown before arming/starting.
@@ -1475,8 +1483,10 @@ void MainComponent::timerCallback() {
         const auto total = audioEngine.getDeviceOpenTotal();
         const auto done = audioEngine.getDeviceOpenProgress();
         const auto status = audioEngine.getDeviceOpenStatus();
-        juce::String text = "Starting audio... " + juce::String(done) + "/"
-                          + juce::String(total);
+        // A device picked from a menu is not a pass over all of them.
+        juce::String text = done < total ? "Starting audio... " + juce::String(done) + "/"
+                                               + juce::String(total)
+                                         : juce::String("Opening device...");
         if (status.isNotEmpty()) text += "  " + status;
         toolbar.setClockText(text, true);
     } else {
@@ -1515,13 +1525,19 @@ void MainComponent::timerCallback() {
     }
 
     const auto report = audioEngine.getLatencyReport();
+    // The counters are totals for the session. A warning is about now, so it
+    // goes away a minute after the last dropout, like the colour of a strip.
+    const auto glitches = report.underruns + report.overruns;
+    if (glitches > glitchesSeen_) glitchNoticeTicks_ = kGlitchNoticeTicks;
+    glitchesSeen_ = glitches;
+    const bool glitch = glitchNoticeTicks_ > 0;
+    if (glitch) --glitchNoticeTicks_;
     if (!report.valid) {
         smoothedLatencyMs = -1.0;
         toolbar.setLatencyText({}, theme::dim(), {});
     } else {
         // A live glitch counter overrides smoothing: snap to the raw total so
         // the EMA never hides an active underrun/overrun.
-        const bool glitch = (report.underruns + report.overruns) > 0;
         if (glitch || smoothedLatencyMs < 0.0) smoothedLatencyMs = report.totalMs;
         else smoothedLatencyMs += 0.25 * (report.totalMs - smoothedLatencyMs);
         const juce::String estimateTip = "Estimated (approx.) input to output: input " +
@@ -1550,8 +1566,7 @@ void MainComponent::timerCallback() {
         toolbar.setLatencyText(latText, colour, tip);
     }
 
-    bool hasError = !report.valid;
-    if (!hasError && (report.underruns + report.overruns) > 0) hasError = true;
+    bool hasError = !report.valid || glitch;
     if (!hasError) hasError = !audioEngine.getDeviceErrors().empty();
     toolbar.setHasError(hasError);
     // The autosave always owns one Default scene, even in a fresh session with
@@ -1564,27 +1579,23 @@ void MainComponent::timerCallback() {
         activeScene_ = 0;
         refreshSceneSelector();
     }
+    mirrorUnsavedMark();
     toolbar.setSaveState(activeSaveName_, namedSaveDirty_);
 
     // Autosave is a debounce, not a repeating snapshot. The cheap poll runs at
-    // 1 Hz and only notices edits; the scene is captured and written once,
-    // kAutosaveIntervalMs after the last one. The slow full-scene check is a
-    // safety net for plugins that change state without a parameter callback.
+    // 1 Hz and only notices edits; the scene is captured and written once the
+    // schedule says so. The slow full-scene check is a safety net for plugins
+    // that change state without a parameter callback.
     // Time-based rather than tick-based so the early returns above cannot make
     // the interval drift. Single writer: the main window owns this.
     if (!second_window::canAutosaveFrom(!isController_)) return;
     pollSceneChanges();
     const auto nowMs = juce::Time::getMillisecondCounterHiRes();
     if (nowMs >= nextFullSceneCheckMs_) {
-        nextFullSceneCheckMs_ = nowMs + kAutosaveIntervalMs;
+        nextFullSceneCheckMs_ = nowMs + kFullSceneCheckIntervalMs;
         checkFullSceneSafetyNet();
     }
-    if (sceneChangedSinceSave_ &&
-        (nowMs - lastSceneChangeMs_ >= kAutosaveIntervalMs ||
-         (autosaveDueSinceMs_ > 0.0 &&
-          nowMs - autosaveDueSinceMs_ >= kAutosaveMaxStalenessMs))) {
-        autosaveIfChanged();
-    }
+    if (autosaveSchedule_.due(nowMs)) autosaveIfChanged();
     // Control-value convergence for the second window: a fader/knob drag
     // writes the engine but no view refresh, so the other window's strip
     // would sit stale until the next rebuild. Re-read both boards' values
@@ -1593,12 +1604,8 @@ void MainComponent::timerCallback() {
     // converge them. Single writer: the main window owns this.
     if (!audioEngine.isSceneRestoreActive()) {
         refreshWarningsIfVisible();
-        mixer.refreshControlValues();
-        router.getRackView().refreshControlValues();
-        if (peer_ != nullptr) {
-            peer_->mixer.refreshControlValues();
-            peer_->router.getRackView().refreshControlValues();
-        }
+        router.refreshControlValues();
+        if (peer_ != nullptr) peer_->router.refreshControlValues();
     }
 }
 
@@ -1839,9 +1846,7 @@ void MainComponent::enableSafeModeForSession() {
         window->setName(safeMode::kWindowTitle);
     if (!newlyEnabled) return;
     PluginLibrary::getInstance().cancelScan();
-    autosaveCaptureInFlight_ = false;
-    sceneChangedSinceSave_ = false;
-    autosaveDueSinceMs_ = 0.0;
+    autosaveSchedule_.clear();
     juce::Logger::writeToLog("safe mode: enabled for this session; plugin scanning, "
                              "plugin loading, editors and session writes disabled");
     refreshSceneSelector();
@@ -1862,7 +1867,7 @@ void MainComponent::startSafeModeSession(const juce::String& reasonIn) {
     activeScene_ = -1;
     defaultScene_ = 0;
     activeSaveName_.clear();
-    sceneChangedSinceSave_ = false;
+    autosaveSchedule_.clear();
     namedSaveDirty_ = false;
     pendingPluginScan_.cancel();
     if (auto* window = findParentComponentOfClass<juce::DocumentWindow>())
@@ -2264,10 +2269,14 @@ void MainComponent::showMenu() {
     // never replaces the rig's identity (guarded in the functions too).
     sceneMenu.addItem("Save Scene As...", !isController_ && !blocksSessionWrites(), false,
                       [this] { saveSceneAs(); });
-    sceneMenu.addItem("Load Scene", !isController_, false, [this] { loadScene(true); });
+    sceneMenu.addItem("Load Scene", !isController_, false, [this] {
+        askBeforeDiscarding("Loading the scene", [this] { loadScene(true); });
+    });
     sceneMenu.addItem("Restore Scene Before Last Load",
                       !isController_ && sessionUndo_.available(), false,
-                      [this] { undoLastLoad(); });
+                      [this] {
+                          askBeforeDiscarding("Restoring the earlier scene", [this] { undoLastLoad(); });
+                      });
     sceneMenu.addItem("Open Scenes Folder", [this] {
         const auto dir = SceneBridge::getSceneFile().getParentDirectory();
         dir.createDirectory();
@@ -2282,131 +2291,7 @@ void MainComponent::showMenu() {
         });
         menu.addSeparator();
     }
-    menu.addItem("Reset to Defaults", [this] {
-        // A staged restore owns the live strips until its commit; mutating
-        // them now would be thrown away, and saveScene would refuse anyway.
-        if (refuseSaveWhileRestoring()) return;
-        if (audioEngine.isOpeningDevices()) {
-            showError("Audio is still starting up. Please try again in a moment.");
-            return;
-        }
-        juce::AlertWindow::showOkCancelBox(juce::MessageBoxIconType::QuestionIcon,
-                                            "PluginRack",
-                                            "Reset engine to defaults (1 channel, 3 outputs)?\n"
-                                            "Strip names, device assignments and watched streams are kept.",
-                                            "Reset", "Cancel", nullptr,
-                                            juce::ModalCallbackFunction::create([this](int result) {
-                                                if (result != 1) return;
-                                                // Strips removed below own docked editors and open
-                                                // effect windows that hold Channel&/Output& refs:
-                                                // release them while the processors are still alive,
-                                                // on both windows' boards. Release-only on purpose
-                                                // (see InsertHost.h).
-                                                releaseEditorsForSceneSwap();
-                                                std::vector<std::uint32_t> chIds;
-                                                for (const auto& c : audioEngine.getChannels()) chIds.push_back(c->id);
-                                                for (std::size_t i = 1; i < chIds.size(); ++i)
-                                                    (void)audioEngine.removeChannel(chIds[i]);
-                                                std::vector<std::uint32_t> outIds;
-                                                for (const auto& o : audioEngine.getOutputs()) outIds.push_back(o->id);
-                                                for (std::size_t i = 3; i < outIds.size(); ++i)
-                                                    audioEngine.removeOutput(outIds[i]);
-                                                while (audioEngine.getChannels().size() < 1) audioEngine.addChannel();
-                                                while (audioEngine.getOutputs().size() < 3) audioEngine.addOutput();
-                                                // Truncate keeps the first channel + first 3 outputs, so
-                                                // their inserts survive the reset: clear inserts and
-                                                // restore default bypassed EQ, then reset the survivors
-                                                // themselves to defaults (gains, trim, pan, mutes, solos,
-                                                // layouts, routes). Names and devices are kept.
-                                                for (const auto& c : audioEngine.getChannels()) {
-                                                    std::vector<std::uint32_t> insertIds;
-                                                    for (const auto& insert : c->inserts)
-                                                        insertIds.push_back(insert->id);
-                                                    for (const auto insertId : insertIds)
-                                                        audioEngine.removePlugin(c->id, insertId);
-                                                    audioEngine.setChannelEq(c->id, pluginrack::defaultEqBands());
-                                                    audioEngine.setChannelEqBypassed(c->id, true);
-                                                    audioEngine.setChannelEqDelay(c->id, 0.0f);
-                                                    audioEngine.setChannelEqRtaOffset(c->id, 0.0f);
-                                                    audioEngine.setChannelEqRtaWeighting(c->id, 0);
-                                                    audioEngine.setChannelMultibandRtaOffset(c->id, 0.0f);
-                                                    audioEngine.setChannelMultibandRtaWeighting(c->id, 0);
-                                                    audioEngine.setChannelDeEsserRtaOffset(c->id, 0.0f);
-                                                    audioEngine.setChannelDeEsserRtaWeighting(c->id, 0);
-                                                    audioEngine.setChannelFeedbackSuppressorRtaOffset(c->id, 0.0f);
-                                                    audioEngine.setChannelFeedbackSuppressorRtaWeighting(c->id, 0);
-                                                    audioEngine.setChannelEffects(c->id, pluginrack::defaultDynamicsEffects());
-                                                    audioEngine.setChannelMultiband(c->id, pluginrack::defaultMultibandEffects());
-                                                    audioEngine.setChannelDeEssers(c->id, pluginrack::defaultDeEsserEffects());
-                                                    audioEngine.setChannelLimiters(c->id, pluginrack::defaultLimiterEffects());
-audioEngine.setChannelFeedbackSuppressors(c->id, pluginrack::defaultFeedbackSuppressorEffects());
-                                                    audioEngine.setChannelSpectralDenoisers(c->id, {});
-                                                    audioEngine.setChannelGenerators(c->id, {});
-                                                    audioEngine.setChannelSaturations(c->id, {});
-                                                    audioEngine.setChannelReverbs(c->id, {});
-                                                    audioEngine.setChannelDelays(c->id, {});
-                                                    audioEngine.setChannelChain(c->id, AudioEngine::defaultChain());
-                                                    audioEngine.setChannelGain(c->id, 0.0f);
-                                                    audioEngine.setChannelTrim(c->id, 0.0f);
-                                                    audioEngine.setChannelPan(c->id, 0.0f);
-                                                    audioEngine.setChannelMuted(c->id, false);
-                                                    audioEngine.setChannelSoloed(c->id, false);
-                                                    audioEngine.setChannelMapping(c->id, pluginrack::ChannelLayout::Stereo, {0, 1});
-                                                }
-                                                for (std::size_t i = 0; i < audioEngine.getOutputs().size(); ++i) {
-                                                    const auto outputId = audioEngine.getOutputs()[i]->id;
-                                                    std::vector<std::uint32_t> insertIds;
-                                                    for (const auto& insert : audioEngine.getOutputs()[i]->inserts)
-                                                        insertIds.push_back(insert->id);
-                                                    for (const auto insertId : insertIds)
-                                                        audioEngine.removeOutputPlugin(outputId, insertId);
-                                                    audioEngine.setOutputEq(outputId, pluginrack::defaultEqBands());
-                                                    audioEngine.setOutputEqBypassed(outputId, true);
-                                                    audioEngine.setOutputEqDelay(outputId, 0.0f);
-                                                    audioEngine.setOutputEqRtaOffset(outputId, 0.0f);
-                                                    audioEngine.setOutputEqRtaWeighting(outputId, 0);
-                                                    audioEngine.setOutputMultibandRtaOffset(outputId, 0.0f);
-                                                    audioEngine.setOutputMultibandRtaWeighting(outputId, 0);
-                                                    audioEngine.setOutputDeEsserRtaOffset(outputId, 0.0f);
-                                                    audioEngine.setOutputDeEsserRtaWeighting(outputId, 0);
-                                                    audioEngine.setOutputFeedbackSuppressorRtaOffset(outputId, 0.0f);
-                                                    audioEngine.setOutputFeedbackSuppressorRtaWeighting(outputId, 0);
-                                                    audioEngine.setOutputEffects(outputId, pluginrack::defaultDynamicsEffects());
-                                                    audioEngine.setOutputMultiband(outputId, pluginrack::defaultMultibandEffects());
-                                                    audioEngine.setOutputDeEssers(outputId, pluginrack::defaultDeEsserEffects());
-                                                    audioEngine.setOutputLimiters(outputId, pluginrack::defaultLimiterEffects());
-audioEngine.setOutputFeedbackSuppressors(outputId, pluginrack::defaultFeedbackSuppressorEffects());
-                                                    audioEngine.setOutputSpectralDenoisers(outputId, {});
-                                                    audioEngine.setOutputGenerators(outputId, {});
-                                                    audioEngine.setOutputSaturations(outputId, {});
-                                                    audioEngine.setOutputReverbs(outputId, {});
-                                                    audioEngine.setOutputDelays(outputId, {});
-                                                    audioEngine.setOutputChain(outputId, AudioEngine::defaultChain());
-                                                    audioEngine.setOutputGain(outputId, 0.0f);
-                                                    audioEngine.setOutputMuted(outputId, false);
-                                                    audioEngine.setOutputLayout(outputId, pluginrack::ChannelLayout::Stereo);
-                                                    audioEngine.setOutputFlipped(outputId, false);
-                                                }
-                                                // Default routing: the channel is hot (0 dB) to the first
-                                                // output only, silent (-60 dB) elsewhere, so no stale Sub
-                                                // send survives the reset.
-                                                if (!audioEngine.getChannels().empty() && !audioEngine.getOutputs().empty()) {
-                                                    const auto firstOutId = audioEngine.getOutputs().front()->id;
-                                                    for (const auto& c : audioEngine.getChannels()) {
-                                                        for (const auto& o : audioEngine.getOutputs()) {
-                                                            audioEngine.setSendGain(c->id, o->id,
-                                                                o->id == firstOutId ? 0.0f : -60.0f);
-                                                        }
-                                                    }
-                                                }
-                                                // Resetting is not a scene recall: no stored
-                                                // scene describes the new default mix.
-                                                activeScene_ = -1;
-                                                refreshSceneSelector();
-                                                refreshViews();
-                                                saveScene();
-                                            }));
-    });
+    menu.addItem("Reset to Defaults", !isController_, false, [this] { resetToDefaults(); });
     menu.addSeparator();
     menu.addSectionHeader("Audio");
     menu.addItem(audioEngine.getClockDescription(), false, false, [] {});
@@ -2500,18 +2385,7 @@ void MainComponent::exportDiagnostics() {
     counters.appVersion = kAppVersion;
     counters.platform = juce::SystemStats::getOperatingSystemName().toStdString();
 
-    // Try-lock readers return invalid/zero data under contention; retry
-    // briefly on the message thread, then report the section as unavailable.
-    const auto readWithRetry = [](auto&& read) {
-        auto value = read();
-        for (int attempt = 1; attempt < 5 && !value.valid; ++attempt) {
-            juce::Thread::sleep(2);
-            value = read();
-        }
-        return value;
-    };
-
-    const auto latency = readWithRetry([this] { return audioEngine.getLatencyReport(); });
+    const auto latency = audioEngine.getLatencyReport();
     counters.latencyAvailable = latency.valid;
     if (latency.valid) {
         counters.sampleRate = latency.sampleRate;
@@ -2526,17 +2400,15 @@ void MainComponent::exportDiagnostics() {
         counters.deviceOverruns = latency.overruns;
     }
 
-    const auto fifo = readWithRetry([this] { return audioEngine.getFifoDiagnostics(); });
-    counters.fifoAvailable = fifo.valid;
-    if (fifo.valid) {
-        counters.inputOverruns = fifo.inputOverruns;
-        counters.inputUnderruns = fifo.inputUnderruns;
-        counters.inputDroppedFrames = fifo.inputDroppedFrames;
-        counters.outputUnderruns = fifo.outputUnderruns;
-        counters.outputDroppedFrames = fifo.outputDroppedFrames;
-        counters.outputLowWatermarks = fifo.outputLowWatermarks;
-        counters.renderMisses = fifo.renderMisses;
-    }
+    const auto fifo = audioEngine.getFifoDiagnostics();
+    counters.fifoAvailable = true;
+    counters.inputOverruns = fifo.inputOverruns;
+    counters.inputUnderruns = fifo.inputUnderruns;
+    counters.inputDroppedFrames = fifo.inputDroppedFrames;
+    counters.outputUnderruns = fifo.outputUnderruns;
+    counters.outputDroppedFrames = fifo.outputDroppedFrames;
+    counters.outputLowWatermarks = fifo.outputLowWatermarks;
+    counters.renderMisses = fifo.renderMisses;
 
     const auto render = audioEngine.getRenderTelemetry();
     counters.renderSamples = render.count;
@@ -2549,16 +2421,14 @@ void MainComponent::exportDiagnostics() {
     counters.partialRenders = render.partialRenders;
     counters.nonFiniteScrubs = render.nonFiniteScrubs;
 
-    const auto snapshot = readWithRetry([this] { return audioEngine.getSupportSnapshot(); });
-    counters.structureAvailable = snapshot.valid;
-    if (snapshot.valid) {
-        counters.channels = snapshot.channels;
-        counters.outputs = snapshot.outputs;
-        counters.inserts = snapshot.inserts;
-        counters.streamsGreen = snapshot.streamsGreen;
-        counters.streamsYellow = snapshot.streamsYellow;
-        counters.streamsRed = snapshot.streamsRed;
-    }
+    const auto snapshot = audioEngine.getSupportSnapshot();
+    counters.structureAvailable = true;
+    counters.channels = snapshot.channels;
+    counters.outputs = snapshot.outputs;
+    counters.inserts = snapshot.inserts;
+    counters.streamsGreen = snapshot.streamsGreen;
+    counters.streamsYellow = snapshot.streamsYellow;
+    counters.streamsRed = snapshot.streamsRed;
 
     const auto report = pluginrack::buildSupportReport(counters);
     fileChooser = std::make_unique<juce::FileChooser>(
@@ -2684,13 +2554,11 @@ void MainComponent::saveScene() {
     }
     if (refuseWriteInSafeMode() || refuseSaveWhileRestoring()) return;
     juce::Component::SafePointer<MainComponent> safe(this);
-    captureLiveSceneAsync(audioEngine.makeScene(false), [safe](pluginrack::Scene base) mutable {
+    captureLiveSceneAsync([safe](pluginrack::Scene base, const CaptureMark& mark) mutable {
         if (safe == nullptr) return;
         const auto error = safe->writeActiveDocumentFromBase(base, true);
         if (error.isEmpty()) {
-            safe->sceneChangedSinceSave_ = false;
-            safe->autosaveDueSinceMs_ = 0.0;
-            safe->namedSaveDirty_ = false;
+            safe->noteNamedSaveWritten(mark);
             return;
         }
         // One damaged snapshot must not make the whole save read-only. Find
@@ -2718,7 +2586,7 @@ void MainComponent::saveScene() {
                         "\n\nDrop it and save the rest of this session?",
                     "Drop snapshot", "Cancel", nullptr,
                     juce::ModalCallbackFunction::create(
-                        [safe, invalid, base = std::move(base)](int confirmed) mutable {
+                        [safe, invalid, mark, base = std::move(base)](int confirmed) mutable {
                             if (confirmed != 1 || safe == nullptr) return;
                             if (invalid < 0 ||
                                 invalid >= static_cast<int>(safe->scenes_.size()))
@@ -2735,8 +2603,7 @@ void MainComponent::saveScene() {
                                 safe->writeActiveDocumentFromBase(std::move(base), true);
                             if (retry.isNotEmpty()) safe->showError(retry);
                             else {
-                                safe->sceneChangedSinceSave_ = false;
-                                safe->namedSaveDirty_ = false;
+                                safe->noteNamedSaveWritten(mark);
                                 safe->refreshSceneSelector();
                                 safe->refreshViews();
                             }
@@ -2769,6 +2636,7 @@ void MainComponent::saveScenePrompt(const juce::String& initialName) {
     w->addButton("Save", 1, juce::KeyPress(juce::KeyPress::returnKey));
     w->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
     juce::Component::SafePointer<MainComponent> safe(this);
+    dialogs::attachToAppWindow(*w);
     w->enterModalState(true, juce::ModalCallbackFunction::create([safe, w](int result) {
         if (result == 1 && safe != nullptr) {
             const auto typedName = w->getTextEditorContents("name").trim();
@@ -2783,8 +2651,7 @@ void MainComponent::saveScenePrompt(const juce::String& initialName) {
                 clean.equalsIgnoreCase(safe->activeSaveName_)) {
                 // Unchanged name: overwrite the loaded save, live mix included.
                 safe->captureLiveSceneAsync(
-                    safe->audioEngine.makeScene(false),
-                    [safe](pluginrack::Scene base) mutable {
+                    [safe](pluginrack::Scene base, const CaptureMark& mark) mutable {
                         if (safe == nullptr) return;
                         const auto error =
                             safe->writeActiveDocumentFromBase(std::move(base), true);
@@ -2792,9 +2659,7 @@ void MainComponent::saveScenePrompt(const juce::String& initialName) {
                             safe->showError(error);
                             return;
                         }
-                        safe->sceneChangedSinceSave_ = false;
-                        safe->autosaveDueSinceMs_ = 0.0;
-                        safe->namedSaveDirty_ = false;
+                        safe->noteNamedSaveWritten(mark);
                         safe->router.refreshViews();
                     });
                 delete w;
@@ -2803,8 +2668,7 @@ void MainComponent::saveScenePrompt(const juce::String& initialName) {
             const auto write = [safe, clean] {
                 if (safe == nullptr) return;
                 safe->captureLiveSceneAsync(
-                    safe->audioEngine.makeScene(false),
-                    [safe, clean](pluginrack::Scene base) mutable {
+                    [safe, clean](pluginrack::Scene base, const CaptureMark& mark) mutable {
                         if (safe == nullptr) return;
                         // A save taken from a loaded save keeps its snapshots.
                         // From an untitled session it starts with one Default
@@ -2853,9 +2717,7 @@ void MainComponent::saveScenePrompt(const juce::String& initialName) {
                         safe->scenes_ = std::move(document.scenes);
                         safe->activeScene_ = document.activeScene;
                         safe->defaultScene_ = document.defaultScene;
-                        safe->sceneChangedSinceSave_ = false;
-                        safe->autosaveDueSinceMs_ = 0.0;
-                        safe->namedSaveDirty_ = false;
+                        safe->noteNamedSaveWritten(mark);
                         safe->refreshSceneSelector();
                         safe->router.refreshSavesView();
                         safe->refreshViews();
@@ -2905,12 +2767,12 @@ void MainComponent::captureSnapshot() {
         return;
     }
     juce::Component::SafePointer<MainComponent> safe(this);
-    captureLiveSceneAsync(audioEngine.makeScene(false), [safe](pluginrack::Scene live) {
-        if (safe != nullptr) safe->captureSnapshotWithLive(std::move(live));
+    captureLiveSceneAsync([safe](pluginrack::Scene live, const CaptureMark& mark) {
+        if (safe != nullptr) safe->captureSnapshotWithLive(std::move(live), mark);
     });
 }
 
-void MainComponent::captureSnapshotWithLive(pluginrack::Scene liveScene) {
+void MainComponent::captureSnapshotWithLive(pluginrack::Scene liveScene, const CaptureMark& mark) {
     if (isController_) {
         showError("Scenes save on the main window.");
         return;
@@ -2934,7 +2796,8 @@ void MainComponent::captureSnapshotWithLive(pluginrack::Scene liveScene) {
     w->addButton("Capture", 1, juce::KeyPress(juce::KeyPress::returnKey));
     w->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
     juce::Component::SafePointer<MainComponent> safe(this);
-    w->enterModalState(true, juce::ModalCallbackFunction::create([safe, w, live](int result) {
+    dialogs::attachToAppWindow(*w);
+    w->enterModalState(true, juce::ModalCallbackFunction::create([safe, w, live, mark](int result) {
         if (result != 1 || safe == nullptr) {
             delete w;
             return;
@@ -2964,7 +2827,7 @@ void MainComponent::captureSnapshotWithLive(pluginrack::Scene liveScene) {
         auto removalConfirmed = std::make_shared<bool>(false);
         auto capture = std::make_shared<std::function<void()>>();
         std::weak_ptr<std::function<void()>> weakCapture = capture;
-        *capture = [safe, sceneName, key, removalConfirmed, weakCapture, live] {
+        *capture = [safe, sceneName, key, removalConfirmed, weakCapture, live, mark] {
             if (safe == nullptr) return;
             // A snapshot changes only the scene list. The base (devices, input
             // mapping, audio tuning) comes from the stored save, so pressing
@@ -2990,10 +2853,11 @@ void MainComponent::captureSnapshotWithLive(pluginrack::Scene liveScene) {
                         " that no longer exist in the live rig. Remove them from the save? " +
                         "Scenes that use them will lose those strips.",
                     "Remove", "Cancel", nullptr,
+                    // The prompt outlives the dialog that owned this capture, so
+                    // it has to hold it: a weak reference left Remove doing nothing.
                     juce::ModalCallbackFunction::create(
-                        [weakCapture](int confirmed) {
-                            if (confirmed != 1) return;
-                            if (auto run = weakCapture.lock()) (*run)();
+                        [run = weakCapture.lock()](int confirmed) {
+                            if (confirmed == 1 && run != nullptr) (*run)();
                         }));
                 return;
             }
@@ -3194,10 +3058,10 @@ void MainComponent::captureSnapshotWithLive(pluginrack::Scene liveScene) {
             safe->scenes_ = std::move(document->scenes);
             safe->activeScene_ = index;
             safe->defaultScene_ = document->defaultScene;
-            // The new scene mirrors the live mix, so there is nothing unsaved.
-            safe->sceneChangedSinceSave_ = false;
-            safe->autosaveDueSinceMs_ = 0.0;
-            safe->namedSaveDirty_ = false;
+            // The new scene mirrors the live mix. Devices, names and audio
+            // settings are not part of one: changes to those still need a Save.
+            safe->noteNamedSaveWritten(mark);
+            safe->namedSaveDirty_ = !pluginrack::sameSessionSetup(document->base, *live);
             safe->refreshSceneSelector();
             safe->router.refreshSavesView();
             safe->refreshViews();
@@ -3224,16 +3088,23 @@ juce::String MainComponent::writeActiveDocument(bool updateActiveScene) {
     return writeActiveDocumentFromBase(audioEngine.makeScene(), updateActiveScene);
 }
 
-void MainComponent::captureLiveSceneAsync(pluginrack::Scene partial,
-                                          std::function<void(pluginrack::Scene)> done) {
+void MainComponent::captureLiveSceneAsync(
+    std::function<void(pluginrack::Scene, const CaptureMark&)> done) {
+    CaptureMark mark;
+    mark.structureRevision = audioEngine.getStructureRevision();
+    mark.pluginRevision = audioEngine.getPluginEditRevision();
+    auto partial = audioEngine.makeScene(false);
+    mark.structure = autosave::fingerprintOf(partial);
     auto* progress = new juce::AlertWindow(
         "Saving", "Capturing plugin settings...", juce::MessageBoxIconType::NoIcon);
+    dialogs::attachToAppWindow(*progress);
     progress->enterModalState(true, nullptr, false);
     audioEngine.captureScenePluginStates(
-        std::move(partial), [progress, done = std::move(done)](pluginrack::Scene scene) mutable {
+        std::move(partial),
+        [progress, mark, done = std::move(done)](pluginrack::Scene scene) mutable {
             progress->exitModalState(0);
             delete progress;
-            if (done) done(std::move(scene));
+            if (done) done(std::move(scene), mark);
         });
 }
 
@@ -3471,17 +3342,11 @@ void MainComponent::loadExampleRig(const guide::ExampleRig& example) {
                     if (safe == nullptr) return;
                     // Cancelled: the previous rig, identity, snapshots, dirty
                     // state and undo entry are all left untouched.
-                    if (!guide::exampleReplacedRig(pluginErrors.toStdString())) return;
+                    if (!SceneBridge::rigWasReplaced(pluginErrors)) return;
                     // An example is not a stored save: Save must ask for a name
                     // instead of overwriting the one that was loaded. The undo
                     // entry captured above still holds that identity.
-                    safe->activeSaveName_.clear();
-                    safe->scenes_.clear();
-                    safe->activeScene_ = -1;
-                    safe->defaultScene_ = 0;
-                    safe->namedSaveDirty_ = false;
-                    safe->refreshSceneSelector();
-                    safe->router.refreshSavesView();
+                    safe->leaveSave();
                     if (pluginErrors.isNotEmpty())
                         safe->showError("The example loaded, but some plugins could not "
                                         "be restored:\n" + pluginErrors);
@@ -3490,15 +3355,71 @@ void MainComponent::loadExampleRig(const guide::ExampleRig& example) {
         }));
 }
 
+void MainComponent::leaveSave() {
+    activeSaveName_.clear();
+    scenes_.clear();
+    activeScene_ = -1;
+    defaultScene_ = 0;
+    namedSaveDirty_ = false;
+    refreshSceneSelector();
+    router.refreshSavesView();
+}
+
+void MainComponent::resetToDefaults() {
+    // A staged restore owns the live strips until its commit.
+    if (refuseSaveWhileRestoring()) return;
+    juce::Component::SafePointer<MainComponent> safe(this);
+    juce::AlertWindow::showOkCancelBox(
+        juce::MessageBoxIconType::QuestionIcon, "PluginRack",
+        "Reset engine to defaults (1 channel, 3 outputs)?\n"
+        "Strip names, device assignments and watched streams are kept.\n\n"
+        "Your saves are not changed. To go back: Scene > Restore Scene Before Last Load.",
+        "Reset", "Cancel", nullptr,
+        juce::ModalCallbackFunction::create([safe](int confirmed) {
+            if (confirmed != 1 || safe == nullptr) return;
+            const auto error = safe->applySceneAsync(
+                defaultRig(safe->audioEngine.makeScene(false)), /*openDevicesNow=*/true,
+                [safe](const juce::String& pluginErrors) {
+                    // Save asks for a name now, it must not replace the save
+                    // that was loaded.
+                    if (safe != nullptr && SceneBridge::rigWasReplaced(pluginErrors)) safe->leaveSave();
+                });
+            if (error.isNotEmpty()) safe->showError(error);
+        }));
+}
+
+void MainComponent::askBeforeDiscarding(const juce::String& action, std::function<void()> proceed) {
+    if (!namedSaveDirty_) return proceed();
+    juce::Component::SafePointer<MainComponent> safe(this);
+    juce::AlertWindow::showOkCancelBox(
+        juce::MessageBoxIconType::WarningIcon, "Unsaved changes",
+        "This save has changes that are not stored yet. " + action
+            + " will replace the live rig and discard them. Continue?",
+        "Discard and load", "Cancel", nullptr,
+        juce::ModalCallbackFunction::create([safe, proceed = std::move(proceed)](int confirmed) {
+            if (confirmed == 1 && safe != nullptr) proceed();
+        }));
+}
+
 void MainComponent::recallScene(int index) {
     const auto error = recallSceneAt(index, {});
-    if (error.isNotEmpty()) showError(error);
+    if (error.isNotEmpty()) reportNotStarted(error, {});
+}
+
+void MainComponent::reportNotStarted(const juce::String& error,
+                                     const std::function<void(const juce::String&)>& onFinished) {
+    // The selector already moved to the snapshot that was picked. Left there,
+    // picking it again would do nothing.
+    refreshSceneSelector();
+    if (onFinished) onFinished(SceneBridge::kNotStarted + error);
+    else showError(error);
 }
 
 juce::String MainComponent::recallSceneAt(int index, std::function<void(const juce::String&)> onFinished) {
     if (index < 0 || index >= static_cast<int>(scenes_.size())) return "That snapshot no longer exists.";
     if (audioEngine.isSceneRestoreActive())
         return "The scene is still loading. Please try again in a moment.";
+    mirrorUnsavedMark();
     if (namedSaveDirty_ && !suppressRecallDirtyPrompt_ && index != activeScene_) {
         juce::Component::SafePointer<MainComponent> safe(this);
         const auto sceneName = juce::String(scenes_[static_cast<std::size_t>(index)].name);
@@ -3512,13 +3433,14 @@ juce::String MainComponent::recallSceneAt(int index, std::function<void(const ju
                 [safe, index, finished = std::move(finished)](int confirmed) mutable {
                     if (safe == nullptr) return;
                     if (confirmed != 1) {
-                        if (finished) finished("Scene recall cancelled.");
+                        safe->refreshSceneSelector();
+                        if (finished) finished(SceneBridge::kRecallCancelled);
                         return;
                     }
                     safe->suppressRecallDirtyPrompt_ = true;
-                    const auto error = safe->recallSceneAt(index, std::move(finished));
+                    const auto error = safe->recallSceneAt(index, finished);
                     safe->suppressRecallDirtyPrompt_ = false;
-                    if (error.isNotEmpty()) safe->showError(error);
+                    if (error.isNotEmpty()) safe->reportNotStarted(error, finished);
                 }));
         return {};
     }
@@ -3539,7 +3461,6 @@ juce::String MainComponent::recallSceneAt(int index, std::function<void(const ju
     if (!diff.structural && !diff.valuesChanged) {
         // No audible difference: selecting the scene must not rebuild plugins.
         activeScene_ = index;
-        sceneChangedSinceSave_ = false;
         namedSaveDirty_ = false;
         refreshSceneSelector();
         if (isController_ && peer_ != nullptr) peer_->mirrorRecallFrom(*this);
@@ -3550,14 +3471,13 @@ juce::String MainComponent::recallSceneAt(int index, std::function<void(const ju
         // Value-only recall: the same plugin instances stay alive, so delay and
         // reverb tails, editors and latency readings survive. This is the
         // common fader/pan/EQ/plugin-knob case and needs no staged restore.
-        sessionUndo_.commit(captureUndoState(current));
+        undoSlot().commit(captureUndoState(current));
         const auto valueError = audioEngine.applySceneValues(target, current);
         activeScene_ = index;
         // The recalled mix is the new live state; if the process dies before
         // the next edit, crash recovery must restore it, not the pre-recall mix.
-        sceneChangedSinceSave_ = true;
-        autosaveDueSinceMs_ = juce::Time::getMillisecondCounterHiRes();
-        lastSceneChangeMs_ = autosaveDueSinceMs_;
+        noteRigReplaced();
+        armSessionAutosave();
         namedSaveDirty_ = false;
         refreshSceneSelector();
         if (isController_ && peer_ != nullptr) peer_->mirrorRecallFrom(*this);
@@ -3622,15 +3542,12 @@ juce::String MainComponent::recallSceneAt(int index, std::function<void(const ju
                 if (safe == nullptr) return;
                 safe->recallInProgress_.store(false);
                 safe->toolbar.setRestoreActive(false);
-                if (pluginErrors.startsWith("Scene recall cancelled.")) {
+                if (!SceneBridge::rigWasReplaced(pluginErrors)) {
                     safe->refreshSceneSelector();
                     if (finished) finished(pluginErrors);
                     return;
                 }
                 safe->activeScene_ = index;
-                safe->sceneChangedSinceSave_ = true;
-                safe->autosaveDueSinceMs_ = juce::Time::getMillisecondCounterHiRes();
-                safe->lastSceneChangeMs_ = safe->autosaveDueSinceMs_;
                 safe->namedSaveDirty_ = false;
                 safe->refreshSceneSelector();
                 if (safe->isController_ && safe->peer_ != nullptr)
@@ -3647,8 +3564,7 @@ juce::String MainComponent::recallSceneAt(int index, std::function<void(const ju
         if (startError.isNotEmpty()) {
             safe->recallInProgress_.store(false);
             safe->toolbar.setRestoreActive(false);
-            safe->refreshSceneSelector();
-            if (finishedCopy) finishedCopy(startError);
+            safe->reportNotStarted(startError, finishedCopy);
         }
     };
 
@@ -3665,7 +3581,7 @@ juce::String MainComponent::recallSceneAt(int index, std::function<void(const ju
                     if (safe == nullptr) return;
                     if (confirmed != 1) {
                         safe->refreshSceneSelector();
-                        if (cancelFinished) cancelFinished("Scene recall cancelled.");
+                        if (cancelFinished) cancelFinished(SceneBridge::kRecallCancelled);
                         return;
                     }
                     // Keep the slot and its saved state as a failed insert. The
@@ -3773,7 +3689,7 @@ juce::String MainComponent::recallSavedScene(const juce::String& saveName, int s
             juce::ModalCallbackFunction::create(
                 [safe, saveName, sceneIndex, done](int confirmed) mutable {
                     if (confirmed != 1) {
-                        if (*done) (*done)("Scene recall cancelled.");
+                        if (*done) (*done)(SceneBridge::kRecallCancelled);
                         return;
                     }
                     if (safe == nullptr) return;
@@ -3781,7 +3697,9 @@ juce::String MainComponent::recallSavedScene(const juce::String& saveName, int s
                     safe->suppressCrossSaveDirtyPrompt_ = true;
                     const auto error =
                         safe->recallSavedScene(saveName, sceneIndex, std::move(callback));
-                    if (error.isNotEmpty() && *done) (*done)("Scene recall failed: " + error);
+                    // Still set when the recall was refused before it got there.
+                    safe->suppressCrossSaveDirtyPrompt_ = false;
+                    if (error.isNotEmpty()) safe->reportNotStarted(error, *done);
                 }));
         return {};
     }
@@ -3830,7 +3748,7 @@ juce::String MainComponent::recallSavedScene(const juce::String& saveName, int s
             if (safe == nullptr) return;
             safe->recallInProgress_.store(false);
             safe->toolbar.setRestoreActive(false);
-            if (pluginErrors.startsWith("Scene recall cancelled.")) {
+            if (!SceneBridge::rigWasReplaced(pluginErrors)) {
                 safe->refreshSceneSelector();
                 if (finished) finished(pluginErrors);
                 return;
@@ -3839,9 +3757,6 @@ juce::String MainComponent::recallSavedScene(const juce::String& saveName, int s
             safe->activeScene_ = sceneIndex;
             safe->defaultScene_ = document.defaultScene;
             safe->activeSaveName_ = saveName;
-            safe->sceneChangedSinceSave_ = true;
-            safe->autosaveDueSinceMs_ = juce::Time::getMillisecondCounterHiRes();
-            safe->lastSceneChangeMs_ = safe->autosaveDueSinceMs_;
             safe->namedSaveDirty_ = false;
             safe->refreshSceneSelector();
             if (safe->isController_ && safe->peer_ != nullptr)
@@ -4027,6 +3942,7 @@ juce::String MainComponent::duplicateSceneInSave(const juce::String& saveName, i
     error = SceneBridge::saveDocumentNamed(*document, saveName);
     if (error.isNotEmpty()) return error;
     scenes_ = std::move(document->scenes);
+    defaultScene_ = document->defaultScene;
     if (activeScene_ > sceneIndex) ++activeScene_;
     refreshSceneSelector();
     router.refreshSavesView();
@@ -4091,17 +4007,12 @@ void MainComponent::undoLastLoad() {
     juce::Component::SafePointer<MainComponent> safe(this);
     const auto error = applySceneAsync(undo.scene, true, [safe, undo](const juce::String& pluginErrors) {
         if (safe == nullptr) return;
-        if (pluginErrors.startsWith("Scene recall cancelled.")) return;
+        if (!SceneBridge::rigWasReplaced(pluginErrors)) return;
         // The rig, save identity and snapshots come back together so Save
         // targets the old save (or asks for a name when it was unnamed).
         SceneBridge::applySessionUndo(undo, safe->activeSaveName_, safe->scenes_,
                                       safe->activeScene_, safe->defaultScene_,
                                       safe->namedSaveDirty_);
-        // The autosave must follow the restored rig for crash recovery even
-        // when the restored state itself was clean on disk.
-        safe->sceneChangedSinceSave_ = true;
-        safe->autosaveDueSinceMs_ = juce::Time::getMillisecondCounterHiRes();
-        safe->lastSceneChangeMs_ = safe->autosaveDueSinceMs_;
         // Do not chain undos: this was a correction, not a new load to undo.
         safe->sessionUndo_.clear();
         safe->refreshSceneSelector();
@@ -4137,7 +4048,7 @@ void MainComponent::loadScene(bool showMissingMessage) {
                                             [safe, defaultName](const juce::String& pluginErrors) {
         if (safe == nullptr) return;
         // A cancelled restore keeps the previous rig, identity and snapshots.
-        if (pluginErrors.startsWith("Scene recall cancelled.")) return;
+        if (!SceneBridge::rigWasReplaced(pluginErrors)) return;
         if (defaultName.isNotEmpty()) {
             // The startup scene becomes the active save, so Save overwrites it.
             safe->activeSaveName_ = defaultName;
@@ -4182,17 +4093,23 @@ juce::String MainComponent::applySceneAsync(const pluginrack::Scene& scene, bool
     // cancelled restore or a failed start keeps the previous entry.
     if (captureUndo) {
         if (liveScene != nullptr)
-            sessionUndo_.beginRestore(captureUndoState(*liveScene));
+            undoSlot().beginRestore(captureUndoState(*liveScene));
         else if (!audioEngine.getChannels().empty() || !audioEngine.getOutputs().empty())
-            sessionUndo_.beginRestore(captureUndoState(audioEngine.makeScene()));
+            undoSlot().beginRestore(captureUndoState(audioEngine.makeScene()));
     }
     juce::Component::SafePointer<MainComponent> safe(this);
     const auto error = audioEngine.beginSceneRestore(
         scene, openDevicesNow,
-        [safe, onFinished](juce::String pluginErrors) {
+        [safe, onFinished, captureUndo](juce::String pluginErrors) {
             if (safe != nullptr) {
                 safe->sceneLoading_.store(false);
-                safe->sessionUndo_.finishRestore(pluginErrors);
+                safe->undoSlot().finishRestore(pluginErrors);
+                if (SceneBridge::rigWasReplaced(pluginErrors)) {
+                    safe->noteRigReplaced();
+                    // The startup restores came from disk. A load or recall the
+                    // user asked for is not in last.json yet.
+                    if (captureUndo) safe->armSessionAutosave();
+                }
                 safe->refreshViews();
             }
             if (onFinished) onFinished(pluginErrors);
@@ -4203,7 +4120,7 @@ juce::String MainComponent::applySceneAsync(const pluginrack::Scene& scene, bool
         });
     if (error.isNotEmpty()) {
         sceneLoading_.store(false);
-        sessionUndo_.cancelRestore();
+        undoSlot().cancelRestore();
         return error;
     }
     return {};
@@ -4236,6 +4153,7 @@ juce::String MainComponent::applyScene(const pluginrack::Scene& scene, bool open
     releaseEditorsForSceneSwap();
     const juce::String pluginErrors = audioEngine.restoreScene(scene, openDevicesNow);
     sceneLoading_.store(false);
+    noteRigReplaced();
     refreshViews();
     return pluginErrors;
 }
@@ -4441,16 +4359,9 @@ void MainComponent::pollSceneChanges() {
     if (nowMs < nextScenePollMs_) return;
     nextScenePollMs_ = nowMs + kScenePollIntervalMs;
 
-    // A restore replaces the rig wholesale; the scene it installs is the new
-    // baseline, not an edit that should be autosaved. While one runs this poll
-    // is often not reached at all (timerCallback returns early), so the reset
-    // also happens on the first poll after it finishes.
-    if (sceneLoading_ || audioEngine.isSceneRestoreActive()) {
-        haveChangeBaseline_ = false;
-        haveObservedBaseline_ = false;
-        sceneChangedSinceSave_ = false;
-        return;
-    }
+    // Half a rig is neither a baseline nor an edit; noteRigReplaced() runs
+    // when the new one is in place.
+    if (sceneLoading_ || audioEngine.isSceneRestoreActive()) return;
     if (audioEngine.isOpeningDevices()) return;
     if (audioEngine.getChannels().empty() || audioEngine.getOutputs().empty()) return;
 
@@ -4460,37 +4371,32 @@ void MainComponent::pollSceneChanges() {
     // parameter revision.
     const auto structureRevision = audioEngine.getStructureRevision();
     const auto pluginRevision = audioEngine.getPluginEditRevision();
-    if (!haveChangeBaseline_) {
-        lastStructureHash_ =
-            sceneFingerprint(pluginrack::toJson(audioEngine.makeScene(false)));
-        lastStructureRevision_ = structureRevision;
-        lastPluginRevision_ = pluginRevision;
-        haveChangeBaseline_ = true;
-        return;
-    }
     // Early return: the scene can only have changed if one of the two
     // revisions moved, so no makeScene, no toJson, no fingerprint.
-    if (structureRevision == lastStructureRevision_ && pluginRevision == lastPluginRevision_)
+    if (haveChangeBaseline_ && structureRevision == lastStructureRevision_
+        && pluginRevision == lastPluginRevision_)
         return;
 
     // A revision moved, but the edit may serialise exactly like the last
     // polled scene (an undo, or a setter that reapplied the same value). Only
     // this exact-fingerprint comparison decides the save, as before.
-    const auto structureHash =
-        sceneFingerprint(pluginrack::toJson(audioEngine.makeScene(false)));
-    const bool unchanged = structureHash == lastStructureHash_
-                           && pluginRevision == lastPluginRevision_;
-    lastStructureHash_ = structureHash;
+    const auto scene = audioEngine.makeScene(false);
+    const auto structure = autosave::fingerprintOf(scene);
+    const bool changed =
+        haveChangeBaseline_
+            ? structure != lastStructure_ || pluginRevision != lastPluginRevision_
+            // The first look at a loaded rig: only a mix that was edited while
+            // its devices were still opening differs from what was loaded.
+            : loadedMix_.has_value() && autosave::mixFingerprintOf(scene) != *loadedMix_;
+    loadedMix_.reset();
+    lastStructure_ = structure;
     lastStructureRevision_ = structureRevision;
     lastPluginRevision_ = pluginRevision;
-    if (unchanged) return;
+    haveChangeBaseline_ = true;
+    if (!changed) return;
 
-    lastSceneChangeMs_ = nowMs;
-    if (!sceneChangedSinceSave_) {
-        sceneChangedSinceSave_ = true;
-        autosaveDueSinceMs_ = nowMs;
+    if (autosaveSchedule_.edited(nowMs))
         juce::Logger::writeToLog("autosave: change detected, saving after 30 s of quiet");
-    }
     namedSaveDirty_ = true;
 }
 
@@ -4499,30 +4405,27 @@ void MainComponent::checkFullSceneSafetyNet() {
     if (sceneLoading_ || audioEngine.isSceneRestoreActive() || audioEngine.isOpeningDevices())
         return;
     if (audioEngine.getChannels().empty() || audioEngine.getOutputs().empty()) return;
+    // The autosave capture that is running becomes the net's baseline.
+    if (stateCaptureInFlight_) return;
 
     // A plugin that loads a preset without touching a parameter is invisible
     // to the cheap poll. Capture all plugin state every tenth pass; the other
     // passes compare the structural half, so an idle rig never waits on ten
     // plugin state calls every 30 seconds.
-    const bool deep = !haveObservedBaseline_ || (fullSceneChecks_++ % 10) == 0;
-    const auto scene = audioEngine.makeScene(deep);
-    const auto json = pluginrack::toJson(scene);
-    const auto fingerprint = sceneFingerprint(json);
-    const auto size = static_cast<juce::uint64>(json.size());
-    if (!haveObservedBaseline_) {
-        lastObservedHash_ = fingerprint;
-        lastObservedSize_ = size;
-        haveObservedBaseline_ = true;
+    const bool deep = !safetyNet_.hasFullBaseline() || (++fullSceneChecks_ % 10) == 0;
+    if (!deep) {
+        noteSafetyNetLook(autosave::observeStructure(audioEngine.makeScene(false)));
         return;
     }
-    if (fingerprint == lastObservedHash_ && size == lastObservedSize_) return;
+    captureRigInTurns([this](pluginrack::Scene scene) {
+        noteSafetyNetLook(autosave::observeFull(std::move(scene)));
+    });
+}
 
-    lastObservedHash_ = fingerprint;
-    lastObservedSize_ = size;
-    if (!sceneChangedSinceSave_) {
-        lastSceneChangeMs_ = juce::Time::getMillisecondCounterHiRes();
-        autosaveDueSinceMs_ = lastSceneChangeMs_;
-        sceneChangedSinceSave_ = true;
+void MainComponent::noteSafetyNetLook(const autosave::Observation& now) {
+    if (!safetyNet_.changed(now)) return;
+    if (!autosaveSchedule_.pending()) {
+        autosaveSchedule_.edited(juce::Time::getMillisecondCounterHiRes());
         juce::Logger::writeToLog("autosave: scene changed without a parameter notification");
     }
     namedSaveDirty_ = true;
@@ -4537,54 +4440,84 @@ void MainComponent::autosaveIfChanged() {
         return;
     if (audioEngine.getChannels().empty() || audioEngine.getOutputs().empty())
         return;
-    // One staged capture at a time: it spans several message turns, and the
-    // 4 Hz timer would otherwise start a second save over the first.
-    if (autosaveCaptureInFlight_) return;
+    if (stateCaptureInFlight_) return;
 
-    autosaveCaptureInFlight_ = true;
-    autosaveCaptureStructureRevision_ = audioEngine.getStructureRevision();
-    autosaveCapturePluginRevision_ = audioEngine.getPluginEditRevision();
+    const auto structureRevision = audioEngine.getStructureRevision();
+    const auto pluginRevision = audioEngine.getPluginEditRevision();
+    captureRigInTurns([this, structureRevision, pluginRevision](pluginrack::Scene scene) {
+        const bool unchanged = audioEngine.getStructureRevision() == structureRevision
+                               && audioEngine.getPluginEditRevision() == pluginRevision;
+        finishAutosave(std::move(scene), unchanged);
+    });
+}
+
+void MainComponent::noteRigReplaced() {
+    // The controller shares the engine, but only the main window polls it.
+    if (isController_ && peer_ != nullptr) {
+        peer_->noteRigReplaced();
+        return;
+    }
+    ++rigGeneration_;
+    // Opening the devices still changes the rate and buffer, so the next quiet
+    // poll takes the baselines. Until then only the mix is held on to.
+    haveChangeBaseline_ = false;
+    loadedMix_ = autosave::mixFingerprintOf(audioEngine.makeScene(false));
+    safetyNet_.reset();
+}
+
+void MainComponent::armSessionAutosave() {
+    if (isController_ && peer_ != nullptr) {
+        peer_->armSessionAutosave();
+        return;
+    }
+    autosaveSchedule_.edited(juce::Time::getMillisecondCounterHiRes());
+}
+
+void MainComponent::noteNamedSaveWritten(const CaptureMark& saved) {
+    // Edits up to the capture are in the file; the next poll finds later ones.
+    lastStructure_ = saved.structure;
+    lastStructureRevision_ = saved.structureRevision;
+    lastPluginRevision_ = saved.pluginRevision;
+    haveChangeBaseline_ = true;
+    namedSaveDirty_ = false;
+    // The save went to its own file. Crash recovery restores last.json, links
+    // it to the save it names and offers to overwrite that save, so an older
+    // session left there would take this one's newer work with it.
+    autosaveSchedule_.hurry(juce::Time::getMillisecondCounterHiRes());
+}
+
+void MainComponent::captureRigInTurns(std::function<void(pluginrack::Scene)> onDone) {
+    stateCaptureInFlight_ = true;
     juce::Component::SafePointer<MainComponent> safe(this);
-    // Capture plugin state one insert per message turn instead of in one
-    // blocking pass: the window keeps painting between plugins.
     audioEngine.captureScenePluginStates(
-        audioEngine.makeScene(false), [safe](pluginrack::Scene scene) mutable {
+        audioEngine.makeScene(false),
+        [safe, onDone = std::move(onDone), generation = rigGeneration_](pluginrack::Scene scene) {
             if (safe == nullptr) return;
-            safe->autosaveCaptureInFlight_ = false;
-            const bool unchanged =
-                safe->audioEngine.getStructureRevision()
-                    == safe->autosaveCaptureStructureRevision_
-                && safe->audioEngine.getPluginEditRevision()
-                    == safe->autosaveCapturePluginRevision_;
-            safe->finishAutosave(std::move(scene), unchanged);
+            safe->stateCaptureInFlight_ = false;
+            if (safe->rigGeneration_ == generation) onDone(std::move(scene));
         });
 }
 
 void MainComponent::finishAutosave(pluginrack::Scene scene, bool unchangedSinceCapture) {
     if (blocksSessionWrites()) {
-        autosaveCaptureInFlight_ = false;
-        sceneChangedSinceSave_ = false;
-        autosaveDueSinceMs_ = 0.0;
+        autosaveSchedule_.clear();
         juce::Logger::writeToLog("autosave skipped: session is read-only or recovery is pending");
         return;
     }
-    const auto json = pluginrack::toJson(scene);
-    const auto fingerprint = sceneFingerprint(json);
-    const auto size = static_cast<juce::uint64>(json.size());
-
+    // An edit that landed during the capture is not in it and waits its turn.
+    const auto settle = [this, unchangedSinceCapture] {
+        if (unchangedSinceCapture) autosaveSchedule_.clear();
+        else autosaveSchedule_.restart(juce::Time::getMillisecondCounterHiRes());
+    };
     // This capture is also the newest full-scene observation, or the safety
     // net would report the just-saved scene as a change on its next run.
-    lastObservedHash_ = fingerprint;
-    lastObservedSize_ = size;
-    haveObservedBaseline_ = true;
+    const auto seen = autosave::observeFull(scene);
+    safetyNet_.adopt(seen);
 
-    if (haveSavedBaseline_ && fingerprint == lastSavedHash_ && size == lastSavedSize_) {
-        // The edit was undone back to what is already on disk. Only clear when
-        // nothing moved during the capture, or a newer edit is lost.
-        if (unchangedSinceCapture) {
-            sceneChangedSinceSave_ = false;
-            autosaveDueSinceMs_ = 0.0;
-        }
+    auto session = std::make_pair(*seen.full, activeSaveName_);
+    if (lastSaved_ == session) {
+        // The edit was undone back to what is already on disk.
+        settle();
         juce::Logger::writeToLog("autosave: scene matches the save, write skipped");
         return;
     }
@@ -4600,23 +4533,12 @@ void MainComponent::finishAutosave(pluginrack::Scene scene, bool unchangedSinceC
             autosaveFailureShown_ = true;
             showError("Auto-save failed: " + error);
         }
-        // Retry after another quiet interval instead of on every tick, and
-        // re-arm the staleness cap from now: left untouched, its clause retried
-        // on every 4 Hz tick; zeroed, a session that never pauses 30 s would
-        // lose the cap that saves it during continuous editing.
-        lastSceneChangeMs_ = juce::Time::getMillisecondCounterHiRes();
-        autosaveDueSinceMs_ = lastSceneChangeMs_;
+        // Retry after another quiet interval instead of on every tick.
+        autosaveSchedule_.restart(juce::Time::getMillisecondCounterHiRes());
         return;
     }
-    haveSavedBaseline_ = true;
-    lastSavedHash_ = fingerprint;
-    lastSavedSize_ = size;
-    // An edit that landed during the capture keeps the scene dirty; its own
-    // autosave follows.
-    if (unchangedSinceCapture) {
-        sceneChangedSinceSave_ = false;
-        autosaveDueSinceMs_ = 0.0;
-    }
+    lastSaved_ = std::move(session);
+    settle();
     router.refreshSavesView();
     juce::Logger::writeToLog("autosave: wrote last scene");
 }
@@ -4672,12 +4594,6 @@ void MainComponent::mirrorRecallFrom(const MainComponent& controller) {
     activeScene_ = controller.activeScene_;
     defaultScene_ = controller.defaultScene_;
     namedSaveDirty_ = controller.namedSaveDirty_;
-    sceneChangedSinceSave_ = controller.sceneChangedSinceSave_;
-    // The autosave deadlines travel with the dirty flag: the poll only arms
-    // the max-staleness deadline on a false->true transition, so adopting
-    // the flag without its timestamps would leave the backstop disarmed.
-    autosaveDueSinceMs_ = controller.autosaveDueSinceMs_;
-    lastSceneChangeMs_ = controller.lastSceneChangeMs_;
     refreshSceneSelector();
 }
 

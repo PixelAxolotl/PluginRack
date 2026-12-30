@@ -35,9 +35,11 @@ void addRecordingSubmenu(juce::PopupMenu& menu, const DeviceMenu::RecordingChoic
         choices.currentFile.isNotEmpty()
             ? canonicalTrack(juce::File(choices.currentFile)).getFullPathName()
             : juce::String();
-    if (!choices.takes.isEmpty()) {
+    if (!choices.takes.isEmpty() || choices.stillReading) {
         recording.addSeparator();
         recording.addSectionHeader("RECORDED TAKES");
+        if (choices.stillReading)
+            recording.addItem("Reading the takes - open again", false, false, [] {});
         for (const auto& take : choices.takes) {
             juce::Array<juce::File> files;
             juce::StringArray seen;

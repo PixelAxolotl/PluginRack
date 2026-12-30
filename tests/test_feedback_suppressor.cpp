@@ -2,7 +2,9 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <utility>
 #include <vector>
 
 #include "pluginrack/FeedbackSuppressorEffect.h"
@@ -364,6 +366,92 @@ TEST_CASE("feedback suppressor waits before turning a new tone into a cut") {
         processor.process(left.data() + offset, right.data() + offset, chunk);
     }
     REQUIRE(processor.copyActiveNotches(notches.data(), static_cast<int>(notches.size())) == 1);
+}
+
+TEST_CASE("feedback suppressor does the same at any block size") {
+    // The passes of the detector used to wait for the end of a block: with 480
+    // frames, a common size, it looked half as often and took twice as long.
+    constexpr int kFrames = 48000 * 4;
+    auto tone = sine(1800.0f, 0.3f, kFrames);
+    const auto bass = sine(71.0f, 0.2f, kFrames);
+    for (int i = 0; i < kFrames; ++i) {
+        const auto index = static_cast<std::size_t>(i);
+        if (i >= 48000 && i < 96000) tone[index] = 0.0f; // the gate closes and opens again
+        else tone[index] += bass[index];
+    }
+    const auto run = [&tone](int block) {
+        pluginrack::FeedbackSuppressorProcessor processor;
+        processor.prepare(48000.0);
+        processor.setEffect(pluginrack::makeDefaultFeedbackSuppressorEffect(1));
+        auto left = tone;
+        auto right = tone;
+        int firstCut = -1;
+        std::array<float, 8> notches{};
+        for (int offset = 0; offset < kFrames; offset += block) {
+            const int frames = std::min(block, kFrames - offset);
+            processor.process(left.data() + offset, right.data() + offset, frames);
+            if (firstCut < 0 && processor.copyActiveNotches(notches.data(), 8) > 0) firstCut = offset + frames;
+        }
+        return std::pair{left, firstCut};
+    };
+    const auto [expected, firstCut] = run(64);
+    REQUIRE(firstCut > 0);
+    REQUIRE(firstCut < 48000 / 5);
+    for (const int block : {1, 128, 441, 480, 960, 4096}) {
+        const auto [output, cutAt] = run(block);
+        INFO("block size " << block);
+        REQUIRE(output == expected);
+        REQUIRE(cutAt < firstCut + block);
+    }
+}
+
+TEST_CASE("feedback suppressor holds no old audio over a bypass") {
+    auto effect = pluginrack::makeDefaultFeedbackSuppressorEffect(1);
+    pluginrack::FeedbackSuppressorProcessor processor;
+    processor.prepare(48000.0);
+    processor.setEffect(effect);
+    auto left = sine(120.0f, 0.8f, 48000);
+    auto right = left;
+    processor.process(left.data(), right.data(), 48000);
+    std::array<float, 8> notches{};
+    REQUIRE(processor.copyActiveNotches(notches.data(), 8) > 0);
+
+    effect.bypassed = true;
+    processor.setEffect(effect);
+    const auto silence = [&processor] {
+        std::vector<float> l(480, 0.0f);
+        auto r = l;
+        processor.process(l.data(), r.data(), 480);
+        return rms(l) + rms(r);
+    };
+    REQUIRE(silence() == 0.0f);
+    REQUIRE(processor.copyActiveNotches(notches.data(), 8) == 0);
+
+    effect.bypassed = false;
+    processor.setEffect(effect);
+    REQUIRE(silence() == 0.0f);
+}
+
+TEST_CASE("feedback suppressor still works after an absurd sample") {
+    // Its square does not fit into a float. The gate's running sum took it in and
+    // never got rid of it, so nothing was detected any more.
+    pluginrack::FeedbackSuppressorProcessor processor;
+    processor.prepare(48000.0);
+    processor.setEffect(pluginrack::makeDefaultFeedbackSuppressorEffect(1));
+    std::vector<float> broken(480, 0.0f);
+    broken[100] = 1.0e25f;
+    auto right = broken;
+    processor.process(broken.data(), right.data(), 480);
+    std::vector<float> quiet(48000 * 3, 0.0f);
+    right = quiet;
+    processor.process(quiet.data(), right.data(), static_cast<int>(quiet.size()));
+
+    auto tone = sine(1000.0f, 0.4f, 48000);
+    right = tone;
+    processor.process(tone.data(), right.data(), 48000);
+    std::array<float, 8> notches{};
+    REQUIRE(processor.copyActiveNotches(notches.data(), 8) == 1);
+    REQUIRE(std::fabs(notches[0] - 1000.0f) < 5.0f);
 }
 
 TEST_CASE("feedback suppressor analyzes inside a large host block") {

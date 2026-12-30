@@ -4,6 +4,7 @@
 #include "NamedSection.h"
 #include "PluginHost.h"
 #include "RestrictedHost.h"
+#include "UiParamListener.h"
 
 #include <array>
 #include <cmath>
@@ -243,6 +244,7 @@ struct UiHostState {
     bool editorShown = false;
     pluginHostIpc::UiSection* ui = nullptr;
     pluginHostIpc::UiParamSection* params = nullptr;
+    UiParamListener* paramListener = nullptr;
     pluginHostIpc::NamedEvent* responseEvent = nullptr;
     bool closeRequested = false;
     // After a reveal the plugin may activate one of its own top-level windows
@@ -431,76 +433,6 @@ private:
     }
 
     UiHostState& state;
-};
-
-// Forwards every editor-side parameter edit to the app. The listener may fire
-// on the plugin's audio or UI thread; the ring is the single-producer handoff
-// the app drains on its message thread. A message dropped because the ring is
-// full still consumes a sequence number, so the app sees the gap and repairs
-// it with a full state push.
-//
-// No echo guard here: the drain below applies app-side edits with
-// setValueNotifyingHost, which fires this listener, and that echo is the
-// acknowledgement the app waits for. It cannot loop: the app drain never
-// pushes back into toHost (see PluginHost::timerCallback).
-struct UiParamListener final : public juce::AudioProcessorParameter::Listener {
-    UiParamListener(pluginHostIpc::UiParamSection* target, juce::AudioPluginInstance* instance)
-        : params(target), plugin(instance) {}
-
-    void parameterValueChanged(int parameterIndex, float newValue) override {
-        push(parameterIndex, newValue, 0);
-    }
-
-    void parameterGestureChanged(int parameterIndex, bool gestureIsStarting) override {
-        push(parameterIndex, currentValue(parameterIndex),
-             gestureIsStarting ? pluginHostIpc::kParamFlagGestureActive
-                               : pluginHostIpc::kParamFlagGestureEnd);
-    }
-
-private:
-    void push(int parameterIndex, float value, std::uint32_t flags) {
-        if (params == nullptr || parameterIndex < 0) return;
-        // The plugin's own text for this value travels with it: the app has no
-        // instance to format the normalised value with. getText is a plugin
-        // call that can take the message manager lock, so it stays on the
-        // message thread - the editor's own gestures and the app drain both
-        // arrive there, and a note from any other thread carries no text.
-        const juce::String text =
-            juce::MessageManager::existsAndIsCurrentThread()
-                ? textFor(parameterIndex, value)
-                : juce::String();
-        const juce::ScopedLock lock(pushLock);
-        pluginHostIpc::ParamMsg msg;
-        msg.id = static_cast<std::uint32_t>(parameterIndex);
-        msg.value = juce::jlimit(0.0f, 1.0f, value);
-        msg.flags = flags;
-        pluginHostIpc::paramTextSet(msg, text.toRawUTF8());
-        pluginHostIpc::paramRingPush(params->toApp, msg);
-    }
-
-    juce::String textFor(int parameterIndex, float value) const {
-        if (plugin == nullptr) return {};
-        const auto& parameters = plugin->getParameters();
-        if (parameterIndex < 0 || parameterIndex >= parameters.size()) return {};
-        const auto* parameter = parameters[parameterIndex];
-        if (parameter == nullptr) return {};
-        return parameter->getText(value, pluginHostIpc::kParamTextBytes - 1);
-    }
-
-    float currentValue(int parameterIndex) const {
-        if (plugin == nullptr) return 0.0f;
-        const auto& parameters = plugin->getParameters();
-        if (parameterIndex < 0 || parameterIndex >= parameters.size()) return 0.0f;
-        const auto* parameter = parameters[parameterIndex];
-        return parameter != nullptr ? parameter->getValue() : 0.0f;
-    }
-
-    pluginHostIpc::UiParamSection* params = nullptr; // owned by the shared mapping
-    juce::AudioPluginInstance* plugin = nullptr; // owned by run()
-    // The ring is single-producer, but the plugin may deliver listener
-    // callbacks on more than one thread: serialise pushes here. The host has
-    // no audio callback, so a short section is acceptable.
-    juce::CriticalSection pushLock;
 };
 
 // Drains the app-published stereo ring and renders it through the editor-only
@@ -809,6 +741,7 @@ void serviceUiCommand(UiHostState& state) {
                 break;
             }
             {
+                const UiParamListener::Quiet quiet(state.paramListener);
                 const juce::ScopedLock lock(state.renderLock);
                 state.plugin->setStateInformation(decoded.getData(),
                                                   static_cast<int>(decoded.getSize()));
@@ -1261,6 +1194,7 @@ int PluginUiHost::run(const pluginHostIpc::UiLaunch& launch) {
     // From here every knob the user turns in the embedded editor travels to
     // the app over the toApp ring (see UiParamListener).
     UiParamListener paramListener(state.params, state.plugin);
+    state.paramListener = &paramListener;
     for (auto* parameter : state.plugin->getParameters())
         if (parameter != nullptr) parameter->addListener(&paramListener);
 

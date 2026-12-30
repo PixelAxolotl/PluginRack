@@ -179,6 +179,41 @@ TEST_CASE("gate hysteresis keeps the gate open inside the hysteresis band") {
     REQUIRE(soft.back() > hard.back() * 10.0f);
 }
 
+TEST_CASE("gate hysteresis keeps the gate open for a wave, not only for a constant level") {
+    // Every wave passes through zero, which is below any closing level.
+    const auto share = [](float hysteresisDb, float tailDb, double hz) {
+        auto effect = gateSettings(); // opens at -20 dBFS
+        effect.hysteresisDb = hysteresisDb;
+        pluginrack::DynamicsProcessor processor;
+        processor.prepare(48000.0);
+        processor.setEffect(effect);
+        constexpr int second = 48000;
+        std::vector<float> left(3 * second);
+        for (int i = 0; i < 3 * second; ++i) {
+            const float peak = pluginrack::dsp::dbToGain(i < second ? -10.0f : tailDb);
+            left[static_cast<std::size_t>(i)] =
+                peak * static_cast<float>(std::sin(2.0 * pluginrack::dsp::kPi * hz * i / second));
+        }
+        auto right = left;
+        const auto in = left;
+        processor.process(left.data(), right.data(), 3 * second);
+        double before = 0.0;
+        double after = 0.0;
+        for (int i = 2 * second; i < 3 * second; ++i) {
+            const auto n = static_cast<std::size_t>(i);
+            before += static_cast<double>(in[n]) * in[n];
+            after += static_cast<double>(left[n]) * left[n];
+        }
+        return std::sqrt(after / before);
+    };
+    for (const double hz : {100.0, 1000.0, 6000.0}) {
+        CAPTURE(hz);
+        CHECK(share(0.0f, -26.0f, hz) < 0.05);  // 6 dB under the threshold: closed
+        CHECK(share(12.0f, -26.0f, hz) > 0.98); // open until 12 dB under it
+        CHECK(share(12.0f, -40.0f, hz) < 0.05);
+    }
+}
+
 TEST_CASE("gate side-chain high-pass changes low-frequency detection") {
     const auto run = [](float sidechainHz) {
         auto effect = gateSettings();

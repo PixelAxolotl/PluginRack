@@ -32,4 +32,13 @@ inline constexpr std::size_t kMaxBusBusSends = 512;
 // exceed what the validator accepts.
 inline constexpr std::size_t kMaxRoutes = 1024;
 
+// One EQ band. The engine clamps to these, so no window can store a band that
+// makes every save fail.
+inline constexpr float kMinEqFreqHz = 10.0f;
+inline constexpr float kMaxEqFreqHz = 22050.0f;
+inline constexpr float kMinEqGainDb = -15.0f;
+inline constexpr float kMaxEqGainDb = 15.0f;
+inline constexpr float kMinEqQ = 0.1f;
+inline constexpr float kMaxEqQ = 20.0f;
+
 } // namespace pluginrack

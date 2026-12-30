@@ -30,6 +30,7 @@
 #include <mutex>
 #include <set>
 #include <thread>
+#include <utility>
 
 #if JUCE_WINDOWS
  #include <objbase.h>
@@ -64,22 +65,20 @@ constexpr int kCutFadeSamples = 32;
 // A retired output stays allocated at least this long (see reclaimRetiredOutputs).
 constexpr std::uint32_t kRetiredOutputMinAgeMs = 5000;
 
-// render() must not block indefinitely, but giving up on the first failed
-// try turns an ordinary UI critical section (setters, EQ coefficient swaps)
-// into a dropped block and a permanently lower FIFO fill. Yield a handful of
-// times so short contention becomes a small render delay instead; a long
+// render() must not block indefinitely, but a block it gives up is a gap that
+// everybody hears, and a permanently lower FIFO fill. What the message thread
+// guards (a setter, new EQ coefficients, a strip swapped in) is over within a
+// fraction of a block, so it waits up to `patience` for that. A long
 // message-thread stall still falls through to the silence path.
 struct BriefTryLock {
-    BriefTryLock(juce::CriticalSection& section, int maxAttempts)
-        : lock(section), attempts(juce::jmax(1, maxAttempts)) {
-        if (lock.tryEnter()) {
-            held = true;
-            return;
-        }
-        for (int attempt = 0; attempt < attempts && !held; ++attempt) {
+    BriefTryLock(juce::CriticalSection& section, std::chrono::nanoseconds patience)
+        : lock(section), held(section.tryEnter()) {
+        if (held) return;
+        const auto giveUp = std::chrono::steady_clock::now() + patience;
+        do {
             juce::Thread::yield();
             held = lock.tryEnter();
-        }
+        } while (!held && std::chrono::steady_clock::now() < giveUp);
     }
     ~BriefTryLock() {
         if (held) lock.exit();
@@ -87,7 +86,6 @@ struct BriefTryLock {
     bool isLocked() const noexcept { return held; }
 
     juce::CriticalSection& lock;
-    int attempts = 1;
     bool held = false;
 };
 
@@ -482,25 +480,31 @@ std::vector<pluginrack::ChainItem> AudioEngine::defaultChain() {
     return {};
 }
 
-void AudioEngine::rebuildRenderPlan(Channel& channel, double sampleRate) {
-    audioengine_detail::buildRenderPlan(channel);
+template <typename Strip>
+void AudioEngine::rebuildStripPlan(Strip& strip, double sampleRate) {
+    audioengine_detail::buildRenderPlan(strip);
     const double rate = sampleRate > 0.0 ? sampleRate : 48000.0;
-    channel.cachedChainLatencySamples = chainLatencySamples(channel, rate);
-    channel.cachedAlignmentLatencySamples = alignmentLatencySamples(channel, rate);
-    for (auto& point : channel.tapPoints) {
-        point.cachedLatencySamples = tapLatencySamples(channel, point.tap, rate);
+    strip.cachedChainLatencySamples = chainLatencySamples(strip, rate);
+    strip.cachedAlignmentLatencySamples = alignmentLatencySamples(strip, rate);
+    for (auto& point : strip.tapPoints) {
+        point.cachedLatencySamples = tapLatencySamples(strip, point.tap, rate);
     }
+}
+
+void AudioEngine::rebuildRenderPlan(Channel& channel, double sampleRate) {
+    rebuildStripPlan(channel, sampleRate);
     refreshLatencyAlignmentLocked();
 }
 
 void AudioEngine::rebuildRenderPlan(Output& output, double sampleRate) {
-    audioengine_detail::buildRenderPlan(output);
-    const double rate = sampleRate > 0.0 ? sampleRate : 48000.0;
-    output.cachedChainLatencySamples = chainLatencySamples(output, rate);
-    output.cachedAlignmentLatencySamples = alignmentLatencySamples(output, rate);
-    for (auto& point : output.tapPoints) {
-        point.cachedLatencySamples = tapLatencySamples(output, point.tap, rate);
-    }
+    rebuildStripPlan(output, sampleRate);
+    refreshLatencyAlignmentLocked();
+}
+
+void AudioEngine::rebuildAllRenderPlansLocked(double sampleRate) {
+    for (auto& channel : channels) rebuildStripPlan(*channel, sampleRate);
+    for (auto& output : outputs) rebuildStripPlan(*output, sampleRate);
+    for (auto& bus : buses) rebuildStripPlan(*bus, sampleRate);
     refreshLatencyAlignmentLocked();
 }
 
@@ -684,6 +688,7 @@ void AudioEngine::prepareToPlayImpl(int maxBlockFrames, bool openInputs) {
             meters.observeChannel(channel->id, 0.0f);
         }
         for (auto& output : outputs) {
+            if (output->output != nullptr) output->output->setRenderBlockFrames(maxBlockFrames_);
             output->buffer.setSize(2, maxBlockFrames_, false, true, true);
             output->buffer.clear();
             output->preInsertTap.setSize(2, maxBlockFrames_, false, true, true);
@@ -729,9 +734,7 @@ void AudioEngine::prepareToPlayImpl(int maxBlockFrames, bool openInputs) {
         // New rate: every plan's cached latency (insert reports, EQ delay,
         // limiter look-ahead) and every side-chain source is re-resolved while
         // the strips are already sized for the new block.
-        for (auto& channel : channels) rebuildRenderPlan(*channel, prepareRate);
-        for (auto& output : outputs) rebuildRenderPlan(*output, prepareRate);
-        for (auto& bus : buses) rebuildRenderPlan(*bus, prepareRate);
+        rebuildAllRenderPlansLocked(prepareRate);
         for (auto& route : routes) {
             route->sendRampL.reset();
             route->sendRampR.reset();
@@ -771,7 +774,7 @@ void AudioEngine::pushSilenceToOutputs(int frames) {
     if (frames <= 0) return;
     // Lock-free on purpose: this is the path taken when render() lost the
     // state lock, which means the message thread is holding it. Trying to
-    // acquire it here again would always fail and leave the output FIFO to
+    // acquire it here again would always fail and leave the output queues to
     // drain. Retired playbacks stay alive for the whole engine lifetime, and
     // a closed one ignores the push, so the raw pointers are safe.
     for (auto& slot : renderOutputs_) {
@@ -1007,17 +1010,21 @@ void AudioEngine::render(int frames) {
         return static_cast<std::uint32_t>(juce::jlimit<std::int64_t>(0, 4'000'000'000, nanos));
     };
 
-    // Yield proportionally to the block budget: a 32-sample block cannot
-    // afford as many scheduler yields as a 512-sample one.
-    const BriefTryLock lock(stateLock, juce::jlimit(1, 16, frames / 16));
+    // A quarter of the block's own time: enough for any setter, and the mixing
+    // still fits into the rest.
+    const auto patience = static_cast<std::int64_t>(
+        0.25e9 * frames / juce::jmax(8000.0, atomicSampleRate_.load(std::memory_order_relaxed)));
+    const BriefTryLock lock(stateLock, std::chrono::nanoseconds(patience));
     if (!lock.isLocked()) {
         renderMisses_.fetch_add(1, std::memory_order_relaxed);
-        // Keep every published output FIFO at its target fill. Previously this
-        // path tried to lock again and silently did nothing, so a UI-thread
-        // stall drained the FIFO, tripped the low-watermark counter, and then
-        // repeated the last block (an audible stutter). A clean faded dropout
-        // is the correct fallback; the next real block fades back in.
+        // Give every published output a silent block in place of this one.
+        // Previously this path tried to lock again and silently did nothing, so
+        // a UI-thread stall drained the queues, tripped the low-watermark
+        // counter, and then repeated the last block (an audible stutter). A
+        // clean faded dropout is the correct fallback; the next real block fades
+        // back in.
         pushSilenceToOutputs(frames);
+        recorder_.skipBlock(frames);
         recordRenderTelemetry(frames, elapsedNanos(),
                               pluginrack::AudioTelemetry::flagRenderMiss, 0);
         return;
@@ -1028,6 +1035,7 @@ void AudioEngine::render(int frames) {
     // the new device block.
     if (renderBlockFrames_ > 0 && frames > renderBlockFrames_) {
         pushSilenceToOutputsLocked(frames);
+        recorder_.skipBlock(frames);
         recordRenderTelemetry(frames, elapsedNanos(),
                               pluginrack::AudioTelemetry::flagOversized, 0);
         return;
@@ -1078,8 +1086,10 @@ void AudioEngine::render(int frames) {
     };
 
     // One latch per render pass: every recorded-track player applies the same
-    // group command (start, pause, stop) on this block, never one apart.
+    // group command (start, pause, stop) on this block, never one apart. A take
+    // starts for all of its tracks here as well.
     playbackGroup_.beginBlock();
+    recorder_.beginBlock(frames);
     // buffers are preallocated in prepareToPlay; clear used range only.
     for (auto& channel : channels) {
         channel->buffer.clear(0, frames);
@@ -2423,6 +2433,12 @@ juce::String AudioEngine::removeChannel(std::uint32_t channelId) {
     // The startup opener holds Channel* across a device probe; refuse the
     // structural change until it is done instead of invalidating it.
     if (isOpeningDevices()) return "Audio devices are still starting up. Try again in a moment.";
+    // Only the message thread adds and removes strips, so looking needs no lock.
+    if (findChannel(channelId) == nullptr) return "The channel no longer exists.";
+    // validate() rejects a scene with no channels, so the exit autosave would
+    // silently keep the previous session. Mirror removeOutput's floor.
+    if (channels.size() <= 1) return "At least one channel is required.";
+    if (onStripRemoving) onStripRemoving(channelId, true);
     std::unique_ptr<Channel> removed;
     std::vector<std::shared_ptr<InputCapture>> retiredCaptures;
     {
@@ -2432,9 +2448,6 @@ juce::String AudioEngine::removeChannel(std::uint32_t channelId) {
                                          return channel->id == channelId;
                                      });
         if (it == channels.end()) return "The channel no longer exists.";
-        // validate() rejects a scene with no channels, so the exit autosave would
-        // silently keep the previous session. Mirror removeOutput's floor.
-        if (channels.size() <= 1) return "At least one channel is required.";
         (*it)->input.reset();
         removed = std::move(*it);
         channels.erase(it);
@@ -2498,6 +2511,16 @@ void AudioEngine::moveOutput(std::uint32_t outputId, int targetIndex) {
     bumpStructureRevision();
 }
 
+// A tap shorter than the block is skipped without a word, so a new strip needs
+// all of them, not only those it uses itself.
+template <class Strip>
+static void sizeStripBuffers(Strip& strip, int frames) {
+    for (auto* buffer : {&strip.buffer, &strip.preInsertTap, &strip.postFaderTap, &strip.sideChainPostTap}) {
+        buffer->setSize(2, frames);
+        buffer->clear();
+    }
+}
+
 std::uint32_t AudioEngine::addChannel() {
     if (isOpeningDevices()) return 0;
     double sampleRate = 48000.0;
@@ -2516,12 +2539,7 @@ std::uint32_t AudioEngine::addChannel() {
     channel->layout = pluginrack::ChannelLayout::Stereo;
     channel->inputChannels = {0, 1};
     channel->chain = defaultChain();
-    channel->buffer.setSize(2, blockSize);
-    channel->buffer.clear();
-    channel->preInsertTap.setSize(2, blockSize);
-    channel->preInsertTap.clear();
-    channel->postFaderTap.setSize(2, blockSize);
-    channel->postFaderTap.clear();
+    sizeStripBuffers(*channel, blockSize);
     channel->outputTapRing.prepare(pluginrack::kMaxTapDelaySamples + blockSize + 2);
     // Preallocate the EQ so internal bands match the member mirror: a strip
     // created mid-session is usable the moment the UI un-bypasses it.
@@ -2534,12 +2552,7 @@ std::uint32_t AudioEngine::addChannel() {
         const juce::ScopedLock lock(stateLock);
         if (channels.size() < pluginrack::kMaxChannels) {
             if (currentBufferSize != blockSize) {
-                channel->buffer.setSize(2, currentBufferSize);
-                channel->buffer.clear();
-                channel->preInsertTap.setSize(2, currentBufferSize);
-                channel->preInsertTap.clear();
-                channel->postFaderTap.setSize(2, currentBufferSize);
-                channel->postFaderTap.clear();
+                sizeStripBuffers(*channel, currentBufferSize);
                 channel->outputTapRing.prepare(pluginrack::kMaxTapDelaySamples + currentBufferSize + 2);
             }
             if (currentSampleRate != sampleRate) {
@@ -2588,8 +2601,7 @@ std::uint32_t AudioEngine::addOutput() {
     }
 
     auto output = std::make_unique<Output>();
-    output->buffer.setSize(2, blockSize);
-    output->buffer.clear();
+    sizeStripBuffers(*output, blockSize);
     output->chain = defaultChain();
     audioengine_detail::prepareStripProcessors(*output, sampleRate);
     output->eq.setBands(output->eqBands);
@@ -2599,10 +2611,7 @@ std::uint32_t AudioEngine::addOutput() {
     {
         const juce::ScopedLock lock(stateLock);
         if (outputs.size() < pluginrack::kMaxOutputs) {
-            if (currentBufferSize != blockSize) {
-                output->buffer.setSize(2, currentBufferSize);
-                output->buffer.clear();
-            }
+            if (currentBufferSize != blockSize) sizeStripBuffers(*output, currentBufferSize);
             if (currentSampleRate != sampleRate) {
                 audioengine_detail::prepareStripProcessors(*output, currentSampleRate);
             }
@@ -2648,6 +2657,7 @@ juce::String AudioEngine::removeOutput(std::uint32_t outputId) {
     if (outputs.size() <= 1) {
         return "At least one output is required.";
     }
+    if (onStripRemoving) onStripRemoving(outputId, false);
 
     const bool wasClock = (clockOutputId == outputId);
     OutputPlayback* retiredPlayback = nullptr;
@@ -2675,32 +2685,9 @@ juce::String AudioEngine::removeOutput(std::uint32_t outputId) {
         }
         clearSideChainRefsLocked(pluginrack::SideChainSource::Output, outputId);
         refreshLatencyAlignmentLocked();
-        if (wasClock) {
-            // The duplex callback left with this output: stop the channels from
-            // reading capture pointers that no longer update.
-            duplexActive_.store(false, std::memory_order_release);
-            duplexDeviceName_.clear();
-            duplexInputBuffers_ = nullptr;
-            duplexInputBufferCount_ = 0;
-            for (auto& c : channels) {
-                c->duplexInput = false;
-                c->duplexInputChannels = 0;
-            }
-            clockOutputId = 0;
-            for (auto& o2 : outputs) {
-                if (o2->output != nullptr) {
-                    clockOutputId = o2->id;
-                    // The hook is installed before every stream is opened; only
-                    // the role moves here. A clock renders and drains in the
-                    // same callback, so drop the independent-output headroom.
-                    o2->output->setTargetFillBlocks(0);
-                    o2->output->setRenderActive(true);
-                    break;
-                }
-            }
-        }
         publishRenderOutputsLocked();
     }
+    if (wasClock) giveUpClock();
     pruneWatchedDevices();
     if (removed != nullptr) {
         // Same rule as removeChannel: the strip is unlinked from the render
@@ -2958,13 +2945,13 @@ void AudioEngine::addPluginAsync(std::uint32_t channelId, const juce::File& file
                     juce::Logger::writeToLog("plugin: loaded " + chosen.name);
                     done(error);
                 } else if (installed) {
-                    // Installed but dry: the slot is in place (Reload can pick
-                    // it up), only its audio engine failed to start. Say so,
-                    // so the warning is not read as "the add failed".
+                    // Installed but dry: the slot is in place, only its audio
+                    // engine failed to start. Say so, so the warning is not
+                    // read as "the add failed".
                     juce::Logger::writeToLog("plugin: installed dry - " + error);
                     done("Added " + chosen.name
                          + " but its audio engine could not start (" + error
-                         + "). The slot is installed and stays silent; use Reload to try again.");
+                         + "). The sound passes through unchanged. Remove the plugin and add it again to retry.");
                 } else {
                     juce::Logger::writeToLog("plugin: install failed - " + error);
                     done(error);
@@ -3219,7 +3206,6 @@ void AudioEngine::removeChannelChainItem(std::uint32_t channelId, pluginrack::Ch
     // The row left the chain: the plan and the latency it bills both change.
     // The join indexes cached in the sends point at the rebuilt joins.
     rebuildRenderPlan(*channel, currentSampleRate);
-    refreshLatencyAlignmentLocked();
     bumpStructureRevision();
 }
 
@@ -3359,7 +3345,6 @@ void AudioEngine::removeOutputChainItem(std::uint32_t outputId, pluginrack::Chai
     });
     pruneDeadTapPoints(output->tapPoints, output->chain);
     rebuildRenderPlan(*output, currentSampleRate);
-    refreshLatencyAlignmentLocked();
     bumpStructureRevision();
 }
 
@@ -3381,7 +3366,6 @@ void AudioEngine::setChannelChain(std::uint32_t channelId,
         }
         pruneDeadTapPoints(channel->tapPoints, channel->chain);
         rebuildRenderPlan(*channel, currentSampleRate);
-        refreshLatencyAlignmentLocked();
         bumpStructureRevision();
     }
 }
@@ -3397,7 +3381,6 @@ void AudioEngine::setOutputChain(std::uint32_t outputId,
         });
         pruneDeadTapPoints(output->tapPoints, output->chain);
         rebuildRenderPlan(*output, currentSampleRate);
-        refreshLatencyAlignmentLocked();
         bumpStructureRevision();
     }
 }
@@ -3412,7 +3395,6 @@ void AudioEngine::moveChannelChainItem(std::uint32_t channelId, pluginrack::Chai
     // A move changes which row owns an Item tap and the order the latency is
     // billed in.
     rebuildRenderPlan(*channel, currentSampleRate);
-    refreshLatencyAlignmentLocked();
     bumpStructureRevision();
 }
 
@@ -3434,12 +3416,21 @@ void AudioEngine::setPluginBypassed(std::uint32_t channelId, std::uint32_t inser
     }
 }
 
+// The scene check refuses a key without a strip, or from the insert's own strip,
+// and then nothing can be saved any more.
+static bool isUsableKey(pluginrack::SideChainSource source, std::uint32_t sourceId,
+                        pluginrack::SideChainSource own, std::uint32_t ownId) {
+    return sourceId != 0 && !(source == own && sourceId == ownId);
+}
+
 void AudioEngine::setPluginSideChain(std::uint32_t channelId, std::uint32_t insertId,
                                      pluginrack::SideChainSource source, std::uint32_t sourceId,
                                      pluginrack::SideChainTap tap, float gainDb) {
     {
         const juce::ScopedLock lock(stateLock);
         if (auto* insert = findInsert(channelId, insertId)) {
+            if (!isUsableKey(source, sourceId, pluginrack::SideChainSource::Channel, channelId))
+                source = pluginrack::SideChainSource::None;
             insert->sideChainSource = source;
             insert->sideChainSourceId = source == pluginrack::SideChainSource::None ? 0 : sourceId;
             insert->sideChainTap = tap;
@@ -3467,12 +3458,7 @@ std::uint32_t AudioEngine::addBus(const juce::String& name) {
     }
 
     auto bus = std::make_unique<Bus>();
-    bus->buffer.setSize(2, blockSize);
-    bus->preInsertTap.setSize(2, blockSize);
-    bus->postFaderTap.setSize(2, blockSize);
-    bus->buffer.clear();
-    bus->preInsertTap.clear();
-    bus->postFaderTap.clear();
+    sizeStripBuffers(*bus, blockSize);
     bus->compensation.prepare(pluginrack::kMaxTapDelaySamples + blockSize + 2);
     bus->outputTapRing.prepare(pluginrack::kMaxTapDelaySamples + blockSize + 2);
     bus->chain = defaultChain();
@@ -3485,12 +3471,7 @@ std::uint32_t AudioEngine::addBus(const juce::String& name) {
         const juce::ScopedLock lock(stateLock);
         if (buses.size() < pluginrack::kMaxBuses) {
             if (currentBufferSize != blockSize) {
-                bus->buffer.setSize(2, currentBufferSize);
-                bus->preInsertTap.setSize(2, currentBufferSize);
-                bus->postFaderTap.setSize(2, currentBufferSize);
-                bus->buffer.clear();
-                bus->preInsertTap.clear();
-                bus->postFaderTap.clear();
+                sizeStripBuffers(*bus, currentBufferSize);
                 bus->compensation.prepare(pluginrack::kMaxTapDelaySamples + currentBufferSize + 2);
             }
             if (currentSampleRate != sampleRate) {
@@ -3535,6 +3516,8 @@ void AudioEngine::clearSideChainRefsLocked(pluginrack::SideChainSource source,
 }
 
 void AudioEngine::removeBus(std::uint32_t busId) {
+    if (getBusById(busId) == nullptr) return;
+    if (onStripRemoving) onStripRemoving(busId, false);
     std::vector<std::unique_ptr<Bus>> removed;
     {
         const juce::ScopedLock lock(stateLock);
@@ -3580,6 +3563,10 @@ void AudioEngine::pruneDetachedSends() {
         if (feeds.size() != before) changed = true;
     };
     eraseSettled(routes);
+    // A send is switched off and on again from the Rack, which knows nothing of
+    // where it was patched.
+    for (const auto& send : busSends)
+        if (settled(send)) droppedBusSendTaps_[{send->channelId, send->busId}] = {send->tap, send->destTap};
     eraseSettled(busSends);
     eraseSettled(busRoutes);
     eraseSettled(busBusSends);
@@ -3606,8 +3593,20 @@ void AudioEngine::setBusSend(std::uint32_t channelId, std::uint32_t busId,
         return;
     }
     if (off || busSends.size() >= pluginrack::kMaxBusSends) return;
-    if (findChannel(channelId) == nullptr || getBusById(busId) == nullptr) return;
+    auto* const channel = findChannel(channelId);
+    auto* const bus = getBusById(busId);
+    if (channel == nullptr || bus == nullptr) return;
     auto send = std::make_unique<BusSend>();
+    if (const auto before = droppedBusSendTaps_.find({channelId, busId}); before != droppedBusSendTaps_.end()) {
+        // Not to a chain row that has gone meanwhile.
+        const auto still = [](const auto& chain, const pluginrack::Tap& tap) {
+            return tap.kind != pluginrack::Tap::Kind::Item || pluginrack::firstChainItemIndex(chain, tap) >= 0;
+        };
+        if (still(channel->chain, before->second.first)) send->tap = before->second.first;
+        if (still(bus->chain, before->second.second)) send->destTap = before->second.second;
+        ensureTapPoint(*channel, send->tap);
+        droppedBusSendTaps_.erase(before);
+    }
     send->channelId = channelId;
     send->busId = busId;
     send->sendGainDbL = gainDbL;
@@ -4261,13 +4260,13 @@ void AudioEngine::addOutputPluginAsync(std::uint32_t outputId, const juce::File&
                     juce::Logger::writeToLog("plugin: loaded " + chosen.name);
                     done(error);
                 } else if (installed) {
-                    // Installed but dry: the slot is in place (Reload can pick
-                    // it up), only its audio engine failed to start. Say so,
-                    // so the warning is not read as "the add failed".
+                    // Installed but dry: the slot is in place, only its audio
+                    // engine failed to start. Say so, so the warning is not
+                    // read as "the add failed".
                     juce::Logger::writeToLog("plugin: installed dry - " + error);
                     done("Added " + chosen.name
                          + " but its audio engine could not start (" + error
-                         + "). The slot is installed and stays silent; use Reload to try again.");
+                         + "). The sound passes through unchanged. Remove the plugin and add it again to retry.");
                 } else {
                     juce::Logger::writeToLog("plugin: install failed - " + error);
                     done(error);
@@ -4332,7 +4331,6 @@ void AudioEngine::moveOutputChainItem(std::uint32_t outputId, pluginrack::ChainI
     auto& chain = output->chain;
     pluginrack::moveChainItem(chain, item, targetIndex);
     rebuildRenderPlan(*output, currentSampleRate);
-    refreshLatencyAlignmentLocked();
     bumpStructureRevision();
 }
 
@@ -4358,6 +4356,9 @@ void AudioEngine::setOutputPluginSideChain(std::uint32_t outputId, std::uint32_t
     {
         const juce::ScopedLock lock(stateLock);
         if (auto* insert = findOutputInsert(outputId, insertId)) {
+            const auto own = getBusById(outputId) != nullptr ? pluginrack::SideChainSource::Bus
+                                                             : pluginrack::SideChainSource::Output;
+            if (!isUsableKey(source, sourceId, own, outputId)) source = pluginrack::SideChainSource::None;
             insert->sideChainSource = source;
             insert->sideChainSourceId = source == pluginrack::SideChainSource::None ? 0 : sourceId;
             insert->sideChainTap = tap;
@@ -4610,8 +4611,12 @@ void AudioEngine::connectSend(std::uint32_t channelId, std::uint32_t outputId,
     for (auto& route : routes) {
         if (route->channelId == channelId && route->outputId == outputId) {
             route->detached = false;
-            route->sendGainDbL = 0.0f;
-            route->sendGainDbR = 0.0f;
+            // A live route keeps its mix; one that is off starts at unity.
+            if (route->sendGainDbL.get() <= kSendOffDb
+                && route->sendGainDbR.get() <= kSendOffDb) {
+                route->sendGainDbL = 0.0f;
+                route->sendGainDbR = 0.0f;
+            }
             route->tap = tap;
             ensureTapPoint(*findChannel(channelId), tap);
             refreshLatencyAlignmentLocked();
@@ -4773,12 +4778,20 @@ int AudioEngine::getOutputDeviceChannelCount(std::uint32_t outputId) const {
 
 // The scene validator accepts only 12, 24 or 48 dB/oct. A slope of 36 once
 // slipped out of the EQ window, which made every autosave fail validation and
-// silently stopped all saving. Keep the engine state legal instead of trusting
-// every caller to spell the three values correctly.
-static void snapEqBandSlopes(std::vector<pluginrack::EqBand>& bands) {
-    for (auto& band : bands)
+// silently stopped all saving, and so did a node dragged below -15 dB. Keep the
+// engine state legal instead of trusting every caller.
+static void makeEqBandsLegal(std::vector<pluginrack::EqBand>& bands) {
+    using namespace pluginrack;
+    const auto within = [](float value, float low, float high, float otherwise) {
+        return std::isfinite(value) ? juce::jlimit(low, high, value) : otherwise;
+    };
+    for (auto& band : bands) {
         band.slopeDbPerOct =
             band.slopeDbPerOct >= 36 ? 48 : (band.slopeDbPerOct >= 18 ? 24 : 12);
+        band.freqHz = within(band.freqHz, kMinEqFreqHz, kMaxEqFreqHz, 1000.0f);
+        band.gainDb = within(band.gainDb, kMinEqGainDb, kMaxEqGainDb, 0.0f);
+        band.q = within(band.q, kMinEqQ, kMaxEqQ, 1.0f);
+    }
 }
 
 void AudioEngine::setChannelEq(std::uint32_t channelId, const std::vector<pluginrack::EqBand>& bands) {
@@ -4788,7 +4801,7 @@ void AudioEngine::setChannelEq(std::uint32_t channelId, const std::vector<plugin
     const juce::ScopedLock lock(stateLock);
     if (auto* channel = findChannel(channelId)) {
         channel->eqBands = bands;
-        snapEqBandSlopes(channel->eqBands);
+        makeEqBandsLegal(channel->eqBands);
         channel->eq.setBands(channel->eqBands);
         bumpStructureRevision();
     }
@@ -4909,7 +4922,7 @@ void AudioEngine::setOutputEq(std::uint32_t outputId,
     const juce::ScopedLock lock(stateLock);
     if (auto* output = findOutput(outputId)) {
         output->eqBands = bands;
-        snapEqBandSlopes(output->eqBands);
+        makeEqBandsLegal(output->eqBands);
         output->eq.setBands(output->eqBands);
         bumpStructureRevision();
     }
@@ -5018,208 +5031,171 @@ void AudioEngine::setOutputFeedbackSuppressorRtaWeighting(std::uint32_t outputId
     }
 }
 
+namespace {
+// A processor takes on any new settings but one: another transform size means
+// building the denoiser anew.
+template <typename Effect>
+bool processorFits(const Effect&, const Effect&) { return true; }
+bool processorFits(const pluginrack::SpectralDenoiserEffect& before,
+                   const pluginrack::SpectralDenoiserEffect& after) {
+    return pluginrack::spectralDenoiserFftSizeOrDefault(before.fftSize)
+        == pluginrack::spectralDenoiserFftSizeOrDefault(after.fftSize);
+}
+} // namespace
+
+// Gives a strip a new list of built-in effects of one kind. As many as before:
+// only their settings change. Otherwise the ones that stay keep their processor,
+// and with it their echo, their tail or their noise estimate. New ones are built
+// before the lock is taken. That takes up to a millisecond, and a mixer that
+// finds the lock taken for too long plays a block of silence.
+template <typename Strip, typename Effect, typename Processor>
+void AudioEngine::setStripEffects(Strip* (AudioEngine::*find)(std::uint32_t), std::uint32_t stripId,
+                                  std::vector<Effect> Strip::*stored,
+                                  std::vector<Processor> Strip::*running,
+                                  const std::vector<Effect>& effects) {
+    constexpr auto isNew = static_cast<std::size_t>(-1);
+    // Holds the replaced processors in the end, to free them without the lock.
+    std::vector<Processor> next;
+    std::vector<std::size_t> from(effects.size(), isNew);
+    double rate = 0.0;
+    {
+        const juce::ScopedLock lock(stateLock);
+        auto* strip = (this->*find)(stripId);
+        if (strip == nullptr) return;
+        auto& processors = strip->*running;
+        const auto& before = strip->*stored;
+        bool anyNew = processors.size() != effects.size() || before.size() != effects.size();
+        for (std::size_t i = 0; i < effects.size(); ++i) {
+            for (std::size_t j = 0; j < juce::jmin(before.size(), processors.size()); ++j) {
+                if (anyNew ? before[j].id == effects[i].id : j == i) from[i] = j;
+            }
+        }
+        for (std::size_t i = 0; i < effects.size(); ++i) {
+            if (from[i] == isNew || processorFits(before[from[i]], effects[i])) continue;
+            from[i] = isNew;
+            anyNew = true;
+        }
+        if (!anyNew) {
+            strip->*stored = effects;
+            for (std::size_t i = 0; i < effects.size(); ++i) processors[i].setEffect(effects[i]);
+            // Bypass flags and look-ahead settings changed: the plan's step
+            // indices and the strip latency billing must follow.
+            rebuildRenderPlan(*strip, currentSampleRate);
+            bumpStructureRevision();
+            return;
+        }
+        rate = currentSampleRate;
+    }
+    next.resize(effects.size());
+    const auto buildNew = [&] {
+        for (std::size_t i = 0; i < effects.size(); ++i) {
+            if (from[i] != isNew) continue;
+            next[i].prepare(rate);
+            next[i].setEffect(effects[i]);
+        }
+    };
+    buildNew();
+
+    const juce::ScopedLock lock(stateLock);
+    auto* strip = (this->*find)(stripId);
+    if (strip == nullptr) return;
+    if (std::exchange(rate, currentSampleRate) != currentSampleRate) buildNew();
+    auto& processors = strip->*running;
+    for (std::size_t i = 0; i < effects.size(); ++i) {
+        if (from[i] == isNew) continue;
+        next[i] = std::move(processors[from[i]]);
+        next[i].setEffect(effects[i]);
+    }
+    processors.swap(next);
+    strip->*stored = effects;
+    rebuildRenderPlan(*strip, currentSampleRate);
+    bumpStructureRevision();
+}
+
 void AudioEngine::setChannelEffects(
     std::uint32_t channelId, const std::vector<pluginrack::DynamicsEffect>& effects) {
-    const juce::ScopedLock lock(stateLock);
-    auto* channel = findChannel(channelId);
-    if (channel == nullptr) return;
-    channel->effects = effects;
-    // Rebuild only when the count changes: recreating the processors resets
-    // their envelopes, which clicks on every knob move.
-    if (channel->effectProcessors.size() == effects.size()) {
-        for (std::size_t i = 0; i < effects.size(); ++i)
-            channel->effectProcessors[i].setEffect(effects[i]);
-        // Bypass flags and look-ahead settings changed: the plan's step indices
-        // and the strip latency billing must follow.
-        rebuildRenderPlan(*channel, currentSampleRate);
-        bumpStructureRevision();
-        return;
-    }
-    channel->effectProcessors.clear();
-    channel->effectProcessors.reserve(effects.size());
-    for (const auto& effect : effects) {
-        pluginrack::DynamicsProcessor processor;
-        processor.prepare(currentSampleRate);
-        processor.setEffect(effect);
-        channel->effectProcessors.push_back(std::move(processor));
-    }
-    rebuildRenderPlan(*channel, currentSampleRate);
-    bumpStructureRevision();
+    setStripEffects(&AudioEngine::findChannel, channelId, &Channel::effects, &Channel::effectProcessors, effects);
 }
-
 void AudioEngine::setOutputEffects(
     std::uint32_t outputId, const std::vector<pluginrack::DynamicsEffect>& effects) {
-    const juce::ScopedLock lock(stateLock);
-    auto* output = findOutput(outputId);
-    if (output == nullptr) return;
-    output->effects = effects;
-    if (output->effectProcessors.size() == effects.size()) {
-        for (std::size_t i = 0; i < effects.size(); ++i)
-            output->effectProcessors[i].setEffect(effects[i]);
-        rebuildRenderPlan(*output, currentSampleRate);
-        bumpStructureRevision();
-        return;
-    }
-    output->effectProcessors.clear();
-    output->effectProcessors.reserve(effects.size());
-    for (const auto& effect : effects) {
-        pluginrack::DynamicsProcessor processor;
-        processor.prepare(currentSampleRate);
-        processor.setEffect(effect);
-        output->effectProcessors.push_back(std::move(processor));
-    }
-    rebuildRenderPlan(*output, currentSampleRate);
-    bumpStructureRevision();
+    setStripEffects(&AudioEngine::findOutput, outputId, &Output::effects, &Output::effectProcessors, effects);
 }
-
-template <typename Effect, typename Processor>
-void syncNewEffects(const std::vector<Effect>& effects,
-                    std::vector<Effect>& stored, std::vector<Processor>& processors,
-                    double rate) {
-    stored = effects;
-    if (processors.size() == effects.size()) {
-        for (std::size_t i = 0; i < effects.size(); ++i) processors[i].setEffect(effects[i]);
-        return;
-    }
-    processors.clear();
-    processors.reserve(effects.size());
-    for (const auto& effect : effects) {
-        Processor processor;
-        processor.prepare(rate);
-        processor.setEffect(effect);
-        processors.push_back(std::move(processor));
-    }
-}
-
 void AudioEngine::setChannelMultiband(std::uint32_t channelId, const std::vector<pluginrack::MultibandEffect>& effects) {
-    const juce::ScopedLock lock(stateLock);
-    auto* channel = findChannel(channelId);
-    if (channel == nullptr) return;
-    syncNewEffects(effects, channel->multibandEffects, channel->multibandProcessors, currentSampleRate);
-    rebuildRenderPlan(*channel, currentSampleRate);
-    bumpStructureRevision();
+    setStripEffects(&AudioEngine::findChannel, channelId, &Channel::multibandEffects,
+                    &Channel::multibandProcessors, effects);
 }
 void AudioEngine::setOutputMultiband(std::uint32_t outputId, const std::vector<pluginrack::MultibandEffect>& effects) {
-    const juce::ScopedLock lock(stateLock);
-    auto* output = findOutput(outputId);
-    if (output == nullptr) return;
-    syncNewEffects(effects, output->multibandEffects, output->multibandProcessors, currentSampleRate);
-    rebuildRenderPlan(*output, currentSampleRate);
-    bumpStructureRevision();
+    setStripEffects(&AudioEngine::findOutput, outputId, &Output::multibandEffects,
+                    &Output::multibandProcessors, effects);
 }
 void AudioEngine::setChannelDeEssers(std::uint32_t channelId, const std::vector<pluginrack::DeEsserEffect>& effects) {
-    const juce::ScopedLock lock(stateLock);
-    auto* channel = findChannel(channelId);
-    if (channel == nullptr) return;
-    syncNewEffects(effects, channel->deEsserEffects, channel->deEsserProcessors, currentSampleRate);
-    rebuildRenderPlan(*channel, currentSampleRate);
-    bumpStructureRevision();
+    setStripEffects(&AudioEngine::findChannel, channelId, &Channel::deEsserEffects,
+                    &Channel::deEsserProcessors, effects);
 }
 void AudioEngine::setOutputDeEssers(std::uint32_t outputId, const std::vector<pluginrack::DeEsserEffect>& effects) {
-    const juce::ScopedLock lock(stateLock);
-    auto* output = findOutput(outputId);
-    if (output == nullptr) return;
-    syncNewEffects(effects, output->deEsserEffects, output->deEsserProcessors, currentSampleRate);
-    rebuildRenderPlan(*output, currentSampleRate);
-    bumpStructureRevision();
+    setStripEffects(&AudioEngine::findOutput, outputId, &Output::deEsserEffects,
+                    &Output::deEsserProcessors, effects);
 }
 void AudioEngine::setChannelLimiters(std::uint32_t channelId, const std::vector<pluginrack::LimiterEffect>& effects) {
-    const juce::ScopedLock lock(stateLock);
-    auto* channel = findChannel(channelId);
-    if (channel == nullptr) return;
-    syncNewEffects(effects, channel->limiterEffects, channel->limiterProcessors, currentSampleRate);
-    rebuildRenderPlan(*channel, currentSampleRate);
-    bumpStructureRevision();
+    setStripEffects(&AudioEngine::findChannel, channelId, &Channel::limiterEffects,
+                    &Channel::limiterProcessors, effects);
 }
 void AudioEngine::setOutputLimiters(std::uint32_t outputId, const std::vector<pluginrack::LimiterEffect>& effects) {
-    const juce::ScopedLock lock(stateLock);
-    auto* output = findOutput(outputId);
-    if (output == nullptr) return;
-    syncNewEffects(effects, output->limiterEffects, output->limiterProcessors, currentSampleRate);
-    rebuildRenderPlan(*output, currentSampleRate);
-    bumpStructureRevision();
+    setStripEffects(&AudioEngine::findOutput, outputId, &Output::limiterEffects,
+                    &Output::limiterProcessors, effects);
 }
 void AudioEngine::setChannelFeedbackSuppressors(std::uint32_t channelId, const std::vector<pluginrack::FeedbackSuppressorEffect>& effects) {
-    const juce::ScopedLock lock(stateLock);
-    auto* channel = findChannel(channelId);
-    if (channel == nullptr) return;
-    syncNewEffects(effects, channel->feedbackSuppressorEffects, channel->feedbackSuppressorProcessors, currentSampleRate);
-    rebuildRenderPlan(*channel, currentSampleRate);
-    bumpStructureRevision();
+    setStripEffects(&AudioEngine::findChannel, channelId, &Channel::feedbackSuppressorEffects,
+                    &Channel::feedbackSuppressorProcessors, effects);
 }
 void AudioEngine::setOutputFeedbackSuppressors(std::uint32_t outputId, const std::vector<pluginrack::FeedbackSuppressorEffect>& effects) {
-    const juce::ScopedLock lock(stateLock);
-    auto* output = findOutput(outputId);
-    if (output == nullptr) return;
-    syncNewEffects(effects, output->feedbackSuppressorEffects, output->feedbackSuppressorProcessors, currentSampleRate);
-    rebuildRenderPlan(*output, currentSampleRate);
-    bumpStructureRevision();
+    setStripEffects(&AudioEngine::findOutput, outputId, &Output::feedbackSuppressorEffects,
+                    &Output::feedbackSuppressorProcessors, effects);
 }
 void AudioEngine::setChannelSpectralDenoisers(std::uint32_t channelId, const std::vector<pluginrack::SpectralDenoiserEffect>& effects) {
-    const juce::ScopedLock lock(stateLock);
-    auto* channel = findChannel(channelId);
-    if (channel == nullptr) return;
-    syncNewEffects(effects, channel->spectralDenoiserEffects, channel->spectralDenoiserProcessors, currentSampleRate);
-    rebuildRenderPlan(*channel, currentSampleRate);
-    bumpStructureRevision();
+    setStripEffects(&AudioEngine::findChannel, channelId, &Channel::spectralDenoiserEffects,
+                    &Channel::spectralDenoiserProcessors, effects);
 }
 void AudioEngine::setOutputSpectralDenoisers(std::uint32_t outputId, const std::vector<pluginrack::SpectralDenoiserEffect>& effects) {
-    const juce::ScopedLock lock(stateLock);
-    auto* output = findOutput(outputId);
-    if (output == nullptr) return;
-    syncNewEffects(effects, output->spectralDenoiserEffects, output->spectralDenoiserProcessors, currentSampleRate);
-    rebuildRenderPlan(*output, currentSampleRate);
-    bumpStructureRevision();
+    setStripEffects(&AudioEngine::findOutput, outputId, &Output::spectralDenoiserEffects,
+                    &Output::spectralDenoiserProcessors, effects);
+}
+void AudioEngine::endDenoiserListen(std::uint32_t stripId, bool isOutput) {
+    const auto end = [&](auto* strip, auto setEffects) {
+        if (strip == nullptr) return;
+        auto effects = strip->spectralDenoiserEffects;
+        bool listening = false;
+        for (auto& effect : effects) listening |= std::exchange(effect.listen, false);
+        if (listening) (this->*setEffects)(stripId, effects);
+    };
+    if (isOutput) end(findOutput(stripId), &AudioEngine::setOutputSpectralDenoisers);
+    else end(findChannel(stripId), &AudioEngine::setChannelSpectralDenoisers);
 }
 void AudioEngine::setChannelGenerators(std::uint32_t channelId, const std::vector<pluginrack::GeneratorEffect>& effects) {
-    const juce::ScopedLock lock(stateLock);
-    auto* channel = findChannel(channelId);
-    if (channel == nullptr) return;
-    syncNewEffects(effects, channel->generatorEffects, channel->generatorProcessors, currentSampleRate);
-    rebuildRenderPlan(*channel, currentSampleRate);
-    bumpStructureRevision();
+    setStripEffects(&AudioEngine::findChannel, channelId, &Channel::generatorEffects,
+                    &Channel::generatorProcessors, effects);
 }
 void AudioEngine::setOutputGenerators(std::uint32_t outputId, const std::vector<pluginrack::GeneratorEffect>& effects) {
-    const juce::ScopedLock lock(stateLock);
-    auto* output = findOutput(outputId);
-    if (output == nullptr) return;
-    syncNewEffects(effects, output->generatorEffects, output->generatorProcessors, currentSampleRate);
-    rebuildRenderPlan(*output, currentSampleRate);
-    bumpStructureRevision();
+    setStripEffects(&AudioEngine::findOutput, outputId, &Output::generatorEffects,
+                    &Output::generatorProcessors, effects);
 }
 
 void AudioEngine::setChannelSaturations(std::uint32_t channelId, const std::vector<pluginrack::SaturationEffect>& effects) {
-    const juce::ScopedLock lock(stateLock);
-    auto* channel = findChannel(channelId);
-    if (channel == nullptr) return;
-    syncNewEffects(effects, channel->saturationEffects, channel->saturationProcessors, currentSampleRate);
-    rebuildRenderPlan(*channel, currentSampleRate);
-    bumpStructureRevision();
+    setStripEffects(&AudioEngine::findChannel, channelId, &Channel::saturationEffects,
+                    &Channel::saturationProcessors, effects);
 }
 void AudioEngine::setOutputSaturations(std::uint32_t outputId, const std::vector<pluginrack::SaturationEffect>& effects) {
-    const juce::ScopedLock lock(stateLock);
-    auto* output = findOutput(outputId);
-    if (output == nullptr) return;
-    syncNewEffects(effects, output->saturationEffects, output->saturationProcessors, currentSampleRate);
-    rebuildRenderPlan(*output, currentSampleRate);
-    bumpStructureRevision();
+    setStripEffects(&AudioEngine::findOutput, outputId, &Output::saturationEffects,
+                    &Output::saturationProcessors, effects);
 }
 
 void AudioEngine::setChannelReverbs(std::uint32_t channelId, const std::vector<pluginrack::ReverbEffect>& effects) {
-    const juce::ScopedLock lock(stateLock);
-    auto* channel = findChannel(channelId);
-    if (channel == nullptr) return;
-    syncNewEffects(effects, channel->reverbEffects, channel->reverbProcessors, currentSampleRate);
-    rebuildRenderPlan(*channel, currentSampleRate);
-    bumpStructureRevision();
+    setStripEffects(&AudioEngine::findChannel, channelId, &Channel::reverbEffects,
+                    &Channel::reverbProcessors, effects);
 }
 void AudioEngine::setOutputReverbs(std::uint32_t outputId, const std::vector<pluginrack::ReverbEffect>& effects) {
-    const juce::ScopedLock lock(stateLock);
-    auto* output = findOutput(outputId);
-    if (output == nullptr) return;
-    syncNewEffects(effects, output->reverbEffects, output->reverbProcessors, currentSampleRate);
-    rebuildRenderPlan(*output, currentSampleRate);
-    bumpStructureRevision();
+    setStripEffects(&AudioEngine::findOutput, outputId, &Output::reverbEffects,
+                    &Output::reverbProcessors, effects);
 }
 
 namespace {
@@ -5234,20 +5210,12 @@ std::size_t denoiserIndex(const Effects& effects, const Processors& processors, 
 } // namespace
 
 void AudioEngine::setChannelDelays(std::uint32_t channelId, const std::vector<pluginrack::DelayEffect>& effects) {
-    const juce::ScopedLock lock(stateLock);
-    auto* channel = findChannel(channelId);
-    if (channel == nullptr) return;
-    syncNewEffects(effects, channel->delayEffects, channel->delayProcessors, currentSampleRate);
-    rebuildRenderPlan(*channel, currentSampleRate);
-    bumpStructureRevision();
+    setStripEffects(&AudioEngine::findChannel, channelId, &Channel::delayEffects,
+                    &Channel::delayProcessors, effects);
 }
 void AudioEngine::setOutputDelays(std::uint32_t outputId, const std::vector<pluginrack::DelayEffect>& effects) {
-    const juce::ScopedLock lock(stateLock);
-    auto* output = findOutput(outputId);
-    if (output == nullptr) return;
-    syncNewEffects(effects, output->delayEffects, output->delayProcessors, currentSampleRate);
-    rebuildRenderPlan(*output, currentSampleRate);
-    bumpStructureRevision();
+    setStripEffects(&AudioEngine::findOutput, outputId, &Output::delayEffects,
+                    &Output::delayProcessors, effects);
 }
 
 void AudioEngine::startChannelDenoiserLearn(std::uint32_t channelId, std::uint32_t effectId) {
@@ -5493,12 +5461,16 @@ void AudioEngine::captureScenePluginStates(pluginrack::Scene scene,
             else if (target.kind == 1) findInsert(outputs);
             else findInsert(buses);
         }
-        if (slot != nullptr
-            && (slot->pluginHost.hasPlugin() || slot->pluginHost.childHostEnabled())) {
+        if (slot != nullptr) {
             // Manual saves take the same bounded capture as makeScene, so a
             // timed-out child is marked stale instead of its fallback blob
-            // being written as a fresh state.
-            const auto captured = slot->pluginHost.captureState();
+            // being written as a fresh state. A plugin that failed to load has
+            // nobody to ask: it keeps the state its scene came with.
+            const bool live =
+                slot->pluginHost.hasPlugin() || slot->pluginHost.childHostEnabled();
+            const auto captured =
+                live ? slot->pluginHost.captureState()
+                     : PluginHost::StateCapture{slot->savedPluginState, false, false, 0};
             const auto store = [&](auto& strips) {
                 if (target.sceneStrip >= strips.size()) return;
                 auto& strip = strips[target.sceneStrip];
@@ -5554,13 +5526,11 @@ juce::String AudioEngine::prepareSceneRestore(const pluginrack::Scene& scene, bo
     const auto sameForReuse = [](const auto& saved, const auto& live) { return saved == live; };
     auto& job = *restoreJob_;
     job.openDevicesNow = openDevicesNow;
-    // Tuning first: the stream open below must already use the saved buffer
-    // sizes and modes. Scenes written before schema 4 carry no tuning block,
-    // and loading one leaves the live settings alone.
-    if (scene.audio.has_value()) {
-        applySettingsValues(*scene.audio);
-        setWatchedDevices(scene.audio->watchedDevices);
-    }
+    // The old rig keeps playing until the commit, so tuning and solo mode wait
+    // in the job. Nothing below reads them.
+    job.audio = scene.audio;
+    job.listenSolo = scene.soloMode == pluginrack::SoloMode::Listen;
+    job.listenAfterFader = scene.listenAfterFader;
     double sampleRate;
     int bufferSize;
     std::map<std::uint32_t, juce::String> savedInputDevices;
@@ -5596,8 +5566,6 @@ juce::String AudioEngine::prepareSceneRestore(const pluginrack::Scene& scene, bo
     auto& maxOutputId = job.maxOutputId;
     job.sampleRate = sampleRate;
     job.bufferSize = bufferSize;
-    listenSolo_.store(scene.soloMode == pluginrack::SoloMode::Listen);
-    listenAfterFader_.store(scene.listenAfterFader);
 
     for (const auto& savedChannel : scene.channels) {
         if (reuseUnchangedStrips) {
@@ -6155,11 +6123,15 @@ int AudioEngine::getOutputFeedbackNotches(std::uint32_t outputId, float* freqs,
 int AudioEngine::getOutputFeedbackNotches(std::uint32_t outputId, float* freqs,
                                           float* depthsDb, int max) const {
     const juce::ScopedLock lock(stateLock);
-    for (const auto& output : outputs) {
-        if (output->id == outputId && !output->feedbackSuppressorProcessors.empty())
-            return output->feedbackSuppressorProcessors.front().copyActiveNotches(
-                freqs, depthsDb, max);
-    }
-    return 0;
+    const auto notchesIn = [&](const auto& strips) {
+        for (const auto& strip : strips) {
+            if (strip->id == outputId && !strip->feedbackSuppressorProcessors.empty())
+                return strip->feedbackSuppressorProcessors.front().copyActiveNotches(freqs, depthsDb, max);
+        }
+        return 0;
+    };
+    // The windows of a bus ask here too; the two share one range of ids.
+    const int found = notchesIn(outputs);
+    return found > 0 ? found : notchesIn(buses);
 }
 

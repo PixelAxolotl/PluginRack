@@ -177,6 +177,110 @@ TEST_CASE("spectral denoiser bypass keeps the delay") {
     }
 }
 
+TEST_CASE("spectral denoiser bypass opens without a step and then passes everything on") {
+    for (const float stereoLink : {100.0f, 20.0f}) {
+        auto effect = pluginrack::makeDefaultSpectralDenoiserEffect();
+        effect.reductionDb = 24.0f;
+        effect.stereoLinkPercent = stereoLink;
+        pluginrack::SpectralDenoiserProcessor processor;
+        processor.prepare(kSampleRate);
+        processor.setEffect(effect);
+
+        const auto input = noise(static_cast<std::size_t>(kSampleRate) * 3);
+        const std::size_t off = 48000;
+        const auto play = [&](std::size_t from, std::size_t to, std::vector<float>& out) {
+            for (std::size_t i = from; i < to; i += 128) {
+                std::vector<float> left(input.begin() + static_cast<std::ptrdiff_t>(i),
+                                        input.begin() + static_cast<std::ptrdiff_t>(i + 128));
+                auto right = left;
+                processor.process(left.data(), right.data(), 128);
+                out.insert(out.end(), left.begin(), left.end());
+            }
+        };
+        std::vector<float> output;
+        play(0, off, output);
+        effect.bypassed = true;
+        processor.setEffect(effect);
+        play(off, input.size(), output);
+
+        // The level rises from held down to untouched, never back.
+        const auto level = [&](std::size_t from) {
+            double sum = 0.0;
+            for (std::size_t i = from; i < from + 4800; ++i) sum += static_cast<double>(output[i]) * output[i];
+            return std::sqrt(sum / 4800.0);
+        };
+        REQUIRE(level(off - 4800) < 0.3);
+        double before = 0.0;
+        for (std::size_t i = off; i + 4800 <= output.size(); i += 4800) {
+            REQUIRE(level(i) > before * 0.97);
+            before = level(i);
+        }
+        for (std::size_t i = off + 72000; i < output.size(); ++i) {
+            REQUIRE(output[i] == Catch::Approx(input[i - 512]).margin(2.0e-5));
+        }
+    }
+}
+
+TEST_CASE("spectral denoiser keeps its noise estimate when a setting changes") {
+    // It used to start over with every knob movement. What played at that
+    // moment became the noise, a voice as well, and was held down for seconds.
+    auto effect = pluginrack::makeDefaultSpectralDenoiserEffect();
+    effect.reductionDb = 24.0f;
+    pluginrack::SpectralDenoiserProcessor processor;
+    processor.prepare(kSampleRate);
+    processor.setEffect(effect);
+
+    auto hiss = noise(static_cast<std::size_t>(kSampleRate) * 3);
+    for (auto& sample : hiss) sample *= 0.003f;
+    auto left = hiss;
+    auto right = hiss;
+    processInBlocks(processor, left, right);
+    REQUIRE(rms(left, 48000) < rms(hiss, 48000) * 0.5f);
+
+    auto voice = hiss;
+    voice.resize(24000);
+    for (std::size_t i = 0; i < voice.size(); ++i) {
+        voice[i] += 0.3f * static_cast<float>(std::sin(2.0 * 3.14159265358979 * 1000.0 * static_cast<double>(i) / kSampleRate));
+    }
+    left = voice;
+    right = voice;
+    processInBlocks(processor, left, right);
+    REQUIRE(rms(left, 4800) > rms(voice, 4800) * 0.8f);
+
+    effect.thresholdOffsetDb = 0.5f;
+    effect.mixPercent = 99.95f;
+    processor.setEffect(effect);
+    left = voice;
+    right = voice;
+    processInBlocks(processor, left, right);
+    REQUIRE(rms(left, 4800) > rms(voice, 4800) * 0.8f);
+}
+
+TEST_CASE("spectral denoiser recovers from an absurd sample") {
+    // Its power does not fit into a float: the noise estimate became infinite and
+    // stayed so, which held everything down for good.
+    auto effect = pluginrack::makeDefaultSpectralDenoiserEffect();
+    effect.reductionDb = 24.0f;
+    pluginrack::SpectralDenoiserProcessor processor;
+    processor.prepare(kSampleRate);
+    processor.setEffect(effect);
+
+    auto left = noise(static_cast<std::size_t>(kSampleRate) * 8);
+    for (auto& sample : left) sample *= 0.003f;
+    left[24000] = 1.0e25f;
+    auto right = left;
+    processInBlocks(processor, left, right);
+
+    std::vector<float> tone(24000);
+    for (std::size_t i = 0; i < tone.size(); ++i) {
+        tone[i] = 0.3f * static_cast<float>(std::sin(2.0 * 3.14159265358979 * 1000.0 * static_cast<double>(i) / kSampleRate));
+    }
+    left = tone;
+    right = tone;
+    processInBlocks(processor, left, right);
+    REQUIRE(rms(left, 4800) > rms(tone, 4800) * 0.8f);
+}
+
 TEST_CASE("spectral denoiser reduces steady noise") {
     auto effect = pluginrack::makeDefaultSpectralDenoiserEffect();
     effect.reductionDb = 24.0f;

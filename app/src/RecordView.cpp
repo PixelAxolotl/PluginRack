@@ -1,4 +1,5 @@
 #include "RecordView.h"
+#include "DialogOwner.h"
 
 #include <algorithm>
 #include <cmath>
@@ -672,6 +673,12 @@ void RecordView::updateStatus() {
                          theme::amber(), error);
         return;
     }
+    // The count lasts until the next take starts.
+    if (audioEngine.getRecordDroppedFrames() > 0) {
+        header.setStatus("Last take has gaps - the disk could not keep up", theme::amber(),
+                         "What the disk could not take in time is silent in the files.");
+        return;
+    }
     const auto armed = audioEngine.getArmedTrackSpecs();
     if (armed.empty()) {
         header.setStatus("No tracks armed");
@@ -972,6 +979,7 @@ void RecordView::promptRenameTake(const juce::File& takeFolder) {
     w->addButton("Rename", 1, juce::KeyPress(juce::KeyPress::returnKey));
     w->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
     juce::Component::SafePointer<RecordView> safe(this);
+    dialogs::attachToAppWindow(*w);
     w->enterModalState(true, juce::ModalCallbackFunction::create([safe, w, takeFolder](int result) {
         if (result == 1 && safe != nullptr) {
             const auto newName = juce::File::createLegalFileName(

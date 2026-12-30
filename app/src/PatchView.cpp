@@ -1,4 +1,5 @@
 #include "PatchView.h"
+#include "DialogOwner.h"
 
 #include <algorithm>
 #include <filesystem>
@@ -97,13 +98,6 @@ float distanceToCable(juce::Point<float> from, juce::Point<float> to, juce::Poin
     return best;
 }
 
-juce::Array<juce::File> recordedTakesWithSelection(juce::Array<juce::File> list,
-                                                    const juce::File& selected) {
-    if (selected != juce::File() && selected.isDirectory() && !list.contains(selected))
-        list.insert(0, selected);
-    return list;
-}
-
 juce::String fileTitle(const juce::File& file, const TakeManifestInfo& manifest) {
     const auto stem = file.getFileNameWithoutExtension();
     const std::string stemUtf8 = stem.toStdString();
@@ -124,9 +118,9 @@ juce::Array<juce::File> takeWavFiles(const juce::File& folder) {
     juce::Array<juce::File> files;
     if (folder == juce::File() || !folder.isDirectory()) return files;
     juce::StringArray seen;
-    const auto rawFiles = folder.findChildFiles(juce::File::findFiles, false, "*.wav");
-    for (const auto& raw : rawFiles) {
-        const juce::File canonical = canonicalTrack(raw);
+    for (const auto& entry : juce::RangedDirectoryIterator(folder, false, "*.wav")) {
+        if (juce::Thread::currentThreadShouldExit()) break;
+        const juce::File canonical = canonicalTrack(entry.getFile());
         const auto key = canonical.getFullPathName().toLowerCase();
         if (seen.contains(key)) continue;
         seen.add(key);
@@ -140,16 +134,34 @@ juce::Array<juce::File> takeWavFiles(const juce::File& folder) {
     return files;
 }
 
-juce::String takeDiskSignature(const juce::Array<juce::File>& takes, const juce::File& selected,
-                               const juce::Array<juce::File>& files) {
-    juce::String s;
-    for (const auto& take : takes) s << take.getFullPathName() << "\n";
-    s << "selected:" << selected.getFullPathName() << "\n";
-    s << "files:" << files.size() << "\n";
-    for (const auto& file : files) {
+// Runs on the scan thread.
+PatchTakeContents readTakeContents(const juce::File& folder, const juce::StringArray& played) {
+    PatchTakeContents contents;
+    contents.folder = folder;
+    contents.exists = folder != juce::File() && folder.isDirectory();
+    for (const auto& path : played) contents.played[path] = canonicalTrack(juce::File(path));
+    const auto manifest = readTakeManifestInfo(folder);
+    contents.files = takeWavFiles(folder);
+    auto& s = contents.signature;
+    s << "files:" << contents.files.size() << "\n";
+    for (const auto& [path, track] : contents.played)
+        s << path << ">" << track.getFullPathName() << "\n";
+    for (const auto& file : contents.files) {
+        if (juce::Thread::currentThreadShouldExit()) break;
+        contents.titles.add(fileTitle(file, manifest));
         s << file.getFullPathName() << "|" << file.getSize() << "|"
           << file.getLastModificationTime().toMilliseconds() << "\n";
     }
+    return contents;
+}
+
+juce::String takeViewSignature(const juce::Array<juce::File>& takes, bool listed,
+                               const juce::File& selected, const PatchTakeContents& contents) {
+    juce::String s;
+    s << (listed ? "listed\n" : "reading\n");
+    for (const auto& take : takes) s << take.getFullPathName() << "\n";
+    s << "selected:" << selected.getFullPathName() << "\n";
+    if (contents.folder == selected) s << contents.signature;
     return s;
 }
 
@@ -265,21 +277,57 @@ juce::String PatchView::computeSignature() const {
     return s;
 }
 
+void PatchView::readTake() {
+    juce::StringArray played;
+    for (const auto& e : audioEngine.getRecordArmEntries()) {
+        if (e.kind != pluginrack::RecordSourceKind::Channel) continue;
+        const auto state = audioEngine.getChannelPlaybackState(e.id);
+        if (state.isRecordingSource && state.file.isNotEmpty())
+            played.add(juce::String(state.file));
+    }
+    takeScan.start([folder = selectedTake, played] { return readTakeContents(folder, played); });
+}
+
+// The takes to choose from. The chosen one stays until a read finds it gone.
+juce::Array<juce::File> PatchView::listTakes(const PatchTakeContents& contents) const {
+    auto list = audioEngine.listRecordedTakes(1000);
+    const bool gone = contents.folder == selectedTake && !contents.exists;
+    if (selectedTake != juce::File() && !gone && !list.contains(selectedTake))
+        list.insert(0, selectedTake);
+    return list;
+}
+
 void PatchView::timerCallback() {
     if (dragging) return;
+    // JUCE does not say when the page around this view is hidden.
+    if (!isShowing()) {
+        resting = true;
+        return;
+    }
+    if (resting) {
+        resting = false;
+        signature.clear();
+        takeSignature.clear();
+    }
+    catchUp();
+}
+
+void PatchView::catchUp() {
     if (computeSignature() != signature) {
         rebuild();
         return;
     }
+    if (page != Page::Playback) return;
     if (++takePollTicks >= 8) {
         takePollTicks = 0;
-        if (page == Page::Playback) {
-            const auto list = recordedTakesWithSelection(audioEngine.listRecordedTakes(1000),
-                                                         selectedTake);
-            const auto files = takeWavFiles(selectedTake);
-            if (takeDiskSignature(list, selectedTake, files) != takeSignature) rebuild();
-        }
+        readTake();
     }
+    // Every tick: a slow read is shown as soon as it is done.
+    const auto contents = takeScan.last();
+    const auto list = listTakes(contents);
+    if (takeViewSignature(list, audioEngine.recordedTakesListed(), selectedTake, contents)
+        != takeSignature)
+        rebuild();
 }
 
 void PatchView::rebuild() {
@@ -319,7 +367,8 @@ void PatchView::rebuild() {
     } else {
         leftCaptionText = "Files in take";
         rightCaptionText = "Channels";
-        takes = recordedTakesWithSelection(audioEngine.listRecordedTakes(1000), selectedTake);
+        takes = listTakes(takeScan.last());
+        const bool listed = audioEngine.recordedTakesListed();
         takeCombo.clear(juce::dontSendNotification);
         int select = 0;
         for (int i = 0; i < takes.size(); ++i) {
@@ -335,6 +384,9 @@ void PatchView::rebuild() {
             }
         }
         takeCombo.setSelectedId(select, juce::dontSendNotification);
+        readTake();
+        const auto contents = takeScan.last();
+        const bool read = contents.folder == selectedTake;
 
         for (const auto& e : entries) {
             if (e.kind != pluginrack::RecordSourceKind::Channel) continue;
@@ -344,7 +396,9 @@ void PatchView::rebuild() {
             card.id = e.id;
             const auto state = audioEngine.getChannelPlaybackState(e.id);
             if (state.isRecordingSource && state.file.isNotEmpty()) {
-                card.file = canonicalTrack(juce::File(state.file));
+                const auto track = contents.played.find(juce::String(state.file));
+                card.file = track != contents.played.end() ? track->second
+                                                           : juce::File(state.file);
                 card.subtitle = juce::String("Plays ") + card.file.getFileNameWithoutExtension();
             } else {
                 card.file = juce::File();
@@ -354,12 +408,12 @@ void PatchView::rebuild() {
             card.connected = state.isRecordingSource;
             rightCards.push_back(card);
         }
-        const auto manifest = readTakeManifestInfo(selectedTake);
-        const auto files = takeWavFiles(selectedTake);
-        takeSignature = takeDiskSignature(takes, selectedTake, files);
-        for (const auto& file : files) {
+        // What is shown, so that anything newer is seen as a change.
+        takeSignature = takeViewSignature(takes, listed, selectedTake, contents);
+        for (int i = 0; read && i < contents.files.size(); ++i) {
+            const auto& file = contents.files.getReference(i);
             Card card;
-            card.title = fileTitle(file, manifest);
+            card.title = contents.titles[i];
             card.useHue = false;
             card.file = file;
             card.subtitle = "Not linked";
@@ -374,7 +428,10 @@ void PatchView::rebuild() {
             }
             leftCards.push_back(card);
         }
-        if (takes.isEmpty()) emptyText = "No recordings yet. Record a take, then patch it here.";
+        if (takes.isEmpty())
+            emptyText = listed ? "No recordings yet. Record a take, then patch it here."
+                               : "Reading the takes...";
+        else if (!read) emptyText = "Reading the take...";
         else if (leftCards.empty()) emptyText = "This take has no WAV files.";
     }
     if (page == Page::Record) {
@@ -613,6 +670,7 @@ void PatchView::promptRecordName(const Card& card) {
     juce::Component::SafePointer<PatchView> safe(this);
     const auto kind = card.kind;
     const auto id = card.id;
+    dialogs::attachToAppWindow(*w);
     w->enterModalState(true, juce::ModalCallbackFunction::create([safe, w, kind, id](int result) {
         if (result == 1 && safe != nullptr) {
             safe->audioEngine.setRecordName(kind, id, w->getTextEditorContents("name"));

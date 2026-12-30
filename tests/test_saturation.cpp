@@ -146,6 +146,31 @@ TEST_CASE("saturation curves differ and the tube curve adds even harmonics") {
     }
 }
 
+TEST_CASE("saturation curves follow the exact functions") {
+    // They are fitted, so four samples can be shaped at once.
+    const auto exact = [](pluginrack::SaturationCurve curve, double x) {
+        if (curve == pluginrack::SaturationCurve::Tape) return 2.0 / 3.14159265358979 * std::atan(3.14159265358979 / 2.0 * x);
+        if (curve == pluginrack::SaturationCurve::Tube && x < 0.0) return 0.8 * std::tanh(1.25 * x);
+        return std::tanh(x);
+    };
+    for (const auto curve : {pluginrack::SaturationCurve::SoftClip, pluginrack::SaturationCurve::Tube, pluginrack::SaturationCurve::Tape}) {
+        double worst = 0.0;
+        const auto check = [&](float x) {
+            const double wanted = exact(curve, x);
+            worst = std::max(worst, std::fabs(pluginrack::saturationShape(curve, x) - wanted) / std::fabs(wanted));
+        };
+        for (int i = 1; i <= 100000; ++i) {
+            check(0.0005f * static_cast<float>(i));
+            check(-0.0005f * static_cast<float>(i));
+        }
+        for (float x = 1.0e-9f; x < 1.0e9f; x *= 1.01f) check(x);
+        REQUIRE(worst < 6.0e-7);
+        REQUIRE(pluginrack::saturationShape(curve, 0.0f) == 0.0f);
+        REQUIRE(std::isfinite(pluginrack::saturationShape(curve, std::numeric_limits<float>::infinity())));
+        REQUIRE(std::isfinite(pluginrack::saturationShape(curve, std::numeric_limits<float>::quiet_NaN())));
+    }
+}
+
 TEST_CASE("saturation tone tilts the spectrum") {
     auto gainAt = [](float tone, double hz) {
         auto effect = linearEffect(1);

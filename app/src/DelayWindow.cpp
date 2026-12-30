@@ -97,6 +97,13 @@ void DelayWindow::syncControls() {
     pingPongButton.setToggleState(effect.pingPong, juce::dontSendNotification);
 }
 
+void DelayWindow::setEffect(const pluginrack::DelayEffect& newEffect) {
+    effect = newEffect;
+    syncControls();
+    setBypassed(effect.bypassed); // draws the graph as well
+    presetSelector.refresh();
+}
+
 void DelayWindow::setBypassed(bool b) {
     effect.bypassed = b;
     graph.showDelay(effect);
@@ -108,7 +115,7 @@ void DelayWindow::paint(juce::Graphics& g) {
     theme::ui::drawWindowHeader(
         g, getLocalBounds().reduced(theme::ui::kEffectPad)
                .removeFromTop(theme::ui::kEffectHeaderH));
-    theme::ui::drawDeck(g, *this, { &time, &feedback, &lowCut, &highCut, &mix });
+    theme::ui::drawDeck(g, *this, { &time, &feedback, &lowCut, &highCut, &mix }, &graph);
 }
 
 void DelayWindow::lookAndFeelChanged() {
