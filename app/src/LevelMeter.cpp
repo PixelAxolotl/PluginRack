@@ -489,6 +489,7 @@ void LevelMeter::tick() {
 LevelMeter::Parts LevelMeter::advance() {
     const auto now = juce::Time::getMillisecondCounter();
     const int holdMs = peakHoldMs();
+    const bool previousClip = clipShown;
 
     // A decayed bar approaches zero asymptotically; snap it to true silence so
     // a meter with no signal stops repainting instead of redrawing forever.
@@ -551,6 +552,10 @@ LevelMeter::Parts LevelMeter::advance() {
     if (!(at == layout)) {
         layout = at;
         shown = look(at);
+        // The strip paints its clip ember from isClipping(), so a clip state
+        // change has to repaint the face around this meter too.
+        if (clipShown != previousClip && getParentComponent() != nullptr)
+            getParentComponent()->repaint();
         return {getLocalBounds()};
     }
     auto next = look(at);
@@ -589,5 +594,7 @@ LevelMeter::Parts LevelMeter::advance() {
     if (before.levelLabel != after.levelLabel || before.levelTenths != after.levelTenths) parts[2] = at.levelRow;
     if (shown.correlation != next.correlation || shown.outOfPhase != next.outOfPhase) parts[3] = at.gauge;
     shown = next;
+    if (clipShown != previousClip && getParentComponent() != nullptr)
+        getParentComponent()->repaint();
     return parts;
 }

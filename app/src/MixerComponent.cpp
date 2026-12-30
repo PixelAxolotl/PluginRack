@@ -894,6 +894,7 @@ void MixerComponent::OutputStrip::paint(juce::Graphics& g) {
     theme::drawStripFace(g, getLocalBounds());
     // Identity colour: bottom accent bar in the strip's own hue.
     theme::drawStripAccent(g, getLocalBounds(), output.colourHue);
+    if (meter.isClipping()) theme::drawStripEmber(g, getLocalBounds());
     paintDragHandle(g);
     if (chainDropTarget >= 0) {
         g.setColour(theme::cyan());
@@ -1802,8 +1803,12 @@ void MixerComponent::refreshControlValues() {
 }
 
 void MixerComponent::refreshWarnings(const pluginrack::SafetyWarnings& warnings) {
-    const bool changed = warningBar.setWarnings(warnings);
-    const bool show = !warnings.empty();
+    // Clipping is drawn as an ember on the clipping strip itself; the bar only
+    // carries warnings that have nowhere else to live (feedback paths).
+    pluginrack::SafetyWarnings barWarnings;
+    barWarnings.feedback = warnings.feedback;
+    const bool changed = warningBar.setWarnings(barWarnings);
+    const bool show = !barWarnings.empty();
     const bool visibleChanged = warningBar.isVisible() != show;
     if (visibleChanged) warningBar.setVisible(show);
     if (visibleChanged || (changed && show)) resized();

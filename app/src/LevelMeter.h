@@ -39,6 +39,8 @@ public:
     // move a few pixels of a bar, or nothing at all.
     using Parts = std::array<juce::Rectangle<int>, 4>;
     Parts advance();
+    // True while the latched clip marker is lit on this meter.
+    bool isClipping() const noexcept { return clipShown; }
 
     void paint(juce::Graphics& g) override;
     void mouseDown(const juce::MouseEvent& e) override;

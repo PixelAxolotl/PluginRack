@@ -192,6 +192,17 @@ inline void drawStripFace(juce::Graphics& g, juce::Rectangle<int> bounds) {
     g.drawRoundedRectangle(bounds.toFloat().reduced(0.5f), kCorner, 1.0f);
 }
 
+// Clipping ember: a faint amber wash and warm outline over an already painted
+// strip face. The bottom identity accent stays untouched so the strip keeps
+// its own colour, and no edge is recoloured.
+inline void drawStripEmber(juce::Graphics& g, juce::Rectangle<int> bounds) {
+    constexpr float kCorner = 6.0f;
+    g.setColour(amber().withAlpha(0.06f));
+    g.fillRoundedRectangle(bounds.toFloat(), kCorner);
+    g.setColour(border().interpolatedWith(amber(), 0.55f));
+    g.drawRoundedRectangle(bounds.toFloat().reduced(0.5f), kCorner, 1.0f);
+}
+
 // Shared strip metrics: input and output strips are read side by side, so a
 // button or field must not change height when it moves between them.
 namespace metrics {

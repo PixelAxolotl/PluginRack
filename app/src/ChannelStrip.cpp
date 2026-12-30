@@ -1605,6 +1605,7 @@ void ChannelStrip::paint(juce::Graphics& g) {
     // Identity colour: bottom accent bar in the strip's own hue, inset for
     // the rounded corners so it never clips under the buttons above.
     theme::drawStripAccent(g, getLocalBounds(), channel.colourHue);
+    if (levelMeter.isClipping()) theme::drawStripEmber(g, getLocalBounds());
     paintDragHandle(g);
     if (chainDropTarget >= 0) {
         g.setColour(theme::cyan());
