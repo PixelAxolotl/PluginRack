@@ -57,6 +57,8 @@ public:
     void setDeEsser(const pluginrack::DeEsserEffect& effect, double sampleRateHz);
     void setGainReduction(const std::vector<float>& reductionsDb);
     void setDeEsserGainReduction(float reductionDb);
+    // What an empty VST card says: a preview is on its way, or it takes a click.
+    void setVstPreviewPending(bool pending);
     void setVstSnapshot(const juce::Image& snapshot);
     void setSpectrum(const float* magnitudesDb, int numBins);
     // Live state, pushed every tick: the panel edits the engine while the card
@@ -106,6 +108,7 @@ private:
     pluginrack::SaturationTrail saturationTrail;
     bool hasGate = false;
     juce::Image vstSnapshot;
+    bool vstPreviewPending = false;
     float inputDb = -60.0f;
     float gainDb = 0.0f;
     bool hasLive = false;

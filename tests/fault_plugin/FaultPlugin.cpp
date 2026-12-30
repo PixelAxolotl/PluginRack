@@ -21,6 +21,8 @@
 //                 has already succeeded (scans do not call setBusesLayout)
 //   editor_crash - raise an access violation inside createEditor
 //   editor_hang  - block createEditor forever on a condition that never fires
+//   slow_editor  - take 2.5 s to create the editor and 0.8 s to restore a
+//                  state, like a heavy plugin on a busy machine; never faults
 //   sidechain    - copy the key bus (inputs 2/3) to the outputs, never fault
 //   latency      - pass audio, then raise the reported latency at the trigger
 //                  block, so the app must realign compensation without a reload
@@ -156,6 +158,7 @@ public:
             hangCondition.wait(hangLock);
             return nullptr;
         }
+        if (mode == "slow_editor") juce::Thread::sleep(2500);
         return new juce::GenericAudioProcessorEditor(*this);
     }
     bool hasEditor() const override { return true; }
@@ -177,8 +180,13 @@ public:
             juce::Thread::sleep(800);
             state.append("ok", 2);
         }
+        if (mode == "slow_editor") state = lastState;
     }
-    void setStateInformation(const void*, int) override {}
+    void setStateInformation(const void* data, int size) override {
+        if (mode != "slow_editor") return;
+        juce::Thread::sleep(800);
+        lastState.replaceAll(data, static_cast<std::size_t>(size));
+    }
 
 private:
     static void applyGain(juce::AudioBuffer<float>& buffer) {
@@ -190,6 +198,7 @@ private:
     static constexpr int kLatencyAfterTrigger = 64;
 
     juce::String mode;
+    juce::MemoryBlock lastState; // what "slow_editor" was last restored to
     int triggerAt = 20;
     int blocks = 0;
     bool fired = false;

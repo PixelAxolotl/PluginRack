@@ -248,6 +248,12 @@ void InsertMiniView::setVstSnapshot(const juce::Image& snapshot) {
     repaint();
 }
 
+void InsertMiniView::setVstPreviewPending(bool pending) {
+    if (vstPreviewPending == pending) return;
+    vstPreviewPending = pending;
+    if (kind == Kind::Vst && vstSnapshot.isNull()) repaint();
+}
+
 void InsertMiniView::setSpectrum(const float* magnitudesDb, int numBins) {
     if (kind == Kind::Eq) {
         if (eqCurve == nullptr) return;
@@ -359,7 +365,7 @@ void InsertMiniView::paintVst(juce::Graphics& g) {
     if (vstSnapshot.isNull()) {
         g.setColour(theme::dim());
         g.setFont(juce::Font(juce::FontOptions(10.0f)));
-        g.drawText("open to capture preview", area, juce::Justification::centred, false);
+        g.drawText(vstPreviewPending ? "loading preview..." : "open to capture preview", area, juce::Justification::centred, false);
         return;
     }
     // Fit by width: a wide plugin editor shrinks to the card, a tall one still

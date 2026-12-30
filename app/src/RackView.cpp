@@ -781,8 +781,9 @@ void RackView::refreshSlots() {
             slot->setInsert(found, liveRateHz);
             auto mini = std::make_unique<InsertMiniView>();
             mini->showVst();
-            if (const auto thumb = vstThumbs.find(found->id); thumb != vstThumbs.end())
-                mini->setVstSnapshot(thumb->second);
+            if (const auto thumb = vstThumbs.find(found->id);
+                thumb != vstThumbs.end() && thumb->second.pluginPath == found->pluginPath)
+                mini->setVstSnapshot(thumb->second.image);
             slot->setMiniView(std::move(mini));
             slot->setSelected(dockedHost != nullptr && focusedInsertId == found->id);
             vstCards[found->id] = slot;
@@ -1039,12 +1040,14 @@ void RackView::refreshSlots() {
         place(slot);
     }
 
-    // A thumbnail outlives the card it was captured for, but not the insert.
-    // Only the focused insert is ever captured (see the thumbnail tick), so the
-    // map holds one entry per insert that has been focused in this chain and is
-    // bounded by the chain length; this prune is what enforces that.
-    for (auto it = vstThumbs.begin(); it != vstThumbs.end();)
-        it = vstCards.count(it->first) != 0 ? std::next(it) : vstThumbs.erase(it);
+    // A thumbnail outlives the card it was captured for and the strip being on
+    // screen, but not the insert. One small image per insert that has been
+    // opened, so the scene bounds the map.
+    for (auto it = vstThumbs.begin(); it != vstThumbs.end();) {
+        const auto* insert = findInsertAnywhere(it->first);
+        const bool current = insert != nullptr && insert->pluginPath == it->second.pluginPath;
+        it = current ? std::next(it) : vstThumbs.erase(it);
+    }
 
     slotContent.setSize(juce::jmax(0, slotViewport.getWidth()), juce::jmax(0, y));
     if (chainDropTarget >= 0) {
@@ -1201,28 +1204,13 @@ void RackView::timerCallback() {
         releaseMiniTap();
         return;
     }
-    // Channel preload: start the selected chain's editor hosts one at a time
-    // from this timer, so a click on any of them skips the plugin load.
+    // The docked editor first, then the background loads that wait for it.
+    syncRemoteEditor();
+    watchRemoteEditorRect();
     pumpPrewarm();
-    // A dock request only starts the isolated editor host; this tick finishes
-    // it, so the message thread never sleeps on a plugin load.
-    if (dockedHost != nullptr && dockedHost->remoteEditorStarting()) {
-        juce::String pollError;
-        const int polled = dockedHost->pollStartUiHost(pollError);
-        if (polled > 0) {
-            refreshEditor();
-        } else if (polled < 0) {
-            noEditorLabel.setText("Editor unavailable: " + dockedHost->remoteEditorError(),
-                                  juce::dontSendNotification);
-            noEditorLabel.setVisible(true);
-        }
-    }
     // JUCE re-syncs a plugin's native window whenever the plugin resizes itself;
     // keep it parked inside the bay.
     if (dockedEditor != nullptr) layoutDockedEditor();
-    // Same for an isolated editor: the plugin can resize its own UI between
-    // layout passes, and only a fresh show puts it back inside the bay.
-    refreshRemoteEditorLayout();
     // For a couple of seconds after an editor change, a plugin may create a
     // natural-size window parked above the app; hide it before the OS paints
     // its white surface over the top bar.
@@ -1597,7 +1585,13 @@ void RackView::timerCallback() {
     // starved every other message (the window froze while audio kept running).
     // The isolated editor lives in its own process, so dockedEditor stays
     // null for VST slots: capture its embedded HWND instead.
-    void* remoteHwnd = (dockedHost != nullptr) ? dockedHost->remoteEditorHwnd() : nullptr;
+    // Only once it is really in the bay: the capture takes what the desktop has
+    // at that place, which right after a show can still be the rack itself.
+    void* remoteHwnd = remoteShownHere_ && remoteDock_.wasShown && remoteDocked()
+                               && dockedHost->remoteEditorShown()
+                               && !dockedHost->remoteEditorBusy()
+                               && juce::Time::getMillisecondCounterHiRes() - lastRemoteShowMs_ > 300.0
+                           ? dockedHost->remoteEditorHwnd() : nullptr;
     const bool remoteShowing = remoteHwnd != nullptr && focusedInsertId != 0
                                 && !eqFocused && !dynamicsFocused
                                 && !swappingEditor
@@ -1608,7 +1602,9 @@ void RackView::timerCallback() {
                                 && dockedEditor->isShowing())
                                 || remoteShowing;
     const int targetWidth = juce::jmax(32, slotViewport.getWidth() - 2 * kSlotInset);
-    if (wantsThumbnail) {
+    if (pumpPreviews(targetWidth)) {
+        // The worker keeps only the newest request: leave it the preview's.
+    } else if (wantsThumbnail) {
         void* pluginWindow = remoteHwnd;
         if (pluginWindow == nullptr && dockedEditor != nullptr)
             pluginWindow = nativedisplay::pluginWindowOf(*dockedEditor);
@@ -1616,10 +1612,12 @@ void RackView::timerCallback() {
             // The worker keeps only the newest request, so a slow plugin lowers
             // the thumbnail rate instead of backing the UI thread up.
             const auto insertId = focusedInsertId;
+            const auto* insert = findInsertAnywhere(insertId);
+            const auto path = insert != nullptr ? insert->pluginPath : juce::String();
             juce::Component::SafePointer<RackView> safe(this);
             thumbnailWorker.request(pluginWindow, targetWidth,
-                                    [safe, insertId](juce::Image thumbnail) {
-                if (safe != nullptr) safe->applyVstThumbnail(insertId, thumbnail);
+                                    [safe, insertId, path](juce::Image thumbnail) {
+                if (safe != nullptr) safe->applyVstThumbnail(insertId, path, thumbnail);
             });
         } else if (dockedEditor != nullptr) {
             // A software-drawn editor can only be rendered on the message thread, so
@@ -1640,7 +1638,8 @@ void RackView::timerCallback() {
                 }
                 lastSnapshotCostMs =
                     juce::roundToInt(juce::Time::getMillisecondCounterHiRes() - started);
-                applyVstThumbnail(focusedInsertId, thumb);
+                if (const auto* insert = findInsertAnywhere(focusedInsertId))
+                    applyVstThumbnail(focusedInsertId, insert->pluginPath, thumb);
             }
         }
     } else {
@@ -1648,11 +1647,77 @@ void RackView::timerCallback() {
     }
 }
 
-void RackView::applyVstThumbnail(std::uint32_t insertId, const juce::Image& thumbnail) {
+void RackView::applyVstThumbnail(std::uint32_t insertId, const juce::String& pluginPath,
+                                 const juce::Image& thumbnail) {
     if (thumbnail.isNull()) return;
-    vstThumbs[insertId] = thumbnail;
+    const auto* insert = findInsertAnywhere(insertId);
+    if (insert == nullptr || insert->pluginPath != pluginPath) return;
+    vstThumbs[insertId] = { thumbnail, insert->pluginPath };
     if (const auto card = vstCards.find(insertId); card != vstCards.end())
         if (auto* mini = card->second->miniView()) mini->setVstSnapshot(thumbnail);
+}
+
+bool RackView::pumpPreviews(int targetWidth) {
+    constexpr int kPreviewShots = 3; // the first may catch a half-drawn editor
+    constexpr int kPreviewTries = 12;
+    constexpr double kPreviewGapMs = 400.0;
+    const double now = juce::Time::getMillisecondCounterHiRes();
+
+    if (const auto* inserts = currentInserts()) {
+        for (const auto& slot : *inserts) {
+            const auto card = vstCards.find(slot->id);
+            if (card == vstCards.end()) continue;
+            const bool pending = slot->pluginHost.remoteEditorStarting()
+                || previewCaptures_.count(slot->id) != 0
+                || std::find(prewarmQueue.begin(), prewarmQueue.end(), slot->id)
+                       != prewarmQueue.end();
+            if (auto* mini = card->second->miniView()) mini->setVstPreviewPending(pending);
+        }
+    }
+
+    if (now < previewHoldUntilMs_) return true;
+    for (auto it = previewCaptures_.begin(); it != previewCaptures_.end();) {
+        const auto id = it->first;
+        auto& capture = it->second;
+        const auto* insert = findInsertAnywhere(id);
+        auto* host = insert != nullptr ? const_cast<PluginHost*>(&insert->pluginHost) : nullptr;
+        // Picked by the user, stopped or removed in the meantime.
+        if (host == nullptr || host == dockedHost || !host->remoteEditorRunning()
+            || host->remoteEditorShown()) {
+            it = previewCaptures_.erase(it);
+            continue;
+        }
+        if (host->remoteEditorBusy()) {
+            ++it;
+            continue;
+        }
+        if (capture.nextMs <= 0.0) capture.nextMs = now + kPreviewGapMs;
+        if (now < capture.nextMs) {
+            ++it;
+            continue;
+        }
+        if (capture.taken >= kPreviewShots || capture.tries >= kPreviewTries) {
+            // Off screen in its own window it would keep drawing for nobody.
+            host->hideEditorInBay();
+            it = previewCaptures_.erase(it);
+            continue;
+        }
+        ++capture.tries;
+        capture.nextMs = now + kPreviewGapMs;
+        previewHoldUntilMs_ = now + 2000.0;
+        juce::Component::SafePointer<RackView> safe(this);
+        thumbnailWorker.request(host->remoteEditorHwnd(), targetWidth,
+                                [safe, id, path = insert->pluginPath](juce::Image thumbnail) {
+            if (safe == nullptr) return;
+            safe->previewHoldUntilMs_ = 0.0;
+            const auto entry = safe->previewCaptures_.find(id);
+            if (entry != safe->previewCaptures_.end() && !thumbnail.isNull())
+                ++entry->second.taken;
+            safe->applyVstThumbnail(id, path, thumbnail);
+        });
+        return true;
+    }
+    return false;
 }
 
 void RackView::closeBuiltInWindows() {
@@ -1670,9 +1735,11 @@ void RackView::releaseEditorsNow() {
     // The bar points at one insert. The caller is about to replace strips, so
     // drop that pointer before its insert dies.
     sideChainBar.clearTarget();
-    // A hover prewarm is not docked: stop it here too, or its process would
-    // outlive the strips it was warming for.
+    // Preloaded editors are not docked: stop them here too, or their processes
+    // would outlive the strips they were loaded for.
     stopPrewarmHosts();
+    prewarmFailed_.clear();
+    previewCaptures_.clear();
 
     const auto destroyEditor = [this](juce::AudioProcessorEditor* editor, PluginHost* host) {
         if (editor == nullptr) return;
@@ -1688,29 +1755,10 @@ void RackView::releaseEditorsNow() {
         }
     };
 
-    if (dockedHost != nullptr && dockedHost->hasRemoteEditor()) {
-        // The bay owns no component for a remote editor: stop the UI host so
-        // its foreign window does not outlive the strip (scene load, mixer
-        // remove) and linger over the next view. Mirrors closeDockedEditor.
-        dockedHost->setRemoteParameterObserver(nullptr);
-        dockedHost->setRemoteGestureResetObserver(nullptr);
-        dockedHost->stopUiHost();
-        if (retainedUiHost != nullptr && retainedUiHost != dockedHost
-            && pluginHostAlive(retainedUiHost)) {
-            retainedUiHost->stopUiHost();
-        }
-        retainedUiHost = nullptr;
-        dockedEditor = nullptr;
-        dockedHost = nullptr;
-        dockedEditorNaturalSize = {};
-        dockedEditorScale = 1.0f;
-        applyingDockedEditorScale = false;
-        lastRemoteBayBounds = {};
-        lastRemoteBayHost = nullptr;
-        return;
-    }
     if (dockedEditor == nullptr) {
-        dockedHost = nullptr;
+        // The bay owns no component for an isolated editor: its process stops
+        // here so the foreign window does not linger over the next view.
+        undockEditor(false);
         return;
     }
     // A floating window may own the editor after a reparent; ~PluginHost
@@ -1867,15 +1915,13 @@ void RackView::refreshEditor() {
     // on any card skips the plugin load. The timer starts them one at a time.
     queueChannelPrewarm();
     if (focus == nullptr) {
-        closeDockedEditor();
-        swappingEditor = false;
-        editorWindowShown = false;
+        // Kept warm: this strip has nothing to show, but the user may go right
+        // back to the one that does.
+        undockEditor(true);
         noEditorLabel.setText("No plugins on this strip.\nUse + Add VST3 above to load one.",
                               juce::dontSendNotification);
         noEditorLabel.setVisible(true);
         noEditorBypass.setVisible(false);
-        dockedEditor = nullptr;
-        dockedHost = nullptr;
         resized();
         return;
     }
@@ -1897,6 +1943,15 @@ void RackView::refreshEditor() {
         resized();
         return;
     }
+    // The same for an isolated one. Every card rebuild lands here, so this must
+    // not touch what syncRemoteEditor() already tried for this editor.
+    if (dockedHost == &focus->pluginHost && remoteDocked()) {
+        resized();
+        return;
+    }
+    // An isolated editor that leaves the bay stays loaded and off screen, so
+    // coming back to it is instant.
+    if (dockedEditor == nullptr && dockedHost != nullptr) undockEditor(true);
     // Keep the current editor on screen while its replacement is created and
     // laid out. Removing it first leaves the bay empty for the whole time the
     // message thread spends building the new editor (200-400 ms on some
@@ -1904,10 +1959,11 @@ void RackView::refreshEditor() {
     auto* previousEditor = dockedEditor;
     auto* previousHost = dockedHost;
     double swapPhaseStart = juce::Time::getMillisecondCounterHiRes();
-    if (previousEditor != nullptr
-        || (focus->pluginHost.hasRemoteEditor() && previousHost != nullptr
-            && previousHost->hasRemoteEditor() && isShowing())) {
-        if (previousEditor != nullptr) previousEditor->removeComponentListener(this);
+    if (previousEditor != nullptr) previousEditor->removeComponentListener(this);
+    // Only between two in-process editors. An isolated one is created in its
+    // own process and appears finished, so there is nothing to cover up, and a
+    // still frame over the whole window would hide the loading message.
+    if (previousEditor != nullptr && !focus->pluginHost.hasRemoteEditor()) {
         // Freeze what is on screen right now. Both native editors are hidden
         // for the rest of the swap, so this still frame is what keeps the bay
         // looking unchanged instead of flashing black or showing two UIs.
@@ -2023,124 +2079,20 @@ void RackView::refreshEditor() {
     };
 
     auto* nextHost = &focus->pluginHost;
-    if (previousHost != nullptr && previousHost != nextHost && previousHost->hasRemoteEditor()) {
-        previousHost->setRemoteParameterObserver(nullptr);
-        previousHost->setRemoteGestureResetObserver(nullptr);
-        // Keep the editor process warm and park its window offscreen: a
-        // back-switch then pays the show IPC only, not the plugin load. One
-        // host is retained; starting a different one retires the older.
-        previousHost->hideEditorInBay();
-        // Keep the older warm host too instead of stopping it: it joins the
-        // preload budget, so every recently used plugin reopens without a
-        // load, not just the one switched away from last.
-        auto* olderWarm = retainedUiHost;
-        retainedUiHost = previousHost;
-        keepWarm(olderWarm);
-    }
     dockedHost = nextHost;
-    remoteRestartAttempted = false;
-    dockedPluginName = focus != nullptr ? focus->pluginName : juce::String();
+    resetRemoteDock();
+    dockedPluginName = focus->pluginName;
     dockedHost->closeFloatingEditor();
     if (dockedHost->hasRemoteEditor()) {
-        const auto clearFrozenFrame = [this] {
-            frozenOverlay.reset();
-            frozenBayActive = false;
-            frozenBayImage = {};
-        };
-        dockedEditor = nullptr;
         retirePrevious();
         swappingEditor = false;
         editorWindowShown = false;
-        // A foreign window ignores JUCE visibility: never start or position it
-        // while the rack tab is hidden (scene load, mixer remove). The return
-        // to the rack starts it via showDockedEditor, so no frame ever lands
-        // over Saves/Mixer.
-        if (!isShowing()) {
-            clearFrozenFrame();
-            lastRemoteBayBounds = {};
-            lastRemoteBayHost = nullptr;
-            resized();
-            return;
-        }
-        // Lay the bay out first so the show lands where the side-chain strip
-        // leaves it. Showing from the stale bay made the resized() below move
-        // the editor 44px and refit while the host painted its first frame.
-        if (!editorBayFullArea.isEmpty()) {
-            layoutEditorBay(editorBayFullArea);
-        }
-        const auto bounds = editorHolder.getScreenBounds();
-        void* parent = getPeer() != nullptr ? getPeer()->getNativeHandle() : nullptr;
-        if (!frozenBayActive) {
-            noEditorLabel.setText("Loading plugin editor...", juce::dontSendNotification);
-            noEditorLabel.setVisible(true);
-            noEditorBypass.setVisible(false);
-            noEditorLabel.repaint();
-            if (auto* peer = getPeer()) peer->performAnyPendingRepaintsNow();
-        }
-        // Start first: the host publishes the editor's natural size, and the
-        // fitted rectangle below needs it before the first show. Starting and
-        // showing in one call would place the editor at full bay size.
-        if (dockedHost->remoteEditorStarting()) {
-            // In flight (hover prewarm or an earlier click): the timer polls it
-            // and re-docks when it is ready; show would time out right now.
-            resized();
-            return;
-        }
-        if (!dockedHost->remoteEditorRunning()) {
-            juce::String error;
-            // Start the editor process and return: the 60 Hz timer polls the
-            // start and re-docks when it is ready. Sleeping on the message
-            // thread here froze the whole window for the plugin's load time.
-            if (!dockedHost->beginStartUiHost(dockedHost->getStateAsBase64(), parent, 5000,
-                                              error)) {
-                clearFrozenFrame();
-                lastRemoteBayBounds = {};
-                lastRemoteBayHost = nullptr;
-                noEditorLabel.setText("Editor unavailable: " + dockedHost->remoteEditorError(),
-                                      juce::dontSendNotification);
-                noEditorLabel.setVisible(true);
-                resized();
-                return;
-            }
-            noEditorLabel.setText("Loading plugin editor...", juce::dontSendNotification);
-            noEditorLabel.setVisible(true);
-            resized();
-            return;
-        }
-        const auto client = remoteEditorClientRect(bounds);
-        // A second refresh for the same click (focus callback plus activation)
-        // would re-send show at the same bay; the host is already there, and a
-        // refit during its paint is what used to time out and kill the editor.
-        const bool alreadyPositioned = dockedHost->remoteEditorRunning()
-                                       && dockedHost == lastRemoteBayHost
-                                       && bounds == lastRemoteBayBounds;
-        const bool editorPositioned =
-            alreadyPositioned
-            || dockedHost->showEditorInBay(parent, client.getX(), client.getY(),
-                                           client.getWidth(), client.getHeight());
-        if (editorPositioned) {
-            dockedEditorNaturalSize = { dockedHost->remoteEditorWidth(),
-                                        dockedHost->remoteEditorHeight() };
-            juce::Logger::writeToLog("rack: remote first show bay " + bounds.toString()
-                                     + " client " + client.toString() + " natural "
-                                     + juce::String(dockedEditorNaturalSize.getWidth()) + "x"
-                                     + juce::String(dockedEditorNaturalSize.getHeight())
-                                     + " " + dockedPluginName);
-            lastRemoteBayBounds = bounds;
-            lastRemoteBayHost = dockedHost;
-            lastRemoteClientRect = client;
-            clearFrozenFrame();
-            noEditorLabel.setVisible(false);
-            noEditorBypass.setVisible(false);
-            armRemoteKnobWatcher(dockedHost);
-        } else {
-            clearFrozenFrame();
-            lastRemoteBayBounds = {};
-            lastRemoteBayHost = nullptr;
-            noEditorLabel.setText("Editor unavailable: " + dockedHost->remoteEditorError(),
-                                  juce::dontSendNotification);
-            noEditorLabel.setVisible(true);
-        }
+        frozenOverlay.reset();
+        frozenBayActive = false;
+        frozenBayImage = {};
+        setEditorPlaceholder({});
+        // Lays the bay out and ends in syncRemoteEditor(), which loads the
+        // editor or shows it in the bay the side-chain strip leaves.
         resized();
         return;
     }
@@ -2779,41 +2731,45 @@ void RackView::componentMovedOrResized(juce::Component& component, bool, bool wa
 
 void RackView::releaseOrphanedDockedEditor() {
     if (dockedHost != nullptr && dockedHostAlive()) return;
-    closeDockedEditor();
+    undockEditor(false);
 }
 
 void RackView::closeDockedEditor() {
+    // Stop the background loads too: nothing may keep loading for a rack that
+    // is empty or going away.
+    stopPrewarmHosts();
+    undockEditor(false);
+}
+
+void RackView::undockEditor(bool keepRemoteWarm) {
     // The knob watcher reads the processor directly: drop it before the insert
     // (and with it the processor) can be destroyed.
     knobWatcher.clear();
     thumbnailWorker.clearRequest();
-    // Stop speculative preloads too: closing the bay must not leave a host
-    // loading for a slot the user left.
-    stopPrewarmHosts();
     swappingEditor = false;
     editorWindowShown = false;
     swapOutgoing = nullptr;
     frozenOverlay.reset();
     frozenBayActive = false;
     frozenBayImage = {};
-    if (dockedHost != nullptr && dockedHost->hasRemoteEditor()) {
-        // The bay owns no component for a remote editor: stop the UI host so
-        // the process is reaped when the bay closes, then drop the pointers.
-        dockedHost->setRemoteParameterObserver(nullptr);
-        dockedHost->setRemoteGestureResetObserver(nullptr);
-        dockedHost->stopUiHost();
-        if (retainedUiHost != nullptr && retainedUiHost != dockedHost
-            && pluginHostAlive(retainedUiHost)) {
-            retainedUiHost->stopUiHost();
+    if (dockedEditor == nullptr) {
+        // The bay owns no component for an isolated editor, only its process.
+        // The host itself may already be gone with its insert.
+        auto* host = dockedHostAlive() ? dockedHost : nullptr;
+        const bool wasHere = remoteShownHere_;
+        if (host != nullptr) {
+            host->setRemoteParameterObserver(nullptr);
+            host->setRemoteGestureResetObserver(nullptr);
         }
-        retainedUiHost = nullptr;
-        dockedEditor = nullptr;
+        parkRemoteEditor();
         dockedHost = nullptr;
-        dockedEditorNaturalSize = {};
+        resetRemoteDock();
         dockedEditorScale = 1.0f;
         applyingDockedEditorScale = false;
-        lastRemoteBayBounds = {};
-        lastRemoteBayHost = nullptr;
+        // The other window's rack may have the same editor in its bay.
+        if (host == nullptr || (!wasHere && host->remoteEditorShown())) return;
+        if (keepRemoteWarm) keepWarm(host);
+        else host->stopUiHost();
         return;
     }
     if (dockedEditor == nullptr) {
@@ -2848,15 +2804,9 @@ void RackView::closeDockedEditor() {
 void RackView::hideDockedEditor() {
     // Nothing to thumbnail while the bay shows a panel instead.
     thumbnailWorker.clearRequest();
-    if (dockedHost != nullptr && dockedHost->hasRemoteEditor()) {
-        // A remote editor is a foreign window: hide it through the UI host
-        // and keep the process alive for the next show.
-        dockedHost->hideEditorInBay();
-        auto* olderWarm = retainedUiHost;
-        retainedUiHost = dockedHost;
-        keepWarm(olderWarm);
-        return;
-    }
+    // An isolated editor is a foreign window: its own process takes it off
+    // screen and stays alive for the next show.
+    parkRemoteEditor();
     if (dockedEditor != nullptr) dockedEditor->setVisible(false);
 }
 
@@ -2880,7 +2830,7 @@ juce::Rectangle<int> RackView::remoteEditorClientRect(
 juce::Rectangle<int> RackView::remoteEditorClientRectFor(
     PluginHost* host, const juce::Rectangle<int>& screenBounds) {
     auto client = remoteBayClientRect(screenBounds);
-    if (host == nullptr || !host->remoteEditorRunning()) return client;
+    if (host == nullptr) return client;
     const auto natural = juce::Point<int>(host->remoteEditorWidth(),
                                           host->remoteEditorHeight());
     if (natural.x <= 0 || natural.y <= 0) return client;
@@ -2902,133 +2852,245 @@ juce::Rectangle<int> RackView::remoteEditorClientRectFor(
              client.getY() + (client.getHeight() - height) / 2, width, height };
 }
 
-void RackView::refreshRemoteEditorLayout() {
-    if (dockedHost == nullptr || dockedEditor != nullptr) return;
-    if (!dockedHost->hasRemoteEditor()) return;
-    // Layouts run while hidden: never position the foreign window over the
-    // Saves/Mixer pages. The return to the rack re-shows it.
-    if (!isShowing()) return;
-    // A built-in panel owns the bay; the editor is hidden behind it.
-    if (eqFocused || dynamicsFocused || focusedEffectWindow != nullptr) return;
-    const auto bounds = editorHolder.getScreenBounds();
-    if (bounds.isEmpty()) return;
+bool RackView::remoteDocked() const {
+    return dockedHost != nullptr && dockedEditor == nullptr && dockedHostAlive()
+           && dockedHost->hasRemoteEditor();
+}
 
-    // Only recover a previously displayed editor, never a failed initial load.
-    // A plugin that crashes repeatedly gets one attempt per explicit dock.
-    if (!dockedHost->remoteEditorRunning()) {
-        if (lastRemoteBayHost != dockedHost || lastRemoteBayBounds.isEmpty()) return;
-        noEditorLabel.setVisible(true);
-        if (remoteRestartAttempted) {
-            noEditorLabel.setText("Editor stopped. Reselect the plugin to retry.", juce::dontSendNotification);
-            lastRemoteBayHost = nullptr;
-            lastRemoteBayBounds = {};
-            return;
+bool RackView::panelOwnsBay() const {
+    return eqFocused || dynamicsFocused || focusedEffectWindow != nullptr;
+}
+
+void RackView::setEditorPlaceholder(const juce::String& text) {
+    noEditorBypass.setVisible(false);
+    noEditorLabel.setVisible(text.isNotEmpty());
+    if (text.isEmpty()) return;
+    noEditorLabel.setText(text, juce::dontSendNotification);
+    noEditorLabel.setBounds(editorHolder.getLocalBounds());
+}
+
+void RackView::resetRemoteDock() {
+    remoteDock_ = {};
+    remoteShownHere_ = false;
+    remoteKnobsArmed_ = false;
+    lastRemoteBayBounds = {};
+    lastRemoteClientRect = {};
+    lastLoggedRemoteRect_ = {};
+    dockedEditorNaturalSize = {};
+    remoteWaitSinceMs_ = 0.0;
+    remoteDockedAtMs_ = juce::Time::getMillisecondCounterHiRes();
+}
+
+void RackView::parkRemoteEditor() {
+    if (remoteShownHere_ && dockedHostAlive()) dockedHost->hideEditorInBay();
+    remoteShownHere_ = false;
+    remoteWaitSinceMs_ = 0.0;
+}
+
+void RackView::syncRemoteEditorSoon() {
+    if (remoteSyncQueued_) return;
+    remoteSyncQueued_ = true;
+    juce::Component::SafePointer<RackView> safe(this);
+    juce::Timer::callAfterDelay(15, [safe] {
+        if (safe == nullptr) return;
+        safe->remoteSyncQueued_ = false;
+        safe->syncRemoteEditor();
+    });
+}
+
+void RackView::syncRemoteEditor() {
+    if (remoteSyncActive_) return;
+    if (!remoteDocked()) {
+        // A failed reload leaves the insert without a process to edit.
+        if (dockedHost != nullptr && dockedEditor == nullptr && !panelOwnsBay()
+            && dockedHostAlive()) {
+            remoteShownHere_ = false;
+            setEditorPlaceholder("Editor unavailable: the plugin is not running.");
         }
-        if (dockedHost->childHostStatus().failed) {
-            noEditorLabel.setText("Editor unavailable while plugin audio is stalled.", juce::dontSendNotification);
-            return;
-        }
-        remoteRestartAttempted = true;
-        lastRemoteBayBounds = {};
-        lastRemoteBayHost = nullptr;
-        knobWatcher.resetRemoteGesture();
-        noEditorLabel.setText("Reopening plugin editor...", juce::dontSendNotification);
-        juce::Logger::writeToLog("rack: restarting missing editor: " + dockedPluginName);
-        auto* parent = getPeer() != nullptr ? getPeer()->getNativeHandle() : nullptr;
-        juce::String error;
-        // Same as the dock path: start and let the timer finish it, never
-        // sleep on the message thread.
-        if (dockedHost->beginStartUiHost(dockedHost->getStateAsBase64(), parent, 5000, error))
-            return;
-        juce::Logger::writeToLog("rack: editor recovery failed: " + dockedPluginName
-                                 + " " + dockedHost->remoteEditorError());
-        noEditorLabel.setText("Editor unavailable. Reselect the plugin to retry.", juce::dontSendNotification);
-        noEditorLabel.setVisible(true);
         return;
     }
+    const juce::ScopedValueSetter<bool> active(remoteSyncActive_, true);
+    auto* host = dockedHost;
+    // A finished load and a failed start lead straight to the next decision.
+    // Three steps cover the longest chain (load failed, start again, wait).
+    for (int step = 0; step < 3; ++step) {
+        host->pumpRemoteEditor();
+        if (remoteShownHere_ && host->remoteEditorRefusedShow()) {
+            juce::Logger::writeToLog("rack: editor could not be shown: " + dockedPluginName + " "
+                                     + host->remoteEditorError());
+            // One that hung is closed by now and gets its restart instead.
+            remoteDock_.failed = host->remoteEditorRunning();
+            remoteShownHere_ = false;
+        }
 
-    // Native-rect watchdog: the child pins its window to the last show rect on
-    // every tick, but a plugin can move/resize its own HWND without JUCE ever
-    // seeing it, so the fit baseline never drifts and nothing below logs. Both
-    // rects are screen physical pixels. Edge-triggered: a steady mismatch logs
-    // once, each new rectangle logs again. Runs before the already-positioned
-    // early-out so steady state is watched too.
-    {
-        static double lastNativeCheckMs = 0;
-        static juce::Rectangle<int> lastLoggedNative;
-        const double nowMs = juce::Time::getMillisecondCounterHiRes();
-        if (!lastRemoteClientRect.isEmpty() && nowMs - lastNativeCheckMs >= 500.0) {
-            lastNativeCheckMs = nowMs;
-            void* hwnd = dockedHost->remoteEditorHwnd();
-            void* parentHwnd = getPeer() != nullptr ? getPeer()->getNativeHandle() : nullptr;
-            if (hwnd != nullptr && parentHwnd != nullptr) {
-                const auto native = nativedisplay::windowRect(hwnd);
-                const auto origin = nativedisplay::clientToScreen(
-                    parentHwnd, lastRemoteClientRect.getPosition());
-                const juce::Rectangle<int> expect(origin.x, origin.y,
-                    lastRemoteClientRect.getWidth(), lastRemoteClientRect.getHeight());
-                if (native != expect) {
-                    if (native != lastLoggedNative) {
-                        lastLoggedNative = native;
-                        juce::Logger::writeToLog("rack: remote native drift expect "
-                            + expect.toString() + " got " + native.toString()
-                            + " hwnd " + juce::String(static_cast<juce::int64>(
-                                reinterpret_cast<std::uintptr_t>(hwnd)))
-                            + " strips " + juce::String(dockedHost->remoteGateStrips())
-                            + " regates " + juce::String(dockedHost->remoteGateRegates())
-                            + " reentrant " + juce::String(dockedHost->remoteGateReentrant())
-                            + " " + dockedPluginName);
-                    }
-                } else {
-                    lastLoggedNative = {};
+        const auto bounds = editorHolder.getScreenBounds();
+        const double now = juce::Time::getMillisecondCounterHiRes();
+        // The UI host publishes the editor's size at scale 1.0 whenever the
+        // plugin resizes its own UI. The fit has to follow, or the editor grows
+        // out of the bay and over the neighbouring columns.
+        const int naturalW = host->remoteEditorWidth();
+        const int naturalH = host->remoteEditorHeight();
+        const auto differs = [](int size, int fitted) {
+            return std::abs(size - fitted) > juce::jmax(2, fitted / 50);
+        };
+        const bool resizedItself = naturalW > 0 && naturalH > 0
+            && (differs(naturalW, dockedEditorNaturalSize.getWidth())
+                || differs(naturalH, dockedEditorNaturalSize.getHeight()));
+
+        remote_editor::Inputs in;
+        in.visible = isShowing() && !panelOwnsBay() && !bounds.isEmpty();
+        in.starting = host->remoteEditorStarting();
+        in.ready = host->remoteEditorRunning();
+        in.shownHere = remoteShownHere_ && host->remoteEditorShown();
+        in.bayMoved = bounds != lastRemoteBayBounds;
+        // A bay move is the user's and rare; a plugin that animates its size
+        // can resize on every frame.
+        in.refitDue = resizedItself && now - lastRemoteRefitMs >= 250.0;
+        in.audioStalled = host->childHostStatus().failed;
+
+        const auto loadingText = [this] {
+            return remoteDock_.wasShown ? "Reopening plugin editor..."
+                                        : "Loading plugin editor...";
+        };
+        // A loaded editor usually appears within a few milliseconds, too fast
+        // for a message. One that draws itself for the first time may need
+        // seconds, and an empty bay would look broken.
+        const auto waitForWindow = [this, now, &loadingText] {
+            if (remoteWaitSinceMs_ <= 0.0) remoteWaitSinceMs_ = now;
+            if (now - remoteWaitSinceMs_ > 150.0) setEditorPlaceholder(loadingText());
+            syncRemoteEditorSoon();
+        };
+        switch (remote_editor::decide(remoteDock_, in)) {
+            case remote_editor::Action::none:
+                if (!in.visible) return;
+                if (host->remoteEditorBusy()) { // sent, but not on screen yet
+                    waitForWindow();
+                    return;
                 }
+                remoteWaitSinceMs_ = 0.0;
+                if (!remoteDock_.wasShown)
+                    juce::Logger::writeToLog("rack: editor open after "
+                                             + juce::String(juce::roundToInt(now - remoteDockedAtMs_))
+                                             + " ms " + dockedPluginName);
+                remoteDock_.wasShown = true;
+                setEditorPlaceholder({});
+                if (!remoteKnobsArmed_) {
+                    remoteKnobsArmed_ = true;
+                    armRemoteKnobWatcher(host);
+                }
+                return;
+            case remote_editor::Action::hide:
+                parkRemoteEditor();
+                return;
+            case remote_editor::Action::start: {
+                if (remoteDock_.wasShown) {
+                    knobWatcher.resetRemoteGesture();
+                    juce::Logger::writeToLog("rack: restarting missing editor: "
+                                             + dockedPluginName);
+                }
+                setEditorPlaceholder(loadingText());
+                remote_editor::noteStart(remoteDock_);
+                remoteShownHere_ = false;
+                juce::String error;
+                auto* parent = getPeer() != nullptr ? getPeer()->getNativeHandle() : nullptr;
+                if (!host->beginStartUiHost(host->getStateAsBase64(), parent,
+                                            PluginHost::kEditorStartTimeoutMs, error))
+                    juce::Logger::writeToLog("rack: editor start failed: " + dockedPluginName
+                                             + " " + error);
+                break;
             }
+            case remote_editor::Action::wait: {
+                setEditorPlaceholder(loadingText());
+                juce::String error;
+                const int polled = host->pollStartUiHost(error);
+                if (polled == 0) {
+                    syncRemoteEditorSoon();
+                    return;
+                }
+                if (polled < 0)
+                    juce::Logger::writeToLog("rack: editor load failed: " + dockedPluginName
+                                             + " " + error);
+                break;
+            }
+            case remote_editor::Action::show:
+                // Busy with the last command (a preload drawing itself, a state
+                // restore): this one goes out when that is done.
+                if (!host->remoteEditorBusy())
+                    showRemoteEditor(bounds, resizedItself && remoteDock_.wasShown);
+                waitForWindow();
+                return;
+            case remote_editor::Action::blocked:
+                remoteShownHere_ = false;
+                setEditorPlaceholder("Editor unavailable while plugin audio is stalled.");
+                return;
+            case remote_editor::Action::giveUp:
+                remoteShownHere_ = false;
+                setEditorPlaceholder(
+                    remoteDock_.wasShown && !remoteDock_.failed
+                        ? juce::String("Editor stopped. Reselect the plugin to retry.")
+                        : "Editor unavailable: " + host->remoteEditorError()
+                              + "\nReselect the plugin to retry.");
+                return;
         }
     }
+    syncRemoteEditorSoon();
+}
 
-    // The UI host publishes the editor's size at scale 1.0 whenever the plugin
-    // resizes its own UI. Move the fit baseline with it, exactly like
-    // componentMovedOrResized() does for the in-process editor: otherwise the
-    // bay keeps fitting the size the plugin had when it was docked and the
-    // editor ends up larger than the bay, over the neighbouring columns.
-    const juce::Point<int> natural(dockedHost->remoteEditorWidth(),
-                                   dockedHost->remoteEditorHeight());
-    if (natural.x <= 0 || natural.y <= 0) return;
-    const auto drifted =
-        std::abs(natural.x - dockedEditorNaturalSize.getWidth())
-            > juce::jmax(2, dockedEditorNaturalSize.getWidth() / 50)
-        || std::abs(natural.y - dockedEditorNaturalSize.getHeight())
-               > juce::jmax(2, dockedEditorNaturalSize.getHeight() / 50);
-    if (!drifted && bounds == lastRemoteBayBounds) return;
-
-    // Rate limit only the drift path: a bay move is user-driven and rare, a
-    // plugin that animates its size can resize on every frame.
-    const double now = juce::Time::getMillisecondCounterHiRes();
-    if (drifted && now - lastRemoteRefitMs < 250.0) return;
-    if (drifted)
-        juce::Logger::writeToLog("rack: remote drift live " + juce::String(natural.x) + "x"
-                                 + juce::String(natural.y) + " latched "
-                                 + juce::String(dockedEditorNaturalSize.getWidth()) + "x"
-                                 + juce::String(dockedEditorNaturalSize.getHeight())
-                                 + " sameHost=" + juce::String(dockedHost == lastRemoteBayHost ? 1 : 0)
-                                 + " " + dockedPluginName);
-
+void RackView::showRemoteEditor(const juce::Rectangle<int>& bounds, bool refit) {
+    auto* peer = getPeer();
+    if (peer == nullptr) return;
+    // The size the fit is measured from, read before the show: a resize that
+    // the show itself triggers is then a change and gets its own fit.
+    const juce::Rectangle<int> natural(dockedHost->remoteEditorWidth(),
+                                       dockedHost->remoteEditorHeight());
     const auto client = remoteEditorClientRect(bounds);
-    void* parent = getPeer() != nullptr ? getPeer()->getNativeHandle() : nullptr;
-    if (dockedHost->showEditorInBay(parent, client.getX(), client.getY(),
-                                    client.getWidth(), client.getHeight())) {
-        dockedEditorNaturalSize = { natural.x, natural.y };
-        lastRemoteBayBounds = bounds;
-        lastRemoteBayHost = dockedHost;
-        lastRemoteClientRect = client;
-        if (drifted) {
-            lastRemoteRefitMs = now;
-            juce::Logger::writeToLog("rack: remote editor re-fit " + juce::String(natural.x)
-                                     + "x" + juce::String(natural.y) + " in "
-                                     + juce::String(client.getWidth()) + "x"
-                                     + juce::String(client.getHeight()));
-        }
+    remoteShownHere_ = dockedHost->showEditorInBay(peer->getNativeHandle(), client.getX(),
+                                                   client.getY(), client.getWidth(),
+                                                   client.getHeight());
+    if (!remoteShownHere_) return;
+    dockedEditorNaturalSize = natural;
+    lastRemoteBayBounds = bounds;
+    lastRemoteClientRect = client;
+    lastRemoteShowMs_ = juce::Time::getMillisecondCounterHiRes();
+    if (refit) lastRemoteRefitMs = lastRemoteShowMs_;
+    if (refit || !remoteDock_.wasShown)
+        juce::Logger::writeToLog(juce::String(refit ? "rack: remote refit bay "
+                                                    : "rack: remote first show bay ")
+                                 + bounds.toString() + " client " + client.toString()
+                                 + " natural " + juce::String(natural.getWidth()) + "x"
+                                 + juce::String(natural.getHeight()) + " " + dockedPluginName);
+}
+
+void RackView::watchRemoteEditorRect() {
+    // The child pins its window to the last show rect on every tick. This only
+    // reports a plugin that gets out anyway, each new position once.
+    if (!remoteShownHere_ || !remoteDocked() || !dockedHost->remoteEditorShown()
+        || dockedHost->remoteEditorBusy())
+        return;
+    const double now = juce::Time::getMillisecondCounterHiRes();
+    if (now - lastRemoteShowMs_ < 500.0 || now - lastRemoteRectCheckMs_ < 500.0) return;
+    lastRemoteRectCheckMs_ = now;
+    void* hwnd = dockedHost->remoteEditorHwnd();
+    void* parentHwnd = getPeer() != nullptr ? getPeer()->getNativeHandle() : nullptr;
+    if (hwnd == nullptr || parentHwnd == nullptr || lastRemoteClientRect.isEmpty()) return;
+    const auto native = nativedisplay::windowRect(hwnd);
+    const auto origin =
+        nativedisplay::clientToScreen(parentHwnd, lastRemoteClientRect.getPosition());
+    const juce::Rectangle<int> expect(origin.x, origin.y, lastRemoteClientRect.getWidth(),
+                                      lastRemoteClientRect.getHeight());
+    // A plugin that does not scale sits centred in the rect, smaller than it.
+    if (expect.expanded(2).contains(native)) {
+        lastLoggedRemoteRect_ = {};
+        return;
     }
+    if (native == lastLoggedRemoteRect_) return;
+    lastLoggedRemoteRect_ = native;
+    juce::Logger::writeToLog("rack: remote editor outside its rect, expected "
+                             + expect.toString() + " got " + native.toString() + " strips "
+                             + juce::String(dockedHost->remoteGateStrips()) + " regates "
+                             + juce::String(dockedHost->remoteGateRegates()) + " reentrant "
+                             + juce::String(dockedHost->remoteGateReentrant()) + " "
+                             + dockedPluginName);
 }
 
 void RackView::armRemoteKnobWatcher(PluginHost* host) {
@@ -3042,47 +3104,51 @@ void RackView::armRemoteKnobWatcher(PluginHost* host) {
     // only reached the child ring. If the UI ring is full the edit waits in
     // pendingUiHostParams_ and the echo arrives later.
     // Editor-side edits arrive through the host's observer below.
-    juce::String error;
-    std::vector<PluginKnobWatcher::RemoteParameter> descriptors;
-    if (host->requestParameterInfo(5000, error)) {
-        for (const auto& info : host->parameterInfo()) {
-            PluginKnobWatcher::RemoteParameter entry;
-            entry.index = info.index;
-            entry.name = info.name;
-            entry.defaultValue = info.defaultValue;
-            entry.numSteps = info.numSteps;
-            descriptors.push_back(entry);
+    juce::Component::SafePointer<RackView> safe(this);
+    host->requestParameterInfoAsync(5000, [safe, host](bool ok, const juce::String& error) {
+        // The answer can take seconds: the bay may hold another plugin by now.
+        if (safe == nullptr || safe->dockedHost != host || !safe->remoteDocked()) return;
+        std::vector<PluginKnobWatcher::RemoteParameter> descriptors;
+        if (ok) {
+            for (const auto& info : host->parameterInfo()) {
+                PluginKnobWatcher::RemoteParameter entry;
+                entry.index = info.index;
+                entry.name = info.name;
+                entry.defaultValue = info.defaultValue;
+                entry.numSteps = info.numSteps;
+                descriptors.push_back(entry);
+            }
+        } else {
+            juce::Logger::writeToLog("rack: remote parameter metadata unavailable (" + error
+                                     + "); the touch strip stays empty");
         }
-    } else {
-        juce::Logger::writeToLog("rack: remote parameter metadata unavailable (" + error
-                                 + "); the touch strip stays empty");
-    }
-    knobWatcher.setRemote(std::move(descriptors), [host](int index, float value) {
-        host->pushParameterToHost(index, value);
+        auto* rack = safe.getComponent();
+        rack->knobWatcher.setRemote(std::move(descriptors), [host](int index, float value) {
+            host->pushParameterToHost(index, value);
+        });
+        host->setRemoteParameterObserver(
+            [rack](int index, float value, bool gestureStart, bool gestureEnd,
+                   const juce::String& text) {
+                rack->knobWatcher.setRemoteValue(index, value, gestureStart, gestureEnd, text);
+            });
+        host->setRemoteGestureResetObserver([rack] { rack->knobWatcher.resetRemoteGesture(); });
     });
-    host->setRemoteParameterObserver([this](int index, float value, bool gestureStart,
-                                                bool gestureEnd, const juce::String& text) {
-        knobWatcher.setRemoteValue(index, value, gestureStart, gestureEnd, text);
-    });
-    host->setRemoteGestureResetObserver([this] { knobWatcher.resetRemoteGesture(); });
 }
 
 // Brings the insert editor back once no panel owns the bay any more.
 void RackView::showDockedEditor() {
-    if (dockedHost != nullptr && dockedHost->hasRemoteEditor()) {
-        if (eqFocused || dynamicsFocused || focusedEffectWindow != nullptr) return;
-        const auto bounds = editorHolder.getScreenBounds();
-        const auto client = remoteEditorClientRect(bounds);
-        void* parent = getPeer() != nullptr ? getPeer()->getNativeHandle() : nullptr;
-        if (dockedHost->showEditorInBay(parent, client.getX(), client.getY(),
-                                       client.getWidth(), client.getHeight())) {
-            lastRemoteBayBounds = bounds;
-            lastRemoteBayHost = dockedHost;
-            lastRemoteClientRect = client;
-            dockedEditorNaturalSize = { dockedHost->remoteEditorWidth(),
-                                        dockedHost->remoteEditorHeight() };
-        }
-        resized();
+    if (remoteDocked()) {
+        // A moment later and only once: switching panels closes one before it
+        // opens the next, and picking another plugin closes them all first. The
+        // editor must not flash up in between.
+        if (remoteLayoutQueued_) return;
+        remoteLayoutQueued_ = true;
+        juce::Component::SafePointer<RackView> safe(this);
+        juce::MessageManager::callAsync([safe] {
+            if (safe == nullptr) return;
+            safe->remoteLayoutQueued_ = false;
+            safe->resized();
+        });
         return;
     }
     if (dockedEditor == nullptr || eqFocused || dynamicsFocused || focusedEffectWindow != nullptr) return;
@@ -4527,55 +4593,8 @@ void RackView::resized() {
         noEditorLabel.setVisible(false);
         noEditorBypass.setVisible(false);
     }
-    // A remote editor that went away behind the bay (its child host was torn
-    // down without the slot itself leaving) must not keep the last foreign
-    // frame or an empty holder on screen: close the bay and say so.
-    if (dockedHost != nullptr && dockedEditor == nullptr && !dockedHost->hasRemoteEditor()
-        && focusedEffectWindow == nullptr && !eqFocused && !dynamicsFocused
-        && !lastRemoteBayBounds.isEmpty()) {
-        closeDockedEditor();
-        noEditorLabel.setText("Editor unavailable", juce::dontSendNotification);
-        noEditorLabel.setVisible(true);
-    }
-    if (dockedHost != nullptr && dockedHost->hasRemoteEditor()
-        && focusedEffectWindow == nullptr && !eqFocused && !dynamicsFocused) {
-        // The bay is the allocation: keep the holder at the visible size. The
-        // editor is a foreign window, so only its position moves: re-send show
-        // only when the bay bounds changed while the host runs, and keep the
-        // placeholder label sized to the bay for the unavailable case.
-        // A failed start leaves lastRemoteBayBounds empty: without the running
-        // guard every layout would retry the 5 s blocking start.
-        const auto bounds = editorHolder.getScreenBounds();
-        if (dockedHost->remoteEditorRunning() && bounds != lastRemoteBayBounds) {
-            // Layouts run while hidden: never position the foreign window
-            // over Saves/Mixer, hide it until the rack returns.
-            if (!isShowing()) {
-                dockedHost->hideEditorInBay();
-            } else {
-                const auto client = remoteEditorClientRect(bounds);
-                void* parent = getPeer() != nullptr ? getPeer()->getNativeHandle() : nullptr;
-                if (dockedHost->showEditorInBay(parent, client.getX(), client.getY(),
-                                                client.getWidth(), client.getHeight())) {
-                    lastRemoteBayBounds = bounds;
-                    lastRemoteBayHost = dockedHost;
-                    lastRemoteClientRect = client;
-                    // Keep the fit baseline on the size the host just used, so
-                    // refreshRemoteEditorLayout() only reacts to a real change.
-                    dockedEditorNaturalSize = { dockedHost->remoteEditorWidth(),
-                                                dockedHost->remoteEditorHeight() };
-                }
-            }
-        }
-        if (dockedHost->remoteEditorRunning()) {
-            noEditorLabel.setVisible(false);
-        } else if (!lastRemoteBayBounds.isEmpty()) {
-            // The UI host died (its DSP child latched dead, or the editor
-            // crashed): the foreign window is gone with its process. Say so
-            // instead of showing a blank bay, and do not retry the start from
-            // a layout - the next explicit dock re-shows or fails loudly.
-            noEditorLabel.setText("Editor unavailable", juce::dontSendNotification);
-            noEditorLabel.setVisible(true);
-        }
+    if (dockedHost != nullptr && dockedEditor == nullptr && !panelOwnsBay()) {
+        // An isolated editor: placed by syncRemoteEditor() below.
         noEditorLabel.setBounds(editorHolder.getLocalBounds());
     } else if (dockedEditor != nullptr && focusedEffectWindow == nullptr) {
         // The bay is the allocation: keep the holder at the visible size; the
@@ -4607,6 +4626,9 @@ void RackView::resized() {
         y += btnH + btnGap;
     }
     outputHolder.setSize(outW, outputButtons.isEmpty() ? 0 : y - btnGap);
+
+    // Last, with the bay where it belongs: places the isolated editor in it.
+    syncRemoteEditor();
 }
 
 void RackView::paintOverChildren(juce::Graphics& g) {
@@ -4820,11 +4842,12 @@ juce::String RackView::insertPlugin(const juce::File& file, int pluginUniqueId) 
 }
 
 void RackView::erasePlugin(std::uint32_t insertId) {
-    // The docked editor always belongs to the selected chain, which is the
-    // chain this erase targets: release it while the processor is still
-    // alive, whichever slot held the focus. Erasing first would leave
-    // closeDockedEditor deleting an editor whose processor is already gone.
-    closeDockedEditor();
+    // Release the docked editor while its processor is still alive: erasing
+    // first would delete an in-process editor whose processor is already gone.
+    // An isolated editor of another insert is not touched by this, so it stays.
+    const auto* doomed = findInsert(insertId);
+    if (!remoteDocked() || (doomed != nullptr && dockedHost == &doomed->pluginHost))
+        undockEditor(false);
     if (auto* ch = currentChannel()) audioEngine.removePlugin(ch->id, insertId);
     else if (auto* out = currentOutput()) audioEngine.removeOutputPlugin(out->id, insertId);
 }
@@ -4837,7 +4860,13 @@ void RackView::setPluginBypass(std::uint32_t insertId, bool bypassed) {
 void RackView::reloadPlugin(std::uint32_t insertId) {
     if (auto* ch = currentChannel()) audioEngine.reloadInsert(ch->id, insertId);
     else if (auto* out = currentOutput()) audioEngine.reloadInsert(out->id, insertId);
+    // The reload stopped its editor and is a fresh start for it.
+    prewarmFailed_.erase(insertId);
+    if (const auto* insert = findInsert(insertId);
+        insert != nullptr && dockedHost == &insert->pluginHost && dockedEditor == nullptr)
+        resetRemoteDock();
     refreshSlots();
+    syncRemoteEditorSoon();
 }
 
 int RackView::chainBoundaryY(int targetIndex) const {
@@ -5258,6 +5287,12 @@ bool RackView::insertActivated(AudioEngine::InsertSlot* insert) {
     closeEqWindow();
     closeDynamicsWindow();
     focusedInsertId = insert->id;
+    // The user asked for this one, so an editor that failed before gets
+    // another try. Nothing else resets that, or a crashing one would loop.
+    prewarmFailed_.erase(insert->id);
+    if (dockedHost == &insert->pluginHost
+        && !(remoteShownHere_ && dockedHost->remoteEditorShown()))
+        remoteDock_ = {};
     refreshEditor();
     return true;
 }
@@ -5274,112 +5309,146 @@ AudioEngine::InsertSlot* RackView::findInsertById(std::uint32_t id) const {
     return nullptr;
 }
 
+const AudioEngine::InsertSlot* RackView::findInsertAnywhere(std::uint32_t id) const {
+    const auto findIn = [id](const auto& strips) -> const AudioEngine::InsertSlot* {
+        for (const auto& strip : strips)
+            for (const auto& slot : strip->inserts)
+                if (slot->id == id) return slot.get();
+        return nullptr;
+    };
+    if (const auto* slot = findIn(audioEngine.getChannels())) return slot;
+    if (const auto* slot = findIn(audioEngine.getOutputs())) return slot;
+    return findIn(audioEngine.getBuses());
+}
+
+bool RackView::wantsPrewarm(const AudioEngine::InsertSlot& slot) const {
+    const auto& host = slot.pluginHost;
+    return host.hasRemoteEditor() && !slot.failed.get() && &host != dockedHost
+           && !host.remoteEditorRunning() && !host.remoteEditorStarting()
+           && prewarmFailed_.count(slot.id) == 0;
+}
+
 void RackView::queueChannelPrewarm() {
+    // Rebuilt every time: only the strip on screen is worth loading ahead.
+    prewarmQueue.clear();
     if (!safeMode::allowsPluginEditor()) return;
-    const auto* inserts = currentInserts();
-    if (inserts == nullptr) return;
-    for (const auto& slot : *inserts) {
-        auto* host = &slot->pluginHost;
-        if (!host->hasRemoteEditor() || slot->failed.get()) continue;
-        if (host == dockedHost || host == retainedUiHost || host == prewarmStarting) continue;
-        if (host->remoteEditorRunning() || host->remoteEditorStarting()) continue;
-        if (std::find(prewarmHosts.begin(), prewarmHosts.end(), host) != prewarmHosts.end())
-            continue;
-        if (std::find(prewarmQueue.begin(), prewarmQueue.end(), slot->id) != prewarmQueue.end())
-            continue;
-        prewarmQueue.push_back(slot->id);
-    }
+    if (const auto* inserts = currentInserts())
+        for (const auto& slot : *inserts)
+            if (wantsPrewarm(*slot)) prewarmQueue.push_back(slot->id);
 }
 
 void RackView::pumpPrewarm() {
     if (!safeMode::allowsPluginEditor()) return;
     const auto* inserts = currentInserts();
-    const int budget = juce::jlimit(3, kPrewarmCeiling,
-                                    inserts != nullptr
-                                        ? static_cast<int>(inserts->size()) : 0);
-    // A host promoted to the docked or retained slot belongs to that path now.
-    prewarmHosts.erase(
-        std::remove_if(prewarmHosts.begin(), prewarmHosts.end(),
-                       [this](PluginHost* host) {
-                           return host == dockedHost || host == retainedUiHost
-                                  || !pluginHostAlive(host);
-                       }),
-        prewarmHosts.end());
-
-    if (prewarmStarting != nullptr) {
-        if (!pluginHostAlive(prewarmStarting)) {
-            prewarmStarting = nullptr;
-        } else if (prewarmStarting->remoteEditorStarting()) {
-            juce::String error;
-            if (prewarmStarting->pollStartUiHost(error) > 0) {
-                prepareWarmHost(prewarmStarting);
-                prewarmHosts.push_back(prewarmStarting);
-                prewarmStarting = nullptr;
-            } else if (!prewarmStarting->remoteEditorStarting()) {
-                prewarmStarting = nullptr;
-            }
-        } else {
-            prewarmStarting = nullptr;
+    const auto notePrewarmFailure = [this, inserts](PluginHost* host, const juce::String& error) {
+        if (inserts == nullptr) return;
+        for (const auto& slot : *inserts) {
+            if (&slot->pluginHost != host) continue;
+            prewarmFailed_.insert(slot->id);
+            juce::Logger::writeToLog("rack: preload failed: " + slot->pluginName + " " + error);
         }
-    }
+    };
 
-    while (prewarmStarting == nullptr && !prewarmQueue.empty()
-           && static_cast<int>(prewarmHosts.size()) < budget) {
-        const auto id = prewarmQueue.front();
-        prewarmQueue.erase(prewarmQueue.begin());
-        auto* slot = findInsertById(id);
-        if (slot == nullptr) continue;
-        auto* host = &slot->pluginHost;
-        if (!host->hasRemoteEditor() || slot->failed.get()
-            || host->remoteEditorRunning() || host->remoteEditorStarting()
-            || host == dockedHost || host == retainedUiHost)
+    // One load at a time, and the editor the user is waiting for goes first.
+    bool loading = remoteDocked() && dockedHost->remoteEditorStarting();
+    for (auto it = prewarmHosts.begin(); it != prewarmHosts.end();) {
+        auto* host = *it;
+        // A docked host belongs to syncRemoteEditor().
+        if (host == dockedHost || !pluginHostAlive(host)) {
+            it = prewarmHosts.erase(it);
             continue;
-        auto* peer = getPeer();
-        if (peer == nullptr) {
-            prewarmQueue.insert(prewarmQueue.begin(), id);
-            break;
         }
-        juce::String error;
-        if (host->beginStartUiHost(host->getStateAsBase64(), peer->getNativeHandle(), 5000,
-                                   error))
-            prewarmStarting = host;
+        if (host->remoteEditorStarting()) {
+            juce::String error;
+            const int polled = host->pollStartUiHost(error);
+            if (polled > 0) prepareWarmHost(host);
+            else if (polled < 0) notePrewarmFailure(host, error);
+            else loading = true;
+        }
+        it = host->remoteEditorRunning() || host->remoteEditorStarting()
+                 ? std::next(it) : prewarmHosts.erase(it);
     }
 
-    while (static_cast<int>(prewarmHosts.size()) > budget) {
-        auto* oldest = prewarmHosts.front();
-        prewarmHosts.erase(prewarmHosts.begin());
-        if (oldest != dockedHost && oldest != retainedUiHost && pluginHostAlive(oldest))
-            oldest->stopUiHost();
+    const auto limit = static_cast<std::size_t>(juce::jlimit(
+        3, kPrewarmCeiling, inserts != nullptr ? static_cast<int>(inserts->size()) : 0));
+    retireWarmHosts(limit, true);
+
+    while (!loading && !prewarmQueue.empty()) {
+        auto* slot = findInsertById(prewarmQueue.front());
+        if (slot == nullptr || !wantsPrewarm(*slot)) {
+            prewarmQueue.erase(prewarmQueue.begin());
+            continue;
+        }
+        auto* peer = getPeer();
+        if (peer == nullptr) return;
+        if (!retireWarmHosts(limit - 1, false)) {
+            prewarmQueue.clear(); // full of this strip's own editors
+            return;
+        }
+        prewarmQueue.erase(prewarmQueue.begin());
+        auto* host = &slot->pluginHost;
+        juce::String error;
+        if (host->beginStartUiHost(host->getStateAsBase64(), peer->getNativeHandle(),
+                                   PluginHost::kEditorStartTimeoutMs, error)) {
+            prewarmHosts.push_back(host);
+            loading = true;
+        } else {
+            notePrewarmFailure(host, error);
+        }
     }
+}
+
+bool RackView::retireWarmHosts(std::size_t limit, bool evictChain) {
+    const auto inChain = [this](const PluginHost* host) {
+        // One in the other window's bay is in use, whatever strip it is from.
+        if (!pluginHostAlive(const_cast<PluginHost*>(host))) return false;
+        if (host->remoteEditorShown()) return true;
+        if (const auto* inserts = currentInserts())
+            for (const auto& slot : *inserts)
+                if (&slot->pluginHost == host) return true;
+        return false;
+    };
+    while (prewarmHosts.size() > limit) {
+        std::vector<bool> keep;
+        for (const auto* host : prewarmHosts) keep.push_back(inChain(host));
+        const int index = remote_editor::warmHostToRetire(keep, limit, evictChain);
+        if (index < 0) return false;
+        auto* host = prewarmHosts[static_cast<std::size_t>(index)];
+        prewarmHosts.erase(prewarmHosts.begin() + index);
+        if (pluginHostAlive(host) && !host->remoteEditorShown()) host->stopUiHost();
+    }
+    return true;
 }
 
 void RackView::stopPrewarmHosts() {
     prewarmQueue.clear();
-    if (prewarmStarting != nullptr && pluginHostAlive(prewarmStarting))
-        prewarmStarting->stopUiHost();
-    prewarmStarting = nullptr;
-    for (auto* host : prewarmHosts) {
-        if (host != dockedHost && host != retainedUiHost && pluginHostAlive(host))
+    for (auto* host : prewarmHosts)
+        if (host != dockedHost && pluginHostAlive(host) && !host->remoteEditorShown())
             host->stopUiHost();
-    }
     prewarmHosts.clear();
 }
 
 void RackView::keepWarm(PluginHost* host) {
-    if (host == nullptr || host == dockedHost || host == retainedUiHost) return;
-    if (!pluginHostAlive(host) || !host->remoteEditorRunning()) return;
-    if (std::find(prewarmHosts.begin(), prewarmHosts.end(), host) != prewarmHosts.end()) return;
+    if (host == nullptr || host == dockedHost || !pluginHostAlive(host)) return;
+    if (!host->remoteEditorRunning() && !host->remoteEditorStarting()) return;
+    // Newest last: the oldest is the first to go.
+    prewarmHosts.erase(std::remove(prewarmHosts.begin(), prewarmHosts.end(), host),
+                       prewarmHosts.end());
     prewarmHosts.push_back(host);
 }
 
 void RackView::prepareWarmHost(PluginHost* host) {
-    if (host == nullptr || !host->remoteEditorRunning()) return;
+    if (host == nullptr || !host->remoteEditorRunning() || host->remoteEditorShown()) return;
     auto* peer = getPeer();
     if (peer == nullptr || !isShowing()) return;
     const auto bounds = editorHolder.getScreenBounds();
     if (bounds.isEmpty()) return;
     const auto client = remoteEditorClientRectFor(host, bounds);
-    host->prepareEditorInBay(peer->getNativeHandle(), client.getX(), client.getY(),
-                             client.getWidth(), client.getHeight());
+    if (!host->prepareEditorInBay(peer->getNativeHandle(), client.getX(), client.getY(),
+                                  client.getWidth(), client.getHeight()))
+        return;
+    if (const auto* inserts = currentInserts())
+        for (const auto& slot : *inserts)
+            if (&slot->pluginHost == host) previewCaptures_[slot->id] = {};
 }
 

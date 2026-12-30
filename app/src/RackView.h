@@ -8,6 +8,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <set>
 #include <vector>
 
 #include "AudioEngine.h"
@@ -28,6 +29,7 @@
 #include "MeterTicker.h"
 #include "NativeThumbnail.h"
 #include "PluginKnobWatcher.h"
+#include "RemoteEditorPolicy.h"
 #include "SideChainBar.h"
 #include "AutoTrimButton.h"
 #include "StripDialog.h"
@@ -200,11 +202,28 @@ private:
     // applies that fit as a content scale and centres the editor's actual
     // visual size in this rectangle.
     juce::Rectangle<int> remoteEditorClientRect(const juce::Rectangle<int>& screenBounds);
-    // Re-fits a running isolated editor when the plugin changed its own UI
-    // size, or when the bay moved under it. The UI host republishes the
-    // natural size on every plugin-driven resize; without this the bay keeps
-    // fitting the stale baseline and the editor grows out of the bay.
-    void refreshRemoteEditorLayout();
+    // The docked slot is alive and its editor lives in another process.
+    bool remoteDocked() const;
+    // An EQ, dynamics or effect panel covers the bay.
+    bool panelOwnsBay() const;
+    // The only place that starts, places, reveals and gives up on an isolated
+    // editor. It looks at what is true now (RemoteEditorPolicy.h decides) and
+    // never waits, so the timer, every layout, a tab change and a closing panel
+    // all just call it, in any order and as often as they like.
+    void syncRemoteEditor();
+    // The same a moment later, for work in progress. The rack's own timer runs
+    // at the thumbnail rate, which can be as slow as 5 Hz.
+    void syncRemoteEditorSoon();
+    void showRemoteEditor(const juce::Rectangle<int>& bounds, bool refit);
+    void parkRemoteEditor();
+    // Forgets what was docked, before another slot takes the bay.
+    void resetRemoteDock();
+    // The message in an empty bay. Empty text removes it.
+    void setEditorPlaceholder(const juce::String& text);
+    // Lets go of the docked editor. An isolated one is kept warm or stopped.
+    void undockEditor(bool keepRemoteWarm);
+    // Logs an isolated editor that sits outside the rect it was given.
+    void watchRemoteEditorRect();
     // Arms the touch strip for an isolated editor: builds the watcher's remote
     // dials from the child's parameter metadata and routes strip moves to the
     // DSP child and the UI host. Editor edits flow back through the host's
@@ -236,19 +255,30 @@ private:
     AudioEngine::AnalyzerTap* currentTap();
     AudioEngine::AnalyzerTap* currentPluginTap(pluginrack::ChainItemType type);
     void releaseMiniTap();
-    void applyVstThumbnail(std::uint32_t insertId, const juce::Image& thumbnail);
+    // pluginPath is what the insert held when the picture was requested: it may
+    // hold another plugin by the time the picture arrives.
+    void applyVstThumbnail(std::uint32_t insertId, const juce::String& pluginPath,
+                           const juce::Image& thumbnail);
+    // Pictures the preloaded editors while they draw off screen, then hides
+    // them. True while the capture worker is on one of those, so the docked
+    // editor's own capture has to wait its turn.
+    bool pumpPreviews(int targetWidth);
     // Deletes a plugin editor once the capture worker is idle. Never blocks:
     // PrintWindow needs the message thread to pump, so a blocking wait here
     // would deadlock against the worker.
     void destroyEditorWhenIdle(juce::AudioProcessorEditor* editor, PluginHost* host);
     bool pluginHostAlive(PluginHost* host) const;
     // Channel preload: enqueues the selected chain's VST inserts, starts one
-    // host at a time from the timer, and retires the oldest beyond the cap.
+    // host at a time from the timer, and retires the oldest beyond the cap,
+    // those of other strips first.
     void queueChannelPrewarm();
+    bool wantsPrewarm(const AudioEngine::InsertSlot& slot) const;
     void pumpPrewarm();
     void stopPrewarmHosts();
-    // Adds a running, hidden host to the warm budget (deduped). The timer
-    // enforces the cap, oldest first.
+    // Stops warm editors until at most `limit` are left. False when only
+    // editors of the strip on screen are left and `evictChain` spares them.
+    bool retireWarmHosts(std::size_t limit, bool evictChain);
+    // Adds a running or loading, hidden host to the warm list (deduped).
     void keepWarm(PluginHost* host);
     // Settles a warm host's geometry while hidden so its first show is a
     // reveal, not a resize.
@@ -256,6 +286,8 @@ private:
     juce::Rectangle<int> remoteEditorClientRectFor(PluginHost* host,
                                                    const juce::Rectangle<int>& screenBounds);
     AudioEngine::InsertSlot* findInsertById(std::uint32_t id) const;
+    // Any strip, not just the selected one.
+    const AudioEngine::InsertSlot* findInsertAnywhere(std::uint32_t id) const;
 
     AudioEngine& audioEngine;
     int selectedId = -1;
@@ -338,9 +370,14 @@ private:
     InsertSlotComponent* dynamicsCard = nullptr;
     bool dynamicsCardPaired = false;
     std::map<std::uint32_t, InsertSlotComponent*> vstCards;
-    // Last snapshot per insert. Kept after its card is rebuilt so a thumbnail
-    // does not blink away every time the layout changes.
-    std::map<std::uint32_t, juce::Image> vstThumbs;
+    // Last snapshot per insert, for as long as the insert exists and holds the
+    // same plugin: neither a rebuilt card nor another strip on screen is a
+    // reason to forget what its editor looks like.
+    struct VstThumb {
+        juce::Image image;
+        juce::String pluginPath;
+    };
+    std::map<std::uint32_t, VstThumb> vstThumbs;
     MiniSpectrum miniSpectrum;
     DynamicsMeterSim compressorMeter;
     DynamicsMeterSim gateMeter;
@@ -409,28 +446,42 @@ private:
     PluginHost* dockedHost = nullptr;
     // Name of the insert dockedHost belongs to, for trace lines only.
     juce::String dockedPluginName;
-    // Last bay rectangle sent to the remote editor: resized() re-sends show
-    // only when it changed and the host is still running, so a steady layout
-    // costs no IPC and a failed start keeps its placeholder.
+    // --- Isolated editor in the bay. Written by syncRemoteEditor() and
+    // resetRemoteDock() only.
+    remote_editor::DockState remoteDock_;
+    // This rack sent the editor to its bay. The host alone cannot tell: the
+    // controller window's rack may be showing the same insert.
+    bool remoteShownHere_ = false;
+    bool remoteKnobsArmed_ = false;
+    bool remoteSyncActive_ = false;
+    bool remoteSyncQueued_ = false;
+    bool remoteLayoutQueued_ = false;
+    // The bay (screen, logical) and the client rect (parent physical pixels)
+    // of the last show.
     juce::Rectangle<int> lastRemoteBayBounds;
-    // The host that bay was sent to: a new plugin starts its own host, and the
-    // bounds from the previous one must not read as "already positioned".
-    PluginHost* lastRemoteBayHost = nullptr;
-    bool remoteRestartAttempted = false;
-    // Client rect (parent physical pixels) of the last successful remote show:
-    // the native-rect watchdog compares the real window size against this.
     juce::Rectangle<int> lastRemoteClientRect;
-    // The editor process kept warm after a switch (its window parked offscreen)
-    // so switching back skips the plugin load. At most one is retained; the
-    // next switch stops it. Never dereferenced without pluginHostAlive().
-    PluginHost* retainedUiHost = nullptr;
-    // Channel preload: editor hosts for the selected chain's VST inserts,
-    // started in the background so the first click on any of them is warm.
-    // Capped (each host is a full plugin instance, ~125 MB): the oldest warm
-    // host is retired when the budget is exceeded. Message thread only.
+    double remoteDockedAtMs_ = 0.0;
+    double remoteWaitSinceMs_ = 0.0; // the show in progress, 0 = none
+    double lastRemoteShowMs_ = 0.0;
+    double lastRemoteRectCheckMs_ = 0.0;
+    juce::Rectangle<int> lastLoggedRemoteRect_;
+    // Editors kept loaded but hidden so a click opens them at once: the ones
+    // used last, and the selected chain's, loaded in the background. Oldest
+    // first, loading ones included, capped (each is a full plugin instance,
+    // ~125 MB). Never dereferenced without pluginHostAlive(). Message thread.
     std::vector<PluginHost*> prewarmHosts;
     std::vector<std::uint32_t> prewarmQueue;
-    PluginHost* prewarmStarting = nullptr;
+    // Preloaded editors that still draw off screen for their card's preview.
+    struct PreviewCapture {
+        int taken = 0;
+        int tries = 0;
+        double nextMs = 0.0; // 0 until the editor has drawn itself
+    };
+    std::map<std::uint32_t, PreviewCapture> previewCaptures_;
+    double previewHoldUntilMs_ = 0.0; // the worker has a preview request
+    // Inserts whose background load failed. Without this a plugin that has no
+    // editor would be loaded again on every refresh. A click still tries it.
+    std::set<std::uint32_t> prewarmFailed_;
     // The bay rectangle before the side-chain strip is cut from it, as laid out
     // by the last resize. A dock show re-runs layoutEditorBay from this so the
     // editor lands where the strip leaves it.

@@ -98,7 +98,7 @@ README's last section says *"No license file is included in this repository. All
 | "Routing page / RoutingMatrixComponent" | `docs/superpowers/HANDOFF.md`, `docs/NEXT_SESSION_MIXER.md` | Removed 2026-11-28-audit-remaining (Tier 1). No source file. |
 | "Make channels renamable — Not started" (NEXT_SESSION_MIXER) | `docs/NEXT_SESSION_MIXER.md` | Done in Tier 2 7.16 (strip rename dialog). Stale. |
 | Test counts "526 test cases" / "491/491" / "523/523" | `improvement.md`, `audit-remaining.md` | **554 test cases / 1150322 assertions** (verified 2026-11-30). |
-| "Rack UI Tasks 2–7 remaining" | `docs/superpowers/plans/2026-10-29-pending-tasks.md` | Rack/Mixer/I/O/Saves/Settings all exist and are wired (`MainComponent.cpp:356+`). Stale. |
+| "Rack UI Tasks 2–7 remaining" | `docs/superpowers/plans/2026-10-29-pending-tasks.md` (deleted) | Rack/Mixer/I/O/Saves/Settings all exist and are wired (`MainComponent.cpp:356+`). Stale. |
 | `improvement.md` status section lists items that are done | `improvement.md` ("Status") | Mostly resolved; keep only the still-open items and point at `docs/superpowers/HANDOFF.md` for the live list. |
 
 **Action:** delete or rewrite `HANDOFF.md`, `NEXT_SESSION_MIXER.md`, `pending-tasks.md` (all predate the 2026-11-28 audit), refresh `improvement.md`, and record the verified 554-case count. Update `PRODUCT.md`'s "Confirmed by the implementation" section to the current six-view/I/O/Saves/Settings picture.

@@ -94,9 +94,7 @@ bool PluginProcessHost::start(const juce::File& file, int pluginUniqueId, double
 bool PluginProcessHost::openChannel(const juce::File& file) {
     // Per hosted instance, not per plugin file: a scene can use the same VST3
     // in several slots, and two children must never share one block.
-    static std::atomic<unsigned> channelCounter{0};
-    sharedName = pluginHostIpc::sharedNameFor(file.getFullPathName()) + "-"
-                 + juce::String(static_cast<int>(++channelCounter));
+    sharedName = pluginHostIpc::uniqueChannelNameFor(file.getFullPathName());
 
     if (!audioSection.create(sharedName.toWideCharPointer(),
                              sizeof(pluginHostIpc::SharedAudioBlock))) {

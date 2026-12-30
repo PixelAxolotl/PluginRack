@@ -25,6 +25,7 @@
 
 #include <JuceHeader.h>
 
+#include <atomic>
 #include <cstdint>
 #include <limits>
 
@@ -39,6 +40,18 @@ inline juce::String sharedNameFor(const juce::String& pluginPath) {
     // file in more than one slot.
     juce::String hex = juce::String::toHexString(pluginPath.hashCode());
     return "PluginRackHost-" + hex;
+}
+
+// Names one hosted instance. The counter separates slots that share a plugin
+// file. The run token separates app processes: a helper left behind by a killed
+// or restarted app still holds its sections, and opening those by the same name
+// would read that run's ready flag and window handle as this one's.
+inline juce::String uniqueChannelNameFor(const juce::String& pluginPath,
+                                         const juce::String& kind = {}) {
+    static const juce::String run = juce::Uuid().toString().substring(0, 8);
+    static std::atomic<unsigned> counter{0};
+    return sharedNameFor(pluginPath) + "-" + run + kind + "-"
+        + juce::String(static_cast<int>(++counter));
 }
 
 // Both processes derive the event names from the channel name that is already

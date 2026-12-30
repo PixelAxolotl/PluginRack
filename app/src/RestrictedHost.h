@@ -29,6 +29,10 @@ public:
                        const juce::String& sharedMappingName = {}, double sampleRate = 48000.0,
                        int blockSize = 256);
 
+    // Ends this helper process as soon as the app is gone. Shared by every
+    // helper that hosts a plugin; call it before any plugin code runs.
+    static void terminateWhenParentExits();
+
 private:
     RestrictedHost() = delete;
 };

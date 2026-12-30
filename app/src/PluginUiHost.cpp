@@ -3,6 +3,7 @@
 #include "NamedEvent.h"
 #include "NamedSection.h"
 #include "PluginHost.h"
+#include "RestrictedHost.h"
 #include "UiParamListener.h"
 
 #include <array>
@@ -23,6 +24,7 @@
   #define WIN32_LEAN_AND_MEAN
  #endif
  #include <windows.h>
+ #include <dwmapi.h>
 #else
  #include "UiWindowX11.h"
 
@@ -172,8 +174,10 @@ BOOL embedEditor(HWND editorHwnd, HWND parent, int x, int y, int w, int h,
     setError = ::GetLastError();
 #if JUCE_WINDOWS
     gateEditorMoves(editorHwnd);
-    const HostMoveGuard moveGuard;
 #endif
+    // JUCE's peer believes it is a top-level window and moves itself to screen
+    // coordinates from inside this call; the gate lets only our rect through.
+    const EnforceMoveGuard target(editorHwnd, { x, y, x + w, y + h });
     ::SetWindowPos(editorHwnd, nullptr, x, y, w, h,
                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED
                        | (showWindow ? SWP_SHOWWINDOW : 0));
@@ -253,6 +257,13 @@ struct UiHostState {
     // cross-process child waits on the app thread, which is blocked waiting for
     // this very command; answering first breaks that cycle.
     bool pendingReveal = false;
+    // Likewise for the first drawing of a prepared editor (see stageEditor).
+    bool pendingStage = false;
+    bool staged = false;
+    HWND stage = nullptr;
+    int stageW = 0; // the bay's size: the plugin may still grow into it
+    int stageH = 0;
+    std::uint64_t pendingSeq = 0; // the request that asked for either
     HWND pendingParent = nullptr;
     int pendingX = 0;
     int pendingY = 0;
@@ -505,6 +516,77 @@ void stopAudioWorker(UiHostState& state) {
     state.audioWorker.reset();
 }
 
+constexpr int kParkedAt = -32000;
+
+// Shows the editor for the first time in an invisible window of this process.
+// Some plugins build their whole UI at that moment (Ozone: 3 to 6 s), and until
+// then the bay would hold an empty hole. It also gives the app something to take
+// a preview of. The window is cloaked, like those of another virtual desktop,
+// and not just moved away: JUCE plugins repaint on the vblank of the monitor
+// they are on, so off every monitor they keep their first, unscaled drawing.
+void stageEditor(UiHostState& state, int w, int h) {
+    if (state.staged) return;
+    state.staged = true;
+#if JUCE_WINDOWS
+    const int stageW = juce::jmax(w, state.stageW);
+    const int stageH = juce::jmax(h, state.stageH);
+    state.stage = ::CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"STATIC", L"",
+                                    WS_POPUP | WS_CLIPCHILDREN, kParkedAt, kParkedAt, stageW,
+                                    stageH, nullptr, nullptr, nullptr, nullptr);
+    if (state.stage == nullptr) return;
+    const BOOL cloak = TRUE;
+    MONITORINFO monitor{ sizeof(MONITORINFO) };
+    // Uncloaked it would be seen: then it stays off screen.
+    if (SUCCEEDED(::DwmSetWindowAttribute(state.stage, DWMWA_CLOAK, &cloak, sizeof(cloak)))
+        && ::GetMonitorInfoW(::MonitorFromWindow(state.requestedParent, MONITOR_DEFAULTTOPRIMARY),
+                             &monitor) != FALSE)
+        ::SetWindowPos(state.stage, HWND_BOTTOM, monitor.rcWork.left, monitor.rcWork.top, 0, 0,
+                       SWP_NOACTIVATE | SWP_NOSIZE);
+    ::ShowWindow(state.stage, SW_SHOWNOACTIVATE);
+    const juce::ScopedValueSetter<bool> guard(state.applyingEditorLayout, true);
+    DWORD setError = 0;
+    embedEditor(state.editorHwnd, state.stage, 0, 0, w, h, setError, true);
+    state.editor->setVisible(true);
+#else
+    juce::ignoreUnused(w, h);
+#endif
+}
+
+// The stage is needed once. Off every monitor nothing in it draws any more.
+void retireStage(UiHostState& state) {
+#if JUCE_WINDOWS
+    if (state.stage != nullptr)
+        ::SetWindowPos(state.stage, nullptr, kParkedAt, kParkedAt, 0, 0,
+                       SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE);
+#else
+    juce::ignoreUnused(state);
+#endif
+}
+
+// Takes the editor window off screen without destroying anything.
+void parkEditor(UiHostState& state) {
+    state.pendingReveal = false;
+    state.pendingStage = false;
+    // The clamp must not fight the hide: it is only re-applied by the next show.
+    state.editorShown = false;
+    // Hide by moving offscreen, never ShowWindow(SW_HIDE): some editor windows
+    // fault on WM_SHOWWINDOW once they have rendered (Waveform: 0xC0000005 in
+    // its D3D teardown on hide).
+#if JUCE_WINDOWS
+    // Its size stays: a plugin that resizes its window here reports a new
+    // natural size, and the next show fits the editor to the wrong one.
+    const EnforceMoveGuard target(state.editorHwnd,
+                                  { kParkedAt, kParkedAt, kParkedAt, kParkedAt });
+    ::SetWindowPos(state.editorHwnd, nullptr, kParkedAt, kParkedAt, 0, 0,
+                   SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE);
+    retireStage(state);
+#else
+    // No off-screen parking trick needed: an unmapped X window is simply not
+    // shown, and the next show maps it again.
+    uix11::unmap(xid(state.editorHwnd));
+#endif
+}
+
 void serviceUiCommand(UiHostState& state) {
     auto* ui = state.ui;
     const auto op = static_cast<pluginHostIpc::UiOp>(ui->op.load(std::memory_order_acquire));
@@ -524,6 +606,12 @@ void serviceUiCommand(UiHostState& state) {
             if (state.editor == nullptr || state.editorHwnd == nullptr) {
                 status = pluginHostIpc::ControlStatus::failed;
                 setUiError(*ui, "no editor window");
+                break;
+            }
+            // Preparing is for a hidden editor: one on screen already has its size.
+            if (!reveal && state.editorShown) {
+                ui->placedSeq.store(ui->requestSeq.load(std::memory_order_acquire),
+                                    std::memory_order_release);
                 break;
             }
             int w = ui->width.load(std::memory_order_acquire);
@@ -588,6 +676,11 @@ void serviceUiCommand(UiHostState& state) {
                     }
                 }
             }
+            state.pendingSeq = ui->requestSeq.load(std::memory_order_acquire);
+            state.pendingW = embedW;
+            state.pendingH = embedH;
+            state.stageW = w;
+            state.stageH = h;
             if (reveal) {
                 // Defer the embed+show to the next tick. The first
                 // SetWindowPos(SWP_SHOWWINDOW) on a child whose parent lives in
@@ -595,17 +688,14 @@ void serviceUiCommand(UiHostState& state) {
                 // blocked waiting for this very response: answer first, reveal
                 // after the tick.
                 state.pendingReveal = true;
+                state.pendingStage = false;
                 state.pendingParent = parent;
                 state.pendingX = embedX;
                 state.pendingY = embedY;
-                state.pendingW = embedW;
-                state.pendingH = embedH;
             } else {
-                // Prepare settles the plugin's size while the window is still a
-                // hidden top-level owned by this process. Embedding here would
-                // make a later rescale run on an already-embedded child, and
-                // that cross-process resize can block the host on a message to
-                // the app thread while it waits for this command.
+                // Prepare settles the plugin's size now and draws it off screen
+                // after the answer: that part can take seconds.
+                state.pendingStage = true;
 #if JUCE_WINDOWS
                 const HostMoveGuard moveGuard;
                 ::SetWindowPos(state.editorHwnd, nullptr, 0, 0, embedW, embedH,
@@ -621,7 +711,8 @@ void serviceUiCommand(UiHostState& state) {
             state.requestedParent = parent;
             state.embedParent = parent;
             state.embedRect = { embedX, embedY, embedX + embedW, embedY + embedH };
-            state.editorShown = true;
+            // A prepared editor is still off screen: nothing may pin it there yet.
+            if (reveal) state.editorShown = true;
             break;
         }
         case pluginHostIpc::UiOp::hide: {
@@ -630,25 +721,9 @@ void serviceUiCommand(UiHostState& state) {
                 setUiError(*ui, "no editor window");
                 break;
             }
-            state.pendingReveal = false;
             // The renderer keeps running while hidden: live metering for warm
             // editors is the point of this branch.
-            // The clamp must not fight the hide: it parks the window off screen
-            // and is only re-applied by the next show.
-            state.editorShown = false;
-            // Hide by moving offscreen, never ShowWindow(SW_HIDE): some editor
-            // windows fault on WM_SHOWWINDOW once they have rendered
-            // (Waveform: 0xC0000005 in its D3D teardown on hide).
-#if JUCE_WINDOWS
-            const HostMoveGuard moveGuard;
-            ::SetWindowPos(state.editorHwnd, nullptr, -32000, -32000,
-                           state.editor->getWidth(), state.editor->getHeight(),
-                           SWP_NOACTIVATE | SWP_NOZORDER);
-#else
-            // No off-screen parking trick needed: an unmapped X window is
-            // simply not shown, and the next show maps it again.
-            uix11::unmap(xid(state.editorHwnd));
-#endif
+            parkEditor(state);
             break;
         }
         case pluginHostIpc::UiOp::setState: {
@@ -696,6 +771,9 @@ void serviceUiCommand(UiHostState& state) {
             break;
         }
         case pluginHostIpc::UiOp::close:
+            // Off screen first: unloading a plugin can take seconds, and the
+            // app has moved on to whatever comes next in the bay.
+            if (state.editorHwnd != nullptr) parkEditor(state);
             state.closeRequested = true;
             break;
         case pluginHostIpc::UiOp::ping:
@@ -752,14 +830,24 @@ void restoreAppForeground(UiHostState& state) {
 void restoreAppForeground(UiHostState&) {}
 #endif
 
-// Message-thread timer: services at most one command per tick. Every Win32
-// window call and every plugin call stays on the message thread; no worker
-// ever touches the editor.
-class UiCommandTimer final : public juce::Timer {
+constexpr int kUiTickMs = 30;
+// How soon after its answer a show puts the editor on screen.
+constexpr int kUiRevealMs = 5;
+
+// Services the app's commands, one at a time. Every Win32 window call and every
+// plugin call stays on the message thread; no worker ever touches the editor.
+// The request event wakes it, so a command costs its own work and not a wait
+// for the next tick; the tick does the periodic upkeep.
+class UiCommandTimer final : public juce::Timer, private juce::AsyncUpdater {
 public:
     explicit UiCommandTimer(UiHostState& state) : state_(state) {}
+    ~UiCommandTimer() override { cancelPendingUpdate(); }
+
+    // Any thread.
+    void commandArrived() { triggerAsyncUpdate(); }
 
     void timerCallback() override {
+        if (getTimerInterval() != kUiTickMs) startTimer(kUiTickMs);
         auto* ui = state_.ui;
         // The app owns the parent window. When it is gone the host has no
         // reason to live: stop the loop (run() then detaches and exits 0).
@@ -775,13 +863,23 @@ public:
             if (auto* mm = juce::MessageManager::getInstance()) mm->stopDispatchLoop();
             return;
         }
-        if (state_.pendingReveal) {
+        // Never while a command is outstanding: the reveal waits on the app's
+        // thread, and that thread may be waiting for the command.
+        if (state_.pendingStage && !commandOutstanding()) {
+            state_.pendingStage = false;
+            stageEditor(state_, state_.pendingW, state_.pendingH);
+            ui->placedSeq.store(state_.pendingSeq, std::memory_order_release);
+        }
+        if (state_.pendingReveal && !commandOutstanding()) {
             state_.pendingReveal = false;
+            // Drawn before it appears, however it got here.
+            stageEditor(state_, state_.pendingW, state_.pendingH);
             const juce::ScopedValueSetter<bool> guard(state_.applyingEditorLayout, true);
             DWORD setError = 0;
             const BOOL ok = embedEditor(state_.editorHwnd, state_.pendingParent,
                                         state_.pendingX, state_.pendingY,
                                         state_.pendingW, state_.pendingH, setError, true);
+            retireStage(state_);
             if (ok && state_.editor != nullptr) {
                 state_.editor->setVisible(true);
                 state_.keepForegroundUntilMs = juce::Time::getMillisecondCounter() + 3000;
@@ -792,6 +890,7 @@ public:
             } else {
                 setUiError(*ui, "deferred show could not embed");
             }
+            ui->placedSeq.store(state_.pendingSeq, std::memory_order_release);
         }
         restoreAppForeground(state_);
         // Keep the editor on the rect the bay gave it. A plugin can resize or
@@ -817,11 +916,33 @@ public:
                 setUiError(*ui, "re-embedded after peer change");
             }
         }
-        const auto request = ui->requestSeq.load(std::memory_order_acquire);
-        const auto responded = ui->responseSeq.load(std::memory_order_acquire);
         // App-side edits ride the toHost ring, not the command slot: drain
         // them every tick, including ticks with no command outstanding.
         drainHostParameters(state_);
+        serviceCommand();
+    }
+
+private:
+    bool commandOutstanding() const {
+        return state_.ui->requestSeq.load(std::memory_order_acquire)
+            != state_.ui->responseSeq.load(std::memory_order_acquire);
+    }
+
+    void handleAsyncUpdate() override {
+        // Edits first, as on a tick: they were made before this command.
+        drainHostParameters(state_);
+        serviceCommand();
+    }
+
+    void serviceCommand() {
+        // A plugin may run its own message loop inside a command (a dialog in
+        // its state restore). Ticks land here again then, and must not run the
+        // same command a second time.
+        if (servicing_) return;
+        const juce::ScopedValueSetter<bool> guard(servicing_, true);
+        auto* ui = state_.ui;
+        const auto request = ui->requestSeq.load(std::memory_order_acquire);
+        const auto responded = ui->responseSeq.load(std::memory_order_acquire);
         if (request == responded) return;
         if (request - responded > 1) {
             // More than one command outstanding: the client published without
@@ -837,6 +958,7 @@ public:
         serviceUiCommand(state_);
         ui->responseSeq.store(request, std::memory_order_release);
         state_.responseEvent->signal();
+        if (state_.pendingReveal || state_.pendingStage) startTimer(kUiRevealMs);
         if (state_.closeRequested) {
             std::cout << "UICLOSE stopping dispatch loop\n";
             std::cout.flush();
@@ -844,14 +966,36 @@ public:
         }
     }
 
-private:
     UiHostState& state_;
+    bool servicing_ = false;
+};
+
+// Waits on the app's request event and hands each signal to the message thread.
+class UiCommandWaker final : private juce::Thread {
+public:
+    UiCommandWaker(const pluginHostIpc::NamedEvent& request, UiCommandTimer& commands)
+        : juce::Thread("UiCommandWaker"), request_(request), commands_(commands) {
+        startThread();
+    }
+    ~UiCommandWaker() override { stopThread(2000); }
+
+private:
+    void run() override {
+        while (!threadShouldExit())
+            if (request_.wait(100)) commands_.commandArrived();
+    }
+
+    const pluginHostIpc::NamedEvent& request_;
+    UiCommandTimer& commands_;
 };
 
 } // namespace
 
 int PluginUiHost::run(const pluginHostIpc::UiLaunch& launch) {
     if (!launch.isValid()) return 1;
+    // The upkeep timer below only notices a dead app once the editor has been
+    // given a parent window, so never while it loads.
+    RestrictedHost::terminateWhenParentExits();
 
     const auto channel = launch.channelName;
     const auto uiName = pluginHostIpc::uiSectionNameFor(channel);
@@ -1060,8 +1204,10 @@ int PluginUiHost::run(const pluginHostIpc::UiLaunch& launch) {
     sizeWatcher.attach(state.editor);
 
     UiCommandTimer timer(state);
-    timer.startTimer(30);
+    timer.startTimer(kUiTickMs);
+    auto waker = std::make_unique<UiCommandWaker>(requestEvent, timer);
     if (auto* mm = juce::MessageManager::getInstance()) mm->runDispatchLoop();
+    waker.reset();
     std::cout << "UILOOP exited dispatch loop\n";
     std::cout.flush();
     timer.stopTimer();
@@ -1082,6 +1228,9 @@ int PluginUiHost::run(const pluginHostIpc::UiLaunch& launch) {
     detachEditor(editorHwnd);
     editor->removeFromDesktop();
     editor.reset();
+#if JUCE_WINDOWS
+    if (state.stage != nullptr) ::DestroyWindow(state.stage);
+#endif
     // Destroy the editor first, then the rendering host, then the shared
     // instance (a loaded local) drops last.
     state.audioHost.reset();
