@@ -6,7 +6,7 @@ PluginRack gives streamers, podcasters, musicians, and creators a Voicemeeter-st
 
 ![PluginRack Mixer view showing input strips, VST3 racks, routing sends, and output strips](docs/images/mixer.png)
 
-> **Platform:** Windows 10 / 11 (64-bit). Early development — saved setups and features are actively evolving.
+> **Platform:** Windows 10 / 11 (64-bit); a Linux x64 build is experimental (see [DOCS.md](DOCS.md)). Early development — saved setups and features are actively evolving.
 
 > **Plugin Safety Note:** PluginRack runs VST3 scanning, audio processing, and plugin editor windows in separate isolated processes by default. If a plugin misbehaves or crashes, that slot safely drops to dry audio (or closes its editor bay) instead of taking down your entire live session. Even so, only install and load VST3 plugins from publishers you trust.
 

@@ -6,8 +6,8 @@
 
 desktop
 
-Windows 10/11 x64 today, with macOS/Linux kept possible by the architecture. This
-is a native JUCE application, not a web surface, so no web or mobile design
+Windows 10/11 x64, with an experimental Linux x64 build and macOS kept possible by
+the architecture. This is a native JUCE application, not a web surface, so no web or mobile design
 language applies.
 
 ## Users
@@ -78,19 +78,21 @@ Confirmed by the implementation and its design spec:
 Terminology in use: `strip`, `insert`, built-in FX (EQ, Dynamics,
 Multiband Comp, De-esser, Limiter), `output`, `scene`, `saves`.
 
+Distribution: free software under AGPL-3.0, with Windows installer and portable
+packages built by `tools/packaging/` and the release workflow.
+
 Undecided, and not to be invented:
 
-- Distribution model (personal tool versus public release), installer, licensing
-  and pricing.
-- If or when macOS and Linux builds ship.
+- Pricing.
+- If or when a macOS build ships, and when Linux stops being experimental.
 
 ## Evidence on Hand
 
 - `docs/superpowers/specs/2026-10-28-pluginrack-design.md` — approved design
   specification: problem, MVP scope, routing model.
 - `docs/superpowers/HANDOFF.md` — current status, open items and build commands.
-- `docs/superpowers/plans/2026-11-30-repo-audit.md` — the repository audit the
-  open items are tracked against.
+- `docs/superpowers/plans/2026-11-30-repo-audit.md` — the list of open
+  work.
 - No marketing copy, screenshots, testimonials, benchmarks or brand assets exist
   in the repository. Do not fabricate any.
 

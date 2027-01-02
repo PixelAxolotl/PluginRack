@@ -17,7 +17,7 @@ change (a larger structural recall showing a real bound) before it is reopened.
 
 **Tech Stack:** C++17, JUCE, existing `SceneRestoreJob` / `loadNextPendingInsert` / `commitSceneRestore` machinery. No new dependencies.
 
-**Spec:** `docs/snapshot-plan.md` (steps 4-5, "Failure handling", "Tests", "Risks"), `docs/snapshot-open-items.md` ("Structural recall staging" — the F12 measurement gate).
+**Spec:** the snapshot plan (deleted; see git history), `docs/snapshot-open-items.md` ("Structural recall staging" — the F12 measurement gate).
 
 ## Global Constraints
 
@@ -122,7 +122,7 @@ comment fix landed (`AudioEngine.h:1012-1016` now says "re-measured since
 
 **Files:**
 - Modify: `app/src/AudioEngine.h:1012-1016` (stale "refused in MainComponent" comment — `MainComponent.cpp:517` accepts `--staged-recall` today)
-- Modify: `docs/snapshot-open-items.md`, `docs/snapshot-plan.md` (F12 status)
+- Modify: `docs/snapshot-open-items.md` (F12 status)
 
 **Interfaces:**
 - Consumes: Tasks 1-4

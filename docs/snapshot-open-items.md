@@ -311,8 +311,3 @@ save; the ~8 ms difference is inside run-to-run noise. It is correct and it does
 not regress, but nothing here justifies making it the default. A rig with many
 changed strips is the case that would show the memory bound — measure that
 before flipping anything.
-
-## Documentation
-
-`docs/snapshot-plan.md` records these limits under "Implementation notes" and
-"Deviations from this plan".

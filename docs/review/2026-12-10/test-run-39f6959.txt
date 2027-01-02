@@ -1,4 +1,0 @@
-RNG seed: 3040345446
-All tests passed (800007 assertions in 621 test cases)
-
-
