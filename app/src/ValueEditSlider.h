@@ -54,8 +54,21 @@ public:
         juce::Slider::mouseDrag(e);
     }
 
+    // Fixed step per wheel notch; 0 keeps JUCE's default (a share of the range).
+    void setWheelStep(double step) { wheelStep = step; }
+
     void mouseWheelMove(const juce::MouseEvent& e, const juce::MouseWheelDetails& wheel) override {
         if (e.eventComponent != this) return;
+        if (wheelStep > 0.0 && wheel.deltaY != 0.0f) {
+            // Windows can deliver the same notch twice; JUCE's own wheel code
+            // drops the repeat by timestamp, so the fixed step must too.
+            if (e.eventTime == lastWheelEventTime) return;
+            lastWheelEventTime = e.eventTime;
+            const double direction = wheel.deltaY > 0.0f ? 1.0 : -1.0;
+            setValue(snapValue(getValue() + direction * wheelStep, juce::Slider::notDragging),
+                     juce::sendNotificationSync);
+            return;
+        }
         juce::Slider::mouseWheelMove(e, wheel);
     }
 
@@ -63,6 +76,8 @@ private:
     void showValueEditor();
     juce::Label* findValueBox() const;
     bool pendingEdit = false;
+    double wheelStep = 0.0;
+    juce::Time lastWheelEventTime;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(ValueEditSlider)
 };

@@ -191,6 +191,7 @@ ChannelStrip::ChannelStrip(MeterTicker& ticker, AudioEngine::Channel& channelSta
     faderSlider.setSliderStyle(juce::Slider::LinearVertical);
     faderSlider.setTextBoxStyle(juce::Slider::TextBoxAbove, false, 64, 20);
     faderSlider.setRange(-60.0, 12.0, 0.1);
+    faderSlider.setWheelStep(3.0); // 3 dB per notch
     faderSlider.setTextValueSuffix(" dB");
     faderSlider.setDoubleClickReturnValue(true, 0.0);
     faderSlider.setValue(channel.gainDb.get(), juce::dontSendNotification);

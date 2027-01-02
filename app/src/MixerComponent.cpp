@@ -154,6 +154,7 @@ MixerComponent::OutputStrip::OutputStrip(MeterTicker& ticker,
     gainSlider.setSliderStyle(juce::Slider::LinearVertical);
     gainSlider.setTextBoxStyle(juce::Slider::TextBoxAbove, false, 64, 20);
     gainSlider.setRange(-60.0, 12.0, 0.1);
+    gainSlider.setWheelStep(3.0); // 3 dB per notch
     gainSlider.setTextValueSuffix(" dB");
     gainSlider.setDoubleClickReturnValue(true, 0.0);
     gainSlider.setValue(output.gainDb.get(), juce::dontSendNotification);
